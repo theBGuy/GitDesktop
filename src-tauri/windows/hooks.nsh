@@ -50,19 +50,21 @@
         ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --add-folder-menu' $0
         ${If} ${Errors}
         ${OrIf} $0 != 0
-          MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn't add "Open in GitDesktop" to folder menus. You can turn it on in GitDesktop, under Settings > General.`
+          MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn't add "Open in GitDesktop" to folder menus. For more, see Settings > General in GitDesktop.`
         ${EndIf}
       ${EndIf}
     ${EndIf}
   FunctionEnd
 
   ; A setup that removed the old version can still be cancelled. If its window closes with no app
-  ; there, the program it carries gives the links back and takes the folder menu entry out. NSIS
-  ; calls this function by its name.
+  ; there, the program it carries gives the links back and takes the folder menu entry out. Any of
+  ; that entry's three keys can be the only one left. NSIS calls this function by its name.
   Function .onGUIEnd
     ReadRegStr $0 HKCU "Software\Classes\GitDesktop.GitHubLinks\shell\open\command" ""
     ReadRegStr $1 HKCU "Software\Classes\Directory\shell\GitDesktop.FolderMenu\command" ""
-    ${If} "$0$1" != ""
+    ReadRegStr $2 HKCU "Software\Classes\Drive\shell\GitDesktop.FolderMenu\command" ""
+    ReadRegStr $3 HKCU "Software\Classes\Directory\Background\shell\GitDesktop.FolderMenu\command" ""
+    ${If} "$0$1$2$3" != ""
     ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       InitPluginsDir
       File "/oname=$PLUGINSDIR\${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"

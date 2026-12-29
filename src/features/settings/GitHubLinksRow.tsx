@@ -199,9 +199,21 @@ const STATE_COPY: Record<
 const failureText = (action: RowAction, e: unknown) =>
   `${ACTIONS[action].failure} ${presentError(e).summary}`;
 
-// Module state: a change outlives the row it was pressed in, and only the one
-// started last may write its result or report a success.
+// Module state: a change outlives the row it was pressed in, and neither the backend's order
+// nor that of the answers has to follow the presses. So changes that overlap write no
+// result: each reads again as it ends, and the last of those reads comes after every call.
+// Only the one started last may report what it came to.
 let changesStarted = 0;
+let callsRunning = 0;
+
+async function answerOf<T>(run: () => Promise<T>): Promise<T> {
+  callsRunning += 1;
+  try {
+    return await run();
+  } finally {
+    callsRunning -= 1;
+  }
+}
 
 /** Turns "Open with GitHub Desktop" links on and off. It applies at once and never
  *  touches the settings draft, so the Save bar doesn't cover it. Only a press turns
@@ -280,39 +292,52 @@ export function GitHubLinksRow() {
   const firstRescue = useRetryFocusRescue(first !== null);
   const secondRescue = useRetryFocusRescue(second !== null);
 
+  /** The cancel comes first because a read with no answer yet would be joined, and it can
+   *  have seen the state from before the change. */
+  async function readAgain() {
+    await queryClient.cancelQueries({ queryKey: GITHUB_LINKS_STATUS_KEY });
+    await queryClient.invalidateQueries({
+      queryKey: GITHUB_LINKS_STATUS_KEY,
+    });
+  }
+
   async function change(next: LinkChange) {
     if (busy !== null) return;
     setBusy({ action: next, shown: live });
     setFailure(null);
     setNote(null);
+    const startedAlone = callsRunning === 0;
     changesStarted += 1;
     const order = changesStarted;
+    const isLast = () => order === changesStarted;
     try {
-      const { note: text, ...result } = await ACTIONS[next].run();
-      if (order === changesStarted) {
+      const { note: text, ...result } = await answerOf(ACTIONS[next].run);
+      if (startedAlone && isLast()) {
         // A status read that began before the write must not land over its result.
         await queryClient.cancelQueries({ queryKey: GITHUB_LINKS_STATUS_KEY });
         queryClient.setQueryData<GithubLinksStatus>(GITHUB_LINKS_STATUS_KEY, {
           ...result,
           note: null,
         });
-        if (text) showNote(text, result.state);
-      }
+      } else await readAgain();
+      // Another change can have undone it, or a read not have come: then it says nothing.
+      const now = queryClient.getQueryState<GithubLinksStatus>(
+        GITHUB_LINKS_STATUS_KEY,
+      );
+      const stands = !now?.isInvalidated && now?.data?.state === result.state;
+      if (text && stands && isLast()) showNote(text, result.state);
     } catch (e) {
-      // A failed change can leave the links either way, so the row asks again. The
-      // cancel comes first because a read with no answer yet would be joined.
-      await queryClient.cancelQueries({ queryKey: GITHUB_LINKS_STATUS_KEY });
-      await queryClient.invalidateQueries({
-        queryKey: GITHUB_LINKS_STATUS_KEY,
-      });
-      showFailure(next, e);
+      // A failed change can leave the links either way, one that overlapped nothing too.
+      await readAgain();
+      // Only now, since another change can start while the read runs.
+      if (isLast()) showFailure(next, e);
     } finally {
       setBusy(null);
       showWholeRow();
     }
   }
 
-  // It changes nothing here, so it stays out of `changesStarted`: counting it would
+  // It changes nothing here, so it stays out of both counters: counting it would
   // drop the result of a change still running from before the row was reopened.
   async function openWindowsSettings() {
     if (busy !== null) return;

@@ -116,11 +116,11 @@ straight to the setting.
 Your file manager can open a folder here too, with **Open in GitDesktop** in its
 right-click menu:
 
-- **Windows** — right-click a folder or drive in File Explorer, or the empty space inside one.
-  On Windows 11, the entry is under **Show more options**.
-- **macOS** — {{secondaryclick}} a folder in Finder. The entry comes with the app. To hide it,
-  open System Settings and go to **Keyboard**, **Keyboard Shortcuts…**, **Services**,
-  **Files and Folders**.
+- **Windows** — right-click a folder or drive in File Explorer, or the empty space
+  inside one. On Windows 11, the entry is under **Show more options**.
+- **macOS** — {{secondaryclick}} a folder in Finder. The entry comes with the app. To
+  hide it, open System Settings and go to **Keyboard**, **Keyboard Shortcuts…**,
+  **Services**, **Files and Folders**.
 - **Linux** — right-click a folder in Dolphin, or the empty space inside one. In Thunar,
   right-click a folder and look under **Send To**.
 

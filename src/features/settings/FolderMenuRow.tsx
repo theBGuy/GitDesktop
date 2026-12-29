@@ -109,9 +109,21 @@ function StateLines({
   );
 }
 
-// Module state: a change outlives the row it was pressed in, and only the one
-// started last may write its result.
+// Module state: a change outlives the row it was pressed in, and neither the backend's order
+// nor that of the answers has to follow the presses. So changes that overlap write no
+// result: each reads again as it ends, and the last of those reads comes after every call.
+// Only the one started last may report that it failed.
 let changesStarted = 0;
+let callsRunning = 0;
+
+async function answerOf<T>(run: () => Promise<T>): Promise<T> {
+  callsRunning += 1;
+  try {
+    return await run();
+  } finally {
+    callsRunning -= 1;
+  }
+}
 
 /** Turns "Open in GitDesktop" in the system's folder menus on and off. It applies at
  *  once and never touches the settings draft, so the Save bar doesn't cover it. */
@@ -181,28 +193,36 @@ function Row({ system }: { system: MenuPlatform }) {
   const retryRescue = useRetryFocusRescue(shown.hasFailed);
   const changeRescue = useRetryFocusRescue(next !== null);
 
+  /** The cancel comes first because a read with no answer yet would be joined, and it can
+   *  have seen the state from before the change. */
+  async function readAgain() {
+    await queryClient.cancelQueries({ queryKey: FOLDER_MENU_STATUS_KEY });
+    await queryClient.invalidateQueries({ queryKey: FOLDER_MENU_STATUS_KEY });
+  }
+
   async function press(change: Change) {
     if (busy !== null) return;
     setBusy({ change, shown: live });
     setFailure(null);
+    const startedAlone = callsRunning === 0;
     changesStarted += 1;
     const order = changesStarted;
+    const isLast = () => order === changesStarted;
     try {
-      const result = await CHANGES[change].run();
-      if (order === changesStarted) {
+      const result = await answerOf(CHANGES[change].run);
+      if (startedAlone && isLast()) {
         // A status read that began before the write must not land over its result.
         await queryClient.cancelQueries({ queryKey: FOLDER_MENU_STATUS_KEY });
         queryClient.setQueryData<FolderMenuStatus>(
           FOLDER_MENU_STATUS_KEY,
           result,
         );
-      }
+      } else await readAgain();
     } catch (e) {
-      // A failed change can leave the menus either way, so the row asks again. The
-      // cancel comes first because a read with no answer yet would be joined.
-      await queryClient.cancelQueries({ queryKey: FOLDER_MENU_STATUS_KEY });
-      await queryClient.invalidateQueries({ queryKey: FOLDER_MENU_STATUS_KEY });
-      showFailure(change, e);
+      // A failed change can leave the menus either way, one that overlapped nothing too.
+      await readAgain();
+      // Only now, since another change can start while the read runs.
+      if (isLast()) showFailure(change, e);
     } finally {
       setBusy(null);
       showWholeRow();

@@ -150,22 +150,27 @@ pub(crate) mod tests {
         assert_eq!(config["productName"], APP);
     }
 
-    /// The other systems' menus mark the letter to press with `&`.
+    /// Windows marks the letter to press with `&`.
     #[test]
     fn every_system_calls_the_entry_the_same() {
         let source = include_str!("folder_menu.rs").replace("\r\n", "\n");
         let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
-        let indexed = index("folder_menu.rs", production);
-        let lexed = indexed.lexed();
-        let names: Vec<String> = lexed
-            .str_lits()
-            .iter()
-            .map(|lit| lit.value.replace('&', ""))
-            .filter(|text| text.contains("Open in"))
-            .collect();
-        assert!(!names.is_empty());
-        for name in names {
-            assert!(name.contains(ENTRY), "{name}");
+        // By the constant, so that a changed text is still among them.
+        let names = |text: &str| -> Vec<String> {
+            let indexed = index("folder_menu.rs", text);
+            let lexed = indexed.lexed();
+            let is_text = |at: usize| text[..at].ends_with(" const TEXT: &str = ");
+            let lits = lexed.str_lits().iter().filter(|lit| is_text(lit.at.start));
+            lits.map(|lit| lit.value.replace('&', "")).collect()
+        };
+        assert_eq!(names(production), [ENTRY, ENTRY], "on Windows and on Linux");
+        for (from, want) in [
+            ("= \"Open in GitDes&ktop\"", ["Open with it", ENTRY]),
+            ("= \"Open in GitDesktop\"", [ENTRY, "Open with it"]),
+        ] {
+            assert_eq!(production.matches(from).count(), 1, "{from}");
+            let mutant = production.replace(from, "= \"Open with it\"");
+            assert_eq!(names(&mutant), want);
         }
     }
 

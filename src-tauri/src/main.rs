@@ -31,7 +31,8 @@ fn main() {
         gitdesktop_lib::run_agents_server();
         return;
     }
-    // An uninstaller's start: it must show nothing, and the app may still run beside it.
+    // An uninstaller's start, where the app may still run beside it, or that of a setup cancelled
+    // after it removed the old version. It must show nothing.
     #[cfg(windows)]
     if gitdesktop_lib::launch_args::is_give_back(&args) {
         gitdesktop_lib::take_out_of_folder_menus();

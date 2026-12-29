@@ -33,7 +33,7 @@ use crate::github_link::draws_nothing;
 use crate::terminal_command::same_place;
 use platform::Setup;
 
-/// Names another folder for the record, for test builds.
+/// Names another folder for the record, in every build, a released one too.
 const DIR_ENV: &str = "GD_GITHUB_LINKS_DIR";
 
 const RECORD_FILE: &str = "github-links.json";
@@ -82,7 +82,7 @@ fn can_be_read(record: &Path) -> bool {
 const SETTLES_WITHIN: Duration = Duration::from_secs(2);
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
-/// How long an uninstaller waits for us at most.
+/// How long an uninstaller, or a cancelled setup, waits for the links to go back at most.
 #[cfg(windows)]
 const GIVES_BACK_WITHIN: Duration = Duration::from_secs(5);
 
@@ -236,9 +236,9 @@ pub(crate) fn refresh_if_on(app: &AppHandle) {
     }
 }
 
-/// For the uninstallers, which delete this program next. Otherwise Windows would go on
-/// starting the missing program and offer the links to no other app. Nobody is there to read
-/// an error, so a failure is silent.
+/// For the uninstallers, which delete this program next, and for a setup that is cancelled after
+/// it removed the old version, which starts the copy it carries. Otherwise Windows would go on
+/// starting the missing program and offer the links to no other app. A failure is silent.
 #[cfg(windows)]
 pub fn give_links_back() {
     at_most(GIVES_BACK_WITHIN, || {
@@ -433,7 +433,7 @@ fn status_of(
                 GithubLinksStatus::unclaimed()
             }
             program => GithubLinksStatus {
-                warning: program.and_then(|program| caveat(&program, here)),
+                warning: program.and_then(|program| caveat(&program, refusal, here)),
                 ..GithubLinksStatus::of(LinksState::On)
             },
         },
@@ -448,11 +448,15 @@ fn status_of(
 }
 
 /// What the user should know while our entry has the links and starts `program`; this copy
-/// is `here`.
-fn caveat(program: &Path, here: &Path) -> Option<String> {
+/// is `here`. With a `refusal`, turning them off and on again would only lose them.
+fn caveat(program: &Path, refusal: Option<&str>, here: &Path) -> Option<String> {
     if !same_place(program, here) {
+        let advice = match refusal {
+            Some(_) => "",
+            None => " Turn this off and on again to use this one.",
+        };
         return Some(format!(
-            "These links open another copy of GitDesktop, at {}. Turn this off and on again to use this one.",
+            "These links open another copy of GitDesktop, at {}.{advice}",
             without_hidden(&program.to_string_lossy())
         ));
     }
@@ -1427,7 +1431,7 @@ mod platform {
                 }
             };
             Ok(GithubLinksStatus {
-                warning: caveat(&program, &self.program),
+                warning: caveat(&program, None, &self.program),
                 note: Some(OPENS_HERE.to_owned()),
                 ..GithubLinksStatus::of(LinksState::On)
             })
@@ -2780,6 +2784,16 @@ mod tests {
                 copy.display()
             ))
         );
+
+        // This copy can't have them, so there is nothing to advise.
+        let here = this_program();
+        let status = status_of(true, Some("why"), &here, || Ok(us(&copy)), || Ok(true));
+        let mut want = GithubLinksStatus::of(LinksState::On);
+        want.warning = Some(format!(
+            "These links open another copy of GitDesktop, at {}.",
+            copy.display()
+        ));
+        assert_eq!(status.unwrap(), want);
     }
 
     #[test]
@@ -5147,8 +5161,15 @@ mod windows_tests {
         let check = |text: &str| {
             let word = crate::launch_args::GIVE_BACK_LINKS;
             let read = format!("ReadRegStr $0 HKCU \"{key}\" \"\"");
-            // folder_menu.rs holds this name to the entry's own.
-            let menu = r#"ReadRegStr $1 HKCU "Software\Classes\Directory\shell\GitDesktop.FolderMenu\command" """#;
+            // folder_menu.rs holds these names to the entries' own.
+            let menu = [
+                ("$1", "Directory"),
+                ("$2", "Drive"),
+                ("$3", r"Directory\Background"),
+            ]
+            .map(|(into, on)| {
+                format!(r#"ReadRegStr {into} HKCU "Software\Classes\{on}\shell\GitDesktop.FolderMenu\command" """#)
+            });
             let app = r"$PLUGINSDIR\${MAINBINARYNAME}.exe";
             let unpack = format!("File \"/oname={app}\" \"${{MAINBINARYSRCPATH}}\"");
             let start = format!("ExecWait '\"{app}\" {word}'");
@@ -5159,14 +5180,16 @@ mod windows_tests {
             let at = |at: usize, line: &str| lines.get(at) == Some(&line);
             let ends = lines.iter().position(|line| *line == "FunctionEnd");
             first_failing(&[
-                (at(0, head) && ends == Some(9), "when its window closes"),
+                (at(0, head) && ends == Some(11), "when its window closes"),
                 (
-                    at(1, &read) && at(2, menu) && at(3, r#"${If} "$0$1" != """#),
-                    "only with an entry of ours",
+                    at(1, &read)
+                        && (2..5).zip(&menu).all(|(line, read)| at(line, read))
+                        && at(5, r#"${If} "$0$1$2$3" != """#),
+                    "with any one entry of ours",
                 ),
-                (at(4, missing) && at(8, "${EndIf}"), "only without an app"),
+                (at(6, missing) && at(10, "${EndIf}"), "only without an app"),
                 (
-                    at(5, "InitPluginsDir") && at(6, &unpack) && at(7, &start),
+                    at(7, "InitPluginsDir") && at(8, &unpack) && at(9, &start),
                     "with the program it carries",
                 ),
             ])
@@ -5174,15 +5197,19 @@ mod windows_tests {
         assert_eq!(check(hook), Ok(()));
         for (from, to, clause) in [
             (".onGUIEnd\n", ".onUserAbort\n", "when its window closes"),
-            (CLASS, "GitDesktop", "only with an entry of ours"),
-            ("$1 HKCU", "$0 HKCU", "only with an entry of ours"),
+            (CLASS, "GitDesktop", "with any one entry of ours"),
+            ("$1 HKCU", "$0 HKCU", "with any one entry of ours"),
+            ("$2 HKCU", "$1 HKCU", "with any one entry of ours"),
+            ("$3 HKCU", "$2 HKCU", "with any one entry of ours"),
             (
-                r#""$0$1" != "#,
-                r#""$0$1" == "#,
-                "only with an entry of ours",
+                "$0$1$2$3\" !=",
+                "$0$1$2$3\" ==",
+                "with any one entry of ours",
             ),
-            (r#""$0$1" != "#, "$0 != ", "only with an entry of ours"),
-            (r#""$0$1" != "#, "$1 != ", "only with an entry of ours"),
+            ("$0$1$2$3", "$1$2$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$2$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$1$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$1$2", "with any one entry of ours"),
             ("AndIfNot", "AndIf", "only without an app"),
             ("AndIfNot", "OrIfNot", "only without an app"),
             (

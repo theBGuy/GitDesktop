@@ -19,7 +19,7 @@
 // - it is gone once the entry is there, and in a silent and a passive setup
 // - an app that can't add the entry: one message, then the page goes on
 // - a setup cancelled after it removed the old version takes out what is left:
-//   the links' entry, the folder menu's, and both
+//   the links' entry, each of the folder menu's three keys alone, and all
 // Of the rest of the file only some lines are refused. Two things that stay
 // unseen: a jump past one of our inserts, and an insert between a macro that
 // opens an `${If}` and its end. Tauri's template is not looked at either.
@@ -211,17 +211,19 @@ const PAGE = {
     "ExecWait '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --add-folder-menu' $0",
     "${If} ${Errors}",
     "${OrIf} $0 != 0",
-    'MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn\'t add "Open in GitDesktop" to folder menus. You can turn it on in GitDesktop, under Settings > General.`',
+    'MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn\'t add "Open in GitDesktop" to folder menus. For more, see Settings > General in GitDesktop.`',
     "${EndIf}",
     "${EndIf}",
     "${EndIf}",
     "FunctionEnd",
   ],
-  "a setup without an app looks for both entries": [
+  "a setup without an app looks for every entry": [
     "Function .onGUIEnd",
     'ReadRegStr $0 HKCU "Software\\Classes\\GitDesktop.GitHubLinks\\shell\\open\\command" ""',
     'ReadRegStr $1 HKCU "Software\\Classes\\Directory\\shell\\GitDesktop.FolderMenu\\command" ""',
-    '${If} "$0$1" != ""',
+    'ReadRegStr $2 HKCU "Software\\Classes\\Drive\\shell\\GitDesktop.FolderMenu\\command" ""',
+    'ReadRegStr $3 HKCU "Software\\Classes\\Directory\\Background\\shell\\GitDesktop.FolderMenu\\command" ""',
+    '${If} "$0$1$2$3" != ""',
     '${AndIfNot} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"',
     "InitPluginsDir",
     'File "/oname=$PLUGINSDIR\\${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"',
@@ -414,7 +416,7 @@ test("the finish page's hook stands as in the copy", () => {
 
 test("each change to the finish page's hook fails, and says to what", () => {
   const source = read(HOOK_FILE);
-  const [calls, box, adds, both] = Object.keys(PAGE);
+  const [calls, box, adds, every] = Object.keys(PAGE);
   const word = "--add-folder-menu";
   const entry = 'GitDesktop.FolderMenu\\command" ""';
   const pop = "Pop $GdFolderMenuBox";
@@ -436,14 +438,22 @@ test("each change to the finish page's hook fails, and says to what", () => {
     [word, "--add-folder-menus", adds],
     [`${word}' $0`, `${word}'`, adds],
     ["${OrIf} $0 != 0", "", adds],
-    ['"$0$1" != ""', '$0 != ""', both],
-    ['"$0$1" != ""', '$1 != ""', both],
+    ["$0$1$2$3", "$1$2$3", every],
+    ["$0$1$2$3", "$0$2$3", every],
+    ["$0$1$2$3", "$0$1$3", every],
+    ["$0$1$2$3", "$0$1$2", every],
     [
       `$1 HKCU "Software\\Classes\\Directory\\shell\\${entry}`,
       "$1 HKCU x",
-      both,
+      every,
     ],
-    ["${AndIfNot}", "${OrIfNot}", both],
+    [`$2 HKCU "Software\\Classes\\Drive\\shell\\${entry}`, "$2 HKCU x", every],
+    [
+      `$3 HKCU "Software\\Classes\\Directory\\Background\\shell\\${entry}`,
+      "$3 HKCU x",
+      every,
+    ],
+    ["${AndIfNot}", "${OrIfNot}", every],
   ]) {
     assert.equal(source.split(from).length, 2, `not once: ${from}`);
     const found = pageProblem(source.replace(from, () => to));

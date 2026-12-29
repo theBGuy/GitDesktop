@@ -23,7 +23,8 @@ pub const LINK_MARKER: &str = "--open-link";
 /// own, so that no folder's name is ever read as a command.
 pub const FROM_FOLDER_MENU: &str = "--from-folder-menu";
 
-/// The Windows uninstallers start the app with this word alone, right before they delete it.
+/// The Windows uninstallers start the app with this word alone, right before they delete it. So
+/// does a setup that is cancelled after it removed the old version, from the copy it carries.
 pub const GIVE_BACK_LINKS: &str = "--give-back-links";
 
 /// The Windows installer starts the app with this word alone, to put it into the folder menus.
@@ -38,7 +39,10 @@ const CLONE_USAGE: &str = "gitdesktop clone needs one address or owner/name.";
 const NOT_AN_ADDRESS: &str = "That isn't an address GitDesktop can clone.";
 const NO_CHOSEN_FOLDER: &str =
     "GitDesktop couldn't tell which folder to open. Choose one folder and try again.";
-const CHOSEN_ENDS_IN_A_SPACE: &str = "GitDesktop can't open a folder whose name ends in a space.";
+const CHOSEN_LOSES_ITS_END: &str =
+    "GitDesktop can't open a folder whose name ends in a space or a dot.";
+const CHOSEN_IS_BELOW_A_DOT: &str =
+    "GitDesktop can't open this folder, because a folder above it has a name that ends in a dot.";
 const CHOSEN_IS_TOO_LONG: &str =
     "GitDesktop can't open this folder, because its path is too long for Git.";
 
@@ -206,8 +210,8 @@ pub fn is_link(arg: &OsStr) -> bool {
     bytes.get(scheme.len()) == Some(&b':') && bytes[..scheme.len()].eq_ignore_ascii_case(scheme)
 }
 
-/// Whether this start is an uninstaller's. One more word makes it any other launch, so
-/// nothing a link carries along can ask for it.
+/// Whether this start is an uninstaller's, or a cancelled setup's. One more word makes it any
+/// other launch, so nothing a link carries along can ask for it.
 pub fn is_give_back(args: &[OsString]) -> bool {
     matches!(args, [word] if word == GIVE_BACK_LINKS)
 }
@@ -377,19 +381,50 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
 /// The absolute path of the folder picked in a menu of the system, or the message to show.
 /// Nobody typed anything there, so no message speaks of a command.
 pub fn chosen_folder(folder: Option<&OsStr>) -> Result<String, String> {
-    let folder = folder.ok_or(NO_CHOSEN_FOLDER)?;
-    let folder = mended_folder(folder);
-    // The clean-up drops the space, and a neighbour of the same name without it would open.
-    // Behind `\\?\` the space stays, but no program starts in such a folder.
-    let ends_in_a_space = folder.as_os_str().as_encoded_bytes().ends_with(b" ");
-    if cfg!(windows) && folder.is_absolute() && ends_in_a_space {
-        return Err(CHOSEN_ENDS_IN_A_SPACE.to_owned());
+    let folder = mended_folder(folder.ok_or(NO_CHOSEN_FOLDER)?);
+    if !folder.is_absolute() {
+        return Err(NO_CHOSEN_FOLDER.to_owned());
     }
-    // Ahead of the look at the disk, which would find the folder.
-    if folder.is_absolute() && std::path::absolute(&folder).is_ok_and(|path| is_too_long(&path)) {
+    // Ahead of the look at the disk, which would find a neighbour, or the folder itself.
+    if let Some(reason) = opens_a_neighbour(&folder) {
+        return Err(reason.to_owned());
+    }
+    let path = std::path::absolute(&folder).map_err(|_| NO_CHOSEN_FOLDER)?;
+    if is_too_long(&path) {
         return Err(CHOSEN_IS_TOO_LONG.to_owned());
     }
+    // The running app gets U+FFFD for whatever isn't Unicode. A folder that is there opens all
+    // the same: a badly unpacked archive can leave that character in a real name.
+    let may_be_mangled = path.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
+    if may_be_mangled && std::fs::metadata(&path).is_err_and(|e| names_nothing(&e)) {
+        return Err(not_unicode(&path));
+    }
     existing_folder(&folder, NO_CHOSEN_FOLDER)
+}
+
+/// Why `folder`, an absolute path, can't open. Windows' clean-up can drop dots at the end of any
+/// name, and spaces at the end of the path, and a neighbour would open. Behind `\\?\` it keeps
+/// them, but for a dot Git answers with the neighbour's repository all the same, and no program
+/// starts in a folder whose own name ends in a space. Explorer on Windows 10 hands a space over,
+/// but drops a dot itself before the app starts, so from there the neighbour opens all the same.
+fn opens_a_neighbour(folder: &Path) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let bytes = folder.as_os_str().as_encoded_bytes();
+    // From the text, since a share's own name is no component of its own.
+    let last = bytes.iter().rfind(|byte| !matches!(byte, b'\\' | b'/'));
+    if matches!(last, Some(b' ' | b'.')) {
+        return Some(CHOSEN_LOSES_ITS_END);
+    }
+    let ends_in_a_dot = |part: Component| match part {
+        Component::Normal(name) => name.as_encoded_bytes().ends_with(b"."),
+        _ => false,
+    };
+    folder
+        .components()
+        .any(ends_in_a_dot)
+        .then_some(CHOSEN_IS_BELOW_A_DOT)
 }
 
 /// The message for a chosen folder whose disk or share doesn't answer. It asks neither.
@@ -569,12 +604,16 @@ fn names_nothing(error: &io::Error) -> bool {
 /// The hand-off to a running app replaces what isn't valid Unicode, so such a path
 /// would arrive naming another folder.
 fn unicode(path: &Path) -> Result<String, String> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
-        format!(
-            "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
-            shown(path)
-        )
-    })
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| not_unicode(path))
+}
+
+fn not_unicode(path: &Path) -> String {
+    format!(
+        "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
+        shown(path)
+    )
 }
 
 /// Text a terminal can print: a control character in a name could drive it.
@@ -916,7 +955,7 @@ mod tests {
     #[test]
     fn a_chosen_folder_opens_whatever_its_name() {
         let dir = temp();
-        // On Windows a name that ends in a space has tests of its own.
+        // On Windows a name that ends in a space or a dot has tests of its own.
         let spaced = if cfg!(windows) { " lead" } else { "trailing " };
         for name in [
             "R&D 50%PATH%^",
@@ -924,6 +963,10 @@ mod tests {
             "--help",
             "mcp",
             "caf\u{e9} \u{65e5}\u{672c}",
+            ".config",
+            "v1.2..3",
+            #[cfg(unix)]
+            "dotted.",
             spaced,
         ] {
             let folder = dir.path().join(name);
@@ -981,45 +1024,131 @@ mod tests {
     }
 
     #[cfg(windows)]
+    const OWN_NAME: &str = "GitDesktop can't open a folder whose name ends in a space or a dot.";
+    #[cfg(windows)]
+    const NAME_ABOVE: &str =
+        "GitDesktop can't open this folder, because a folder above it has a name that ends in a dot.";
+
+    #[cfg(windows)]
     #[test]
-    fn a_chosen_folder_whose_name_ends_in_a_space_never_opens_its_neighbour() {
-        let dir = temp();
-        let neighbour = dir.path().join("work");
-        std::fs::create_dir(&neighbour).unwrap();
-        let spaced = format!("{} ", text(&neighbour));
-        let verbatim = format!(r"\\?\{spaced}");
+    fn a_chosen_folder_whose_name_ends_in_a_space_or_a_dot_never_opens_its_neighbour() {
         let chosen = |folder: &str| chosen_folder(Some(OsStr::new(folder)));
-        for there in [false, true] {
-            if there {
-                std::fs::create_dir(&verbatim).unwrap();
+        for end in [" ", ".", "..", " .", ". "] {
+            for has_neighbour in [true, false] {
+                let dir = temp();
+                let neighbour = dir.path().join("work");
+                if has_neighbour {
+                    std::fs::create_dir_all(neighbour.join("in")).unwrap();
+                }
+                let ends_so = format!("{}{end}", text(&neighbour));
+                let verbatim = format!(r"\\?\{ends_so}");
+                for there in [false, true] {
+                    if there {
+                        std::fs::create_dir_all(format!(r"{verbatim}\in")).unwrap();
+                    }
+                    for arrives in [
+                        ends_so.clone(),
+                        format!("{ends_so} "),
+                        format!("{ends_so}\""),
+                        format!(r"{ends_so}\"),
+                        verbatim.clone(),
+                    ] {
+                        assert_eq!(chosen(&arrives), Err(OWN_NAME.to_owned()), "{arrives:?}");
+                    }
+                    if end.ends_with('.') {
+                        for arrives in [
+                            format!(r"{ends_so}\in"),
+                            format!(r"{ends_so}\in\none"),
+                            format!("{ends_so}\\in\""),
+                            format!(r"{verbatim}\in"),
+                            format!(r"{verbatim}\in\none"),
+                            format!("{verbatim}\\in\""),
+                        ] {
+                            assert_eq!(chosen(&arrives), Err(NAME_ABOVE.to_owned()), "{arrives:?}");
+                        }
+                    }
+                }
+                // Windows keeps a space further up, so a folder inside opens.
+                if end.ends_with(' ') {
+                    for inside in [format!(r"{ends_so}\in"), format!(r"{verbatim}\in")] {
+                        assert_eq!(chosen(&inside), Ok(inside.clone()));
+                    }
+                }
+                if has_neighbour {
+                    assert_eq!(chosen(&text(&neighbour)), Ok(text(&neighbour)));
+                    // For the terminal's own command that end is a slip.
+                    assert_eq!(
+                        resolve_words(&["open", &format!("work{end}")], Some(dir.path())),
+                        Ok(Resolved::Open {
+                            path: text(&neighbour),
+                            terminal_dir: text(dir.path()),
+                        })
+                    );
+                }
             }
-            for arrives in [
-                spaced.clone(),
-                format!("{spaced} "),
-                format!("{spaced}\""),
-                verbatim.clone(),
-            ] {
-                assert_eq!(
-                    chosen(&arrives),
-                    Err("GitDesktop can't open a folder whose name ends in a space.".to_owned()),
-                    "{arrives:?}"
-                );
-            }
-            assert_eq!(chosen(&text(&neighbour)), Ok(text(&neighbour)));
+            let relative = format!("work{end}");
+            assert_eq!(chosen(&relative), Err(NO_CHOSEN_FOLDER.to_owned()));
         }
-        // Windows keeps a space further up, so a folder inside opens.
-        std::fs::create_dir(format!(r"{verbatim}\in")).unwrap();
-        let inside = format!(r"{spaced}\in");
-        assert_eq!(chosen(&inside), Ok(inside.clone()));
-        // For the terminal's own command the space is a slip.
-        assert_eq!(
-            resolve_words(&["open", "work "], Some(dir.path())),
-            Ok(Resolved::Open {
-                path: text(&neighbour),
-                terminal_dir: text(dir.path()),
-            })
-        );
-        assert_eq!(chosen("work "), Err(NO_CHOSEN_FOLDER.to_owned()));
+    }
+
+    /// Every folder here is there, each beside the one that the clean-up would make of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_folder_is_refused_or_opens_under_the_names_it_has() {
+        let dir = temp();
+        let base = text(dir.path());
+        let longer = |names: &Vec<String>| -> Vec<String> {
+            let with = |name: &String| ['a', '.', ' '].map(|end| format!("{name}{end}"));
+            names.iter().flat_map(with).collect()
+        };
+        let one = longer(&vec![String::new()]);
+        let two = longer(&one);
+        let three = longer(&two);
+        let names = [one, two, three].concat();
+        // These two are no names: they lead to a folder.
+        let names = names.iter().filter(|name| *name != "." && *name != "..");
+        let mut opened = 0;
+        for name in names.clone() {
+            std::fs::create_dir_all(format!(r"\\?\{base}\{name}\in")).unwrap();
+        }
+        for name in names {
+            for start in ["", r"\\?\"] {
+                for (below, own) in [("", true), (r"\in", false)] {
+                    let path = format!(r"{start}{base}\{name}{below}");
+                    let want = if own && name.ends_with([' ', '.']) {
+                        Err(OWN_NAME.to_owned())
+                    } else if name.ends_with('.') {
+                        Err(NAME_ABOVE.to_owned())
+                    } else {
+                        opened += 1;
+                        Ok(path.clone())
+                    };
+                    for arrives in [path.clone(), format!("{path}\"")] {
+                        let answer = chosen_folder(Some(OsStr::new(&arrives)));
+                        assert_eq!(answer, want, "{arrives:?}");
+                    }
+                }
+            }
+        }
+        // 13 names end in the letter, and 13 in a space, which open only the folder inside.
+        assert_eq!(opened, 4 * 13 + 2 * 13);
+    }
+
+    /// Asks the check alone: no share here has such a name.
+    #[cfg(windows)]
+    #[test]
+    fn a_shares_own_name_counts_and_a_servers_doesnt() {
+        for (path, want) in [
+            (r"\\server\share.", Some(OWN_NAME)),
+            (r"\\server\share ", Some(OWN_NAME)),
+            (r"\\server\share.\in", None),
+            (r"\\server\share\out.\in", Some(NAME_ABOVE)),
+            (r"\\server.example.\share\in", None),
+            (r"C:\x\..\in", None),
+            (r"C:\", None),
+        ] {
+            assert_eq!(opens_a_neighbour(Path::new(path)), want, "{path}");
+        }
     }
 
     #[cfg(windows)]
@@ -1174,11 +1303,46 @@ mod tests {
         let dir = temp();
         let folder = dir.path().join(OsStr::from_bytes(b"caf\xe9"));
         std::fs::create_dir(&folder).unwrap();
-        assert_eq!(
-            chosen_folder(Some(folder.as_os_str())),
+        let shown = folder.to_string_lossy();
+        // As a start gets it, and as the running app does.
+        for arrives in [folder.as_os_str(), OsStr::new(&*shown)] {
+            assert_eq!(
+                chosen_folder(Some(arrives)),
+                Err(format!(
+                    "The name of {shown} isn't valid Unicode, so GitDesktop can't open it from here."
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_name_with_a_replacement_character_opens_only_where_it_is_real() {
+        let dir = temp();
+        let folder = text(dir.path().join("caf\u{fffd}"));
+        let chosen = |folder: &str| chosen_folder(Some(OsStr::new(folder)));
+        let inside = text(Path::new(&folder).join("in"));
+        let mangled = |path: &str| {
             Err(format!(
-                "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
-                folder.to_string_lossy()
+                "The name of {path} isn't valid Unicode, so GitDesktop can't open it from here."
+            ))
+        };
+        for missing in [&folder, &inside] {
+            assert_eq!(chosen(missing), mangled(missing));
+        }
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(chosen(&folder), Ok(folder.clone()));
+        assert_eq!(chosen(&inside), mangled(&inside));
+        std::fs::write(&inside, "").unwrap();
+        assert_eq!(
+            chosen(&inside),
+            Err(format!("{inside} is a file, not a folder."))
+        );
+        // Somebody typed this one, so it is only missing.
+        assert_eq!(
+            resolve_words(&["none\u{fffd}"], Some(dir.path())),
+            Err(format!(
+                "There's no folder at {}.",
+                text(dir.path().join("none\u{fffd}"))
             ))
         );
     }

@@ -234,7 +234,8 @@ pub fn run() {
         .manage(AppState::default())
         .manage(launch::LaunchSlot::for_this_start())
         // Tauri's relaunch and the updater's installer both start the app again with
-        // these arguments, so a request typed once would come back after an update.
+        // these arguments, so a request typed once or a folder chosen in a menu would come
+        // back after an update.
         .manage(launch::without_arguments(tauri::Env::default()))
         .manage(pty::PtyState::default())
         .manage(store_lock_commands::StoreLockState::default())

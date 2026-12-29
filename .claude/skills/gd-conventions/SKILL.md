@@ -347,12 +347,12 @@ same chord, and that action then reads as Unbound, a reset included.
 An action that only some systems have goes through `isActionHere`
 (registry.ts): every list of actions for the user leaves out what this system
 lacks, a registration takes its `enabled` from it, and `effectiveBindings`
-gives such an action no key.
-A settings row that a palette action or a link lands on takes
-`useAnchorLanding` (`src/features/settings/use-anchor-landing.ts`: the scroll,
-the focus, the ring, and staying in view as rows grow), never a copy of it. The
-landings that are older than the hook (`TerminalCommandRow.tsx` has one) still
-have code of their own.
+gives such an action no key. A settings row that a palette action or a link
+lands on takes `useAnchorLanding`
+(`src/features/settings/use-anchor-landing.ts`: the scroll, the focus, the
+ring, and staying in view as rows grow), never a copy of it. The landings that
+are older than the hook (`TerminalCommandRow.tsx` has one) still have code of
+their own.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
@@ -1698,20 +1698,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
   Requests from outside (an OS click, a terminal command, a folder menu's
   choice, a GitHub link) are ordered by the moment the user made them, not by
-  which take answers first:
-  `src/lib/outside-order.ts` keeps the newest one noted, only a request that
-  can open a repository or the Clone dialog is noted, each hook waits for the
-  other's takes before it lands, and an overtaken request lands nothing and
-  says nothing, except a terminal command, a folder menu's choice or a link
-  whose click then opened nothing: it lands on that click's moment and place,
-  up to 15 s after it was asked for. The one exception is a link whose view is already opening, or that
-  landed with a question or a file still to come: an overtaking click ends it
-  for good. So an exit of `openNotification` that says why it opens nothing
-  goes through its `ended`; a dialog's refusal doesn't. `take_launch_request`
-  hands over `askedAt` and
-  `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
-  notification plugin reports has only its callback's `Date.now()`. A new kind
-  of request from outside notes itself there with its backend's moment.
+  which take answers first: `src/lib/outside-order.ts` keeps the newest one
+  noted, only a request that can open a repository or the Clone dialog is
+  noted, each hook waits for the other's takes before it lands, and an
+  overtaken request lands nothing and says nothing, except a terminal command,
+  a folder menu's choice or a link whose click then opened nothing: it lands on
+  that click's moment and place, up to 15 s after it was asked for. The one
+  exception is a link whose view is already opening, or that landed with a
+  question or a file still to come: an overtaking click ends it for good. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over
+  `askedAt` and `os_notification_take_clicks` `clickedAt`, both in
+  milliseconds; a click the notification plugin reports has only its callback's
+  `Date.now()`. A new kind of request from outside notes itself there with its
+  backend's moment.
   A folder chosen in the system's own menu arrives as `--from-folder-menu` and
   the folder: Explorer, Dolphin and Thunar start the app with it, and on a Mac
   `finder_service.rs` hands the same arguments to `launch::hand_off` in the
@@ -1745,8 +1745,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`useLinkedCloneOpener`) and ends in that same toast (`offerFinishedRepo`).
   A terminal's request, a folder menu's, a link, a finished dialog, a
   notification click (bell row or OS) and a task row all claim the place they
-  reserved at the request, never a fresh one, which would outrank every open requested
-  meanwhile.
+  reserved at the request, never a fresh one, which would outrank every open
+  requested meanwhile.
 - **GitHub links** — an `x-github-client:` address is a stranger's text. The
   backend looks for one before any other argument (`launch_args.rs`), reads it
   in one place (`github_link.rs`) and hands over checked parts or a refusal,

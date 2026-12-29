@@ -22,11 +22,12 @@ use crate::github_links::{change_failed, is_gone, refused, unanswered, without_h
 #[cfg(not(target_os = "macos"))]
 use crate::terminal_command::same_place;
 
-/// Names a place of its own for the entries, for test builds.
+/// Names a place of its own for the entries, in every build, a released one too.
 #[cfg(not(target_os = "macos"))]
 const DIR_ENV: &str = "GD_FOLDER_MENU_DIR";
 
-/// How long an uninstaller waits for us at most.
+/// How long an uninstaller, or a cancelled setup, waits for the entries to go at most. The links
+/// have a time of their own.
 #[cfg(windows)]
 const TAKES_OUT_WITHIN: Duration = Duration::from_secs(5);
 
@@ -34,8 +35,10 @@ const TAKES_OUT_WITHIN: Duration = Duration::from_secs(5);
 const DEVELOPMENT_BUILD: &str =
     "This is a development build, so it can't change your folder menus.";
 #[cfg(not(target_os = "macos"))]
-const NOT_WHOLE: &str =
-    "Part of the menu entry is missing. Turn this off and on again to restore it.";
+const NOT_WHOLE: &str = "The menu entry has changed. Turn this off and on again to restore it.";
+#[cfg(not(target_os = "macos"))]
+const CANT_RESTORE: &str =
+    "The menu entry has changed, and this copy of GitDesktop can't restore it.";
 
 /// One change or question at a time, so a status never shows a half-made change.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -92,21 +95,39 @@ enum Found {
     Whole {
         program: PathBuf,
     },
+    /// Every part as we write it, but nothing may start from this home folder.
+    #[cfg(target_os = "linux")]
+    Barred,
     Partial,
 }
 
-/// `refusal` is why this copy, `here`, can't be in an entry.
+/// `refusal` is why this copy, `here`, can't be in an entry. No advice to turn this off and on
+/// again then: the entry would go, and nothing would come back.
 #[cfg(not(target_os = "macos"))]
 fn status_of(found: Found, refusal: Option<&str>, here: &Path) -> FolderMenuStatus {
     match (found, refusal) {
         (Found::Nothing, Some(reason)) => FolderMenuStatus::unavailable(reason),
         (Found::Nothing, None) => FolderMenuStatus::off(),
-        (Found::Partial, _) => FolderMenuStatus::on(Some(NOT_WHOLE.to_owned())),
+        #[cfg(target_os = "linux")]
+        (Found::Barred, _) => FolderMenuStatus::on(Some(platform::HOME_RUNS_NOTHING.to_owned())),
+        (Found::Partial, Some(_)) => FolderMenuStatus::on(Some(CANT_RESTORE.to_owned())),
+        (Found::Partial, None) => FolderMenuStatus::on(Some(NOT_WHOLE.to_owned())),
         (Found::Whole { program }, _) if same_place(&program, here) => FolderMenuStatus::on(None),
-        (Found::Whole { program }, _) => FolderMenuStatus::on(Some(format!(
-            "It opens another copy of GitDesktop, at {}. Turn this off and on again to use this one.",
-            without_hidden(&program.to_string_lossy())
-        ))),
+        (Found::Whole { program }, refusal) => {
+            let advice = match refusal {
+                Some(_) => "",
+                None => " Turn this off and on again to use this one.",
+            };
+            let which = if is_gone(&program) {
+                "It names a copy of GitDesktop that is gone"
+            } else {
+                "It opens another copy of GitDesktop"
+            };
+            FolderMenuStatus::on(Some(format!(
+                "{which}, at {}.{advice}",
+                without_hidden(&program.to_string_lossy())
+            )))
+        }
     }
 }
 
@@ -132,8 +153,9 @@ pub(crate) fn refresh_if_on(app: &AppHandle) {
     platform::refresh(app);
 }
 
-/// For the uninstallers, which delete this program next. Nobody is there to read an error, so
-/// a failure is silent.
+/// For the uninstallers, which delete this program next, and for a setup that is cancelled after
+/// it removed the old version, which starts the copy it carries. Nobody is there to read an
+/// error, so a failure is silent.
 #[cfg(windows)]
 pub fn take_out_of_folder_menus() {
     at_most(TAKES_OUT_WITHIN, || {
@@ -175,16 +197,16 @@ mod platform {
     use std::ffi::OsString;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ};
     use winreg::types::FromRegValue;
-    use winreg::{RegKey, RegValue};
+    use winreg::RegKey;
 
-    /// The entry on a folder. Our installer reads its command by this name.
+    /// The entry on a folder. Our installer reads the commands of all three by these names.
     pub(super) const ON_A_FOLDER: &str = r"Directory\shell\GitDesktop.FolderMenu";
     /// The entry on a drive. On a drive in Explorer's tree, the empty space's entry shows too,
     /// and a click there gives Explorer's own error: this one of the same name replaces it.
     pub(super) const ON_A_DRIVE: &str = r"Drive\shell\GitDesktop.FolderMenu";
     /// The entry on the empty space inside a folder.
     pub(super) const INSIDE_A_FOLDER: &str = r"Directory\Background\shell\GitDesktop.FolderMenu";
-    /// In the order they are written: the drive's stands before the one it has to replace.
+    /// In the order a press writes them: the drive's stands before the one it has to replace.
     pub(super) const TREES: [&str; 3] = [ON_A_FOLDER, ON_A_DRIVE, INSIDE_A_FOLDER];
 
     /// The `&` marks the access key: no entry of Windows' own uses K in any of these menus.
@@ -319,25 +341,29 @@ mod platform {
         /// copy's. One whose command isn't of our shape changes only when another one's
         /// program is gone.
         pub(super) fn refresh(&self) {
-            let named = TREES.iter().map(|tree| self.starts(tree));
-            let Ok(named) = named.collect::<AppResult<Vec<_>>>() else {
-                return;
-            };
-            let named: Vec<PathBuf> = named.into_iter().flatten().collect();
-            let moved = |program: &PathBuf| !same_place(program, &self.program);
-            if !named.iter().all(|program| self.is_ours_or_gone(program))
-                || !named.iter().any(moved)
-            {
+            let mut old = Vec::new();
+            for tree in TREES {
+                match self.starts(tree) {
+                    Ok(Some(program)) if !self.is_ours_or_gone(&program) => return,
+                    Ok(Some(program)) if !same_place(&program, &self.program) => old.push(tree),
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+            if old.is_empty() {
                 return;
             }
-            if let Ok(entries) = entries(&self.program) {
+            if let Ok(mut entries) = entries(&self.program) {
+                // Those that name an old program go last, or a repair cut off halfway would leave
+                // nothing for the next start to see. The sort keeps the order otherwise.
+                entries.sort_by_key(|entry| old.iter().any(|tree| entry.key.starts_with(tree)));
                 let _ = self.write(&entries);
             }
         }
 
         /// Another copy's entry stays while that copy may still exist, and so does one that can't
         /// be read. One whose command isn't of our shape goes along with one that does go: its
-        /// key has our name, and the program that made them is about to be removed.
+        /// key has our name, and the program that made them is about to go, or is gone already.
         pub(super) fn take_out(&self) {
             let trees = TREES.map(|tree| (tree, self.starts(tree)));
             let goes = |program: &PathBuf| self.is_ours_or_gone(program);
@@ -375,29 +401,34 @@ mod platform {
             if there.iter().all(Option::is_none) {
                 return Ok(Found::Nothing);
             }
-            let command = self.text(&command_key(ON_A_FOLDER), "")?;
-            let Some(program) = command.as_deref().and_then(own_program) else {
+            let Some(program) = self.starts(ON_A_FOLDER)? else {
                 return Ok(Found::Partial);
             };
             let Ok(entries) = entries(&program) else {
                 return Ok(Found::Partial);
             };
-            for Entry { key, name, text } in entries {
-                if self.text(&key, name)? != Some(text) {
+            for Entry { key, name, text } in &entries {
+                if self.text(key, name)?.as_ref() != Some(text) {
                     return Ok(Found::Partial);
                 }
             }
+            // Many another value or key would hide the entry or start something else, so a key
+            // with more in it than ours isn't whole, whatever it is.
             for tree in TREES {
-                // Windows would start this in place of the command.
-                if self.value(&command_key(tree), "DelegateExecute")?.is_some() {
-                    return Ok(Found::Partial);
+                for (key, keys) in [(tree.to_owned(), 1), (command_key(tree), 0)] {
+                    let values = entries.iter().filter(|entry| entry.key == key).count();
+                    if self.counts(&key)? != Some((values, keys)) {
+                        return Ok(Found::Partial);
+                    }
                 }
-            }
-            // This would hide the entry: see `entries`.
-            if self.value(INSIDE_A_FOLDER, MULTI_SELECT)?.is_some() {
-                return Ok(Found::Partial);
             }
             Ok(Found::Whole { program })
+        }
+
+        /// How many values a key holds, and how many keys right below it.
+        fn counts(&self, key: &str) -> AppResult<Option<(usize, usize)>> {
+            let info = self.read(key, |key| key.query_info())?;
+            Ok(info.map(|info| (info.values as usize, info.sub_keys as usize)))
         }
 
         /// The program that the entry in `tree` starts; `None` without a command of our shape.
@@ -409,13 +440,9 @@ mod platform {
         /// A plain text value; `None` for one of another type too.
         fn text(&self, key: &str, name: &str) -> AppResult<Option<String>> {
             Ok(self
-                .value(key, name)?
+                .read(key, |key| key.get_raw_value(name))?
                 .filter(|value| value.vtype == REG_SZ)
                 .and_then(|value| String::from_reg_value(&value).ok()))
-        }
-
-        fn value(&self, key: &str, name: &str) -> AppResult<Option<RegValue<'static>>> {
-            self.read(key, |key| key.get_raw_value(name))
         }
 
         /// The one way to a read. Only "not there" is `None`.
@@ -650,8 +677,7 @@ mod platform {
             }))
         }
 
-        /// The icon first and Thunar's last: a repair cut off halfway then leaves an entry that
-        /// still names the old program, which the next start repairs.
+        /// In the order a press writes them: the icon stands before the entries that show it.
         pub(super) fn paths(&self) -> [PathBuf; 3] {
             let entry = format!("{}.folder-menu.desktop", self.id);
             [
@@ -722,23 +748,39 @@ mod platform {
         /// Another copy's entry stays while that copy may still exist, so one that can't be read
         /// stops this. One that names no program changes only when the other one's is gone.
         pub(super) fn refresh(&self) {
-            let [_, dolphin, thunar] = self.paths();
-            let (Ok(dolphin), Ok(thunar)) = (read(&dolphin), read(&thunar)) else {
+            let [_, dolphins, thunars] = self.paths();
+            let (Ok(dolphin), Ok(thunar)) = (read(&dolphins), read(&thunars)) else {
                 return;
             };
-            let named: Vec<PathBuf> = [dolphin, thunar]
-                .iter()
-                .filter_map(|entry| own_program(entry.as_deref()?))
-                .collect();
+            let named = [&dolphin, &thunar].map(|entry| own_program(entry.as_deref()?));
             let is_ours = |program: &PathBuf| same_place(program, &self.program);
-            if named.iter().all(is_ours)
-                || !named
-                    .iter()
-                    .all(|program| is_ours(program) || is_gone(program))
-            {
+            let is_old = |named: &Option<PathBuf>| named.as_ref().is_some_and(|it| !is_ours(it));
+            let [dolphin_is_old, thunar_is_old] = named.each_ref().map(is_old);
+            if !dolphin_is_old && !thunar_is_old {
+                // A repair cut off right before the mode leaves exactly our bytes. With any others
+                // the user edited the file, and may have taken the mode away on purpose. Never
+                // through a link, whose file is somebody else's.
+                let lacks_its_mode = std::fs::symlink_metadata(&dolphins)
+                    .is_ok_and(|meta| meta.is_file() && !has_its_mode(&meta));
+                let is_as_written = || {
+                    self.own_files()
+                        .is_ok_and(|[_, ours, _]| dolphin.as_ref() == Some(&ours.bytes))
+                };
+                if lacks_its_mode && is_as_written() {
+                    let _ = self.apply(Change::MakeExecutable { path: &dolphins });
+                }
                 return;
             }
-            if let Ok(files) = self.own_files() {
+            let mut programs = named.iter().flatten();
+            if !programs.all(|program| is_ours(program) || is_gone(program)) {
+                return;
+            }
+            if let Ok(mut files) = self.own_files() {
+                // One that names an old program goes last, or a repair cut off halfway would
+                // leave nothing for the next start to see.
+                if !thunar_is_old {
+                    files.swap(1, 2);
+                }
                 let _ = self.write(&files);
             }
         }
@@ -768,11 +810,19 @@ mod platform {
         }
 
         fn found(&self) -> AppResult<Found> {
-            let [icon, dolphin, thunar] = self.paths().map(|path| read(&path));
+            let paths = self.paths();
+            let [icon, dolphin, thunar] = paths.each_ref().map(|path| read(path));
             let there = [icon?, dolphin?, thunar?];
             let [_, dolphin, thunar] = &there;
             if dolphin.is_none() && thunar.is_none() {
                 return Ok(Found::Nothing);
+            }
+            let [_, dolphins, _] = &paths;
+            let has_its_mode = std::fs::metadata(dolphins).is_ok_and(|it| has_its_mode(&it));
+            // Before anything else that is wrong: turning this off and on again would fail here,
+            // and Thunar's entry, which may well work, would be lost.
+            if has_its_mode && !(self.can_start)(dolphins) {
+                return Ok(Found::Barred);
             }
             let Some(program) = dolphin.as_deref().and_then(own_program) else {
                 return Ok(Found::Partial);
@@ -780,11 +830,9 @@ mod platform {
             let Ok(files) = self.files(&program) else {
                 return Ok(Found::Partial);
             };
-            let is_whole = files.iter().zip(&there).all(|(file, there)| {
-                there.as_ref() == Some(&file.bytes)
-                    && (!file.executable || (self.can_start)(&file.path))
-            });
-            Ok(if is_whole {
+            let mut parts = files.iter().zip(&there);
+            let is_as_written = parts.all(|(file, there)| there.as_ref() == Some(&file.bytes));
+            Ok(if has_its_mode && is_as_written {
                 Found::Whole { program }
             } else {
                 Found::Partial
@@ -827,6 +875,11 @@ mod platform {
             };
             format!("{what} {}", path.strip_prefix(data).unwrap().display())
         }
+    }
+
+    /// Whether a file's owner may start it, as far as the file itself goes.
+    fn has_its_mode(meta: &std::fs::Metadata) -> bool {
+        meta.permissions().mode() & 0o100 != 0
     }
 
     /// Nothing can be below a plain file that stands where one of our folders should.
@@ -1313,7 +1366,11 @@ mod windows_tests {
         let check = |text: &str| {
             let word = crate::launch_args::ADD_FOLDER_MENU;
             let start = format!(r#"ExecWait '"$INSTDIR\${{MAINBINARYNAME}}.exe" {word}' $0"#);
-            let read = |into: &str| format!("ReadRegStr {into} HKCU \"{entry}\" \"\"");
+            let classes = root(None, false).unwrap();
+            let read = |into: &str, tree: &str| {
+                let command = command_key(tree);
+                format!(r#"ReadRegStr {into} HKCU "{classes}\{command}" """#)
+            };
             let holds = |function: &str, code: &str| {
                 let head = format!("Function {function}");
                 let lines = text.lines().map(str::trim);
@@ -1324,7 +1381,7 @@ mod windows_tests {
             };
             first_failing(&[
                 (
-                    holds("GdShowFolderMenuBox", &read("$0")),
+                    holds("GdShowFolderMenuBox", &read("$0", ON_A_FOLDER)),
                     "no box once the entry is there",
                 ),
                 (
@@ -1332,8 +1389,16 @@ mod windows_tests {
                     "a ticked box starts the app for it",
                 ),
                 (
-                    holds(".onGUIEnd", &read("$1")),
-                    "a setup without an app looks for it",
+                    holds(".onGUIEnd", &read("$1", ON_A_FOLDER)),
+                    "a setup without an app looks for the folder's",
+                ),
+                (
+                    holds(".onGUIEnd", &read("$2", ON_A_DRIVE)),
+                    "a setup without an app looks for the drive's",
+                ),
+                (
+                    holds(".onGUIEnd", &read("$3", INSIDE_A_FOLDER)),
+                    "a setup without an app looks for the empty space's",
                 ),
             ])
         };
@@ -1359,7 +1424,17 @@ mod windows_tests {
             (
                 named("$1", ON_A_FOLDER),
                 named("$1", other),
-                "a setup without an app looks for it",
+                "a setup without an app looks for the folder's",
+            ),
+            (
+                named("$2", ON_A_DRIVE),
+                named("$2", other),
+                "a setup without an app looks for the drive's",
+            ),
+            (
+                named("$3", INSIDE_A_FOLDER),
+                named("$3", ON_A_DRIVE),
+                "a setup without an app looks for the empty space's",
             ),
         ] {
             assert_eq!(hook.matches(&from).count(), 1, "{from}");
@@ -1594,7 +1669,7 @@ mod windows_tests {
 
     fn not_whole() -> FolderMenuStatus {
         FolderMenuStatus::on(Some(
-            "Part of the menu entry is missing. Turn this off and on again to restore it.".into(),
+            "The menu entry has changed. Turn this off and on again to restore it.".into(),
         ))
     }
 
@@ -1731,14 +1806,6 @@ mod windows_tests {
             place.put_text(key, name, text);
             assert_eq!(status(), FolderMenuStatus::on(None), "{what} back");
         }
-        let never = TREES.map(|tree| (command_key(tree), "DelegateExecute"));
-        let hides = (INSIDE_A_FOLDER.to_owned(), "MultiSelectModel");
-        for (key, name) in never.into_iter().chain([hides]) {
-            place.put_text(&key, name, "");
-            assert_eq!(status(), not_whole(), "{key} [{name}]");
-            place.key(&key).delete_value(name).unwrap();
-            assert_eq!(status(), FolderMenuStatus::on(None));
-        }
         for tree in TREES {
             for key in [command_key(tree), tree.to_owned()] {
                 place.remove_key(&key);
@@ -1760,17 +1827,73 @@ mod windows_tests {
             place.key(tree);
             assert_eq!(place.setup.status().unwrap(), not_whole(), "{tree}");
         }
+
+        // For Windows both are one name.
+        place.key(ON_A_DRIVE).delete_value("Icon").unwrap();
+        let icon = whole.iter().find(|entry| entry.name == "Icon").unwrap();
+        place.put_text(ON_A_DRIVE, "ICON", &icon.text);
+        assert_eq!(status(), FolderMenuStatus::on(None));
+    }
+
+    /// The first ones hide the entry or start something else; the last one of each does nothing.
+    #[test]
+    fn an_entry_with_anything_more_in_it_is_not_whole() {
+        let place = place().turned_on();
+        let status = || place.setup.status().unwrap();
+        let mut more = 0;
+        for tree in TREES {
+            for key in [tree.to_owned(), command_key(tree)] {
+                for name in [
+                    "ProgrammaticAccessOnly",
+                    "LegacyDisable",
+                    "Extended",
+                    "AppliesTo",
+                    "SubCommands",
+                    "MultiSelectModel",
+                    "DelegateExecute",
+                    "note",
+                ] {
+                    let ours = entries(&place.setup.program).unwrap();
+                    if ours
+                        .iter()
+                        .any(|entry| entry.key == key && entry.name == name)
+                    {
+                        continue;
+                    }
+                    place.put_text(&key, name, "");
+                    assert_eq!(status(), not_whole(), "{key} [{name}]");
+                    place.key(&key).delete_value(name).unwrap();
+                    assert_eq!(status(), FolderMenuStatus::on(None));
+                    more += 1;
+                }
+                for name in ["DropTarget", "ddeexec", "shell", "note"] {
+                    let below = format!(r"{key}\{name}");
+                    place.key(&below);
+                    assert_eq!(status(), not_whole(), "{below}");
+                    place.remove_key(&below);
+                    assert_eq!(status(), FolderMenuStatus::on(None));
+                    more += 1;
+                }
+            }
+        }
+        // Two of ours have the one name themselves.
+        assert_eq!(more, 6 * (8 + 4) - 2);
     }
 
     #[test]
     fn an_entry_that_starts_another_copy_says_which() {
         let place = place();
-        for program in [place.another_copy(), place.gone(), away()] {
+        // Nothing says that one on a drive that is away is gone.
+        for (program, what) in [
+            (place.another_copy(), "It opens another copy of GitDesktop"),
+            (away(), "It opens another copy of GitDesktop"),
+            (place.gone(), "It names a copy of GitDesktop that is gone"),
+        ] {
             place.starts(&program);
             assert_eq!(
                 place.setup.status().unwrap(),
                 FolderMenuStatus::on(Some(format!(
-                    "It opens another copy of GitDesktop, at {}. Turn this off and on again to use this one.",
+                    "{what}, at {}. Turn this off and on again to use this one.",
                     program.display()
                 )))
             );
@@ -1979,6 +2102,49 @@ mod windows_tests {
         }
     }
 
+    /// Each entry is missing, this program's or an old one's, and every write fails once.
+    #[test]
+    fn a_repair_cut_off_anywhere_is_finished_by_the_next_start() {
+        let mut repairs = 0;
+        for all in 0..27 {
+            let states = [all % 3, all / 3 % 3, all / 9];
+            if !states.contains(&2) {
+                continue;
+            }
+            for at in 0..=14 {
+                let place = place();
+                for (tree, state) in TREES.into_iter().zip(states) {
+                    match state {
+                        0 => {}
+                        1 => place.starts_from(tree, &place.setup.program),
+                        _ => place.starts_from(tree, &place.gone()),
+                    }
+                }
+                place.setup.watch.writes.replace(vec![(at, Fate::Refused)]);
+                place.setup.refresh();
+                let what = format!("{states:?}, write {at}");
+                let seen = place.seen();
+                assert_eq!(seen.len(), 14.min(at + 1), "{what}");
+                // Without one, a drive in the tree would show an entry that gives an error.
+                let inside = format!("set {INSIDE_A_FOLDER} ");
+                let inside = seen.iter().position(|write| write.starts_with(&inside));
+                if let Some(inside) = inside.filter(|_| states[1] == 0) {
+                    let drives = format!("set {} []", command_key(ON_A_DRIVE));
+                    assert!(seen[..inside].contains(&drives), "{what}: {seen:?}");
+                }
+                place.setup.watch.clear();
+                place.setup.refresh();
+                assert_eq!(
+                    place.setup.status().unwrap(),
+                    FolderMenuStatus::on(None),
+                    "{what}"
+                );
+                repairs += 1;
+            }
+        }
+        assert_eq!(repairs, 19 * 15);
+    }
+
     #[test]
     fn an_uninstall_takes_out_an_entry_of_this_program_or_one_that_is_gone() {
         let place = place();
@@ -2075,6 +2241,21 @@ mod windows_tests {
         }
     }
 
+    /// What a copy that can't be in an entry says of another copy's.
+    fn opens_another(copy: &Path) -> FolderMenuStatus {
+        let copy = copy.display();
+        FolderMenuStatus::on(Some(format!(
+            "It opens another copy of GitDesktop, at {copy}."
+        )))
+    }
+
+    /// What it says of one that isn't whole.
+    fn cant_restore() -> FolderMenuStatus {
+        FolderMenuStatus::on(Some(
+            "The menu entry has changed, and this copy of GitDesktop can't restore it.".into(),
+        ))
+    }
+
     #[test]
     fn a_program_that_no_entry_can_hold_is_refused() {
         use std::os::windows::ffi::OsStringExt;
@@ -2099,9 +2280,24 @@ mod windows_tests {
             );
             assert_eq!(message(place.setup.turn_on()), says, "{name:?}");
             assert!(place.seen().is_empty(), "{name:?}");
-            // Another copy's entry shows all the same, and can still be turned off.
+            // Another copy's entry shows all the same, without the advice that this copy can't
+            // follow, and can still be turned off.
             place.starts(&place.another_copy());
-            assert_eq!(place.setup.status().unwrap().state, FolderMenuState::On);
+            assert_eq!(
+                place.setup.status().unwrap(),
+                opens_another(&place.another_copy())
+            );
+            place.starts(&place.gone());
+            let names_gone = format!(
+                "It names a copy of GitDesktop that is gone, at {}.",
+                place.gone().display()
+            );
+            assert_eq!(
+                place.setup.status().unwrap(),
+                FolderMenuStatus::on(Some(names_gone))
+            );
+            place.remove_key(ON_A_DRIVE);
+            assert_eq!(place.setup.status().unwrap(), cant_restore());
             assert_eq!(
                 place.setup.turn_off().unwrap(),
                 FolderMenuStatus::unavailable(says)
@@ -2209,7 +2405,14 @@ mod linux_tests {
             assert_eq!(door.reach(name).len(), times, "{name}");
             assert_eq!(production.reach(name).len(), times, "{name}");
         }
-        assert!(production.calls("std::fs::write").is_empty());
+        // In these three spellings; under a name of its own (`use … as`) it would get past this.
+        let writes_past_the_door = |scan: &Scan| scan.paths("write").len();
+        assert_eq!(writes_past_the_door(&production), 0);
+        for spelled in ["std::fs::write", "fs::write", "write"] {
+            let mutant = format!("{}\nfn past() {{ {spelled}(a, b); }}\n", production.text());
+            let mutant = Scan::file("folder_menu.rs", &mutant);
+            assert_eq!(writes_past_the_door(&mutant), 1, "{spelled}");
+        }
     }
 
     #[test]
@@ -2426,7 +2629,7 @@ mod linux_tests {
 
     fn not_whole() -> FolderMenuStatus {
         FolderMenuStatus::on(Some(
-            "Part of the menu entry is missing. Turn this off and on again to restore it.".into(),
+            "The menu entry has changed. Turn this off and on again to restore it.".into(),
         ))
     }
 
@@ -2745,12 +2948,15 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
     #[test]
     fn an_entry_that_starts_another_copy_says_which() {
         let place = place();
-        for program in [place.another_copy(), place.gone()] {
+        for (program, what) in [
+            (place.another_copy(), "It opens another copy of GitDesktop"),
+            (place.gone(), "It names a copy of GitDesktop that is gone"),
+        ] {
             place.starts(&program);
             assert_eq!(
                 place.status(),
                 FolderMenuStatus::on(Some(format!(
-                    "It opens another copy of GitDesktop, at {}. Turn this off and on again to use this one.",
+                    "{what}, at {}. Turn this off and on again to use this one.",
                     program.display()
                 )))
             );
@@ -2965,8 +3171,19 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             place.starts(&kept);
             assert_eq!(refreshed(&place), 0, "{kept:?}");
         }
-        // Not whole, but nothing says that its program is gone.
+        // One whose repair was cut off right before the mode.
         place.starts(&place.setup.program);
+        place.take_the_mode_away();
+        assert_eq!(refreshed(&place), 1);
+        assert_eq!(place.dump(), whole);
+        // What the user made of the others stays.
+        place.take_the_mode_away();
+        place.put(THUNAR, "mine");
+        place.remove(ICON);
+        assert_eq!(refreshed(&place), 1);
+        assert_eq!(place.text(THUNAR), "mine");
+        assert_eq!(place.ours().len(), 2);
+        // Not whole, but nothing says that its program is gone.
         place.remove(THUNAR);
         assert_eq!(refreshed(&place), 0);
         for name in [ICON, DOLPHIN] {
@@ -3020,6 +3237,153 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
         }
     }
 
+    /// Each entry is missing, this program's or an old one's, the icon there or not, and every
+    /// write fails once.
+    #[test]
+    fn a_repair_cut_off_anywhere_is_finished_by_the_next_start() {
+        let mut repairs = 0;
+        for all in 0..18 {
+            let (states, has_icon) = ([all % 3, all / 3 % 3], all >= 9);
+            if !states.contains(&2) {
+                continue;
+            }
+            for wrong in 0..=4 {
+                let mut place = place();
+                let ours = place.setup.files(&place.setup.program).unwrap();
+                let old = place.setup.files(&place.gone()).unwrap();
+                for (at, state) in [1, 2].into_iter().zip(states) {
+                    match state {
+                        0 => {}
+                        1 => place.setup.write(&ours[at..=at]).unwrap(),
+                        _ => place.setup.write(&old[at..=at]).unwrap(),
+                    }
+                }
+                if has_icon {
+                    place.setup.write(&ours[..1]).unwrap();
+                }
+                place.setup.watch.decide(move |at, _| {
+                    if at == wrong {
+                        Fate::Refused
+                    } else {
+                        Fate::Done
+                    }
+                });
+                place.setup.refresh();
+                let what = format!("{states:?}, icon {has_icon}, write {wrong}");
+                assert_eq!(place.setup.watch.seen().len(), 4.min(wrong + 1), "{what}");
+                place.setup.watch.decide(|_, _| Fate::Done);
+                place.setup.refresh();
+                assert_eq!(place.status(), FolderMenuStatus::on(None), "{what}");
+                repairs += 1;
+            }
+        }
+        assert_eq!(repairs, 5 * 2 * 5);
+    }
+
+    /// Turning it off and on again would only lose Thunar's entry, which works there.
+    #[test]
+    fn an_entry_in_a_home_folder_that_starts_nothing_by_now_says_so_and_stays() {
+        let mut place = place().turned_on();
+        let barred = FolderMenuStatus::on(Some(
+            "Dolphin can't use this entry, because your home folder doesn't allow programs to run."
+                .into(),
+        ));
+        // The write itself says no at Dolphin's file, so all of them go in by hand.
+        let put_all = |place: &Place, program: &Path| {
+            let files = place.setup.files(program).unwrap();
+            for (name, file) in OURS.iter().zip(&files) {
+                place.put(name, &file.bytes);
+            }
+        };
+        type Edit = fn(&Place);
+        let states: [(&str, Edit); 6] = [
+            ("as written", |_| {}),
+            ("no icon", |place| place.remove(ICON)),
+            ("no Thunar", |place| place.remove(THUNAR)),
+            ("other bytes for Thunar", |place| place.put(THUNAR, "old")),
+            ("other bytes for Dolphin", |place| {
+                place.put(DOLPHIN, place.text(DOLPHIN) + "X-Mine=1\n")
+            }),
+            ("Dolphin's names nothing", |place| place.put(DOLPHIN, "old")),
+        ];
+        for program in [place.setup.program.clone(), place.another_copy()] {
+            for (state, change) in states {
+                put_all(&place, &program);
+                change(&place);
+                place.setup.can_start = |_| false;
+                assert_eq!(place.status(), barred, "{state}, {program:?}");
+                // It keeps the mode, so no start tries in vain.
+                place.setup.watch.seen();
+                place.setup.refresh();
+                assert!(place.setup.watch.seen().is_empty(), "{state}");
+                place.setup.can_start = executable_by_us;
+                assert_ne!(place.status(), barred, "{state}, {program:?}");
+                if state != "as written" {
+                    assert_eq!(place.status(), not_whole(), "{state}, {program:?}");
+                }
+            }
+        }
+
+        // Without the mode, nothing tells what the home folder allows.
+        place.setup.can_start = |_| false;
+        put_all(&place, &place.setup.program);
+        place.take_the_mode_away();
+        assert_eq!(place.status(), not_whole(), "no mode");
+        place.remove(DOLPHIN);
+        assert_eq!(place.status(), not_whole(), "no file");
+    }
+
+    #[test]
+    fn a_start_leaves_the_mode_alone_in_an_entry_that_isnt_as_we_write_it() {
+        let mut place = place().turned_on();
+        let untouched = |place: &Place, what: &str| {
+            place.take_the_mode_away();
+            let before = place.dump();
+            place.setup.watch.seen();
+            place.setup.refresh();
+            assert!(place.setup.watch.seen().is_empty(), "{what}");
+            assert_eq!(place.dump(), before, "{what}");
+        };
+        let ours = place.text(DOLPHIN);
+        let lines: Vec<&str> = ours.lines().collect();
+        // Another program in `TryExec` is a repair's business.
+        let others = (0..lines.len()).filter(|at| !lines[*at].starts_with("TryExec="));
+        for at in others {
+            let mut edited = lines.clone();
+            let changed = format!("{}x", lines[at]);
+            edited[at] = &changed;
+            place.put(DOLPHIN, edited.join("\n") + "\n");
+            untouched(&place, &changed);
+        }
+        place.put(DOLPHIN, format!("{ours}X-Mine=1\n"));
+        untouched(&place, "one line more");
+
+        // This copy writes no entry, so none is as it writes it.
+        place.put(DOLPHIN, &ours);
+        place.setup.short_lived = Some(NO_IMAGE_FILE);
+        untouched(&place, "short-lived");
+        place.setup.short_lived = None;
+        place.remove(THUNAR);
+        place.setup.program = "/opt/100%/gitdesktop".into();
+        place.put(DOLPHIN, DOLPHINS.replace("my apps", "100%"));
+        untouched(&place, "a program that no entry can hold");
+    }
+
+    #[test]
+    fn a_start_never_sets_a_mode_through_a_link() {
+        let place = place().turned_on();
+        let kept = place.folder.path().join("kept");
+        std::fs::copy(place.at(DOLPHIN), &kept).unwrap();
+        let plain = || std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&kept, plain()).unwrap();
+        place.remove(DOLPHIN);
+        place.link(DOLPHIN, &kept);
+        place.setup.refresh();
+        assert!(place.setup.watch.seen().is_empty());
+        let mode = kept.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
     #[test]
     fn a_copy_that_no_entry_can_start_is_refused() {
         let other = "GitDesktop's folder has characters in its name that a menu entry can't hold.";
@@ -3044,8 +3408,26 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             let mut place = place();
             place.setup.program = Path::new("/opt").join(&name).join("gitdesktop");
             refused(&place, says);
-            // Another copy's entry shows all the same, and can still be turned off.
-            place.starts(&place.another_copy());
+            // Another copy's entry shows all the same, without the advice that this copy can't
+            // follow, and can still be turned off.
+            let copy = place.another_copy();
+            place.starts(&copy);
+            let opens_another = format!(
+                "It opens another copy of GitDesktop, at {}.",
+                copy.display()
+            );
+            assert_eq!(place.status(), FolderMenuStatus::on(Some(opens_another)));
+            place.starts(&place.gone());
+            let names_gone = format!(
+                "It names a copy of GitDesktop that is gone, at {}.",
+                place.gone().display()
+            );
+            assert_eq!(place.status(), FolderMenuStatus::on(Some(names_gone)));
+            place.remove(THUNAR);
+            assert_eq!(
+                place.status().warning.as_deref(),
+                Some("The menu entry has changed, and this copy of GitDesktop can't restore it.")
+            );
             assert_eq!(place.status().state, FolderMenuState::On);
             assert_eq!(
                 place.setup.turn_off().unwrap(),

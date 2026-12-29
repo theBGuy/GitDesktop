@@ -65,7 +65,7 @@ vi.mock("sonner", async (importOriginal) => ({
 const OFF: FolderMenuStatus = { state: "off", warning: null };
 const ON: FolderMenuStatus = { state: "on", warning: null };
 const HALF =
-  "Part of the menu entry is missing. Turn this off and on again to restore it.";
+  "The menu entry has changed. Turn this off and on again to restore it.";
 const ON_HALF: FolderMenuStatus = { state: "on", warning: HALF };
 const DEV_BUILD =
   "This is a development build, so it can't change your folder menus.";
@@ -116,7 +116,9 @@ beforeEach(() => {
   useUiStore.setState(useUiStore.getInitialState(), true);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 });
-afterEach(() => {
+afterEach(async () => {
+  for (const end of unsettled.splice(0)) end();
+  await settle();
   vi.restoreAllMocks();
   Reflect.deleteProperty(Element.prototype, "scrollIntoView");
 });
@@ -164,6 +166,7 @@ const settle = () => act(() => new Promise((r) => setTimeout(r, 5)));
 const reread = () => act(() => client.refetchQueries());
 
 /** A promise settled by hand, for a change or a read held mid-flight. */
+const unsettled: (() => void)[] = [];
 function held<T = FolderMenuStatus>() {
   let land: (value: T) => void = () => undefined;
   let fail: (e: unknown) => void = () => undefined;
@@ -171,6 +174,9 @@ function held<T = FolderMenuStatus>() {
     land = resolve;
     fail = reject;
   });
+  // A change left running would overlap those of the tests after it.
+  promise.catch(() => undefined);
+  unsettled.push(() => fail(new Error("the test is over")));
   return {
     promise,
     land: (value: T) => land(value),
@@ -582,20 +588,179 @@ describe("a press", () => {
     expect(buttons()).toEqual(["Turn off", "Retry"]);
   });
 
-  it("started later is the only one that writes its answer", async () => {
-    const user = userEvent.setup();
-    const turning = held();
-    turnOn.mockReturnValue(turning.promise);
-    const view = await mountWith(OFF);
-    await user.click(button("Turn on"));
-    view.unmount();
-    await mountWith(ON);
-    await user.click(button("Turn off"));
-    await screen.findByText(ABOUT);
-    await act(async () => turning.land(ON));
-    await settle();
-    expect(cached()).toEqual(OFF);
-    expect(buttons()).toEqual(["Turn on"]);
+  describe("that ends after another was started", () => {
+    /** One system: what a change does to it when it runs is what every read says since.
+     *  Each press is in a row opened for it, and the one before closes. */
+    function backend(holds: FolderMenuStatus) {
+      const system = { holds, isReadable: true };
+      read.mockImplementation(async () => {
+        if (!system.isReadable) throw new Error("registry locked");
+        return system.holds;
+      });
+      let view: ReturnType<typeof mount> | null = null;
+      async function press(label: keyof typeof RESULTS) {
+        const { run, after, answer } = RESULTS[label];
+        const call = held();
+        run.mockReturnValueOnce(call.promise);
+        view?.unmount();
+        view = mount();
+        await settle();
+        await userEvent.setup().click(button(label));
+        read.mockClear();
+        return {
+          run: () => {
+            system.holds = after;
+          },
+          answer: async () => {
+            await act(async () => call.land(answer));
+            await settle();
+          },
+          fail: async () => {
+            await act(async () => call.fail(new Error("no access")));
+            await settle();
+          },
+        };
+      }
+      return { system, press, close: () => view?.unmount() };
+    }
+    const RESULTS = {
+      "Turn on": { run: turnOn, after: ON, answer: ON },
+      "Turn off": { run: turnOff, after: OFF, answer: OFF },
+    };
+    function expectRow(status: FolderMenuStatus, said = "") {
+      const isOn = status.state === "on";
+      const shown = isOn ? "Turn off" : "Turn on";
+      expect(cached()).toEqual(status);
+      expect(lines().textContent).toBe(said + (isOn ? USE + IS_IN : ABOUT));
+      expect(buttons()).toEqual([shown]);
+      expect(button(shown)).toHaveFocus();
+      expect(errors()).toEqual([]);
+      expect(toast.success).not.toHaveBeenCalled();
+    }
+
+    it.each([
+      { ran: "older, newer", answered: "older, newer" },
+      { ran: "older, newer", answered: "newer, older" },
+      { ran: "newer, older", answered: "older, newer" },
+      { ran: "newer, older", answered: "newer, older" },
+    ])(
+      "shows what the system holds: ran $ran, answered $answered",
+      async ({ ran, answered }) => {
+        const { system, press } = backend(OFF);
+        // An entry that can't be read offers Turn off, whatever is there.
+        system.isReadable = false;
+        const older = await press("Turn off");
+        system.isReadable = true;
+        const newer = await press("Turn on");
+        const inOrder = (order: string) =>
+          order === "older, newer" ? [older, newer] : [newer, older];
+        for (const change of inOrder(ran)) change.run();
+        for (const change of inOrder(answered)) await change.answer();
+        expectRow(ran === "older, newer" ? ON : OFF);
+        expect(read).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("shows what the system holds after three, whatever their order", async () => {
+      const { press } = backend(OFF);
+      const a = await press("Turn on");
+      const b = await press("Turn on");
+      b.run();
+      const c = await press("Turn off");
+      c.run();
+      a.run();
+      for (const change of [b, a, c]) await change.answer();
+      expect(read).toHaveBeenCalledTimes(3);
+      expectRow(ON);
+    });
+
+    it.each(["fails", "succeeds"])(
+      "is silent before the newer one answers, and ends nothing: it %s",
+      async (how) => {
+        const { system, press } = backend(OFF);
+        const older = await press("Turn on");
+        const newer = await press("Turn on");
+        if (how === "succeeds") {
+          older.run();
+          await older.answer();
+        } else await older.fail();
+        expect(errors()).toEqual([]);
+        expect(read).toHaveBeenCalledOnce();
+        expect(cached()).toEqual(system.holds);
+        expect(lines().textContent).toBe(ABOUT);
+        const running = button(/Turning on…$/);
+        expect(running).toHaveAttribute("aria-disabled", "true");
+        expect(running).toHaveFocus();
+        newer.run();
+        await newer.answer();
+        expect(read).toHaveBeenCalledTimes(2);
+        expectRow(ON);
+      },
+    );
+
+    it("is silent when it fails after the newer one answered", async () => {
+      const { press } = backend(OFF);
+      const older = await press("Turn on");
+      const newer = await press("Turn on");
+      newer.run();
+      await newer.answer();
+      expectRow(ON);
+      await older.fail();
+      expect(read).toHaveBeenCalledTimes(2);
+      expectRow(ON);
+    });
+
+    it("shows what it left behind when it failed after the newer one", async () => {
+      const { system, press } = backend(OFF);
+      const older = await press("Turn on");
+      const newer = await press("Turn on");
+      newer.run();
+      await newer.answer();
+      expectRow(ON);
+      system.holds = OFF;
+      await older.fail();
+      expectRow(OFF);
+    });
+
+    it("leaves the newer one to report its own failure, over a new read", async () => {
+      const { press } = backend(OFF);
+      const older = await press("Turn on");
+      const newer = await press("Turn on");
+      older.run();
+      await newer.fail();
+      expect(read).toHaveBeenCalledOnce();
+      expectRow(ON, "Couldn't turn this on. no access");
+      await older.answer();
+      expect(read).toHaveBeenCalledTimes(2);
+      expectRow(ON, "Couldn't turn this on. no access");
+    });
+
+    it("overlaps nothing once it only reads again", async () => {
+      const { press } = backend(OFF);
+      const older = await press("Turn on");
+      const again = held();
+      read.mockReturnValueOnce(again.promise);
+      await older.fail();
+      expect(client.isFetching(), "still reading").toBe(1);
+      const newer = await press("Turn on");
+      await act(async () => again.land(OFF));
+      await settle();
+      expect(errors()).toEqual([]);
+      newer.run();
+      await newer.answer();
+      expect(read).not.toHaveBeenCalled();
+      expectRow(ON);
+    });
+
+    it("overlaps nothing once it failed", async () => {
+      const { press } = backend(OFF);
+      await (await press("Turn on")).fail();
+      const next = await press("Turn on");
+      next.run();
+      await next.answer();
+      expect(read).not.toHaveBeenCalled();
+      expectRow(ON);
+    });
   });
 
   it.each(CASES)(
