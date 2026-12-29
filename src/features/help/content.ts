@@ -5347,13 +5347,13 @@ and a change counts from the next turn at the latest. All five agents can use th
 every level. **Codex** takes local (\`stdio\`) servers only. A server's tools ask before
 they run, unless you picked a permission that doesn't. When the agent runs one turn at a
 time they never ask, not even at Research and Plan. In a container the servers run
-*inside* it. Each session there downloads an \`npx\` server for itself, and so does a side
-chat or another agent you switch to, so its first start takes longer. Codex and opencode
-begin without it and use it once it is ready. In a live session on this
-computer Claude, Codex, Copilot and opencode get the servers you ticked
-and none of the others in their own settings. An agent that runs one turn at a time there
-can't always do that, and Codex and Antigravity then can't use your servers; the page says
-which applies.
+*inside* it. Each session there keeps its own downloads of \`npx\` servers, and so does a
+side chat or another agent you switch to, so a server's first start takes longer. Codex
+and opencode begin without it and use it once it is ready. Claude waits for it up to two
+minutes, and Copilot up to three. In a live session on this computer Claude, Codex,
+Copilot and opencode get the servers you ticked and none of the others in their own
+settings. An agent that runs one turn at a time there can't always do that, and Codex and
+Antigravity then can't use your servers; the page says which applies.
 
 **Remote (HTTP)** servers are checked against your **AI allowed hosts** list: a server
 already in your registry keeps working and carries a **host not allowed** badge as a

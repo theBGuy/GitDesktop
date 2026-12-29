@@ -19,9 +19,13 @@ use serde_json::{json, Map, Value};
 use crate::error::{AppError, AppResult};
 
 /// How long a tool server in a container may take to start. An `npx` server first installs
-/// itself, anew in each conversation, and the agents' own limit of about 30 s would stop it
-/// in the middle.
+/// itself, anew in each conversation, and the limit of about 30 s that Claude, Codex and
+/// opencode have by themselves would stop it in the middle.
 pub(crate) const CONTAINER_TOOL_START: Duration = Duration::from_secs(120);
+
+/// The same for Copilot, which has one setting for a server's start and for each tool call.
+/// 180 s is its own limit for a call, so calls keep it.
+pub(crate) const COPILOT_CONTAINER_TOOL_START: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,17 +156,26 @@ pub fn build_claude_config(specs: &[McpServerSpec]) -> AppResult<Value> {
 /// spelling of the CLI's `--transport stdio`), http is `"type": "http"`. `"tools":
 /// ["*"]` exposes every tool and `--allow-all-tools` auto-approves them, so no
 /// per-tool allowlist is needed — unlike Claude. Secrets resolve into env/headers.
-pub fn build_copilot_config(specs: &[McpServerSpec]) -> AppResult<Value> {
+/// `start_limit` is how long each stdio server may take to start, and each of its tool calls to
+/// run; `None` leaves Copilot's own limits. An HTTP server installs nothing, so it gets none.
+pub fn build_copilot_config(
+    specs: &[McpServerSpec],
+    start_limit: Option<Duration>,
+) -> AppResult<Value> {
     let mut servers = Map::new();
     for spec in specs {
         let entry = if spec.is_stdio() {
-            json!({
+            let mut entry = json!({
                 "type": "local",
                 "command": spec.command,
                 "args": spec.args,
                 "env": resolve_entries(spec)?,
                 "tools": ["*"],
-            })
+            });
+            if let Some(limit) = start_limit {
+                entry["timeout"] = json!(limit.as_millis() as u64);
+            }
+            entry
         } else {
             json!({
                 "type": "http",
@@ -420,7 +433,7 @@ pub fn write_copilot_config(
         session_id,
         "copilot.json",
         specs,
-        &build_copilot_config(specs)?,
+        &build_copilot_config(specs, None)?,
         false,
     )
 }
@@ -1213,7 +1226,7 @@ mod tests {
 
     #[test]
     fn copilot_stdio_uses_local_type_with_command_args_and_tools() {
-        let cfg = build_copilot_config(&[stdio("everything")]).unwrap();
+        let cfg = build_copilot_config(&[stdio("everything")], None).unwrap();
         let srv = &cfg["mcpServers"]["everything"];
         assert_eq!(srv["type"], "local");
         assert_eq!(srv["command"], "npx");
@@ -1224,12 +1237,38 @@ mod tests {
 
     #[test]
     fn copilot_http_uses_http_type_with_url_and_headers() {
-        let cfg = build_copilot_config(&[http("remote")]).unwrap();
+        let cfg = build_copilot_config(&[http("remote")], None).unwrap();
         let srv = &cfg["mcpServers"]["remote"];
         assert_eq!(srv["type"], "http");
         assert_eq!(srv["url"], "https://mcp.example.com/mcp");
         assert_eq!(srv["headers"]["Authorization"], "Bearer x");
         assert!(srv.get("command").is_none());
+    }
+
+    #[test]
+    fn copilot_takes_a_start_limit_for_its_stdio_servers_alone() {
+        let specs = [stdio("everything"), http("remote")];
+        let mut servers = json!({
+            "everything": {
+                "type": "local",
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-everything"],
+                "env": { "TOKEN": "plain" },
+                "tools": ["*"],
+            },
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": { "Authorization": "Bearer x" },
+                "tools": ["*"],
+            },
+        });
+        let text = |doc: &Value| serde_json::to_string_pretty(doc).unwrap();
+        let plain = build_copilot_config(&specs, None).unwrap();
+        assert_eq!(text(&plain), text(&json!({ "mcpServers": servers })));
+        servers["everything"]["timeout"] = json!(180_000);
+        let limited = build_copilot_config(&specs, Some(COPILOT_CONTAINER_TOOL_START)).unwrap();
+        assert_eq!(limited, json!({ "mcpServers": servers }));
     }
 
     #[test]
@@ -1381,24 +1420,45 @@ mod tests {
     }
 
     #[test]
-    fn only_a_containers_opencode2_document_takes_the_start_limit() {
+    fn only_a_containers_opencode2_and_copilot_documents_take_a_start_limit() {
         use crate::source_scan::{first_failing, flips, open_text, spliced, Scan};
         const ONE: &str = "one document";
         const LIMIT: &str = "the caller's own start limit";
+        const OPENCODE2: &str = "build_opencode2_config";
+        const COPILOT: &str = "build_copilot_config";
         const CONTAINER: &str = "Some(crate::mcp::CONTAINER_TOOL_START)";
+        const COPILOTS: &str = "Some(crate::mcp::COPILOT_CONTAINER_TOOL_START)";
         let (mcp, agent) = (include_str!("mcp.rs"), include_str!("agent.rs"));
-        for (file, source, caller, own, other) in [
-            ("mcp.rs", mcp, "write_opencode2_config", "None", CONTAINER),
+        let turn = "opencode2_container_session";
+        for (document, file, source, caller, own, other) in [
             (
+                OPENCODE2,
+                "mcp.rs",
+                mcp,
+                "write_opencode2_config",
+                "None",
+                CONTAINER,
+            ),
+            (OPENCODE2, "agent.rs", agent, turn, CONTAINER, "None"),
+            (
+                COPILOT,
+                "mcp.rs",
+                mcp,
+                "write_copilot_config",
+                "None",
+                COPILOTS,
+            ),
+            (
+                COPILOT,
                 "agent.rs",
                 agent,
-                "opencode2_container_session",
-                CONTAINER,
+                "agent_session",
+                COPILOTS,
                 "None",
             ),
         ] {
             let check = |scan: &Scan| {
-                let calls = scan.reach("build_opencode2_config");
+                let calls = scan.reach(document);
                 let limited = calls
                     .iter()
                     .all(|call| call.arg(1).is_some_and(|arg| arg.is(own)));
@@ -1406,7 +1466,7 @@ mod tests {
             };
             let scan = Scan::of_fn(file, source, caller);
             assert_eq!(check(&scan), Ok(()), "{caller}");
-            let call = scan.calls("build_opencode2_config").expect_one();
+            let call = scan.calls(document).expect_one();
             let at = call.arg(1).expect("the start limit").at();
             let mutant = spliced(&open_text(&scan), at, other);
             flips(&check, &scan, &mutant, "the other caller's limit", LIMIT);

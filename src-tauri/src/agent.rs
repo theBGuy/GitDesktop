@@ -5639,8 +5639,8 @@ fn opencode_session_env(
     env
 }
 
-/// What tells a container's Claude how long its tool servers may take to start. Codex and
-/// opencode read the limit from their config file, and Copilot waits long enough by itself.
+/// What tells a container's Claude how long its tool servers may take to start. Codex, opencode
+/// and Copilot read their limit from their config file.
 fn tool_start_env(kind: AgentKind, has_servers: bool) -> Vec<(&'static str, String)> {
     if kind != AgentKind::Claude || !has_servers {
         return Vec::new();
@@ -7894,9 +7894,10 @@ pub(crate) async fn agent_session(
                     AgentKind::Claude => {
                         json_to_string(&crate::mcp::build_claude_config(&mcp_specs)?)?
                     }
-                    AgentKind::Copilot => {
-                        json_to_string(&crate::mcp::build_copilot_config(&mcp_specs)?)?
-                    }
+                    AgentKind::Copilot => json_to_string(&crate::mcp::build_copilot_config(
+                        &mcp_specs,
+                        Some(crate::mcp::COPILOT_CONTAINER_TOOL_START),
+                    )?)?,
                     AgentKind::Opencode => json_to_string(&crate::mcp::build_opencode_config(
                         &mcp_specs,
                         opencode_research,
