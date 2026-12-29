@@ -169,6 +169,14 @@ pub fn run() {
                         github_links::refresh_if_on(&app);
                     });
                 }
+                // Delete the npm cache that containers no longer mount. Fire-and-forget: it can
+                // hold hundreds of megabytes.
+                {
+                    let app = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        agent_sandbox::forget_shared_npm_cache(&app).await;
+                    });
+                }
                 // Sweep leaked empty `gd-review-*` worktree husks from %TEMP%
                 // (a Windows handle race can leave one behind; see
                 // `git::compare::sweep_review_worktree_husks`). Plain fs op —
