@@ -229,6 +229,11 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
+      "Read several commits as one diff — select a run in History, with a line that points out any commits a merge brings in",
+  },
+  {
+    group: "Branches & history",
+    label:
       "Search all history by message or SHA — paste a full or short hash to find its commit",
   },
   { group: "Branches & history", label: "File history & line blame" },

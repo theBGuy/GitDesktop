@@ -248,17 +248,16 @@ function checkUndoLast(panel) {
     );
   else if (!prune.test(guarded))
     problems.push("the selection prune sits outside the live-repo guard");
-  for (const write of ["setSelected(", "setAnchorHash("]) {
-    const all = body.split(write).length - 1;
-    const inside = guarded.split(write).length - 1;
-    if (all === 0) problems.push(`undoLast never prunes through ${write}`);
-    else if (all !== inside)
-      problems.push(
-        `undoLast's ${write} prune sits outside the live-repo guard`,
-      );
-  }
-  if (/selectCommit\(\s*null\s*\)/.test(body.replace(/\/\/[^\n]*/g, "")))
-    problems.push("undoLast deselects through the bumping selectCommit");
+  const picksPrune = "prunePicks(";
+  const all = body.split(picksPrune).length - 1;
+  const inside = guarded.split(picksPrune).length - 1;
+  if (all === 0) problems.push(`undoLast never prunes through ${picksPrune}`);
+  else if (all !== inside)
+    problems.push(
+      `undoLast's ${picksPrune} prune sits outside the live-repo guard`,
+    );
+  if (/\bpickCommits\(/.test(body.replace(/\/\/[^\n]*/g, "")))
+    problems.push("undoLast deselects through the bumping pickCommits");
   const detailsAt = body.indexOf("gitCommitDetails(");
   const ask = body.search(/ask\(\s*replacesMessageConfirm\(\s*"undo",/);
   const write = body.indexOf("undoCommit.mutateAsync(");
@@ -290,15 +289,49 @@ function checkAmend(amend) {
 }
 
 function checkClearSelectedCommit(ui) {
-  const setters = ui.match(/clearSelectedCommit:\s*\(\)\s*=>\s*set\([^\n]*/g);
-  if (!setters || setters.length !== 1)
+  const setters = [
+    ...ui.matchAll(/clearSelectedCommit:\s*\(\)\s*=>\s*set\(\(s\) => \(\{/g),
+  ];
+  if (setters.length !== 1)
     return ["ui.ts doesn't define clearSelectedCommit once"];
-  // The commit reveal marker belongs to the selection, so the prune drops it too.
-  return /^clearSelectedCommit:\s*\(\)\s*=>\s*set\(\{\s*selectedCommitHash:\s*null(,\s*pendingCommitReveal:\s*null)?\s*\}\),?$/.test(
-    setters[0].trim(),
+  const open = setters[0].index + setters[0][0].length - 1;
+  const written = balanced(ui, open);
+  if (!ui.startsWith(")),", open + written.length))
+    return ["clearSelectedCommit does more than one set"];
+  const fields = entries(written).map((e) => e.replace(/\s+/g, " "));
+  // The commit reveal marker belongs to the selection, so the prune drops it too,
+  // and of the picks it drops the cleared commit alone. The picks' own fields come
+  // last, since the one left of several overrides the null.
+  const expected = [
+    "selectedCommitHash: null",
+    "pendingCommitReveal: null",
+    "...picksPrunedTo( s, s.commitPicks && picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash), )",
+  ];
+  const problems =
+    fields.join("\n") === expected.join("\n")
+      ? []
+      : [`clearSelectedCommit writes [${fields}], not the selection's prune`];
+  const helper = blockAfter(ui, "function picksPrunedTo(", "{", "> {").text;
+  const returns = [...helper.matchAll(/return \{/g)].map((m) =>
+    entries(balanced(helper, m.index + m[0].length - 1)).join(", "),
+  );
+  const patches = [
+    "commitPicks: left",
+    "commitPicks: kept",
+    "commitPicks: kept, selectedCommitHash: lastOne, pendingCommitReveal: null",
+  ];
+  if (
+    !helper.includes(
+      "const kept = { ...left, anchor: left.anchor ?? lastOne };",
+    )
   )
-    ? []
-    : [`clearSelectedCommit writes more than the selection: ${setters[0]}`];
+    problems.push("picksPrunedTo keeps other picks than the ones left");
+  if (
+    returns.join("\n") !== patches.join("\n") ||
+    helper.match(/\breturn\b/g)?.length !== patches.length
+  )
+    problems.push(`picksPrunedTo returns [${returns.join(" | ")}]`);
+  return problems;
 }
 
 /** The one string constant `src` declares after `lead`. Fails on a backslash:
@@ -1101,14 +1134,28 @@ test("undo prunes the undone commit's selection without bumping", () => {
     [],
     "control: the clearSelectedCommit call removed",
   );
-  // Cut the Set/anchor prune out of the live-repo guard and paste it after.
-  const from = panel.indexOf("const undone = lastCommit.hash;");
-  const endMark = "setAnchorHash((a) => (a === undone ? null : a));";
+  assert.ok(
+    checkUndoLast(
+      mutate(
+        panel,
+        "clearSelectedCommit();",
+        "clearSelectedCommit(); pickCommits(top, picks);",
+      ),
+    ).includes("undoLast deselects through the bumping pickCommits"),
+    "control: a user pick in the undo",
+  );
+  // Cut the picks' prune out of the live-repo guard and paste it after.
+  const undoAt = panel.indexOf("async function undoLast()");
+  const from = panel.indexOf("prunePicks(", undoAt);
+  const endMark = "commits);";
   const to = panel.indexOf(endMark, from) + endMark.length;
-  assert.ok(from >= 0 && to > from, "control premise: the prune is present");
+  assert.ok(
+    undoAt >= 0 && from > undoAt && to > from,
+    "control premise: the prune is present",
+  );
   const guardAt = panel.indexOf(
     "if (useUiStore.getState().repoPath === repoPath)",
-    panel.indexOf("async function undoLast()"),
+    undoAt,
   );
   const guardOpen = panel.indexOf("{", guardAt);
   const guardEnd = guardOpen + balanced(panel, guardOpen).length;
@@ -1118,22 +1165,75 @@ test("undo prunes the undone commit's selection without bumping", () => {
     panel.slice(to, guardEnd) +
     panel.slice(from, to) +
     panel.slice(guardEnd);
-  assert.notDeepEqual(
+  assert.deepEqual(
     checkUndoLast(movedOut),
-    [],
-    "control: the multi-selection prune moved out of the live-repo guard",
+    ["undoLast's prunePicks( prune sits outside the live-repo guard"],
+    "control: the picks' prune moved out of the live-repo guard",
   );
+  const setterAt = ui.search(/clearSelectedCommit:\s*\(\)\s*=>\s*set\(/);
+  const setterEnd = ui.indexOf("settleCommitReveal: (hash) => {", setterAt);
+  assert.ok(setterAt >= 0 && setterEnd > setterAt, "control premise: setter");
+  const setter = ui.slice(setterAt, setterEnd);
+  const inSetter = (snippet, replacement) =>
+    ui.slice(0, setterAt) +
+    mutate(setter, snippet, replacement) +
+    ui.slice(setterEnd);
   assert.notDeepEqual(
     checkClearSelectedCommit(
-      mutate(
-        ui,
-        "set({ selectedCommitHash: null, pendingCommitReveal: null }),",
-        "set((s) => ({ selectedCommitHash: null, interactionEpoch: s.interactionEpoch + 1 })),",
+      inSetter(
+        "pendingCommitReveal: null,",
+        "pendingCommitReveal: null, interactionEpoch: s.interactionEpoch + 1,",
       ),
     ),
     [],
     "control: the prune bumps the epoch",
   );
+  const drop = setter.match(
+    /\.\.\.picksPrunedTo\([^;]*?s\.selectedCommitHash\),\s*\),/,
+  );
+  assert.ok(drop, "control premise: the drop is present");
+  assert.notDeepEqual(
+    checkClearSelectedCommit(inSetter(drop[0], "commitPicks: null,")),
+    [],
+    "control: the prune drops every pick",
+  );
+  assert.notDeepEqual(
+    checkClearSelectedCommit(
+      inSetter(
+        "pendingCommitReveal: null,",
+        "pendingCommitReveal: s.pendingCommitReveal,",
+      ),
+    ),
+    [],
+    "control: the prune keeps the reveal",
+  );
+  const helperAt = ui.indexOf("function picksPrunedTo(");
+  const helperEnd = ui.indexOf("function picksRenamed(", helperAt);
+  assert.ok(helperAt >= 0 && helperEnd > helperAt, "control premise: helper");
+  const inHelper = (snippet, replacement) =>
+    ui.slice(0, helperAt) +
+    mutate(ui.slice(helperAt, helperEnd), snippet, replacement) +
+    ui.slice(helperEnd);
+  for (const [snippet, replacement, name] of [
+    [
+      "pendingCommitReveal: null,",
+      "pendingCommitReveal: null, interactionEpoch: s.interactionEpoch + 1,",
+      "the picks' prune bumps the epoch",
+    ],
+    ["pendingCommitReveal: null,", "", "the picks' prune keeps the reveal"],
+    ["selectedCommitHash: lastOne,", "", "the last pick isn't shown"],
+    [
+      "return { commitPicks: left };",
+      "return { commitPicks: null };",
+      "the picks' prune drops every pick",
+    ],
+    ["{ ...left,", "{ hashes: [], unbroken: true,", "the last pick is dropped"],
+  ])
+    assert.notDeepEqual(
+      checkClearSelectedCommit(inHelper(snippet, replacement)),
+      [],
+      `control: ${name}`,
+    );
 });
 
 test("amend and undo ask before replacing the commit box's message", () => {

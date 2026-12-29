@@ -1,6 +1,7 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
   BranchComparison,
+  CommitRange,
   CommitSummary,
   CompareSides,
   DeltaDiff,
@@ -76,6 +77,11 @@ export const gitRangeFileDiff = (
     filePath,
     ignoreWhitespace,
   });
+
+/** What selected commits come to as one diff. `commits` are full ids in the list's
+ *  order, the newest first. */
+export const gitCommitRange = (repoPath: string, commits: readonly string[]) =>
+  invoke<CommitRange>("git_commit_range", { repoPath, commits });
 
 /** The fork point of two refs, plus the rev the compare side resolved to. The
  *  compare surfaces diff three-dot, so their old side must be read from the fork

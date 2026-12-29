@@ -1,10 +1,11 @@
 // The filter surface decides which filter text a file rail shares and which
 // shortcut scope it joins, and CommitDetailView defaults it to "history", so a
 // mount that drops or changes its attribute misroutes silently. Every
-// production mount of CommitDetailView and BranchDiffView is pinned in HOSTS,
-// and two closures over every .ts/.tsx under src/ (src/test/ excluded) keep a
-// new host from hiding: one by JSX mount name (it sees a mount reached through
-// a re-export), one by import specifier (it sees an aliased or lazy import).
+// production mount of CommitDetailView, CommitRangeView and BranchDiffView is
+// pinned in HOSTS, and two closures over every .ts/.tsx under src/ (src/test/
+// excluded) keep a new host from hiding: one by JSX mount name (it sees a mount
+// reached through a re-export), one by import specifier (it sees an aliased or
+// lazy import).
 // Scans run on `maskNonCode`'s output, so comments and string text never
 // count; attribute values and specifiers are read from the raw text at the
 // masked offsets.
@@ -26,15 +27,19 @@ import {
 } from "./lib/ts-mask.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const VIEWS = ["CommitDetailView", "BranchDiffView"];
+const VIEWS = ["CommitDetailView", "CommitRangeView", "BranchDiffView"];
 const DEFINING = [
   "src/features/history/CommitDetailView.tsx",
+  "src/features/history/CommitRangeView.tsx",
   "src/features/compare/BranchDiffView.tsx",
 ];
 
 const HOSTS = {
-  "src/features/repository/RepositoryView.tsx": [
+  "src/features/history/HistoryDetailPane.tsx": [
     ["CommitDetailView", "history"],
+    ["CommitRangeView", "history"],
+  ],
+  "src/features/repository/RepositoryView.tsx": [
     ["CommitDetailView", "compare"],
     ["BranchDiffView", "compare"],
   ],
@@ -47,7 +52,7 @@ const HOSTS = {
 const squash = (s) => s.replace(/\s+/g, "");
 const mask = (rel, text) => maskNonCode(text, rel.endsWith(".tsx"));
 
-/** Every mount of either view in source order, as [view, surface]: the
+/** Every mount of a view in source order, as [view, surface]: the
  *  surface is null unless the opening tag carries a double-quoted
  *  `filterSurface` literal. */
 function filterSurfaceMounts(rel, text, masked = mask(rel, text)) {
@@ -68,7 +73,8 @@ function filterSurfaceMounts(rel, text, masked = mask(rel, text)) {
 const SPECIFIER = /(?<![\w$.])(?:from|import)\s*\(?\s*(["'`])/g;
 // An interpolated template can't be resolved: it names a view when its raw
 // text holds the view's name as a whole identifier, anywhere in it.
-const VIEW_WORD = /(?<![\w$])(CommitDetailView|BranchDiffView)(?![\w$])/g;
+const VIEW_WORD =
+  /(?<![\w$])(CommitDetailView|CommitRangeView|BranchDiffView)(?![\w$])/g;
 
 /** The view a module specifier names by its last path segment, if any. */
 function viewOf(specifier) {
@@ -145,11 +151,11 @@ for (const [rel, mounts] of Object.entries(HOSTS)) {
   });
 }
 
-test("no other source file mounts either view", () => {
+test("no other source file mounts a view", () => {
   assert.deepEqual(withHits(filterSurfaceMounts), Object.keys(HOSTS).sort());
 });
 
-test("no other source file imports either view", () => {
+test("no other source file imports a view", () => {
   assert.deepEqual(importers(), Object.keys(HOSTS).sort());
 });
 
@@ -157,15 +163,18 @@ test("no other source file imports either view", () => {
 // pins it.
 const HOST = "src/features/repository/RepositoryView.tsx";
 const hostText = () => CORPUS.get(HOST);
+// A host whose surfaces are each written once, for the controls that edit one.
+const ONE_EACH = "src/features/pulls/LocalPrView.tsx";
+const oneEachText = () => CORPUS.get(ONE_EACH);
 const once = (text, from, to) => {
   assert.equal(text.split(from).length, 2, `expected one ${from}`);
   return text.replace(from, () => to);
 };
 
 test("control: a mount with its attribute removed fails its table", () => {
-  const text = once(hostText(), ' filterSurface="history"', "");
-  assert.notDeepEqual(filterSurfaceMounts(HOST, text), HOSTS[HOST]);
-  assert.deepEqual(filterSurfaceMounts(HOST, text)[0], [
+  const text = once(oneEachText(), ' filterSurface="local-pr-commits"', "");
+  assert.notDeepEqual(filterSurfaceMounts(ONE_EACH, text), HOSTS[ONE_EACH]);
+  assert.deepEqual(filterSurfaceMounts(ONE_EACH, text)[0], [
     "CommitDetailView",
     null,
   ]);
@@ -173,11 +182,11 @@ test("control: a mount with its attribute removed fails its table", () => {
 
 test("control: a changed surface fails its table", () => {
   const text = once(
-    hostText(),
-    'filterSurface="history"',
+    oneEachText(),
+    'filterSurface="local-pr-commits"',
     'filterSurface="compare"',
   );
-  assert.notDeepEqual(filterSurfaceMounts(HOST, text), HOSTS[HOST]);
+  assert.notDeepEqual(filterSurfaceMounts(ONE_EACH, text), HOSTS[ONE_EACH]);
 });
 
 test("control: a non-literal surface reads as null", () => {
@@ -266,11 +275,11 @@ test("control: a JSX spread anywhere in the tag reads as unpinned", () => {
     [["BranchDiffView", "compare"]],
   );
   const text = once(
-    hostText(),
-    'filterSurface="history"',
-    'filterSurface="history" {...rest}',
+    oneEachText(),
+    'filterSurface="local-pr-commits"',
+    'filterSurface="local-pr-commits" {...rest}',
   );
-  assert.notDeepEqual(filterSurfaceMounts(HOST, text), HOSTS[HOST]);
+  assert.notDeepEqual(filterSurfaceMounts(ONE_EACH, text), HOSTS[ONE_EACH]);
 });
 
 test("control: a backtick import is counted, and fails the closure", () => {

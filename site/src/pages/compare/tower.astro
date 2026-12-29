@@ -278,8 +278,8 @@ const groups: Group[] = [
           note: "on Windows, select several for one combined diff; its Mac help covers comparing two commits, in an external diff tool",
         },
         gd: {
-          state: "no",
-          note: "one commit at a time; the Compare tab shows a whole branch against another",
+          state: "yes",
+          note: "a run of commits in History; points out any that a merge brings in",
         },
       },
       {
@@ -461,14 +461,6 @@ const faqs = [
             enable and track from the app. GitDesktop shows history as a
             searchable list, has no git-flow support, and relies on system
             <code class="text-ink">git-lfs</code> with no dedicated UI.
-          </span>
-        </li>
-        <li class="flex items-start gap-2.5 leading-relaxed text-body">
-          <span class="mt-px select-none text-add" aria-hidden="true">+</span>
-          <span>
-            <span class="text-ink">Several commits as one diff.</span> Select
-            several commits in Tower on Windows and it shows them as one diff.
-            GitDesktop doesn't do that today.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">

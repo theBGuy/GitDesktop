@@ -988,13 +988,14 @@ the last list up, with a line above it saying it couldn't refresh.
   version being previewed.
   MDX renders approximately: components and expressions appear as plain text.
   **Raw** stays the default for every file. The toggle appears on the working tree,
-  commit details, stashes, an agent session's worktree changes, a file's history, and
-  branch compare — on those a deleted file previews its last version instead. A pull
-  request's **Files** tab (and a commit drilled into from its **Commits** tab) offers it
-  once the PR's commits are available locally, after **Checkout** or a fetch that brought
-  them in; those read the new version alone, so a file the PR deletes shows
-  **Nothing to preview**. *Toggle Markdown preview* in the command palette
-  (palette-only by default — bind a key in **Settings → Keyboard**) flips it too.
+  commit details, several commits read as one diff, stashes, an agent session's worktree
+  changes, a file's history, and branch compare — on those a deleted file previews
+  the version from before the diff instead. A pull request's **Files** tab (and a commit
+  drilled into from its **Commits** tab) offers it once the PR's commits are available
+  locally, after **Checkout** or a fetch that brought them in; those read the new version
+  alone, so a file the PR deletes shows **Nothing to preview**. *Toggle Markdown preview*
+  in the command palette (palette-only by default — bind a key in **Settings →
+  Keyboard**) flips it too.
   While a comment you're writing is open in the diff, the toggle waits: finish or close
   the comment first, so its text isn't lost.
 - Very large diffs are capped (with a **Show full diff** escape hatch) so a huge file
@@ -1019,30 +1020,29 @@ the last list up, with a line above it saying it couldn't refresh.
 - **Hide whitespace changes** — the **Diff options** sheet hides changes that only
   touch spaces, tabs or line endings, so a re-indented file shows only the lines whose
   content changed; an added or removed blank line still shows. It applies to every
-  local diff (the working tree, commit details, a file's history, branch compare,
-  stashes and an agent session's changes) and to pull request diffs on GitHub, GitLab
-  and Bitbucket (the **Files** tab and a commit in the **Commits** tab), and stays on
-  until you turn it off; a dot on the gear marks it. While it is on, hunks and lines
-  can't be staged, unstaged or discarded from the Changes diff, and the note above the
-  diff offers **Show
-  whitespace**; whole files still stage from their rows. A file whose
-  only changes are whitespace says so. The line counts in file lists keep counting
-  whitespace changes. While a diff is on screen, *Show or hide whitespace changes* in
-  the command palette (palette-only by default — bind a key in **Settings → Keyboard**)
-  flips it too. While you're writing a line comment on one of these diffs, replying to
-  a thread, editing a comment or editing a pending review comment inside it, it stays
-  locked until you finish or close the comment, so the draft isn't lost. A commit
-  comment you're editing in the list below the diff stays in that list, draft and
-  all, until you finish or close the edit, whatever the diff shows meanwhile. A commit
-  comment on a line hidden this way stays in the comment list; while its file is open,
-  **Show whitespace** sits beside it. A commit comment the open diff doesn't draw for
-  another reason stays listed too, naming each control that draws it inline, in the
-  order you press them: **Raw** while Markdown **Preview** is up, **Show diff anyway**
-  on a file that looks generated, and **Show full diff** past the shown part of a
-  long diff. A pull request file keeps showing whitespace
-  changes, and says so above its diff, when its two versions couldn't be compared, when
-  it is over the size limit, when the versions read don't match the pull request's
-  diff, or when you're offline and a version it needs can't be read.
+  local diff (the working tree, commit details, several commits read as one diff, a
+  file's history, branch compare, stashes and an agent session's changes) and to pull
+  request diffs on GitHub, GitLab and Bitbucket (the **Files** tab and a commit in the
+  **Commits** tab), and stays on until you turn it off; a dot on the gear marks it. While
+  it is on, hunks and lines can't be staged, unstaged or discarded from the Changes
+  diff, and the note above the diff offers **Show whitespace**; whole files still stage
+  from their rows. A file whose only changes are whitespace says so. The line counts in
+  file lists keep counting whitespace changes. While a diff is on screen, *Show or hide
+  whitespace changes* in the command palette (palette-only by default — bind a key in
+  **Settings → Keyboard**) flips it too. While you're writing a line comment on one of
+  these diffs, replying to a thread, editing a comment or editing a pending review
+  comment inside it, it stays locked until you finish or close the comment, so the draft
+  isn't lost. A commit comment you're editing in the list below the diff stays in that
+  list, draft and all, until you finish or close the edit, whatever the diff shows
+  meanwhile. A commit comment on a line hidden this way stays in the comment list; while
+  its file is open, **Show whitespace** sits beside it. A commit comment the open diff
+  doesn't draw for another reason stays listed too, naming each control that draws it
+  inline, in the order you press them: **Raw** while Markdown **Preview** is up, **Show
+  diff anyway** on a file that looks generated, and **Show full diff** past the shown
+  part of a long diff. A pull request file keeps showing whitespace changes, and says so
+  above its diff, when its two versions couldn't be compared, when it is over the size
+  limit, when the versions read don't match the pull request's diff, or when you're
+  offline and a version it needs can't be read.
 - **The file list beside a diff collapses** to a thin strip, handing the diff the whole
   pane. Use the caret above the list, or *Collapse or expand the diff file list*
   (palette-only by default — bind a key in Settings); a pane too narrow to hold both
@@ -1062,9 +1062,9 @@ the last list up, with a line above it saying it couldn't refresh.
   the field's clear button empties it. Your text stays as you move from one commit,
   comparison or pull request to the next (from stash to stash while the stashes dialog
   is open), and a collapsed list shows a funnel while a filter is applied. The filter
-  is on a commit's files, in **Compare**, on local pull requests, on a pull request's
-  **Files** and **Commits** tabs, in **View stashes** and in **Recover lost work**{{ai}},
-  plus an agent session's changes{{/ai}}.
+  is on the files of one commit or several, in **Compare**, on local pull requests, on a
+  pull request's **Files** and **Commits** tabs, in **View stashes** and in **Recover
+  lost work**{{ai}}, plus an agent session's changes{{/ai}}.
 - **Group the file list beside a diff by directory** with the **Directory tree view**
   button beside its filter field. It works wherever that list has a filter (see
   the list above). Fold a folder you're done with by clicking it or pressing
@@ -1162,8 +1162,20 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
 
 The **History** tab ({{kbd:tab-history}}) is the commit log for the current branch — each
 entry shows the author's avatar (from GitHub or Gravatar, or their initials). Click
-a commit to see its message, author, and full diff; {{key:shift+up}} /
-{{key:shift+down}} extends the selection to compare a range.
+a commit to see its message, author, and full diff.
+
+Select several commits to read them as **one diff**: {{key:shift}}-click, or
+{{key:shift+up}} / {{key:shift+down}}, picks a run, and the pane shows one file list and
+one set of changes, from before the oldest commit to the newest. The count at the top
+opens the list of commits, and so does *Show the commits in this diff* in the command
+palette (palette-only by default; bind a key in Settings). When a merge or a filter
+brings in commits you didn't select, a line above the files says so and names the newest
+of them; a second line does the same for any you selected that aren't part of the diff.
+Commits picked with gaps between them ({{key:mod}}-click) have no single diff, and
+neither do commits where the newest doesn't build on the oldest: the pane then shows the
+one you clicked or moved to last and says why. A selected commit that the list hasn't
+loaded yet can join a diff once **Load more** brings it in. In **Search all history** you
+select one commit at a time.
 
 Each commit is dated by when it was written (its author date), so a range you rebase or
 reword keeps the dates it had. When a commit's authored and committed dates are a minute
@@ -1180,21 +1192,21 @@ If the history can't be read, the tab says why and offers **Retry**. A failed re
 ## Searching history
 
 The box above the list filters the commits already loaded by subject, author or SHA.
-{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list or
-**Raw** diff. When the commit's diff (a Markdown **Preview**, or comments drawn on its
-lines) or the comments listed under it have text to search, press {{kbd:focus-filter}}
-in that **Preview** or in the listed comments, or a second time in the box or the file
-filter, to open find. In either place, the shortcut works in a text box only if it
-uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To look past
-those commits, choose **Search all history for "…"** below the list: it searches the
-message of every commit on the branch, and a query of 4 to 64 hex characters also
-finds the commit with that SHA, so a hash pasted from a terminal, a CI log or a review
-comment lands on its commit even when it isn't loaded yet. A short hash that fits
-several commits lists them, up to the 20 newest; a longer hash narrows the list. A
-match that isn't on this branch shows as a line with its short SHA and an **Open
-commit** button; past three such matches, a last line counts the rest. When nothing
-matches, the list says what it checked. If the message search fails and the SHA lookup
-has nothing to show, the list says the search couldn't run, with a **Retry**.
+{{kbd:focus-filter}} focuses the box, or the file filter from the file list or **Raw**
+diff beside it. When the diff (a Markdown **Preview**, or comments drawn on a commit's
+lines) or the comments listed under a commit's diff have text to search, press
+{{kbd:focus-filter}} in that **Preview** or in the listed comments, or a second time in
+the box or the file filter, to open find. In either place, the shortcut works in a text
+box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To
+look past those commits, choose **Search all history for "…"** below the list: it
+searches the message of every commit on the branch, and a query of 4 to 64 hex
+characters also finds the commit with that SHA, so a hash pasted from a terminal, a CI
+log or a review comment lands on its commit even when it isn't loaded yet. A short hash
+that fits several commits lists them, up to the 20 newest; a longer hash narrows the
+list. A match that isn't on this branch shows as a line with its short SHA and an
+**Open commit** button; past three such matches, a last line counts the rest. When
+nothing matches, the list says what it checked. If the message search fails and the SHA
+lookup has nothing to show, the list says the search couldn't run, with a **Retry**.
 Otherwise, when either one fails before it finds anything, a line names the part that
 failed, with a **Retry**, and whatever the other one found stays on screen. A refresh
 that fails over results already on screen keeps them under a line saying so, or under
@@ -1230,8 +1242,8 @@ loaded list.
   unpushed commit it opens **Edit history** with that commit's date editor open. Elsewhere
   the item is held and says why. It's in the command palette too (palette-only by
   default; bind a key in Settings). While History has several commits selected or
-  is running a **Search all history** search, the commit detail view holds the item
-  and says which to clear, and the palette leaves it out.
+  is running a **Search all history** search, the palette leaves it out, and the commit
+  detail view, where one is shown, holds the item and says which to clear.
   Type a date as \`YYYY-MM-DD HH:MM:SS ±HH:MM\`; a \`T\`
   separator, \`±HHMM\`, \`Z\`, no seconds, and a date pasted from \`git log\`, in its
   default or \`--date=iso\` form and with its \`Date:\` label, all work. Where your
@@ -1342,8 +1354,9 @@ composer** plus its thread. You can also comment **on the diff's lines**: point 
 click its **+**, or drag across the line numbers first for a range (create / edit / delete
 your own). A range stays a range on **GitLab**; **GitHub** and **Bitbucket** anchor it to
 a single line, and the composer says so. An **unpushed** commit shows a push hint instead,
-and a local-only repo shows no comment pane at all. If the app can't check whether the
-commit is on the remote, it says so and offers **Retry**.
+and a local-only repo shows no comment pane at all. Several commits read as one diff have
+no comments pane either; select one commit to comment on it. If the app can't check
+whether the commit is on the remote, it says so and offers **Retry**.
 
 ## Exploring a file's past
 
@@ -1352,25 +1365,27 @@ commit is on the remote, it says so and offers **Retry**.
   keyboard-focus) a line's commit in the gutter to preview it; click or press
   Enter to jump straight to that commit in **History**.
 
-{{Secondaryclick}} any file row to reach both: in the **Changes** list, in a commit's file
-list (in **History**, or a PR's **Commits** tab), in a PR's **Files** tab, or in a
-**Compare** / local-PR file list. On those historical surfaces **Blame** is pinned at
-that commit or branch — you see the file *as of* that revision, not your working copy.
+{{Secondaryclick}} any file row to reach both: in the **Changes** list, in the file list
+of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one
+diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
+historical surfaces **Blame** is pinned at that commit or branch (the newest commit, when
+there are several) — you see the file *as of* that revision, not your working copy.
 
-In a commit, **Compare** or a pull request, the same menu copies the file's path, as
+In **History**, **Compare** or a pull request, the same menu copies the file's path, as
 **Copy file path** (the full path in the folder you have open) or **Copy relative file
 path**. When the diff belongs to the branch you have checked out, the menu also has an
 **In your working tree** group: **Show in Explorer**, **Open in _your editor_** (once
 you've set an external editor in **Settings**) and **Open with default program** (a file
 your system would run instead is refused). These act on the file as it is on disk now,
 not on the version in the diff. The group shows for a commit opened from **History** or
-**Compare** when that commit is in the history you have checked out, for **All changes**
-in **Compare**, and for a pull request, its commits included, while its branch is checked
-out here. If nothing is at that path now, and it isn't inside a linked folder, the group
-reads **Not in your working tree** and its items are held. For a folder, such as a
-submodule, or a link, it has only **Show in Explorer**. Choosing an item checks the path
-again first: if the file has gone, a short message says so, and if the check fails, or the
-path is inside a linked folder, nothing opens and the error is shown.
+**Compare** when that commit is in the history you have checked out, for several commits
+read as one diff when the newest of them is, for **All changes** in **Compare**, and for a
+pull request, its commits included, while its branch is checked out here. If nothing is at
+that path now, and it isn't inside a linked folder, the group reads **Not in your working
+tree** and its items are held. For a folder, such as a submodule, or a link, it has only
+**Show in Explorer**. Choosing an item checks the path again first: if the file has gone,
+a short message says so, and if the check fails, or the path is inside a linked folder,
+nothing opens and the error is shown.
 
 The **Blame file…** command (from the command palette) opens a fuzzy picker of every
 tracked file and blames the one you choose as it is now.
@@ -5893,7 +5908,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
 
 - {{key:up}} / {{key:down}} navigate every list — files, commits, branches, PRs, stack
   members, runs, sessions, and the side rails (Settings, Repository settings, and this
-  guide). {{key:shift+up}} / {{key:shift+down}} extends a selection in History.
+  guide). {{key:shift+up}} / {{key:shift+down}} extends a selection in **History**,
+  except in **Search all history**.
   {{key:enter}} opens the highlighted item; {{key:escape}} closes dialogs and menus.
 - **Sidebar tabs:** {{kbd:tab-changes}} Changes · {{kbd:tab-history}} History ·
   {{kbd:tab-compare}} Compare · {{kbd:tab-pulls}} Pull Requests · {{kbd:tab-actions}}
@@ -5914,7 +5930,7 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   and edit a release, in **Write** or **Preview** (titles are not searched).
   In a diff, find searches a Markdown file's **Preview**, the review threads
   drawn on a pull request's lines and the commit comments drawn on a commit's
-  lines: on **Changes**, a commit in **History**, **Compare**, local pull
+  lines: on **Changes**, one commit or several in **History**, **Compare**, local pull
   requests, a pull request's **Files** and **Commits** tabs, and the diffs
   in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
   an agent session's changes{{/ai}}. Only what the diff draws is searched: the code

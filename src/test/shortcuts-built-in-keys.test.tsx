@@ -38,18 +38,18 @@ function capFor(section: HTMLElement, what: string): string | null {
 }
 
 describe("cheat sheet built-in keys", () => {
-  it("lists Edit history's date and selection keys", () => {
+  it("lists the selection keys and Edit history's date key", () => {
     const section = builtIn();
     expect(
       capFor(section, "Open the focused commit's date editor in Edit history"),
     ).toBe("D");
-    expect(capFor(section, "Select a range of commits in Edit history")).toBe(
-      "Shift+click",
-    );
+    expect(
+      capFor(section, "Select a range of commits in History and Edit history"),
+    ).toBe("Shift+click");
     expect(
       capFor(
         section,
-        "Add or remove a commit from the selection in Edit history",
+        "Add or remove a commit from the selection in History and Edit history",
       ),
     ).toBe(formatBinding("mod+click"));
     expect(

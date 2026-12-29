@@ -455,6 +455,7 @@ pub fn run() {
             git::compare::git_merge_base,
             git::compare::git_range_files,
             git::compare::git_range_file_diff,
+            git::commit_range::git_commit_range,
             git::compare::git_objects_present,
             git::compare::git_branch_diff,
             git::compare::git_diff_between_refs,
