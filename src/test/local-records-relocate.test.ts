@@ -4,8 +4,8 @@
 // these two, which run on the store their module has open; the other stores it moves keep their
 // values whatever re-reads them meanwhile, and an open that goes on beside a move leaves what
 // that has staged.
-// Its first part also says when a damaged file of these two is replaced, by a relocate or by any
-// other read: under the store's lock, never asked for again from inside it.
+// Its first part also says when a damaged or missing file of these two is repaired, by a relocate
+// or by any other read: under the store's lock, never asked for again from inside it.
 import { QueryObserver } from "@tanstack/react-query";
 import {
   afterEach,
@@ -37,7 +37,14 @@ const h = vi.hoisted(() => ({
   gitWait: null as Promise<void> | null,
   /** Runs once, between asking for that file's lock and having it. */
   whileAsking: null as { file: string; run: () => void } | null,
+  /** What is at each place that git is asked about: a repository, where nothing is said. */
+  at: new Map<string, Place>(),
+  /** The next answers about the old place, ahead of what `at` says. */
+  nextAtOld: [] as (Place | Promise<Place>)[],
+  /** Every question to git. */
+  asked: [] as string[],
 }));
+type Place = "nothing" | "repository" | "unknown";
 
 const REPO = "C:/repos/shop";
 const ID = `${REPO}/.git`;
@@ -66,11 +73,24 @@ vi.mock("@/lib/tauri/invoke", async (original) => {
   const real = await original<typeof import("@/lib/tauri/invoke")>();
   const app = (await import("./fixtures/settings-disk")).withStoreStep({
     ...real,
-    invoke: (async (command: string, args: { repoPath?: string }) => {
+    invoke: (async (
+      command: string,
+      args: { repoPath?: string; path?: string },
+    ) => {
+      h.asked.push(command);
       if (command === "git_repo_identity") await h.gitWait;
       if (command === "git_repo_identity")
         return args.repoPath === WORKTREE ? ID : `${args.repoPath}/.git`;
       if (command === "review_notes_relocate") return undefined;
+      if (command === "validate_repo") {
+        const path = args.path ?? "";
+        const next = path === OLD ? h.nextAtOld.shift() : undefined;
+        const place = (await next) ?? h.at.get(path) ?? "repository";
+        if (place === "repository") return { root: path, name: "shop" };
+        throw place === "nothing"
+          ? { kind: "notARepo", message: path }
+          : { kind: "git", message: "git timed out" };
+      }
       throw new Error(`unexpected ${command}`);
     }) as typeof real.invoke,
   });
@@ -131,10 +151,10 @@ async function unopened(name: string, records: object) {
         ? prs.updateLocalPr(repo, id, (pr) => ({ ...pr, comments }))
         : issues.updateLocalIssue(repo, id, (one) => ({ ...one, comments }));
     },
-    create: (): Promise<{ id: string }> =>
+    create: (repo = REPO): Promise<{ id: string }> =>
       isPrs
-        ? prs.createLocalPr(REPO, { ...text, base: "main", head: "new" })
-        : issues.createLocalIssue(REPO, text),
+        ? prs.createLocalPr(repo, { ...text, base: "main", head: "new" })
+        : issues.createLocalIssue(repo, text),
   };
 }
 
@@ -220,6 +240,10 @@ beforeEach(() => {
   h.before = null;
   h.gitWait = null;
   h.whileAsking = null;
+  h.at.clear();
+  h.at.set(OLD, "nothing");
+  h.nextAtOld.length = 0;
+  h.asked.length = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -371,7 +395,8 @@ describe.each(["local-prs.json", "local-issues.json"])(
 
     it.each([
       ["a refresh", true, "reread", REPAIR],
-      ["a first refresh", false, "reread", [...REPAIR, step]],
+      // The open repairs it, and leaves a missing file to the re-read.
+      ["a first refresh", false, "reread", [...REPAIR, ...REPAIR]],
       ["a first list", false, "list", REPAIR],
       // The move's own lock, over a file that is gone by then.
       [
@@ -392,14 +417,36 @@ describe.each(["local-prs.json", "local-issues.json"])(
       },
     );
 
-    it.each([
+    const READERS = [
       ["a refresh", true, "reread"],
       ["a first list", false, "list"],
       ["the first open of a relocate", false, "relocate"],
-    ] as const)(
-      "that another process saves while %s asks for the lock is kept",
+    ] as const;
+
+    it.each(READERS)(
+      "that is missing, and damaged again once %s has the lock, is replaced under it",
       async (_by, isOpen, act) => {
-        const page = await over(DAMAGED, isOpen);
+        const page = await over(null, isOpen);
+        const run = () => {
+          page.file.text = DAMAGED;
+        };
+        h.whileAsking = { file: name, run };
+        await page[act]();
+        expect(events().slice(0, 3)).toEqual(REPAIR);
+        expect(events().filter((one) => one === step)).toHaveLength(1);
+        expect(Object.values(setAside.kept)).toEqual([DAMAGED]);
+      },
+    );
+
+    it.each(
+      READERS.flatMap(([by, ...reader]) => [
+        ["damaged", by, DAMAGED, ...reader] as const,
+        ["missing", by, null, ...reader] as const,
+      ]),
+    )(
+      "that is %s, and that another process saves while %s asks for the lock, is kept",
+      async (_state, _by, text, isOpen, act) => {
+        const page = await over(text, isOpen);
         const theirs = { [OTHER]: [{ id: "theirs" }] };
         const run = () => {
           page.file.text = JSON.stringify(theirs);
@@ -414,24 +461,37 @@ describe.each(["local-prs.json", "local-issues.json"])(
     );
 
     it.each([
-      ["whole", JSON.stringify(RECORDS), []],
-      ["empty", "", []],
-      // The step tells one that is out of reach from one that never was.
-      ["missing", null, [step]],
-    ] as const)(
+      ["whole", JSON.stringify(RECORDS)],
+      ["empty", ""],
+    ])(
       "that is %s has neither a refresh nor a list ask for the lock",
-      async (_state, text, expected) => {
+      async (_state, text) => {
         const page = await over(text, true);
         await page.reread();
         await page.list();
-        expect(events()).toEqual(expected);
+        expect(events()).toEqual([]);
         vi.resetModules();
         resetDisk();
         const first = await over(text, false);
         await first.list();
-        expect(events()).not.toContain(enter);
+        expect(events()).toEqual([]);
       },
     );
+
+    // The step tells one that is out of reach from one that never was.
+    it("that is missing goes to the step under the lock, from a refresh and from a first list", async () => {
+      const page = await over(null, true);
+      await page.reread();
+      await page.list();
+      expect(events()).toEqual(REPAIR);
+      expect(page.file.text).toBeNull();
+      vi.resetModules();
+      resetDisk();
+      const first = await over(null, false);
+      await first.list();
+      expect(events()).toEqual(REPAIR);
+      expect(first.file.text).toBeNull();
+    });
 
     it("ends up whole in the new location's lists when the relocate's first try fails, and the old one's isn't read after the move", async () => {
       const page = await opened(name, { ...RECORDS, [ID]: [{ id: "e" }] });
@@ -957,6 +1017,238 @@ describe.each(["local-prs.json", "local-issues.json"])(
       },
     );
 
+    it("ends for good once there is a repository at the old place again, which keeps its own record", async () => {
+      const page = await refused();
+      page.file.isLocked = false;
+      h.at.set(OLD, "repository");
+      const { id } = await page.create(OLD);
+      const kept = {
+        [OLD_ID]: [
+          expect.objectContaining({ id }),
+          ...ours.map((one) => ({ ...one, labels: [] })),
+        ],
+        [OTHER]: theirs,
+      };
+      expect(parsed(page.file.text)).toEqual(kept);
+      const before = tries();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(vi.getTimerCount()).toBe(0);
+      h.at.set(OLD, "nothing");
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(tries()).toBe(before);
+      expect(parsed(page.file.text)).toEqual(kept);
+      expect(console.warn).toHaveBeenCalledTimes(1);
+    });
+
+    it("ends for both stores by one answer that there is a repository at the old place", async () => {
+      const names = ["local-prs.json", "local-issues.json"];
+      const other = putFile(
+        names[1 - names.indexOf(name)],
+        JSON.stringify(RECORDS),
+      );
+      other.isLocked = true;
+      const { file } = await refused();
+      file.isLocked = false;
+      other.isLocked = false;
+      h.nextAtOld.push("repository");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.nextAtOld).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(parsed(file.text)).toEqual(RECORDS);
+      expect(parsed(other.text)).toEqual(RECORDS);
+    });
+
+    it("skips a try while nobody can tell what is at the old place, and is made at the next one", async () => {
+      const { file } = await refused();
+      file.isLocked = false;
+      h.at.set(OLD, "unknown");
+      const before = tries();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(tries()).toBe(before);
+      expect(parsed(file.text)).toEqual(RECORDS);
+      h.at.set(OLD, "nothing");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(parsed(file.text)).toEqual({ [ID]: ours, [OTHER]: theirs });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    /** Has the first later try wait in its store's queue, behind a re-read that is held until
+     *  `letGo`. */
+    async function waitsInQueue(page: Awaited<ReturnType<typeof refused>>) {
+      page.file.isLocked = false;
+      let letGo!: () => void;
+      page.file.wait = new Promise<void>((resolve) => {
+        letGo = resolve;
+      });
+      const ahead = page.reread();
+      await vi.advanceTimersByTimeAsync(2000);
+      const before = tries();
+      return async () => {
+        // It got no further than the queue until then, and does now.
+        expect(tries()).toBe(before);
+        letGo();
+        await vi.advanceTimersByTimeAsync(1000);
+        await ahead;
+        expect(tries()).toBeGreaterThan(before);
+      };
+    }
+
+    it("moves nothing when the other store's look ends it while the try waits in the queue", async () => {
+      const names = ["local-prs.json", "local-issues.json"];
+      const other = putFile(
+        names[1 - names.indexOf(name)],
+        JSON.stringify(RECORDS),
+      );
+      other.isLocked = true;
+      const page = await refused();
+      other.isLocked = false;
+      let look!: (place: Place) => void;
+      const later = new Promise<Place>((resolve) => {
+        look = resolve;
+      });
+      // The pull requests' try asks first.
+      h.nextAtOld.push("nothing", later);
+      if (name !== names[0]) h.nextAtOld.reverse();
+      const goOn = await waitsInQueue(page);
+      expect(h.nextAtOld).toEqual([]);
+      look("repository");
+      await vi.advanceTimersByTimeAsync(0);
+      await goOn();
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(parsed(page.file.text)).toEqual(RECORDS);
+      expect(parsed(other.text)).toEqual(RECORDS);
+    });
+
+    it("moves nothing when a relocate to the old place ends it while the try waits in the queue", async () => {
+      const page = await refused();
+      const { migrateRepoData } = await import("@/lib/repo-data-migration");
+      const goOn = await waitsInQueue(page);
+      const taken = migrateRepoData(ELSEWHERE, OLD);
+      await goOn();
+      await taken;
+      const after = { [OLD_ID]: [...ours, ...theirs] };
+      expect(parsed(page.file.text)).toEqual(after);
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(parsed(page.file.text)).toEqual(after);
+    });
+
+    it("leaves it to the next try when the repository is relocated on while the try waits in the queue", async () => {
+      const page = await refused();
+      const { migrateRepoData } = await import("@/lib/repo-data-migration");
+      const goOn = await waitsInQueue(page);
+      const goneOn = migrateRepoData(REPO, THIRD);
+      await goOn();
+      await goneOn;
+      expect(parsed(page.file.text)).toEqual(RECORDS);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const after = { [`${THIRD}/.git`]: ours, [OTHER]: theirs };
+      expect(parsed(page.file.text)).toEqual(after);
+    });
+
+    it.each([
+      ["until both relocates are over", 1000, 4],
+      // That one finds nothing to move then, and gets no later try of its own.
+      ["until the second one's last round", 250, 3],
+    ])(
+      "ends at the last place when the repository is relocated on between the two rounds, with the file held %s",
+      async (_until, held, refusals) => {
+        const { file, relocate } = await opened(name);
+        const { migrateRepoData } = await import("@/lib/repo-data-migration");
+        vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        vi.useFakeTimers();
+        file.isLocked = true;
+        const first = relocate();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(tries()).toBe(1);
+        const second = migrateRepoData(REPO, THIRD);
+        h.at.set(REPO, "nothing");
+        await vi.advanceTimersByTimeAsync(held);
+        expect(tries()).toBe(refusals);
+        file.isLocked = false;
+        await vi.advanceTimersByTimeAsync(1000 - held);
+        await Promise.all([first, second]);
+        expect(parsed(file.text)).toEqual(RECORDS);
+        await vi.advanceTimersByTimeAsync(72_000);
+        const after = { [`${THIRD}/.git`]: ours, [OTHER]: theirs };
+        expect(parsed(file.text)).toEqual(after);
+      },
+    );
+
+    it("moves nothing and asks nothing more when the repository is back before a try has its answer about the old place", async () => {
+      const { file } = await refused();
+      const { migrateRepoData } = await import("@/lib/repo-data-migration");
+      file.isLocked = false;
+      // Past the time for which an identity is known without git.
+      vi.spyOn(performance, "now").mockReturnValue(1e9);
+      let look!: (place: Place) => void;
+      h.nextAtOld.push(
+        new Promise<Place>((resolve) => {
+          look = resolve;
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.asked.at(-1)).toBe("validate_repo");
+      await migrateRepoData(REPO, OLD);
+      h.asked.length = 0;
+      look("nothing");
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(h.asked).toEqual([]);
+      expect(parsed(file.text)).toEqual(RECORDS);
+    });
+
+    it("asks git nothing once it has ended", async () => {
+      const { file } = await refused();
+      const { migrateRepoData } = await import("@/lib/repo-data-migration");
+      file.isLocked = false;
+      await migrateRepoData(REPO, OLD);
+      h.asked.length = 0;
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(h.asked).toEqual([]);
+      expect(parsed(file.text)).toEqual(RECORDS);
+    });
+
+    it.each(["reload", "entries", "keys", `get ${OLD_ID}`, `get ${ID}`])(
+      "moves nothing when another relocate from the old place begins ahead of the try's %s",
+      async (step) => {
+        const { file } = await refused();
+        const { migrateRepoData } = await import("@/lib/repo-data-migration");
+        file.isLocked = false;
+        const begun = startAhead([name, file], [step, 1], () =>
+          migrateRepoData(OLD, THIRD),
+        );
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(begun.run).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(1000);
+        await begun.run;
+        const after = { [`${THIRD}/.git`]: ours, [OTHER]: theirs };
+        expect(parsed(file.text)).toEqual(after);
+        await vi.advanceTimersByTimeAsync(72_000);
+        expect(parsed(file.text)).toEqual(after);
+      },
+    );
+
+    it("leaves everything to a later relocate from the same old place, a new repository's record included", async () => {
+      const page = await refused();
+      const { migrateRepoData } = await import("@/lib/repo-data-migration");
+      page.file.isLocked = false;
+      const { id } = await page.create(OLD);
+      page.file.isLocked = true;
+      const again = migrateRepoData(OLD, THIRD);
+      await vi.advanceTimersByTimeAsync(1000);
+      await again;
+      expect(console.warn).toHaveBeenCalledTimes(2);
+      page.file.isLocked = false;
+      await vi.advanceTimersByTimeAsync(72_000);
+      expect(parsed(page.file.text)).toEqual({
+        [`${THIRD}/.git`]: [
+          expect.objectContaining({ id }),
+          ...ours.map((one) => ({ ...one, labels: [] })),
+        ],
+        [OTHER]: theirs,
+      });
+    });
+
     it("is made later too when the file could be read, and only its save was refused", async () => {
       const { file, relocate } = await opened(name);
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -984,6 +1276,7 @@ describe.each(["local-prs.json", "local-issues.json"])(
       expect(parsed(file.text)).toEqual({ [ID]: ours, [OTHER]: theirs });
       const { migrateRepoData } = await import("@/lib/repo-data-migration");
       const goneOn = migrateRepoData(REPO, THIRD);
+      h.at.set(REPO, "nothing");
       await vi.advanceTimersByTimeAsync(1000);
       await goneOn;
       expect(parsed(other.text)).toEqual(RECORDS);

@@ -31,6 +31,7 @@ import {
 } from "@/lib/git/queries";
 import {
   type LocalPr,
+  listEveryLocalPr,
   listLocalPrs,
   openPendingUpdate,
   type PendingUpdate,
@@ -52,6 +53,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listEveryLocalPr: vi.fn(),
   listLocalPrs: vi.fn(),
   readLocalPrFromDisk: vi.fn(),
   reloadLocalPrs: vi.fn(),
@@ -118,6 +120,8 @@ let qc: QueryClient;
 let stores: Map<string, Map<string, LocalPr>>;
 /** When set, a list read of REPO waits on it after taking its snapshot. */
 let listGate: Promise<void> | null;
+/** The same for a read of every repository's records. */
+let everyGate: Promise<void> | null;
 /** The store's in-memory copy where it differs from disk (`stores`): list reads
  *  serve it until a reload drops it. */
 let memory: Map<string, LocalPr[]>;
@@ -133,6 +137,8 @@ const storeOf = (repo: string) => {
 /** A linked checkout and the main one share one record set (identity keying). */
 const sharedStore = (repo: string) =>
   storeOf(repo === SIBLING_CHECKOUT ? REPO : repo);
+const recordsOf = (repo: string) =>
+  memory.get(repo) ?? [...storeOf(repo).values()];
 const setList = (repo: string, prs: LocalPr[]) =>
   stores.set(repo, new Map(prs.map((p) => [p.id, p])));
 
@@ -160,11 +166,18 @@ beforeEach(() => {
   unmockedCommands.length = 0;
   stores = new Map();
   listGate = null;
+  everyGate = null;
   memory = new Map();
   vi.mocked(listLocalPrs).mockReset();
   vi.mocked(listLocalPrs).mockImplementation(async (repo) => {
-    const snapshot = memory.get(repo) ?? [...storeOf(repo).values()];
+    const snapshot = recordsOf(repo);
     if (listGate && repo === REPO) await listGate;
+    return snapshot;
+  });
+  vi.mocked(listEveryLocalPr).mockReset();
+  vi.mocked(listEveryLocalPr).mockImplementation(async () => {
+    const snapshot = [...stores.keys()].flatMap(recordsOf);
+    await everyGate;
     return snapshot;
   });
   vi.mocked(reloadLocalPrs).mockReset();
@@ -248,6 +261,71 @@ describe("the worktree sweep", () => {
       "op-merge-open",
       "op-1",
       "op-merge-closed",
+    ]);
+  });
+
+  it("keeps the paused merges and open updates that are stored under another repository's key", async () => {
+    setList(REPO, []);
+    setList(OTHER_REPO, [
+      merging("merge", "op-merge"),
+      pr("open", { pendingUpdate: update(1) }),
+      pr("closed", { status: "closed", pendingUpdate: update(2) }),
+    ]);
+    mount(REPO);
+    await waitFor(() =>
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
+    );
+    expect(keepLists()).toEqual([[MERGE_PATH, update(1).worktreePath]]);
+    expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledWith(REPO, [
+      "op-merge",
+      "op-1",
+    ]);
+    // The other repository's closed one is that repository's to discard.
+    expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the path and the op id that a broken record names, each by itself, and passes on nothing but text", async () => {
+    /** An open pull request whose pending fields hold these values, as a file can. */
+    const stored = (id: string, pending: object) =>
+      ({ ...pr(id), ...pending }) as LocalPr;
+    setList(REPO, [pr("open", { pendingUpdate: update(1) })]);
+    setList(OTHER_REPO, [
+      stored("numbers", { pendingMerge: { worktreePath: 7, opId: {} } }),
+      stored("empty", { pendingUpdate: { worktreePath: "", opId: "" } }),
+      stored("text", { pendingMerge: "x", pendingUpdate: null }),
+      stored("no start", {
+        pendingUpdate: { ...update(2), startedAt: undefined },
+      }),
+      stored("path", { pendingMerge: { worktreePath: "C:/path" } }),
+      stored("op id", { pendingMerge: { opId: "op-alone", worktreePath: 7 } }),
+      stored("update's path", {
+        pendingUpdate: { worktreePath: "C:/update", opId: 8 },
+      }),
+      stored("update's op id", { pendingUpdate: { opId: "op-update" } }),
+      stored("closed", {
+        status: "closed",
+        pendingMerge: { worktreePath: "C:/closed" },
+        pendingUpdate: { worktreePath: "C:/left", opId: "op-left" },
+      }),
+    ]);
+    mount(REPO);
+    await waitFor(() =>
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
+    );
+    expect(keepLists()).toEqual([
+      [
+        update(1).worktreePath,
+        update(2).worktreePath,
+        "C:/path",
+        "C:/update",
+        "C:/closed",
+      ],
+    ]);
+    expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledWith(REPO, [
+      "op-1",
+      "op-2",
+      "op-alone",
+      "op-update",
     ]);
   });
 
@@ -453,6 +531,22 @@ describe("the worktree sweep", () => {
     expect(gitCloseAbandonedLocalPrUpdates).not.toHaveBeenCalled();
   });
 
+  it("skips the sweep for this open when the read of every repository's records fails", async () => {
+    setList(REPO, [pr("open", { pendingUpdate: update(1) })]);
+    vi.mocked(listEveryLocalPr).mockRejectedValueOnce(
+      new Error("store unreadable"),
+    );
+    mount(REPO);
+    await waitFor(() => expect(listEveryLocalPr).toHaveBeenCalledTimes(1));
+    await relist();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
+    expect(gitCleanupOrphanedResolveWorktrees).not.toHaveBeenCalled();
+    expect(gitCloseAbandonedLocalPrUpdates).not.toHaveBeenCalled();
+  });
+
   it("reads the keep-list from disk, not the store's in-memory copy", async () => {
     // Another instance recorded the update; this one's store still holds the older copy.
     setList(REPO, [pr("open", { pendingUpdate: update(1) })]);
@@ -621,31 +715,42 @@ describe("the worktree sweep", () => {
     expect(keepLists().at(-1)).toContain(MERGE_PATH);
   });
 
-  it("never cleans up with a keep-list read before a start that began during the read", async () => {
-    qc.setQueryData(localPrKey(REPO), [pr("open")]);
-    setList(REPO, [pr("open")]);
-    const gate = deferred<void>();
-    listGate = gate.promise;
-    mount(REPO);
-    await waitFor(() => expect(listLocalPrs).toHaveBeenCalledTimes(1));
-    const { created, answer } = startOpen();
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
-    listGate = null;
-    await act(async () => gate.resolve());
-    await waitFor(() => expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1));
-    await answer();
-    await waitFor(() =>
-      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
-    );
-    for (const keep of keepLists())
-      expect(keep).toContain(created.worktreePath);
-    expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledWith(REPO, [
-      created.opId,
-    ]);
-  });
+  it.each([
+    ["its list", listLocalPrs],
+    ["every repository's records", listEveryLocalPr],
+  ])(
+    "never cleans up with a keep-list read before a start that began during the read of %s",
+    async (_of, read) => {
+      qc.setQueryData(localPrKey(REPO), [pr("open")]);
+      setList(REPO, [pr("open")]);
+      const gate = deferred<void>();
+      if (read === listLocalPrs) listGate = gate.promise;
+      else everyGate = gate.promise;
+      mount(REPO);
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      const { created, answer } = startOpen();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+      listGate = null;
+      everyGate = null;
+      await act(async () => gate.resolve());
+      await waitFor(() =>
+        expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1),
+      );
+      await answer();
+      await waitFor(() =>
+        expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
+      );
+      expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalledTimes(1);
+      for (const keep of keepLists())
+        expect(keep).toContain(created.worktreePath);
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledWith(REPO, [
+        created.opId,
+      ]);
+    },
+  );
 
   it("does nothing while no repository is open", async () => {
     mount("");

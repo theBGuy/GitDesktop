@@ -130,13 +130,20 @@ fn end_of_links(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The mode of a new file that takes the place of one with the mode `old`. In a group of its own
-/// it gives the group nothing: the old one's rights were for other users. A new owner can always
+/// it gives the group nothing: the old one's rights were for other users. The old group's members
+/// can count as others then, so others keep only what that group had too. A new owner can always
 /// read and write it: the app may have reached the old one through its group's rights alone.
 #[cfg(any(unix, test))]
 fn mode_like(old: u32, has_old_owner: bool, has_old_group: bool) -> u32 {
     const OF_GROUP: u32 = 0o2070;
+    const OF_OTHERS: u32 = 0o007;
     const OWNER_READS_AND_WRITES: u32 = 0o600;
-    let mode = if has_old_group { old } else { old & !OF_GROUP };
+    let mode = if has_old_group {
+        old
+    } else {
+        let without_group_right = !(old >> 3) & OF_OTHERS;
+        old & !(OF_GROUP | without_group_right)
+    };
     if has_old_owner {
         mode
     } else {
@@ -144,10 +151,10 @@ fn mode_like(old: u32, has_old_owner: bool, has_old_group: bool) -> u32 {
     }
 }
 
-/// Gives `file`, which its owner alone can read yet, the group of `old` and then `mode`, as far as
-/// [`mode_like`] lets it. macOS gives a new file its folder's group. The group comes first, since a
-/// change of it can clear bits of the mode. Where the mode can't be set, the file stays the
-/// owner's alone.
+/// Gives `file`, which its owner alone can read yet, the group of `old` and then `mode`. Where it
+/// can't have that group or `old`'s owner, [`mode_like`] says what becomes of `mode`. macOS gives
+/// a new file its folder's group. The group comes first, since a change of it can clear bits of
+/// the mode. Where the mode can't be set, the file stays the owner's alone.
 #[cfg(unix)]
 pub(crate) fn open_up_like(file: &std::fs::File, old: &std::fs::Metadata, mode: u32) {
     use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
@@ -2722,13 +2729,36 @@ mod tests {
             (0o640, 0o600),
             (0o660, 0o600),
             (0o644, 0o604),
+            (0o664, 0o604),
             (0o666, 0o606),
             (0o777, 0o707),
+            // Others get nothing that the old one's group didn't have.
+            (0o604, 0o600),
+            (0o606, 0o600),
+            (0o646, 0o604),
             // As `st_mode` has it, with the bit that runs a file as its group.
             (0o102_750, 0o100_700),
         ] {
             assert_eq!(mode_like(old, true, true), old, "{old:o}");
             assert_eq!(mode_like(old, true, false), in_another, "{old:o}");
+        }
+    }
+
+    #[test]
+    fn a_new_file_in_another_group_gives_others_just_what_the_old_one_gave_them_and_its_group() {
+        for old in 0..=0o7777 {
+            for has_old_owner in [true, false] {
+                let new = mode_like(old, has_old_owner, false);
+                for right in [0o1, 0o2, 0o4] {
+                    let had_both = old & right != 0 && old & (right << 3) != 0;
+                    if new & right != 0 {
+                        assert!(had_both, "{old:o} gives others {right:o}");
+                    }
+                    if had_both {
+                        assert!(new & right != 0, "{old:o} takes {right:o} from others");
+                    }
+                }
+            }
         }
     }
 
@@ -2740,7 +2770,7 @@ mod tests {
             (0o260, 0o660, 0o600),
             (0o060, 0o660, 0o600),
             (0o460, 0o660, 0o600),
-            (0o006, 0o606, 0o606),
+            (0o006, 0o606, 0o600),
             (0o100_570, 0o100_770, 0o100_700),
         ] {
             assert_eq!(mode_like(old, true, true), old, "{old:o}");

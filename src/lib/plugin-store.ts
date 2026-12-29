@@ -21,8 +21,8 @@ const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
 /** Stores whose file is replaced only once its new version is complete, by their bare names.
  *  Rust keeps the same list, `SAVED_WHOLE` in `src-tauri/src/app_data_stores.rs`, and saves no
  *  other store that way: change both. Neither may be autosaved, which is the plugin's save.
- *  The page has a damaged file of theirs replaced only after it asked for the store's lock, so none
- *  is ever opened by a caller that holds it: the open would ask for it again. */
+ *  A damaged or missing file of theirs is repaired only after the page asked for the store's lock,
+ *  so none is ever opened by a caller that holds it: the open would ask for it again. */
 const SAVED_WHOLE: ReadonlySet<string> = new Set([
   "local-prs.json",
   "local-issues.json",
@@ -279,11 +279,12 @@ export interface ReloadCaller {
  * a damaged file aside and writes what replaces it, marks a loss, and rejects for a missing
  * file that is only out of reach. It runs for readers and writers alike.
  *
- * From a caller that is `isUnlocked`, a damaged file of a store that is saved whole is read
- * again under the store's lock, since another process can have repaired it, and handed over
- * there: without it, the step could replace a record that the MCP server saves between its move
- * and its save. The lock isn't re-entrant, so a caller that holds it says nothing. From an
- * `isUnlocked` caller, a missing file and any other store's file go over without it.
+ * From a caller that is `isUnlocked`, a damaged or missing file of a store that is saved whole
+ * is read again under the store's lock, since another process can have repaired it, and handed
+ * over there: without it, the step could replace a record that the MCP server saves between its
+ * move and its save. A missing one counts too, since the step looks for itself, and the damaged
+ * file can be back by then. The lock isn't re-entrant, so a caller that holds it says nothing.
+ * Any other store's file goes over without it.
  *
  * Everything else rejects, a step that failed included, which aborts the caller's
  * read-modify-write: we do not know what is on disk, and saving the in-memory cache over it
@@ -310,7 +311,7 @@ async function reread(store: Store, isUnlocked: boolean): Promise<StoreFile> {
     const marksLoss = MARKS_LOSS.has(opened.file);
     if (nothing === "empty" && !marksLoss) return nothing;
     if (nothing === null && !isDamagedStore(e)) throw e;
-    if (nothing === null && isUnlocked && isSavedWhole(opened.file))
+    if (isUnlocked && isSavedWhole(opened.file))
       return withAppStoreLock(opened.file, () => reread(store, false));
     return setAside(store, opened.name, marksLoss, { nothing, error: e });
   }

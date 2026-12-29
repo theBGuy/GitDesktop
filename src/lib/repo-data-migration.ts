@@ -1,5 +1,6 @@
 import { load } from "@tauri-apps/plugin-store";
 import { withAppStoreLock } from "@/lib/app-store-lock";
+import { validateRepo } from "@/lib/git/api";
 import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
 import { queueLocalIssueMove } from "@/lib/issues/local";
 import {
@@ -18,7 +19,7 @@ import {
   repoTabsRead,
 } from "@/lib/repo-tabs/store";
 import { rehomeTaskScopes } from "@/lib/scripts/store";
-import { invoke } from "@/lib/tauri/invoke";
+import { invoke, isAppError } from "@/lib/tauri/invoke";
 import { COLD_START, storeName } from "@/lib/test-mode";
 
 // Best-effort re-homing of every per-repo app-data store when a recents row is
@@ -86,11 +87,14 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // values under the old key, and so does every store that hasn't moved yet when the app
 // quits in the middle. The two with a queue get a few more tries after a second refusal,
 // while the app runs (`tryLater`), and a file that such a try finds missing, empty or damaged
-// doesn't end them; a quit or a reload of the page does. If a new repository is made at the
-// old place and gets records there before such a try, those go along to the new place. Nothing
-// else retries: the recents row names the new place by then, so the relocate isn't offered
-// again, and the stores' own later folds and moves only re-home the CURRENT checkout's
-// raw-path key, never the departed `<oldPath>/.git` key.
+// doesn't end them. A quit or a reload of the page does, and so does what `openMoves` names. A
+// repository that is made at the old place only after a try's look at it, and gets records before
+// that try's move, still loses them to the new place, and a last try whose place changes while it
+// waits isn't made up for. The two rounds look at nothing: when another relocate of the same
+// repository begins between them, the second can still bring records to the place that was left
+// by then. Nothing else retries: the recents row names the new place by then, so the relocate
+// isn't offered again, and the stores' own later folds and moves only re-home the CURRENT
+// checkout's raw-path key, never the departed `<oldPath>/.git` key.
 
 /** Load through `storeLoadOptions`: the plugin keeps one instance per file and the
  *  first opener fixes its options, so this load must not arm autosave on a
@@ -296,8 +300,9 @@ const SECOND_TRY_MS = 300;
  *  for longer than opening the repository may wait. */
 const LATER_TRIES_MS = [2_000, 10_000, 60_000];
 
-/** Moves one store's records to a new key. */
-type MoveTo = (newKey: string) => Promise<void>;
+/** Moves one store's records to a new key. A store with a queue asks `isDue` once it has read
+ *  what there is to move, right ahead of its first change, and changes nothing on a no. */
+type MoveTo = (newKey: string, isDue?: () => boolean) => Promise<void>;
 
 interface Migration {
   migrate: () => Promise<void>;
@@ -331,40 +336,54 @@ interface OpenMove {
   to: string;
 }
 
-/** The relocates whose later tries aren't over. */
+/** The relocates that aren't over, each in here from its start to its last later try. Such a try
+ *  acts only while its move is in here and leads where the try was going: it asks before every
+ *  question to git and again right ahead of its first change to the store. A repository at the old
+ *  place, and another relocate from there or to there, end a move for all its stores: what is
+ *  under the old key can be another repository's by then. */
 const openMoves = new Set<OpenMove>();
 
-/** Has the open moves follow a relocate. One from the place that is taken now ends: that place's
- *  records are another repository's too, or the repository is back. */
+/** Has the open moves follow a relocate, or end. One from the same old place takes along
+ *  everything that is under its key. */
 function followRelocate(oldPath: string, newPath: string): void {
   for (const move of openMoves) {
-    if (norm(move.from) === norm(newPath)) openMoves.delete(move);
+    const isFrom = (path: string) => norm(move.from) === norm(path);
+    if (isFrom(oldPath) || isFrom(newPath)) openMoves.delete(move);
     else if (norm(move.to) === norm(oldPath)) move.to = newPath;
   }
 }
 
-/** The key `move` leads to, or null once it has ended. Another relocate can change either while
- *  this waits for the answer. */
-async function keyNow(move: OpenMove): Promise<string | null> {
-  let to: string;
-  let key: string;
-  do {
-    to = move.to;
-    key = await repoIdentity(to);
-  } while (to !== move.to);
-  return openMoves.has(move) ? key : null;
+/** Whether there is a repository at `path`, or around it. Rejects when nobody can tell. */
+async function isRepoAt(path: string): Promise<boolean> {
+  try {
+    await validateRepo(path);
+    return true;
+  } catch (e) {
+    if (isAppError(e) && e.kind === "notARepo") return false;
+    throw e;
+  }
 }
 
-/** Tries again until it works, `move` has ended, or the last pause is over. A damaged file is no
- *  reason to stop: the next refresh repairs it, and that puts the old key back into it. It never
- *  fails, and logs nothing: the second round has. */
+/** Tries again until it works, `move` has ended, or the last pause is over. A try that gets no
+ *  answer from git about the old place moves nothing. A damaged file is no reason to stop: the
+ *  next refresh repairs it, and that puts the old key back into it. It never fails, and logs
+ *  nothing: the second round has. */
 async function tryLater(move: OpenMove, moveTo: MoveTo): Promise<void> {
   for (const pause of LATER_TRIES_MS) {
     await new Promise((resolve) => setTimeout(resolve, pause));
-    const key = await keyNow(move);
-    if (key === null) return;
+    if (!openMoves.has(move)) return;
     try {
-      return await moveTo(key);
+      if (await isRepoAt(move.from)) openMoves.delete(move);
+      let to: string;
+      let key: string;
+      do {
+        if (!openMoves.has(move)) return;
+        to = move.to;
+        key = await repoIdentity(to);
+      } while (to !== move.to);
+      await moveTo(key, () => openMoves.has(move) && move.to === to);
+      // Otherwise its place changed meanwhile, and the next try goes to the new one.
+      if (move.to === to) return;
     } catch {
       // On to the next pause.
     }
@@ -373,7 +392,6 @@ async function tryLater(move: OpenMove, moveTo: MoveTo): Promise<void> {
 
 /** Keeps `move` open until the last of its stores is done. */
 async function tryAllLater(move: OpenMove, stores: MoveTo[]): Promise<void> {
-  openMoves.add(move);
   await Promise.all(stores.map((moveTo) => tryLater(move, moveTo)));
   openMoves.delete(move);
 }
@@ -407,6 +425,7 @@ async function migrateIdentityStore(
   desc: IdentityStore,
   oldPath: string,
   newKey: string,
+  isDue?: () => boolean,
 ): Promise<void> {
   if (!desc.queue) {
     const store = await loadStore(desc.file);
@@ -416,7 +435,7 @@ async function migrateIdentityStore(
   }
   return desc.queue(newKey, (store) =>
     withAppStoreLock(desc.file, () =>
-      migrateIdentityStoreLocked(store, desc, oldPath, newKey),
+      migrateIdentityStoreLocked(store, desc, oldPath, newKey, isDue),
     ),
   );
 }
@@ -426,6 +445,7 @@ async function migrateIdentityStoreLocked(
   desc: IdentityStore,
   oldPath: string,
   newKey: string,
+  isDue = () => true,
 ): Promise<void> {
   // A plain reload keeps the keys the file lacks, so a whole key that another window moved or
   // folded away would come back from memory, its approvals included.
@@ -455,6 +475,8 @@ async function migrateIdentityStoreLocked(
     );
     const newVal = await store.get<unknown>(newKey);
     const combined = combine(desc.merge, newVal, oldVals);
+    // Nothing may be awaited between this and the first change.
+    if (!isDue()) return;
     // The first set keeps memory from ever being empty: a module whose open looks at it just then
     // would read the old file back over the move (`readAtOpen` in plugin-store.ts). The second
     // is for a re-read that undid it, without the lock: it brings back what moved. With all of that
@@ -517,6 +539,8 @@ export async function migrateRepoData(
   newPath: string,
 ): Promise<void> {
   followRelocate(oldPath, newPath);
+  const move: OpenMove = { from: oldPath, to: newPath };
+  openMoves.add(move);
   try {
     const failed: Migration[] = [];
     // A fallback (raw-path) new key still proceeds. Stores that fold legacy keys
@@ -531,7 +555,8 @@ export async function migrateRepoData(
     const known = peekRepoIdentity(newPath);
     const notesKey = known !== undefined && known !== newPath ? known : null;
     for (const desc of IDENTITY_STORES) {
-      const moveTo = (key: string) => migrateIdentityStore(desc, oldPath, key);
+      const moveTo: MoveTo = (key, isDue) =>
+        migrateIdentityStore(desc, oldPath, key, isDue);
       await attempt(
         () => moveTo(newKey),
         failed,
@@ -560,7 +585,7 @@ export async function migrateRepoData(
     // Task scopes are identity keys, so they re-home onto newKey, not newPath.
     await attempt(() => rehomeTaskScopes(oldPath, newKey), failed);
     const stores = await attemptAgain(failed);
-    void tryAllLater({ from: oldPath, to: newPath }, stores);
+    void tryAllLater(move, stores);
     try {
       // Bounded only while the tab list is unread and empty, since its launch read
       // may be pending; the re-home then lands on the disk list later by itself.
@@ -580,6 +605,8 @@ export async function migrateRepoData(
       // Unreadable/corrupt store — skip it, migrate the rest.
     }
   } catch {
-    // Identity resolution or anything unforeseen — the open must never block on us.
+    // Identity resolution or anything unforeseen — the open must never block on us. Nothing
+    // rejects any more once the later tries have begun.
+    openMoves.delete(move);
   }
 }

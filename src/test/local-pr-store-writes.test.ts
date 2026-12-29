@@ -215,6 +215,43 @@ describe("readLocalPrFromDisk", () => {
   });
 });
 
+describe("the records under every key", () => {
+  const OLD_ID = "C:/repos/before/.git";
+  const B: LocalPr = { ...PR, id: "b" };
+  const idsOf = (prs: LocalPr[]) => prs.map((p) => p.id);
+
+  it("are read without git, a lock or a write, and without what is no record", async () => {
+    const { file, store } = await opened(
+      JSON.stringify({
+        [ID]: [PR],
+        [OLD_ID]: [null, "x", { ...B, labels: undefined }],
+        text: "x",
+        object: { id: "c" },
+        nothing: null,
+      }),
+    );
+    expect(await store.listEveryLocalPr()).toEqual([PR, B]);
+    expect(h.identity).not.toHaveBeenCalled();
+    expect(h.events).toEqual([]);
+    expect(file.writes).toEqual([]);
+    expect(file.reads).toBe(0);
+  });
+
+  it("are read once a delete that is under way is over, so one that is refused hides none", async () => {
+    const { file, store } = await opened(fileWith(PR, B));
+    const refused = deferred<void>();
+    file.saveWait = refused.promise;
+    file.nextSaves = ["fails"];
+    const removed = store.deleteLocalPr(REPO, "a").catch((e: unknown) => e);
+    await vi.waitFor(() => expect(file.writes).toContain("save"));
+    const read = store.listEveryLocalPr();
+    await settle();
+    refused.resolve();
+    expect(await removed).toEqual(DISK_FULL);
+    expect(idsOf(await read)).toEqual(["a", "b"]);
+  });
+});
+
 describe("an approval that only memory holds", () => {
   const OTHER = "C:/repos/other/.git";
   const B: LocalPr = { ...PR, id: "b", approvedCommit: "f".repeat(40) };
@@ -679,13 +716,19 @@ describe("an approval that only memory holds", () => {
     expect(file.writes).toEqual([]);
   });
 
-  it.each(UNPROVEN.slice(0, 2))(
+  it.each([
+    ["empty", "", []],
+    ["missing", null, ["lock local-prs.json", "step", "release"]],
+  ])(
     "the list's reload over a file another window has %s for a moment costs no approval",
-    async (_name, text) => {
+    async (_name, text, events) => {
       const { file, store } = await opened(TWO);
       file.text = text;
+      step.onStart = () => h.events.push("step");
       await store.reloadLocalPrs();
-      expect(h.events).toEqual([]);
+      expect(h.events).toEqual(events);
+      // What the list shows until the file is back.
+      expect((await store.listLocalPrs(REPO))[0]).toEqual(PR);
       file.text = TWO;
       await store.reloadLocalPrs();
       expect(await store.readLocalPrFromDisk(REPO, "a")).toEqual(PR);

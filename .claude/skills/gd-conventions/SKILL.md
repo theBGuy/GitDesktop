@@ -2788,10 +2788,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   replacing one would fill a file nobody sees. Rust has the same list and refuses
   any other store, and one that was closed since: change both lists and the
   command's arguments together (`scripts/stores-saved-whole.test.mjs`).
-  A damaged file of theirs goes to `app_store_set_aside` only after the page has
-  asked for the store's lock, and nobody asks for it from inside it: a re-read
-  outside it passes `isUnlocked`, and both modules open their store in their
-  queue ahead of every operation, never under the lock.
+  A damaged or missing file of theirs goes to `app_store_set_aside` only after
+  the page has asked for the store's lock, and nobody asks for it from inside it:
+  a re-read outside it passes `isUnlocked`, and both modules open their store in
+  their queue ahead of every operation, never under the lock.
   `savedWhole` also marks the store (`isSavedWhole`), and `writeWithRollback`
   never saves a marked one after a failed write: the file is as the last whole
   save left it (a write that first moves an old key saves twice), and memory
@@ -2807,6 +2807,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one that worked re-reads only the lists under the new key (`readsUnder` in
   `src/lib/git/repo-identity.ts`). The app can still be on the old location then,
   and whatever acts on its list would take the moved records as deleted.
+  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps what a
+  record under any key names (`listEveryLocalPr`), since a refused move leaves
+  the open repository's records under its old key. Before the hook discards the
+  update of a record that left the open list, it looks there too.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.

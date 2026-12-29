@@ -12,9 +12,9 @@
 //!
 //! The plugin's save empties the file and then fills it. The stores in [`SAVED_WHOLE`] hold
 //! records that exist nowhere else, so the page saves them with [`app_store_save`]: a new file,
-//! renamed over the old one. The page hands their damaged files to the step only with the store's
-//! lock in hand, if it got it. When the memory stands in for a lost local-prs.json, it does so
-//! without the approvals ([`drop_approvals`]).
+//! renamed over the old one. The page hands their damaged and missing files to the step only with
+//! the store's lock in hand, if it got it. When the memory stands in for a lost local-prs.json, it
+//! does so without the approvals ([`drop_approvals`]).
 //!
 //! Known limits:
 //! - A change set in memory whose save hasn't run at the quit is lost, unless a repair at the quit
@@ -488,10 +488,10 @@ fn save_whole(
 /// longer than the about 475 ms other processes wait for that file; they would then write unlocked,
 /// and the save would land its older snapshot over theirs.
 ///
-/// The page's re-read of a damaged file does wait for this mutex with the store's lock file in
-/// hand, the other way round than the guard: only the guard's bounded wait for the file keeps that
-/// from being a deadlock. A repair and the write after it can hold the lock file longer than those
-/// about 475 ms.
+/// The page's re-read of a damaged or missing file does wait for this mutex with the store's lock
+/// file in hand, the other way round than the guard: only the guard's bounded wait for the file
+/// keeps that from being a deadlock. A repair and the write after it can hold the lock file longer
+/// than those about 475 ms.
 ///
 /// At quit the main thread waits here for a worker, so nothing under this mutex may wait for the
 /// main thread. The change event of a `set` would, with a page that listens to a store and
@@ -563,7 +563,7 @@ pub async fn app_store_set_aside(
 }
 
 /// Takes no store lock: the caller can hold the store's, which isn't re-entrant. The page
-/// has asked for it before it hands over a damaged file of a store in [`SAVED_WHOLE`].
+/// has asked for it before it hands over any file of a store in [`SAVED_WHOLE`].
 fn step<M: Memory>(
     files: &impl Files,
     path: &Path,

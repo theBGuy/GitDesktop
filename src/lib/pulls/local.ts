@@ -370,9 +370,9 @@ async function dropApprovals(store: LocalPrStore, reach: Reach): Promise<void> {
  *  next GUI mutation's save would clobber those writes.
  *  `ignoreDefaults` fully matches the store to disk (so external deletes drop).
  *  Serialized so it can't land between another mutation's set and its flush.
- *  Takes the store lock only to repair a damaged file, so an empty or missing one, which
- *  may be another window's repair or an older version's save under way, leaves memory as
- *  it is. */
+ *  Takes the store lock only over a damaged or missing file. One that is empty, which may
+ *  be an older version's save under way, leaves memory as it is, and so does one that is
+ *  still missing under the lock. */
 export async function reloadLocalPrs(): Promise<void> {
   await serialize((reach) => reloadRaw(reach, { isUnlocked: true }));
 }
@@ -411,6 +411,20 @@ export async function listLocalPrs(repo: string): Promise<LocalPr[]> {
   return nextInQueue(async () =>
     listUnder(await getStore(), repo, peekRepoIdentity(repo) ?? identity),
   );
+}
+
+/** The records under every key, for the clean-up of worktrees alone: after a relocate whose move
+ *  was refused, a repository's own are still under its old location. Read as {@link listLocalPrs}
+ *  reads, without a question to git. The file is untrusted JSON: what is no list, and an entry
+ *  that is no object, is left out. */
+export async function listEveryLocalPr(): Promise<LocalPr[]> {
+  return nextInQueue(async () => {
+    const lists = await (await getStore()).entries<unknown>();
+    return lists
+      .flatMap(([, list]): unknown[] => (Array.isArray(list) ? list : []))
+      .filter((pr): pr is LocalPr => typeof pr === "object" && pr !== null)
+      .map(withLabels);
+  });
 }
 
 type LocalPrStore = Awaited<ReturnType<typeof getStore>>;
