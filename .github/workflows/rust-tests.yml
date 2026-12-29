@@ -316,9 +316,16 @@ jobs:
         if: matrix.shard
         run: cargo nextest run --manifest-path src-tauri/Cargo.toml --partition slice:${{ matrix.shard }}/${{ matrix.shards }} --no-fail-fast
 
-      - name: Run the tests that start and stop git, through its launcher
+      # The tests around starting and stopping git. One step per module: nextest
+      # fails a run that selects no test, and a filter for both would hide either
+      # one coming up empty.
+      - name: Run the proc_tree tests through git's launcher
         if: matrix.launcher
-        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast -E 'test(/^(proc_tree|git::runner)::/)'
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast -E 'test(/^proc_tree::/)'
+
+      - name: Run the git runner's tests through git's launcher
+        if: matrix.launcher
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast -E 'test(/^git::runner::/)'
 
       - name: Run tests
         if: matrix.unsharded

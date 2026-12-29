@@ -1781,11 +1781,12 @@ test("runCli records no identity without RUNNER_TEMP or a writable evidence dir"
 });
 
 // --- P-pins: the workflow's fail-open wiring, its rustfmt step (P11) and its
-// matrix rows (P12). They check this repository's own workflows and apt script
-// as written (block-mapping steps, plain or simply quoted scalars, one `set`
-// command per `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell
-// parser: a missing or duplicated job, step id or key, or a shape outside that
-// subset, fails loudly, and the remedy is the house spelling.
+// matrix rows (P12, and P13, which also reads the crate's sources). They check
+// this repository's own workflows and apt script as written (block-mapping
+// steps, plain or simply quoted scalars, one `set` command per
+// `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell parser: a
+// missing or duplicated job, step id or key, or a shape outside that subset,
+// fails loudly, and the remedy is the house spelling.
 
 const readRepoText = (path) =>
   readFileSync(
@@ -3210,9 +3211,9 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
 const MANIFEST = "--manifest-path src-tauri/Cargo.toml";
 const TARGET_FLAG =
   "${{ matrix.target && format('--target {0} ', matrix.target) || '' }}";
-const LAUNCHER_MODULES = ["proc_tree", "git::runner"];
 // Every row, as its platform, its target if it has one, and the keys it sets.
-// The macOS lint runs on Linux because a push may take two Macs at most.
+// The macOS lint runs on Linux so that a push takes two Macs, not three: the
+// account gets five at once.
 const MATRIX_ROWS = [
   "windows-2025: shard=1 shards=4",
   "windows-2025: shard=2 shards=4",
@@ -3233,9 +3234,14 @@ const MATRIX_STEPS = [
     `cargo nextest run ${MANIFEST} --partition slice:\${{ matrix.shard }}/\${{ matrix.shards }} --no-fail-fast`,
   ],
   [
-    "Run the tests that start and stop git, through its launcher",
+    "Run the proc_tree tests through git's launcher",
     "matrix.launcher",
-    `cargo nextest run ${MANIFEST} --no-fail-fast -E 'test(/^(${LAUNCHER_MODULES.join("|")})::/)'`,
+    `cargo nextest run ${MANIFEST} --no-fail-fast -E 'test(/^proc_tree::/)'`,
+  ],
+  [
+    "Run the git runner's tests through git's launcher",
+    "matrix.launcher",
+    `cargo nextest run ${MANIFEST} --no-fail-fast -E 'test(/^git::runner::/)'`,
   ],
   ["Run tests", "matrix.unsharded", `cargo test ${MANIFEST}`],
   [
@@ -3318,11 +3324,22 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     "${{ !matrix.target }}",
     "cache if",
   );
+  // By action name: Dependabot bumps the ref.
+  assert.equal(
+    usesOf(cache, where).split("@")[0].toLowerCase(),
+    "swatinem/rust-cache",
+    "cache uses",
+  );
   const inputs = entries(get(cache, "with", where).children, "cache with");
   assert.deepEqual(
     [...inputs.keys()].sort(),
     ["key", "save-if", "workspaces"],
     "cache with",
+  );
+  assert.equal(
+    get(inputs, "workspaces", "cache with").value,
+    '"./src-tauri -> target"',
+    "cache workspaces",
   );
   assert.equal(
     get(inputs, "key", "cache with").value,
@@ -3336,6 +3353,16 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     "cache save-if",
   );
   const choose = stepWith(steps, "name", CHOOSE_GIT, where);
+  assert.deepEqual(
+    [...choose.step.keys()].sort(),
+    ["env", "if", "name", "run", "shell"],
+    `${CHOOSE_GIT}: keys`,
+  );
+  assert.equal(
+    get(choose.step, "shell", CHOOSE_GIT).value,
+    "pwsh",
+    `${CHOOSE_GIT}: shell`,
+  );
   assert.equal(
     get(choose.step, "if", CHOOSE_GIT).value,
     "runner.os == 'Windows'",
@@ -3366,13 +3393,6 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
 
 test("P12 no matrix row drops tests, a lint or a cache", () => {
   pinMatrixRows(WORKFLOW);
-  // nextest runs an alternation that lost one module's tests without a word.
-  for (const module of LAUNCHER_MODULES) {
-    const source = readRepoText(
-      `src-tauri/src/${module.replaceAll("::", "/")}.rs`,
-    );
-    assert.match(source, /^\s*#\[(?:tokio::)?test\b/m, module);
-  }
   const edit = (from, to) => swap(WORKFLOW, from, to);
   /** The whole text of the one row starting with these lines. */
   const row = (...lines) => {
@@ -3445,6 +3465,22 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       /^cache if/,
     ],
     [edit("        if: ${{ !matrix.target }}\n", ""), /^cache\b/],
+    [edit("Swatinem/rust-cache@v2", "actions/cache@v5"), /^cache uses/],
+    [edit('"./src-tauri -> target"', '"./ -> target"'), /^cache workspaces/],
+    [
+      edit(
+        "        shell: pwsh\n        env:\n          LAUNCHER:",
+        "        shell: pwsh\n        continue-on-error: true\n        env:\n          LAUNCHER:",
+      ),
+      /tests start: keys/,
+    ],
+    [
+      edit(
+        "        shell: pwsh\n        env:\n          LAUNCHER:",
+        "        shell: bash\n        env:\n          LAUNCHER:",
+      ),
+      /tests start: shell/,
+    ],
     [
       edit(
         "          save-if: ${{ matrix.cache == true }}\n",
@@ -3499,8 +3535,15 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
     ],
     [edit("/${{ matrix.shards }}", "/4"), /^Run tests \(nextest shard\): run/],
     [
-      edit("        if: matrix.launcher\n", ""),
-      /^Run the tests that start and stop git, through its launcher/,
+      edit("test(/^proc_tree::/)", "all()"),
+      /^Run the proc_tree tests through git's launcher: run/,
+    ],
+    [
+      edit(
+        stepText(WORKFLOW, "Run the git runner's tests through git's launcher"),
+        "",
+      ),
+      /0 steps with name: Run the git runner's tests/,
     ],
     [edit(`cargo clippy ${TARGET_FLAG}`, "cargo clippy "), /^Run clippy: run/],
     [
@@ -3531,4 +3574,56 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
     () => pinMatrixRows(miscounted, list),
     (err) => /^shards of windows/.test(err.message),
   );
+});
+
+const ARCH_CFG = /\btarget_(?:arch|endian|feature|has_atomic|pointer_width)\b/;
+
+/** nextest deals the shards out from each build's own list of tests. Shards of
+ *  one system on different images may build for different architectures, so a
+ *  test that only one of them has would be skipped, or would shift which tests
+ *  the other one runs. `sources` holds each file's name and text. */
+function pinOneTestList(text, sources) {
+  const images = new Map();
+  for (const row of matrixRows(text).filter((row) => row.has("shard"))) {
+    const platform = row.get("platform");
+    const system = platform.split("-")[0];
+    images.set(system, (images.get(system) ?? new Set()).add(platform));
+  }
+  if ([...images.values()].every((set) => set.size === 1)) return;
+  assert.deepEqual(
+    sources.filter(([, source]) => ARCH_CFG.test(source)).map(([name]) => name),
+    [],
+    "architecture-dependent code needs a system's shards on one runner image",
+  );
+}
+
+test("P13 shards on different images build the same list of tests", () => {
+  const dir = fileURLToPath(new URL("../src-tauri/", import.meta.url));
+  const files = readdirSync(join(dir, "src"), { recursive: true })
+    .filter((file) => file.endsWith(".rs"))
+    .map((file) => join("src", file));
+  assert.ok(files.length > 100, `${files.length} source files`);
+  const sources = [...files, "build.rs"].map((file) => [
+    file,
+    readFileSync(join(dir, file), "utf8"),
+  ]);
+  pinOneTestList(WORKFLOW, sources);
+  const planted = (cfg) => [...sources, ["planted.rs", `#[cfg(${cfg})]`]];
+  const oneImage = swap(
+    WORKFLOW,
+    "platform: macos-15-intel\n",
+    "platform: macos-26\n",
+  );
+  for (const cfg of [
+    'target_arch = "aarch64"',
+    'all(test, target_pointer_width = "64")',
+  ]) {
+    assert.throws(
+      () => pinOneTestList(WORKFLOW, planted(cfg)),
+      /architecture-dependent code/,
+      cfg,
+    );
+    pinOneTestList(oneImage, planted(cfg));
+  }
+  pinOneTestList(WORKFLOW, planted('target_os = "macos"'));
 });
