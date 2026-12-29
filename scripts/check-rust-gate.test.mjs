@@ -5,9 +5,10 @@
 // step's own env carries GITHUB_OUTPUT. Every test asserts the reason or a log
 // line beside `run`, never `run` alone. The P-pins at the end read
 // rust-tests.yml itself (and the other apt-script callers) and hold the
-// fail-open wiring and the rustfmt step's shape; each carries in-memory
-// mutations that must turn it red, all built before any `assert.throws`, so a
-// mutation whose anchor is gone fails the test instead of satisfying the throw.
+// fail-open wiring, the rustfmt step's shape and the matrix's rows; each
+// carries in-memory mutations that must turn it red, all built before any
+// `assert.throws`, so a mutation whose anchor is gone fails the test instead of
+// satisfying the throw.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1779,12 +1780,12 @@ test("runCli records no identity without RUNNER_TEMP or a writable evidence dir"
   assert.equal(readFileSync(blocker, "utf8"), "");
 });
 
-// --- P-pins: the workflow's fail-open wiring and its rustfmt step (P11). They
-// check this repository's own workflows and apt script as written
-// (block-mapping steps, plain or simply quoted scalars, one `set` command per
-// `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell parser: a
-// missing or duplicated job, step id or key, or a shape outside that subset,
-// fails loudly, and the remedy is the house spelling.
+// --- P-pins: the workflow's fail-open wiring, its rustfmt step (P11) and its
+// matrix rows (P12). They check this repository's own workflows and apt script
+// as written (block-mapping steps, plain or simply quoted scalars, one `set`
+// command per `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell
+// parser: a missing or duplicated job, step id or key, or a shape outside that
+// subset, fails loudly, and the remedy is the house spelling.
 
 const readRepoText = (path) =>
   readFileSync(
@@ -2934,8 +2935,8 @@ const FMT_NAME = "Check formatting of the src-tauri crate";
 const FMT_RUN = "cargo fmt --manifest-path src-tauri/Cargo.toml --check";
 const FMT_COMPONENTS = "${{ matrix.fmt && 'rustfmt' || '' }}";
 
-/** Each matrix row that sets `fmt`, as its `fmt` value and its platform. */
-function fmtRows(text) {
+/** The matrix's rows, each a Map from its keys to their values as written. */
+function matrixRows(text) {
   const job = jobOf(text, "test");
   const strategy = entries(
     get(job, "strategy", "job test").children,
@@ -2945,6 +2946,8 @@ function fmtRows(text) {
     get(strategy, "matrix", "strategy").children,
     "matrix",
   );
+  // An axis or an `exclude` beside it would change the rows this reads.
+  assert.deepEqual([...matrix.keys()], ["include"], "matrix keys");
   const lines = get(matrix, "include", "matrix").children.filter(
     (line) => !isNoise(line),
   );
@@ -2961,14 +2964,12 @@ function fmtRows(text) {
       rows.at(-1).push(line);
     }
   }
-  return rows
-    .map((row, i) => [row, `matrix row ${i + 1}`])
-    .map(([row, where]) => [entries(row, where), where])
-    .filter(([row]) => row.has("fmt"))
-    .map(([row, where]) => ({
-      fmt: row.get("fmt").value,
-      platform: scalarOf(get(row, "platform", where).value, where),
-    }));
+  return rows.map((row, i) => {
+    const where = `matrix row ${i + 1}`;
+    const read = entries(row, where);
+    get(read, "platform", where);
+    return new Map([...read].map(([key, { value }]) => [key, value]));
+  });
 }
 
 /** The rustfmt step keys on the matrix `fmt` key, never a runner name, so
@@ -3030,13 +3031,13 @@ function pinFmtStep(text) {
     FMT_COMPONENTS,
     "toolchain components",
   );
-  const rows = fmtRows(text);
+  const rows = matrixRows(text).filter((row) => row.has("fmt"));
   assert.deepEqual(
-    rows.map((row) => row.fmt),
+    rows.map((row) => row.get("fmt")),
     ["true"],
     "matrix rows setting fmt",
   );
-  assert.ok(rows[0].platform.startsWith("ubuntu-"), "fmt row is Linux");
+  assert.ok(rows[0].get("platform").startsWith("ubuntu-"), "fmt row is Linux");
   const scopes = [
     [topOf(text), "workflow"],
     [jobOf(text, "test"), where],
@@ -3061,7 +3062,7 @@ function pinFmtStep(text) {
 test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
   pinFmtStep(WORKFLOW);
   const FMT_ROW = "            fmt: true\n";
-  const FMT_LEG = `          - platform: ubuntu-26.04\n            clippy: true\n${FMT_ROW}`;
+  const FMT_LEG = `          - platform: ubuntu-26.04\n            unsharded: true\n            clippy: true\n            cache: true\n${FMT_ROW}`;
   const RUN_LINE = `        run: ${FMT_RUN}\n`;
   // The step's whole block, comment included, up to the blank line after it.
   const stepStart = WORKFLOW.indexOf(
@@ -3204,4 +3205,319 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
     assert.notEqual(broken, WORKFLOW, String(pattern));
     assert.throws(() => pinFmtStep(broken), pattern);
   }
+});
+
+const MANIFEST = "--manifest-path src-tauri/Cargo.toml";
+const TARGET_FLAG =
+  "${{ matrix.target && format('--target {0} ', matrix.target) || '' }}";
+const LAUNCHER_MODULES = ["proc_tree", "git::runner"];
+// Every row, as its platform, its target if it has one, and the keys it sets.
+// The macOS lint runs on Linux because a push may take two Macs at most.
+const MATRIX_ROWS = [
+  "windows-2025: shard=1 shards=4",
+  "windows-2025: shard=2 shards=4",
+  "windows-2025: shard=3 shards=4",
+  "windows-2025: shard=4 shards=4",
+  "windows-2025: launcher clippy cache",
+  "macos-26: shard=1 shards=2 cache",
+  "macos-26: shard=2 shards=2",
+  "ubuntu-24.04: unsharded clippy cache",
+  "ubuntu-26.04: unsharded clippy cache fmt",
+  "ubuntu-26.04 aarch64-apple-darwin: clippy cache",
+];
+// Each step that tests or lints, with the matrix key that turns it on.
+const MATRIX_STEPS = [
+  [
+    "Run tests (nextest shard)",
+    "matrix.shard",
+    `cargo nextest run ${MANIFEST} --partition slice:\${{ matrix.shard }}/\${{ matrix.shards }} --no-fail-fast`,
+  ],
+  [
+    "Run the tests that start and stop git, through its launcher",
+    "matrix.launcher",
+    `cargo nextest run ${MANIFEST} --no-fail-fast -E 'test(/^(${LAUNCHER_MODULES.join("|")})::/)'`,
+  ],
+  ["Run tests", "matrix.unsharded", `cargo test ${MANIFEST}`],
+  [
+    "Run clippy",
+    "matrix.clippy",
+    `cargo clippy ${TARGET_FLAG}${MANIFEST} --all-targets --features terminal-launcher -- -D warnings`,
+  ],
+  [
+    "Run clippy (release-gated code)",
+    "matrix.clippy",
+    `cargo clippy --release ${TARGET_FLAG}${MANIFEST} --features terminal-launcher -- -D warnings`,
+  ],
+];
+const CHOOSE_GIT = "Choose the git the tests start";
+const CHOOSE_GIT_RUN = [
+  '$prefix = [IO.Path]::GetFullPath("$(git --exec-path)/../..")',
+  String.raw`$dir = if ($env:LAUNCHER -eq 'true') { "$(Split-Path $prefix)\cmd" } else { "$prefix\bin" }`,
+  String.raw`if (-not (Test-Path "$dir\git.exe")) { throw "no git.exe in $dir" }`,
+  String.raw`Write-Host "git for the tests: $dir\git.exe"`,
+  "Add-Content $env:GITHUB_PATH $dir",
+];
+
+/** A lost or changed row would lose tests, a lint or a cache with every job
+ *  still green, so the rows are pinned exactly, with the steps they turn on.
+ *  The row that saves a cache matters too: an exact-key hit never re-saves, so
+ *  a Windows shard's save would leave clippy's builds out until the next key. */
+function pinMatrixRows(text, expected = MATRIX_ROWS) {
+  const where = "job test";
+  const rows = matrixRows(text);
+  const named = new Set(["platform", "target", "name"]);
+  assert.deepEqual(
+    rows.map((row) => {
+      const keys = [...row].filter(([key]) => !named.has(key));
+      const id = [row.get("platform"), row.get("target")].filter(Boolean);
+      const set = keys.map(([key, value]) =>
+        value === "true" ? key : `${key}=${value}`,
+      );
+      return `${id.join(" ")}: ${set.join(" ")}`;
+    }),
+    expected,
+    "matrix rows",
+  );
+  // An edit to both the rows and the list could still miscount.
+  for (const platform of new Set(rows.map((row) => row.get("platform")))) {
+    const own = rows.filter(
+      (row) => row.get("platform") === platform && row.has("shard"),
+    );
+    assert.deepEqual(
+      own.map((row) => `${row.get("shard")}/${row.get("shards")}`),
+      own.map((_, i) => `${i + 1}/${own.length}`),
+      `shards of ${platform}`,
+    );
+  }
+  const job = jobOf(text, "test");
+  // A fixed runner would run every row on it, whatever the rows are called.
+  assert.equal(
+    get(job, "runs-on", where).value,
+    "${{ matrix.platform }}",
+    "runs-on",
+  );
+  // The gate skips on a green run, so a red row must not leave the run green.
+  assert.ok(!job.has("continue-on-error"), "job test continue-on-error");
+  const steps = stepsOf(job, where);
+  const { step: cache, index: cacheIndex } = stepWith(
+    steps,
+    "name",
+    "Cache Rust build",
+    where,
+  );
+  assert.deepEqual([...cache.keys()].sort(), ["name", "uses", "with"], "cache");
+  const inputs = entries(get(cache, "with", where).children, "cache with");
+  assert.deepEqual(
+    [...inputs.keys()].sort(),
+    ["key", "save-if", "workspaces"],
+    "cache with",
+  );
+  assert.equal(
+    get(inputs, "key", "cache with").value,
+    "${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}",
+    "cache key",
+  );
+  // rust-cache reads an empty `save-if`, an unset matrix key, as true.
+  assert.equal(
+    get(inputs, "save-if", "cache with").value,
+    "${{ matrix.cache == true }}",
+    "cache save-if",
+  );
+  const choose = stepWith(steps, "name", CHOOSE_GIT, where);
+  assert.equal(
+    get(choose.step, "if", CHOOSE_GIT).value,
+    "runner.os == 'Windows'",
+    `${CHOOSE_GIT}: if`,
+  );
+  const env = entries(get(choose.step, "env", CHOOSE_GIT).children, CHOOSE_GIT);
+  assert.equal(
+    get(env, "LAUNCHER", CHOOSE_GIT).value,
+    "${{ matrix.launcher }}",
+    `${CHOOSE_GIT}: LAUNCHER`,
+  );
+  assert.deepEqual(
+    runLines(get(choose.step, "run", CHOOSE_GIT)).filter(
+      (line) => !line.startsWith("#"),
+    ),
+    CHOOSE_GIT_RUN,
+    `${CHOOSE_GIT}: run`,
+  );
+  for (const [name, condition, run] of MATRIX_STEPS) {
+    const { step, index } = stepWith(steps, "name", name, where);
+    assert.deepEqual([...step.keys()].sort(), ["if", "name", "run"], name);
+    assert.equal(get(step, "if", name).value, condition, `${name}: if`);
+    assert.equal(get(step, "run", name).value, run, `${name}: run`);
+    assert.ok(choose.index < index, `${CHOOSE_GIT}: before ${name}`);
+    assert.ok(cacheIndex < index, `cache: before ${name}`);
+  }
+}
+
+test("P12 no matrix row drops tests, a lint or a cache", () => {
+  pinMatrixRows(WORKFLOW);
+  // nextest runs an alternation that lost one module's tests without a word.
+  for (const module of LAUNCHER_MODULES) {
+    const source = readRepoText(
+      `src-tauri/src/${module.replaceAll("::", "/")}.rs`,
+    );
+    assert.match(source, /^\s*#\[(?:tokio::)?test\b/m, module);
+  }
+  const edit = (from, to) => swap(WORKFLOW, from, to);
+  /** The whole text of the one row starting with these lines. */
+  const row = (...lines) => {
+    const start = `          - ${lines.join("\n            ")}\n`;
+    const at = WORKFLOW.indexOf(start);
+    const next = WORKFLOW.slice(at + 1).search(/\n(?: {10}- | {4}\S)/);
+    assert.ok(at >= 0 && next >= 0, start);
+    return WORKFLOW.slice(at, at + next + 2);
+  };
+  const shard = (platform, n) => row(`platform: ${platform}`, `shard: ${n}`);
+  const all = [
+    ...[1, 2, 3, 4].map((n) => shard("windows-2025", n)),
+    row(
+      "platform: windows-2025",
+      "name: lint (windows-2025, and git's launcher)",
+    ),
+    ...[1, 2].map((n) => shard("macos-26", n)),
+    row("platform: ubuntu-24.04"),
+    row("platform: ubuntu-26.04", "unsharded: true"),
+    row("platform: ubuntu-26.04", "name: lint (macOS code, on ubuntu-26.04)"),
+  ];
+  assert.equal(new Set(all).size, MATRIX_ROWS.length, "rows under control");
+  const [one, two, , four, lint, mac] = all;
+  const CACHE = "            cache: true\n";
+  const LAUNCHER = "            launcher: true\n";
+  // One key moved between rows, or a row of its own added.
+  const moved = (key, from, to) =>
+    swap(edit(from, swap(from, key, "")), to, to + key);
+  const step = stepText(WORKFLOW, CHOOSE_GIT);
+  const shardStep = stepText(WORKFLOW, "Run tests (nextest shard)");
+  const lastTests = stepText(WORKFLOW, "Run tests");
+  const cacheStep = stepText(WORKFLOW, "Cache Rust build");
+  const controls = [
+    ...all.map((text) => [edit(text, ""), /^matrix rows/]),
+    // Every key a row sets, dropped from that row alone.
+    ...all.flatMap((text) =>
+      text
+        .split("\n")
+        .filter((line) =>
+          / (?:clippy|cache|unsharded|launcher|fmt|target): /.test(line),
+        )
+        .map((line) => [
+          edit(text, swap(text, `${line}\n`, "")),
+          /^matrix rows/,
+        ]),
+    ),
+    [edit(two, one), /^matrix rows/],
+    [edit(four, swap(four, "shards: 4", "shards: 5")), /^matrix rows/],
+    // GitHub reads `1 == true` as true, so another spelling saves too.
+    [edit(two, `${two}            cache: 1\n`), /^matrix rows/],
+    [
+      edit("runs-on: ${{ matrix.platform }}", "runs-on: ubuntu-26.04"),
+      /^runs-on/,
+    ],
+    [
+      edit(
+        "    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    continue-on-error: true\n",
+      ),
+      /^job test continue-on-error/,
+    ],
+    [edit("LAUNCHER -eq 'true'", "LAUNCHER -ne 'true'"), /tests start: run/],
+    [
+      edit("          Add-Content $env:GITHUB_PATH $dir\n", ""),
+      /tests start: run/,
+    ],
+    [
+      edit(
+        "      - name: Cache Rust build\n",
+        "      - name: Cache Rust build\n        if: false\n",
+      ),
+      /^cache/,
+    ],
+    [
+      edit(
+        "          save-if: ${{ matrix.cache == true }}\n",
+        "          save-if: ${{ matrix.cache == true }}\n          cache-targets: false\n",
+      ),
+      /^cache with/,
+    ],
+    [
+      swap(edit(cacheStep, ""), lastTests, `${lastTests}${cacheStep}`),
+      /^cache: before Run tests \(nextest shard\)/,
+    ],
+    [moved(CACHE, lint, one), /^matrix rows/],
+    [moved(LAUNCHER, lint, one), /^matrix rows/],
+    [edit(mac, mac + swap(mac, CACHE, "")), /^matrix rows/],
+    [
+      edit("        include:\n", "        zz: [1, 2]\n        include:\n"),
+      /^matrix keys/,
+    ],
+    [
+      edit(
+        "        include:\n",
+        "        exclude:\n          - shard: 3\n        include:\n",
+      ),
+      /^matrix keys/,
+    ],
+    [
+      edit("${{ matrix.cache == true }}", "${{ matrix.cache }}"),
+      /^cache save-if/,
+    ],
+    [
+      edit("${{ matrix.target && format('-{0}', matrix.target) || '' }}", ""),
+      /^cache key/,
+    ],
+    [edit(step, ""), /0 steps with name: Choose the git/],
+    [
+      edit(
+        "          LAUNCHER: ${{ matrix.launcher }}\n",
+        "          LAUNCHER: ''\n",
+      ),
+      /^Choose the git the tests start: LAUNCHER/,
+    ],
+    [
+      swap(edit(step, ""), shardStep, shardStep + step),
+      /^Choose the git the tests start: before Run tests \(nextest shard\)/,
+    ],
+    [
+      edit(
+        "        if: runner.os == 'Windows'\n",
+        "        if: runner.os == 'macOS' && false\n",
+      ),
+      /^Choose the git the tests start: if/,
+    ],
+    [edit("/${{ matrix.shards }}", "/4"), /^Run tests \(nextest shard\): run/],
+    [
+      edit("        if: matrix.launcher\n", ""),
+      /^Run the tests that start and stop git, through its launcher/,
+    ],
+    [edit(`cargo clippy ${TARGET_FLAG}`, "cargo clippy "), /^Run clippy: run/],
+    [
+      edit(`cargo clippy --release ${TARGET_FLAG}`, "cargo clippy --release "),
+      /^Run clippy \(release-gated code\): run/,
+    ],
+  ];
+  for (const [broken, pattern] of controls) {
+    assert.notEqual(broken, WORKFLOW, String(pattern));
+    assert.throws(
+      () => pinMatrixRows(broken),
+      (err) => pattern.test(err.message),
+      String(pattern),
+    );
+  }
+  // A miscount in the workflow and the list alike is still refused.
+  const miscounted = [1, 2, 3, 4].reduce(
+    (text, n) =>
+      swap(
+        text,
+        `shard: ${n}\n            shards: 4\n`,
+        `shard: ${n}\n            shards: 5\n`,
+      ),
+    WORKFLOW,
+  );
+  const list = MATRIX_ROWS.map((text) => text.replace("shards=4", "shards=5"));
+  assert.throws(
+    () => pinMatrixRows(miscounted, list),
+    (err) => /^shards of windows-2025/.test(err.message),
+  );
 });

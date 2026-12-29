@@ -160,6 +160,8 @@ the length of the run; its exit code is the suite's.
   all. On Windows the rust step puts the real git's `<prefix>\bin` first on
   PATH, skipping the `Git\cmd\git.exe` shim; when a change touches `proc_tree`
   or the git runner's kill paths, also run it with `GD_FULL_SUITE_KEEP_PATH=1`.
+  In CI the Windows shards skip the shim too, and the Windows lint row runs the
+  tests of those two modules through it.
 
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
 never the tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's
