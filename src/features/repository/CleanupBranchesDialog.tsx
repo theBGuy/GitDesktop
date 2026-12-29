@@ -36,6 +36,8 @@ import {
 } from "@/components/ui/dialog";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { runningTasksUnder } from "@/features/terminal/session-shells";
+import { isDeletionBlocked } from "@/lib/branch-rules/match";
+import { effectiveBranchRulesNow } from "@/lib/branch-rules/queries";
 import { clipTitleFromText } from "@/lib/clip-title";
 import {
   cleanupRestorableTail,
@@ -426,6 +428,8 @@ type RemovedBranchOutcome = Extract<
   CleanupRemovalOutcome,
   { ok: true }
 >["branch"];
+
+const PROTECTED_REASON = "protected by a branch rule";
 
 /** Each successful removal's branch outcome: null when the branch went the way
  *  the batch asked, else why it stayed, read after the row's "Couldn't <mode>: "
@@ -1652,19 +1656,17 @@ export function CleanupBranchesDialog({
       void queryClient.invalidateQueries({ queryKey: worktreeKey(repoPath) });
   }
 
-  // The latest committed protection read, default and current branch, so a
-  // running batch sees what lands after it started; the repo they answer for
-  // keeps a switched repo's values away from the batch.
+  // The latest committed default and current branch, so a running batch sees what
+  // lands after it started; the repo they answer for keeps a switched repo's
+  // values away from the batch.
   const protectionRef = useRef({
     repoPath,
-    isProtected,
     defaultBranch: defaultOrNull,
     currentBranch,
   });
   useLayoutEffect(() => {
     protectionRef.current = {
       repoPath,
-      isProtected,
       defaultBranch: defaultOrNull,
       currentBranch,
     };
@@ -1788,13 +1790,14 @@ export function CleanupBranchesDialog({
         return isBranchPromoting(name);
       }
     };
-    // Live for the batch's own repo; after a switch, the rules it started with.
-    const protectedNow = (name: string) => {
-      const live = protectionRef.current;
-      return live.repoPath === repoPath
-        ? live.isProtected(name)
-        : isProtected(name);
-    };
+    // The rules the batch started with, which the cache can lose after a switch, and
+    // any that landed in its own repo since.
+    const protectedNow = (name: string) =>
+      isProtected(name) ||
+      isDeletionBlocked(
+        effectiveBranchRulesNow(queryClient, repoPath).config,
+        name,
+      );
     // Names that became the default or current branch after the confirm
     // captured them: never acted on, and neither a success nor a failure.
     const skipped = new Set<string>();
@@ -1877,7 +1880,7 @@ export function CleanupBranchesDialog({
           // Delete-mode candidates already exclude protected names; this
           // covers rules that land after the confirm captured its names, or
           // during the batch. First, so a protected branch keeps its worktree.
-          fails.set(name, "protected by a branch rule");
+          fails.set(name, PROTECTED_REASON);
         } else if (
           wtPath !== undefined &&
           mode === "delete" &&
@@ -1896,6 +1899,9 @@ export function CleanupBranchesDialog({
             branch: name,
             then: mode,
             ...(tip !== undefined && { expectedTip: tip }),
+            ...(mode === "delete" && {
+              lateRefusal: () => (protectedNow(name) ? PROTECTED_REASON : null),
+            }),
           });
           if (!out.ok) {
             if (out.movedTo !== undefined) keepMoved(name, out.movedTo);

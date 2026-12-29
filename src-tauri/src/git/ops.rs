@@ -5751,6 +5751,20 @@ fn has_lost_its_git(worktree_path: &str) -> bool {
     crate::git::container_worktree::is_gone(&Path::new(worktree_path).join(".git"))
 }
 
+/// Whether the checkout at `worktree_path` lost its `.git`, or has one over which git answers for a
+/// repository around it. A `.git` that makes git fail counts as usable: each later command then
+/// fails by itself. No leave to delete: under an odd `.git` the folder can hold the user's
+/// resolutions.
+async fn has_no_usable_git(worktree_path: &str) -> bool {
+    has_lost_its_git(worktree_path) || is_answered_from_around(worktree_path).await
+}
+
+/// Whether git, run in `folder`, answers for a repository around it. An error is no yes: git then
+/// refuses each later command by itself.
+async fn is_answered_from_around(folder: &str) -> bool {
+    crate::git::worktree::is_top_for_git(folder).await == Some(false)
+}
+
 /// Deletes a leaf that lost its `.git`, which git doesn't remove; when git doesn't list it either,
 /// no sweep finds it again. Any other may hold a resolution that was never committed, and one
 /// with another worktree in it stays too. The caller has checked that the path is a minted one.
@@ -5762,6 +5776,20 @@ async fn delete_lost_leaf(repo_path: &str, worktree_path: &str) {
     if Box::pin(nested).await.is_ok() && has_lost_its_git(worktree_path) {
         let leaf = std::path::PathBuf::from(worktree_path);
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(leaf)).await;
+    }
+}
+
+/// Deletes a leaf that git doesn't list, unless another worktree is in it or that can't be ruled
+/// out. The caller has checked that the path is a minted one of this repository.
+async fn delete_unlisted_leaf(repo_path: &str, worktree_path: &str) -> AppResult<()> {
+    if crate::git::container_worktree::is_gone(Path::new(worktree_path)) {
+        return Ok(());
+    }
+    let nested = crate::git::nested_worktree::refuse_nested(repo_path, worktree_path);
+    Box::pin(nested).await?;
+    match std::fs::remove_dir_all(worktree_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -7088,8 +7116,9 @@ pub(crate) async fn finish_local_pr_merge(
             "not a conflict-resolution worktree of this repository: {worktree_path}"
         )));
     }
-    // One that lost its `.git` is no better than an unlisted one.
-    let registered = place == UpdateWorktree::Registered && !has_lost_its_git(worktree_path);
+    // One without a usable `.git` is no better than an unlisted one.
+    let registered =
+        place == UpdateWorktree::Registered && !Box::pin(has_no_usable_git(worktree_path)).await;
     let gone = || AppError::Command(MERGE_WORKTREE_GONE.to_string());
 
     // Without its worktree only a merge that already landed finishes, so an entry that
@@ -7370,7 +7399,7 @@ pub(crate) async fn finish_local_pr_merge(
     if landed.is_some() {
         let place = check_merge_worktree(repo_path, roots, worktree_path, worktree_id).await;
         if matches!(place, Ok(UpdateWorktree::Unregistered)) {
-            let _ = std::fs::remove_dir_all(worktree_path);
+            let _ = delete_unlisted_leaf(repo_path, worktree_path).await;
         }
     }
     match (claim, op_id.as_deref()) {
@@ -7930,12 +7959,12 @@ async fn abort_local_pr_merge(
         // the delete keeps its record, since nothing else would ever remove it.
         UpdateWorktree::Unregistered => {
             renew_abort_claim(&key, &mut claim).await?;
-            match std::fs::remove_dir_all(worktree_path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    release_abort_claim(&key, claim).await;
-                    return Ok(kept);
-                }
-                _ => {}
+            if delete_unlisted_leaf(repo_path, worktree_path)
+                .await
+                .is_err()
+            {
+                release_abort_claim(&key, claim).await;
+                return Ok(kept);
             }
         }
         UpdateWorktree::Foreign => {}
@@ -8229,7 +8258,8 @@ enum WorktreeStanding {
 
 /// The one comparison of the start tip, the worktree's HEAD and head's tip that binds a
 /// worktree to its entry and proves a landing while the worktree is still there. A
-/// failed read is an Err, never a verdict. The landing reads the exact ref, so neither a
+/// failed read is an Err, never a verdict, and so is a HEAD that git reads from a checkout
+/// around the worktree. The landing reads the exact ref, so neither a
 /// case twin nor a `refs/heads/…`-named branch answers for head.
 async fn worktree_standing(
     repo_path: &str,
@@ -8238,6 +8268,11 @@ async fn worktree_standing(
     pre_op_tip: &str,
 ) -> AppResult<WorktreeStanding> {
     crate::git::branches::validate_branch_name(head)?;
+    if is_answered_from_around(worktree_path).await {
+        return Err(AppError::Command(format!(
+            "This update's worktree no longer exists. {UPDATE_RESTART}"
+        )));
+    }
     let at = worktree_head(worktree_path).await?;
     if !is_ancestor(repo_path, pre_op_tip, &at).await? {
         return Ok(WorktreeStanding::NotThisUpdates);
@@ -8853,15 +8888,15 @@ pub(crate) async fn finish_local_pr_update(
     let stored_head = crate::git::branches::stored_branch_spelling(repo_path, head).await?;
     // Before the journal: another window's finish closes the entry before it removes the
     // folder, so a journal read after the loss knows of that landing.
-    let has_lost = has_lost_its_git(worktree_path);
+    let has_lost = Box::pin(has_no_usable_git(worktree_path)).await;
     let journal = update_journal(repo_path, journal_repo, op_id).await;
     let landed = match journal.as_ref() {
         Some(j) => update_already_landed(repo_path, &stored_head, j).await,
         None => None,
     };
     let landed_key = journal.as_ref().map_or(journal_repo, |j| j.key.as_str());
-    // One that lost its `.git` can't be finished either; over a landing the closed entry's
-    // answer below removes it.
+    // One without a usable `.git` can't be finished either; over a landing the closed entry's
+    // answer below removes one that lost it.
     let is_lost = landed.is_none() && has_lost;
     if place == UpdateWorktree::Unregistered || is_lost {
         let Some(tip) = landed else {
@@ -9214,7 +9249,7 @@ async fn settle_discard(
         let (repo_path, root) = (at.repo_path, at.root);
         let place = check_update_worktree(repo_path, root, at.worktree_path, at.worktree_id);
         if let Ok(UpdateWorktree::Unregistered) = place.await {
-            let _ = std::fs::remove_dir_all(at.worktree_path);
+            let _ = delete_unlisted_leaf(repo_path, at.worktree_path).await;
         }
     }
     let status = if landed { "updated" } else { "discarded" };
@@ -9285,6 +9320,10 @@ pub async fn git_cleanup_orphaned_resolve_worktrees(
 /// CLOSED — any unreadable signal answers "keep", because the caller's next step
 /// is `worktree remove --force`.
 async fn pr_resolve_is_worthless(worktree_path: &str) -> bool {
+    // All below would be read from a checkout around it.
+    if has_no_usable_git(worktree_path).await {
+        return false;
+    }
     // MERGE_HEAD first: a clean tree does NOT imply no merge. Resolving every
     // conflict as "ours" stages content byte-identical to HEAD, so
     // `status --porcelain` prints nothing while the merge is still unfinished
@@ -9892,9 +9931,9 @@ pub(crate) async fn finish_remote_pr_resolve(
     let remote = resolve_pr_remote(repo_path, lens).await?;
     // Before the merge commit below: a refusal at push time would land only after it.
     refuse_pr_head_push(repo_path, remote, head).await?;
-    // Without its `.git`, git would work in whatever repository encloses it.
+    // Without a usable `.git`, git would work in whatever repository encloses it.
     let place = check_pr_resolve_worktree(repo_path, base, worktree_path).await?;
-    if place != PrResolvePath::Registered || has_lost_its_git(worktree_path) {
+    if place != PrResolvePath::Registered || Box::pin(has_no_usable_git(worktree_path)).await {
         return Err(not_a_pr_resolve(worktree_path));
     }
     // Parse the identity this module itself encodes into the directory name —
@@ -33719,18 +33758,59 @@ mod tests {
         }
     }
 
-    /// Nothing landed and the worktree lost its `.git`: each finish says that it is gone,
-    /// before it claims the entry or runs git in the folder, and deletes nothing, also after
-    /// the prune that the window runs first, and also while somebody else holds the entry.
+    /// Makes `folder` the checkout of a user's own repository, with staged and unsaved work.
+    async fn checkout_around(folder: &Path) -> String {
+        let around = folder.to_string_lossy().into_owned();
+        for args in [
+            &["init", "-q", "-b", "mine"][..],
+            &["config", "user.name", "u"],
+            &["config", "user.email", "u@example.invalid"],
+        ] {
+            git(&around, args).await;
+        }
+        commit_file(&around, folder, "mine.txt", "mine\n", "mine").await;
+        std::fs::write(folder.join("staged.txt"), "staged\n").unwrap();
+        git(&around, &["add", "staged.txt"]).await;
+        std::fs::write(folder.join("mine.txt"), "unsaved\n").unwrap();
+        around
+    }
+
+    /// The HEAD, index and files of a checkout, as git tells them.
+    async fn all_of(checkout: &str) -> [String; 4] {
+        [
+            git(checkout, &["log", "--format=%H %D"]).await,
+            git(checkout, &["ls-files", "--stage"]).await,
+            git(checkout, &["status", "--porcelain", "-uall"]).await,
+            git(checkout, &["diff"]).await,
+        ]
+    }
+
+    /// Takes `wt`'s `.git` away, or leaves an empty folder in its place.
+    fn spoil_git(wt: &str, is_folder: bool) {
+        let dot_git = Path::new(wt).join(".git");
+        std::fs::remove_file(&dot_git).unwrap();
+        if is_folder {
+            std::fs::create_dir(&dot_git).unwrap();
+        }
+    }
+
+    /// Nothing landed and the worktree has no usable `.git`: each finish says that it is gone,
+    /// before it claims the entry or changes anything in a checkout around it, and deletes
+    /// nothing, also after the prune that the window runs first, and also while somebody else
+    /// holds the entry.
     #[tokio::test]
     async fn finishes_refuse_an_unlanded_half_removed_worktree() {
         let state = AppState::default();
-        for is_pruned in [false, true] {
-            let f = UpdateFixture::new(&format!("lpu-unlanded-half-{is_pruned}"), true).await;
+        for (is_pruned, is_folder) in [(false, false), (true, false), (false, true)] {
+            let case = format!("pruned: {is_pruned}, an empty folder: {is_folder}");
+            let marker = format!("lpu-unlanded-half-{is_pruned}-{is_folder}");
+            let f = UpdateFixture::new(&marker, true).await;
             let out = f.start(&state, &f.repo, "feature").await.unwrap();
             resolve_update(&out).await;
             let (wt, _) = handles(&out);
-            std::fs::remove_file(Path::new(wt).join(".git")).unwrap();
+            spoil_git(wt, is_folder);
+            let around = checkout_around(f.roots.path()).await;
+            let theirs = all_of(&around).await;
             if is_pruned {
                 let prune = crate::git::worktree::prune_worktrees(&f.repo);
                 prune.await.unwrap();
@@ -33739,7 +33819,8 @@ mod tests {
             let before = raw_entry(&out.journal_repo, &out.op_id);
             let gone = format!("This update's worktree no longer exists. {UPDATE_RESTART}");
             let err = f.finish(&state, &out).await.unwrap_err();
-            assert_eq!(err.to_string(), gone);
+            assert_eq!(err.to_string(), gone, "{case}");
+            assert_eq!(all_of(&around).await, theirs, "{case}");
             assert!(Path::new(wt).join("a.txt").exists());
             assert_eq!(raw_entry(&out.journal_repo, &out.op_id), before);
             assert_eq!(journal_entry(&f.repo, &out.op_id).await.status, "paused");
@@ -33748,10 +33829,12 @@ mod tests {
             let err = f.finish(&state, &out).await.unwrap_err();
             assert_eq!(err.to_string(), gone, "over a held entry");
 
-            let (_dir, repo, _holder, root, base, wt, op) =
-                paused_local_merge(&format!("lpr-lost-{is_pruned}")).await;
+            let (_dir, repo, holder, root, base, wt, op) =
+                paused_local_merge(&format!("lpr-lost-{is_pruned}-{is_folder}")).await;
             resolve_merge(&wt).await;
-            std::fs::remove_file(Path::new(&wt).join(".git")).unwrap();
+            spoil_git(&wt, is_folder);
+            let around = checkout_around(holder.path()).await;
+            let theirs = all_of(&around).await;
             if is_pruned {
                 let prune = crate::git::worktree::prune_worktrees(&repo);
                 prune.await.unwrap();
@@ -33760,8 +33843,9 @@ mod tests {
             let roots = std::slice::from_ref(&root);
             let before = raw_entry(&repo, &op);
             let err = finish_merge(&state, &repo, &base, &wt, roots, &op, None).await;
-            assert_eq!(merge_refusal(err), MERGE_WORKTREE_GONE);
+            assert_eq!(merge_refusal(err), MERGE_WORKTREE_GONE, "{case}");
             assert_eq!(rev(&repo, &base).await, tip);
+            assert_eq!(all_of(&around).await, theirs, "{case}");
             assert!(Path::new(&wt).join("a.txt").exists());
             assert_eq!(raw_entry(&repo, &op), before);
             assert_eq!(journal_entry(&repo, &op).await.status, "paused");
@@ -33773,24 +33857,33 @@ mod tests {
 
     #[tokio::test]
     async fn remote_pr_finish_refuses_a_half_removed_worktree() {
-        let (dir, _origin, repo, bare) = setup_repo_with_origin("rpr-lost").await;
-        let base = push_conflicting_pair(&repo, dir.path(), "origin").await;
-        let before = rev(&bare, "refs/heads/feature").await;
-        let root_holder = tempfile::tempdir().expect("create temp dir");
-        let (wt_base, root) = resolve_roots(&root_holder, &repo);
-        let state = AppState::default();
-        let out = merge_remote_pr(&state, &repo, 3, &base, "feature", None, None, &root)
-            .await
-            .unwrap();
-        let (wt, id) = (out.worktree_path.unwrap(), out.worktree_id.unwrap());
-        std::fs::remove_file(Path::new(&wt).join(".git")).unwrap();
-        let err =
-            finish_remote_pr_resolve(&state, &repo, "feature", &wt, &id, None, None, &wt_base)
+        for is_folder in [false, true] {
+            let (dir, _origin, repo, bare) = setup_repo_with_origin("rpr-lost").await;
+            let base = push_conflicting_pair(&repo, dir.path(), "origin").await;
+            let before = rev(&bare, "refs/heads/feature").await;
+            let root_holder = tempfile::tempdir().expect("create temp dir");
+            let (wt_base, root) = resolve_roots(&root_holder, &repo);
+            let state = AppState::default();
+            let out = merge_remote_pr(&state, &repo, 3, &base, "feature", None, None, &root)
                 .await
-                .unwrap_err();
-        assert_eq!(err.to_string(), not_a_pr_resolve(&wt).to_string());
-        assert!(Path::new(&wt).join("a.txt").exists());
-        assert_eq!(rev(&bare, "refs/heads/feature").await, before);
+                .unwrap();
+            let (wt, id) = (out.worktree_path.unwrap(), out.worktree_id.unwrap());
+            spoil_git(&wt, is_folder);
+            let around = checkout_around(root_holder.path()).await;
+            let theirs = all_of(&around).await;
+            let err =
+                finish_remote_pr_resolve(&state, &repo, "feature", &wt, &id, None, None, &wt_base)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                not_a_pr_resolve(&wt).to_string(),
+                "{is_folder}"
+            );
+            assert_eq!(all_of(&around).await, theirs, "{is_folder}");
+            assert!(Path::new(&wt).join("a.txt").exists());
+            assert_eq!(rev(&bare, "refs/heads/feature").await, before);
+        }
     }
 
     /// A discard whose close could not read the store, while a fresh read still finds the
@@ -38947,6 +39040,77 @@ mod tests {
         assert!(!Path::new(&leaf).exists(), "control: alone it goes");
     }
 
+    /// Takes the leaf at `wt` off git's list and leaves its `.git`, then adds a user's worktree
+    /// in it. Returns that one's path.
+    async fn unlist_around_a_users(repo: &str, wt: &str) -> String {
+        let pointer = Path::new(wt).join(".git");
+        let pointed = std::fs::read(&pointer).unwrap();
+        std::fs::remove_file(&pointer).unwrap();
+        crate::git::worktree::prune_worktrees(repo).await.unwrap();
+        std::fs::write(&pointer, &pointed).unwrap();
+        let inner = Path::new(wt).join("mine").to_string_lossy().into_owned();
+        git(repo, &["worktree", "add", "--detach", &inner, "HEAD"]).await;
+        std::fs::write(Path::new(&inner).join("new.txt"), "mine\n").unwrap();
+        inner
+    }
+
+    async fn assert_inner_kept(inner: &str, case: &str) {
+        assert!(Path::new(inner).join("new.txt").exists(), "{case} took it");
+        // Its record too, or git would fail there.
+        assert_eq!(git(inner, &["status", "--porcelain"]).await, "?? new.txt\n");
+    }
+
+    /// A finish over a landing leaves an unlisted leaf that has its `.git` too, and takes it
+    /// once it is alone, as the abort and the discard below.
+    #[tokio::test]
+    async fn a_finish_keeps_an_unlisted_leaf_with_another_worktree_in_it() {
+        let state = AppState::default();
+        let m = recorded_local_merge("nested-finish", true).await;
+        let inner = unlist_around_a_users(&m.repo, &m.wt).await;
+        let roots = std::slice::from_ref(&m.root);
+        for is_alone in [false, true] {
+            let done = finish_merge(&state, &m.repo, &m.base, &m.wt, roots, &m.op, None).await;
+            assert_eq!(done.unwrap().status, "merged");
+            if !is_alone {
+                assert_inner_kept(&inner, "the finish").await;
+                git(&m.repo, &["worktree", "remove", "--force", &inner]).await;
+            }
+        }
+        assert!(!Path::new(&m.wt).exists(), "control: alone it goes");
+    }
+
+    #[tokio::test]
+    async fn an_abort_keeps_an_unlisted_leaf_with_another_worktree_in_it() {
+        let state = AppState::default();
+        let (_dir, repo, _holder, root, _, wt, op) = paused_local_merge("nested-abort").await;
+        let inner = unlist_around_a_users(&repo, &wt).await;
+        let roots = std::slice::from_ref(&root);
+        let abort = || abort_local_pr_merge(&state, &repo, &wt, roots, Some(&op), None);
+        let kept = abort().await.unwrap();
+        assert_eq!((kept.removed, kept.closed), (false, false));
+        assert_inner_kept(&inner, "the abort").await;
+        assert_eq!(journal_entry(&repo, &op).await.status, "paused");
+        git(&repo, &["worktree", "remove", "--force", &inner]).await;
+        // Its claim was let go of, or this one would be refused.
+        let gone = abort().await.unwrap();
+        assert_eq!((gone.removed, gone.closed), (true, true));
+        assert!(!Path::new(&wt).exists(), "control: alone it goes");
+    }
+
+    #[tokio::test]
+    async fn a_discard_keeps_an_unlisted_leaf_with_another_worktree_in_it() {
+        let state = AppState::default();
+        let f = UpdateFixture::new("nested-discard", true).await;
+        let out = f.start(&state, &f.repo, "feature").await.unwrap();
+        let (wt, _) = handles(&out);
+        let inner = unlist_around_a_users(&f.repo, wt).await;
+        assert_eq!(f.discard(&state, &out).await, "discarded");
+        assert_inner_kept(&inner, "the discard").await;
+        git(&f.repo, &["worktree", "remove", "--force", &inner]).await;
+        assert_eq!(f.discard(&state, &out).await, "discarded");
+        assert!(!Path::new(wt).exists(), "control: alone it goes");
+    }
+
     /// A name that the app never mints is a user's folder, wherever it is.
     #[tokio::test]
     async fn a_teardown_deletes_no_folder_whose_name_isnt_minted() {
@@ -39136,6 +39300,82 @@ mod tests {
         assert_eq!(f.discard(&state, &out).await, "updated");
         assert!(!Path::new(wt).exists(), "the leaf is deleted");
         assert!(Path::new(&around).join("a.txt").exists());
+    }
+
+    /// Under an empty `.git` folder git answers for the checkout around too, whose HEAD can pass
+    /// for a landing of this update. That folder isn't deleted: it can hold a resolution.
+    #[tokio::test]
+    async fn local_pr_update_discard_keeps_a_worktree_with_an_unusable_git() {
+        let state = AppState::default();
+        let f = UpdateFixture::new("lpu-odd-enclosed", true).await;
+        let around = f.root().to_string_lossy().into_owned();
+        git(
+            &f.repo,
+            &["worktree", "add", "--detach", &around, "feature"],
+        )
+        .await;
+        let out = f.start(&state, &f.repo, "feature").await.unwrap();
+        resolve_update(&out).await;
+        // Not `add`, which would take the update's worktree along.
+        git(&around, &["commit", "--allow-empty", "-m", "later"]).await;
+        let later = rev(&around, "HEAD").await;
+        git(&f.repo, &["update-ref", "refs/heads/feature", &later]).await;
+        std::fs::write(f.root().join("a.txt"), "unsaved\n").unwrap();
+        let (wt, _) = handles(&out);
+        spoil_git(wt, true);
+        assert_eq!(rev(wt, "HEAD").await, later, "the premise");
+        let start = journal_entry(&f.repo, &out.op_id).await.pre_op_tip.unwrap();
+        let theirs = all_of(&around).await;
+
+        let standing = worktree_standing(&f.repo, "feature", wt, &start).await;
+        assert!(standing.is_err(), "{standing:?}");
+        assert_eq!(f.discard(&state, &out).await, "discarded");
+        let kept = std::fs::read_to_string(Path::new(wt).join("a.txt"));
+        assert_eq!(kept.unwrap(), "resolved\n");
+        assert_eq!(all_of(&around).await, theirs);
+    }
+
+    /// The same inside a bare repository, which has no files of its own.
+    #[tokio::test]
+    async fn local_pr_update_discard_keeps_a_worktree_answered_by_a_bare_repository() {
+        let state = AppState::default();
+        let f = UpdateFixture::new("lpu-odd-bare", true).await;
+        let out = f.start(&state, &f.repo, "feature").await.unwrap();
+        resolve_update(&out).await;
+        let later = ["commit-tree", "feature^{tree}", "-p", "feature", "-m", "l"];
+        let later = git(&f.repo, &later).await.trim().to_string();
+        git(&f.repo, &["update-ref", "refs/heads/feature", &later]).await;
+        let around = f.roots.path().to_string_lossy().into_owned();
+        git(&around, &["init", "-q", "--bare", "-b", "main"]).await;
+        let taken = "refs/heads/feature:refs/heads/main";
+        git(&around, &["fetch", "-q", &f.repo, taken]).await;
+        let (wt, _) = handles(&out);
+        spoil_git(wt, true);
+        assert_eq!(rev(wt, "HEAD").await, later, "the premise");
+        let start = journal_entry(&f.repo, &out.op_id).await.pre_op_tip.unwrap();
+
+        let standing = worktree_standing(&f.repo, "feature", wt, &start).await;
+        assert!(standing.is_err(), "{standing:?}");
+        assert_eq!(f.discard(&state, &out).await, "discarded");
+        let kept = std::fs::read_to_string(Path::new(wt).join("a.txt"));
+        assert_eq!(kept.unwrap(), "resolved\n");
+    }
+
+    /// A clean, pushed checkout around a resolve says nothing of the resolution in it.
+    #[tokio::test]
+    async fn a_resolve_without_a_usable_git_is_never_worthless() {
+        let (_dir, _origin, repo, _bare) = setup_repo_with_origin("rpr-odd").await;
+        let base = head_branch(&repo).await;
+        git(&repo, &["push", "-q", "origin", &base]).await;
+        let exclude = Path::new(&repo).join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(exclude, "/data/\n").unwrap();
+        let leaf = Path::new(&repo).join("data/leaf");
+        std::fs::create_dir_all(leaf.join(".git")).unwrap();
+        std::fs::write(leaf.join("a.txt"), "resolved\n").unwrap();
+        assert!(pr_resolve_is_worthless(&repo).await, "the premise");
+        let leaf = leaf.to_string_lossy();
+        assert!(!pr_resolve_is_worthless(&leaf).await);
     }
 
     /// A user's worktree alone is no reason to wait for admin work or to prune.

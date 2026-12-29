@@ -56,6 +56,7 @@ import {
   requiresPullRequest,
 } from "@/lib/branch-rules/match";
 import {
+  effectiveBranchRulesNow,
   useEffectiveBranchRules,
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
@@ -756,11 +757,6 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // as empty, so every protection check reads not-blocked — the delete surfaces
   // hold on this rather than acting on that stand-in.
   const rulesSettling = useEffectiveBranchRulesSettling(repoPath);
-  // The same two, readable after an await: a rule can land during a delete's wait.
-  const rulesRef = useRef({ config: rulesConfig, isSettling: rulesSettling });
-  useLayoutEffect(() => {
-    rulesRef.current = { config: rulesConfig, isSettling: rulesSettling };
-  });
   const amendingHash = useUiStore((s) => s.amendingHash);
   const openSettings = useUiStore((s) => s.openSettings);
   const aiEnabled = useAiEnabled();
@@ -2041,11 +2037,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // change under an open dialog. While the rules still load, the stand-in config
     // reads not-blocked, so that refuses as well.
     const refusedByRules = () => {
-      if (rulesRef.current.isSettling) {
+      const rules = effectiveBranchRulesNow(queryClient, repoPath);
+      if (rules.isSettling) {
         toast.error("Branch rules are still loading — try again in a moment");
         return true;
       }
-      if (isDeletionBlocked(rulesRef.current.config, deleteTarget)) {
+      if (isDeletionBlocked(rules.config, deleteTarget)) {
         toast.error(
           `${deleteTarget} is protected from deletion by a branch rule`,
         );

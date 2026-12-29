@@ -26,6 +26,14 @@ import {
   defaultBranchReadFailed,
 } from "@/features/repository/CleanupBranchesDialog";
 import {
+  branchRulesOptions,
+  sharedBranchRulesOptions,
+} from "@/lib/branch-rules/queries";
+import {
+  type BranchRulesConfig,
+  EMPTY_BRANCH_RULES,
+} from "@/lib/branch-rules/types";
+import {
   cleanupRestorableTail,
   cleanupStoppedBusy,
   skippedMoved,
@@ -391,6 +399,22 @@ function propsFor(s: Setup): DialogProps {
     prCheckPaused: s.prCheckPaused ?? false,
   };
 }
+
+/** Files a rule that blocks deleting `name` in the cached rules of `repo`. */
+const protectIn = (client: QueryClient, repo: string, name: string) =>
+  client.setQueryData<BranchRulesConfig>(branchRulesOptions(repo).queryKey, {
+    ...EMPTY_BRANCH_RULES,
+    protections: [
+      {
+        id: "p1",
+        pattern: name,
+        blockDeletion: true,
+        blockForcePush: false,
+        requirePr: false,
+        allowedMergeMethods: [],
+      },
+    ],
+  });
 
 function renderDialog(s: Setup) {
   mergedByRepo.set(s.repoPath, s.merged ?? []);
@@ -1042,6 +1066,7 @@ describe("the batch", () => {
       branch: "i-w1",
       then: "delete",
       expectedTip: tipFor("i-w1"),
+      lateRefusal: expect.any(Function),
     });
     // The batch's own removal mark doesn't drop the row mid-run.
     view.rerender({ isWorktreeRemoving: (n) => n === "i-w1" });
@@ -1776,6 +1801,7 @@ describe("across reseeds, reopens and batches", () => {
     );
     await waitFor(() => expect(removalCalls).toHaveLength(1));
     expect(removalCalls[0].args.then).toBe("archive");
+    expect(removalCalls[0].args.lateRefusal).toBeUndefined();
     // The worktree is gone, so the row turns plain under its earlier "clean".
     view.rerender({ worktreeFacts: new Map() });
     await act(async () => {
@@ -3481,7 +3507,7 @@ describe("a running batch", () => {
       "rm-a",
       "rm-b",
     ]);
-    view.rerender({ isProtected: (n) => n === "rm-b" });
+    act(() => protectIn(view.client, "C:/repos/rule-mid-batch", "rm-b"));
     await release();
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith(
@@ -3492,6 +3518,36 @@ describe("a running batch", () => {
     expect(vi.mocked(gitDeleteBranch).mock.calls).toEqual([
       ["C:/repos/rule-mid-batch", "rm-a", tipFor("rm-a")],
     ]);
+  });
+
+  it("answers a worktree's removal with a rule that lands while it reads", async () => {
+    const repo = "C:/repos/rule-mid-removal";
+    statusByPath.set("C:/wt/rr-w", "clean");
+    const view = renderDialog({
+      repoPath: repo,
+      branches: [branch("rr-w", OLD)],
+      worktrees: { "rr-w": { path: "C:/wt/rr-w" } },
+    });
+    const { user } = view;
+    await user.click(screen.getByRole("button", { name: /^delete$/i }));
+    await user.click(optIn());
+    await landVerdicts({ "rr-w": "clean" });
+    await waitFor(() =>
+      expect(boxOf("rr-w")).not.toHaveAttribute("aria-disabled"),
+    );
+    await user.click(boxOf("rr-w"));
+    await user.click(primary());
+    const confirm = await screen.findByRole("dialog", {
+      name: /^Delete branch(es)?\?$/,
+    });
+    await user.click(
+      within(confirm).getByRole("button", { name: /^Delete \d+ branch/ }),
+    );
+    await waitFor(() => expect(removalCalls).toHaveLength(1));
+    const { lateRefusal } = removalCalls[0].args;
+    expect(lateRefusal?.()).toBeNull();
+    act(() => protectIn(view.client, repo, "rr-w"));
+    expect(lateRefusal?.()).toBe("protected by a branch rule");
   });
 
   it("keeps the rules it started with across a repo switch", async () => {
@@ -3525,6 +3581,64 @@ describe("a running batch", () => {
       ["C:/repos/rule-switch-a", "rs-a", tipFor("rs-a")],
     ]);
     expect(asked).not.toContain("rs-b");
+  });
+
+  it("keeps the rules it started with when the cache lost them and can't read them again", async () => {
+    let ruleLanded = false;
+    const repo = "C:/repos/rule-lost-a";
+    const { view, release } = await heldDelete(
+      repo,
+      ["rx-a", "rx-b"],
+      (n) => ruleLanded && n === "rx-b",
+    );
+    ruleLanded = true;
+    act(() => useUiStore.setState({ repoPath: "C:/repos/rule-lost-b" }));
+    view.rerender({
+      repoPath: "C:/repos/rule-lost-b",
+      branches: [branch("rx-other", OLD)],
+      isProtected: () => false,
+    });
+    for (const { queryKey } of [
+      branchRulesOptions(repo),
+      sharedBranchRulesOptions(repo),
+    ])
+      await view.client.prefetchQuery({
+        queryKey,
+        queryFn: () => Promise.reject(new Error("no rules file")),
+      });
+    await release();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Deleted 1, 1 failed in rule-lost-a",
+        withRestore(1),
+      ),
+    );
+    expect(vi.mocked(gitDeleteBranch).mock.calls).toEqual([
+      [repo, "rx-a", tipFor("rx-a")],
+    ]);
+  });
+
+  it("goes by its own repository's newer rule after a switch", async () => {
+    const { view, release } = await heldDelete("C:/repos/rule-late-a", [
+      "rl-a",
+      "rl-b",
+    ]);
+    act(() => useUiStore.setState({ repoPath: "C:/repos/rule-late-b" }));
+    view.rerender({
+      repoPath: "C:/repos/rule-late-b",
+      branches: [branch("rl-other", OLD)],
+    });
+    act(() => protectIn(view.client, "C:/repos/rule-late-a", "rl-b"));
+    await release();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Deleted 1, 1 failed in rule-late-a",
+        withRestore(1),
+      ),
+    );
+    expect(vi.mocked(gitDeleteBranch).mock.calls).toEqual([
+      ["C:/repos/rule-late-a", "rl-a", tipFor("rl-a")],
+    ]);
   });
 
   it("holds Cancel with the running reason, focusable and inert", async () => {
@@ -5326,8 +5440,30 @@ describe("Delete pins each branch to the tip this list read", () => {
     await confirmDelete(view.user);
     await act(() => new Promise<void>((r) => setTimeout(r, 30)));
     expect(gitDeleteBranch).not.toHaveBeenCalled();
-    return cleanup;
+    return { ...cleanup, client: view.client };
   }
+
+  it("deletes nothing that a rule protects as the worktree cleanup lands", async () => {
+    const repo = "C:/repos/k-cleaning-rule";
+    const own = deferred<[]>();
+    vi.mocked(listUserWorktrees).mockImplementation(async (_repo, { prune }) =>
+      prune ? own.promise : [],
+    );
+    onTestFinished(() => {
+      vi.mocked(listUserWorktrees).mockImplementation(async () => []);
+    });
+    const earlier = await deleteDuringCleanup(repo, "kc-3");
+    await act(async () => earlier.resolve([]));
+    await waitFor(() =>
+      expect(listUserWorktrees).toHaveBeenCalledWith(repo, { prune: true }),
+    );
+    await act(async () => {
+      protectIn(earlier.client, repo, "kc-3");
+      own.resolve([]);
+    });
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
+  });
 
   it.each(["lands", "fails"] as const)(
     "sends a delete pressed during the worktree cleanup once it %s",

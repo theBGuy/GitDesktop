@@ -791,7 +791,7 @@ describe("the branch menu's cleanup of missing worktrees", () => {
     await pressDelete(user, confirm);
     await tick();
     const land = () => act(async () => held.resolve(ROWS));
-    return { ...rendered, confirm, land };
+    return { ...rendered, confirm, held, land };
   }
   const CLOSED =
     "You closed the confirmation before the delete started — gone was kept.";
@@ -896,8 +896,9 @@ describe("the branch menu's cleanup of missing worktrees", () => {
       async (name) => {
         const error = vi.spyOn(toast, "error");
         onTestFinished(() => error.mockRestore());
-        const { queryClient, land } = await pressDuring(wait, name);
-        act(() => {
+        const { queryClient, held } = await pressDuring(wait, name);
+        // One turn, so no render shows the rule before the wait ends.
+        await act(async () => {
           queryClient.setQueryData<BranchRulesConfig>(
             branchRulesOptions(REPO).queryKey,
             {
@@ -914,10 +915,8 @@ describe("the branch menu's cleanup of missing worktrees", () => {
               ],
             },
           );
+          held.resolve(ROWS);
         });
-        // The rule reaches the switcher a notify batch later.
-        await tick();
-        await land();
         await waitFor(() =>
           expect(error).toHaveBeenCalledWith(
             `${name} is protected from deletion by a branch rule`,

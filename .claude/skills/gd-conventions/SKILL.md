@@ -1853,7 +1853,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   registered worktree (an unreadable list counts as one); for a path git doesn't
   list, or lists only as prunable, `remove_worktree`'s fallback deletes the
   folder itself once git refuses, unless the folder holds a checkout of its own
-  (`holds_checkout`): then it refuses too. A forced removal always releases
+  (`holds_checkout`): then it refuses too. So does a plain unforced call while
+  the unlisted folder holds files. Not the second try (`secondTry`) after a
+  delete that a file in use stopped, nor a session's own removal (`Answered`),
+  which looks at the files itself. A forced removal always releases
   first, except over another worktree, forced or not: for a worktree
   `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
   elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
@@ -2298,13 +2301,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   under 30 s old, or for a repository that a switch landed under them).
   Every cleaning read goes through `cleanedUserWorktreesOptions`, whose answer
   becomes the visible list, unless a look landed there or a write invalidated it
-  meanwhile: then the list reads again. Nothing observes the cleaning read: a
-  refocus, a poll or an invalidation would then prune. A row can still outlive
-  its record (another program's prune), so `certainRemoveRefusal` answers a
-  folder with files that git doesn't list as a dirty one, and an unforced
-  removal asks first. The backend's removal, forced or not, refuses a folder
-  that holds a live checkout git doesn't list, except for a session's own Keep
-  and Discard (`Answered`).
+  meanwhile: then the list reads again, as it does when a look was still running.
+  Nothing observes the cleaning read: a refocus, a poll or an invalidation would
+  then prune. A row can still outlive its record (another program's prune), so
+  `certainRemoveRefusal` answers a folder with files that git doesn't list as a
+  dirty one, and an unforced removal asks first; where that look fails, the
+  backend refuses by itself. The backend's removal, forced or not, refuses a
+  folder that holds a live checkout git doesn't list, except for a session's own
+  Keep and Discard (`Answered`).
 - **View-diff whitespace mode** — a view-diff fetch (working tree, commit,
   compare, stash, session) reads `useHideWhitespace()`, keys on it last, and
   fetches through `readViewDiff` (`src/lib/git/whitespace-diff.ts`), which

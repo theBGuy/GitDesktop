@@ -1654,9 +1654,9 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 }
 
 /// Re-points an existing persistent review worktree at `sha`. `false` when it is
-/// absent, has lost its `.git`, is no longer a worktree, holds a junction that leads
-/// out of it, the forcing checkout failed, or the tree could not be cleaned — the
-/// caller then rebuilds it.
+/// absent, is no longer a worktree, git answers for a checkout around it, it holds a
+/// junction that leads out of it, the forcing checkout failed, or the tree could not be
+/// cleaned — the caller then rebuilds it.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1665,14 +1665,12 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 /// a branch if HEAD ever ended up attached here, while a detaching checkout cannot
 /// move a ref.
 async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: &str) -> bool {
-    let path = std::path::Path::new(path_str);
-    // Without its own `.git`, git would answer for a checkout around the folder, and the
-    // forcing checkout and the clean below would run in that one.
-    if !path.exists() || crate::git::container_worktree::is_gone(&path.join(".git")) {
+    if !std::path::Path::new(path_str).exists() {
         return false;
     }
-    let git_dir = run_git_raw(Some(path_str), &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT).await;
-    if !matches!(&git_dir, Ok(out) if out.code == 0) {
+    // In a checkout around the folder, the forcing checkout below would overwrite the
+    // user's files.
+    if crate::git::worktree::is_top_for_git(path_str).await != Some(true) {
         return false;
     }
     // The checkout would delete through such a junction (measured, 2.51.1 and 2.56.0).
@@ -3982,38 +3980,66 @@ mod tests {
     /// A user's checkout can lie around the app's data folder, as one of the home folder does.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn a_review_checkout_that_lost_its_git_leaves_the_checkout_around_it_alone() {
-        let (_base, repo, sha1, sha2) = seed_review_repo("review-inside").await;
-        let top = std::path::Path::new(&repo);
-        let root = top.join("data/worktrees");
-        std::fs::create_dir_all(&root).unwrap();
+    async fn a_review_checkout_without_a_usable_git_leaves_the_checkout_around_it_alone() {
         let _serialized = test_root_lock();
-        let _override = TestRootOverride::set(&root);
-        let state = AppState::default();
-        let first = git_review_worktree_core(&state, repo.clone(), sha1);
-        let first = first.await.unwrap().unwrap();
-        git_remove_worktree_core(&state, repo.clone(), first.clone())
-            .await
-            .unwrap();
-
-        std::fs::remove_file(std::path::Path::new(&first).join(".git")).unwrap();
-        std::fs::write(top.join("seed.txt"), "the user's\n").unwrap();
-        std::fs::write(top.join("new.txt"), "the user's\n").unwrap();
-        let head = ["log", "-1", "--format=%H %D"];
-        let before = run(&repo, &head).await;
-        let again = git_review_worktree_core(&state, repo.clone(), sha2.clone());
-        let again = again.await.unwrap().unwrap();
-        assert_eq!(run(&repo, &head).await, before);
-        for file in ["seed.txt", "new.txt"] {
-            let text = std::fs::read_to_string(top.join(file)).unwrap();
-            assert_eq!(text, "the user's\n", "{file}");
+        let mut kinds = vec!["nothing", "an empty folder"];
+        if cfg!(unix) {
+            kinds.push("a dangling link");
         }
-        assert_eq!(again, first);
-        assert!(is_registered_worktree(&repo, &again).await);
-        let made = std::path::Path::new(&again);
-        assert!(made.join(".git").is_file() && made.join("two.txt").is_file());
-        assert_eq!(run(&again, &["rev-parse", "HEAD"]).await.trim(), sha2);
-        assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
+        let elsewhere = ["nothing", "an empty folder"].map(|kind| (kind, true));
+        let kinds = kinds.into_iter().map(|kind| (kind, false));
+        for (kind, is_elsewhere) in kinds.chain(elsewhere) {
+            let (base, repo, sha1, sha2) = seed_review_repo("review-inside").await;
+            let top = std::path::Path::new(&repo);
+            let root = top.join("data/worktrees");
+            std::fs::create_dir_all(&root).unwrap();
+            let _override = TestRootOverride::set(&root);
+            let state = AppState::default();
+            let first = git_review_worktree_core(&state, repo.clone(), sha1);
+            let first = first.await.unwrap().unwrap();
+            git_remove_worktree_core(&state, repo.clone(), first.clone())
+                .await
+                .unwrap();
+
+            let dot_git = std::path::Path::new(&first).join(".git");
+            std::fs::remove_file(&dot_git).unwrap();
+            match kind {
+                "an empty folder" => std::fs::create_dir(&dot_git).unwrap(),
+                #[cfg(unix)]
+                "a dangling link" => std::os::unix::fs::symlink("gone", &dot_git).unwrap(),
+                _ => {}
+            }
+            // The repository around the folder can keep its files in another place.
+            let files = match is_elsewhere {
+                true => base.path().join("files"),
+                false => top.to_path_buf(),
+            };
+            if is_elsewhere {
+                std::fs::create_dir(&files).unwrap();
+                let files = files.to_string_lossy().into_owned();
+                run(&repo, &["config", "core.worktree", &files]).await;
+            }
+            let kind = format!("{kind}, files elsewhere: {is_elsewhere}");
+            let answers = crate::git::worktree::is_top_for_git(&first).await;
+            assert_eq!(answers, Some(false), "the premise, {kind}");
+            std::fs::write(files.join("seed.txt"), "the user's\n").unwrap();
+            std::fs::write(files.join("new.txt"), "the user's\n").unwrap();
+            let head = ["log", "-1", "--format=%H %D"];
+            let before = run(&repo, &head).await;
+            let again = git_review_worktree_core(&state, repo.clone(), sha2.clone());
+            let again = again.await.unwrap().unwrap();
+            assert_eq!(run(&repo, &head).await, before, "{kind}");
+            for file in ["seed.txt", "new.txt"] {
+                let text = std::fs::read_to_string(files.join(file)).unwrap();
+                assert_eq!(text, "the user's\n", "{kind}, {file}");
+            }
+            assert_eq!(again, first);
+            assert!(is_registered_worktree(&repo, &again).await);
+            let made = std::path::Path::new(&again);
+            assert!(made.join(".git").is_file() && made.join("two.txt").is_file());
+            assert_eq!(run(&again, &["rev-parse", "HEAD"]).await.trim(), sha2);
+            assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
+        }
     }
 
     /// The commit under review can be anybody's, and `core.hooksPath` can name a folder in it.

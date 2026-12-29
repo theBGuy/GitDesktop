@@ -440,9 +440,9 @@ describe("a cleanup's answer becomes the visible list", () => {
       await waitFor(() => expect(sent(LIST)).toStrictEqual([CLEANS]));
       return {
         rows: () => result.current.data,
-        /** It lands with the rows from before the write. */
-        land: async () => {
-          await act(async () => held.resolve(LOCKED));
+        /** It lands, with the rows from before the write unless told. */
+        land: async (answer: UserWorktree[] = LOCKED) => {
+          await act(async () => held.resolve(answer));
           await tick();
         },
       };
@@ -464,6 +464,62 @@ describe("a cleanup's answer becomes the visible list", () => {
       await tick();
       expect(sent(LIST)).toStrictEqual([CLEANS, LOOKS, LOOKS, CLEANS]);
       expect(isWorktreeCleanupDue(client, REPO)).toBe(false);
+    });
+
+    it("lets no look from before it put a dropped row back", async () => {
+      const old = deferred<UserWorktree[]>();
+      const looks: unknown[] = [old.promise, ROWS];
+      const { rows, land } = await openOver(() => looks.shift());
+      // A refetch on a timer or a refocus marks nothing stale.
+      act(() => {
+        void client.refetchQueries({ queryKey: shared, exact: true });
+      });
+      await tick();
+      await land(ROWS);
+      await act(async () => old.resolve(LOCKED));
+      await tick();
+      expect(rows()).toEqual(ROWS);
+      expect(sent(LIST)).toStrictEqual([CLEANS, LOOKS, LOOKS]);
+    });
+
+    it.each<[string, UserWorktree[] | undefined]>([
+      ["over a cached list", LOCKED],
+      ["as the first one", undefined],
+    ])(
+      "gives whoever awaits an older look, %s, the newer answer",
+      async (_name, cached) => {
+        const old = deferred<UserWorktree[]>();
+        const looks: unknown[] = [old.promise, ROWS];
+        answers[LIST] = ({ prune }) => (prune === false ? looks.shift() : ROWS);
+        if (cached) client.setQueryData(shared, cached);
+        const awaited = client.fetchQuery(userWorktreesOptions(REPO));
+        await client.prefetchQuery(cleanedUserWorktreesOptions(REPO));
+        old.resolve(LOCKED);
+        expect(await awaited).toEqual(ROWS);
+        await tick();
+        expect(client.getQueryData(shared)).toEqual(ROWS);
+        expect(sent(LIST)).toStrictEqual([LOOKS, CLEANS, LOOKS]);
+      },
+    );
+
+    it("replaces a first look that a write overtook", async () => {
+      const old = deferred<UserWorktree[]>();
+      const looks: unknown[] = [old.promise, UNLOCKED];
+      const held = deferred<UserWorktree[]>();
+      answers[LIST] = ({ prune }) =>
+        prune === false ? looks.shift() : held.promise;
+      const { result } = renderHook(() => useUserWorktrees(REPO), { wrapper });
+      renderHook(() => useWorktreeCleanup(REPO), { wrapper });
+      await waitFor(() => expect(sent(LIST)).toHaveLength(2));
+      act(() => {
+        void client.invalidateQueries({ queryKey: shared });
+      });
+      await act(async () => held.resolve(LOCKED));
+      await tick();
+      await act(async () => old.resolve(LOCKED));
+      await tick();
+      expect(result.current.data).toEqual(UNLOCKED);
+      expect(sent(LIST)).toStrictEqual([LOOKS, CLEANS, LOOKS]);
     });
 
     it("leaves the rows to a look that an invalidation started", async () => {

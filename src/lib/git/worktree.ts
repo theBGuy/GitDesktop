@@ -122,14 +122,17 @@ export interface WorktreeRemoveOutcome {
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
- *  string, so a caller without a pin sends no `expectedBranchTip`. The deleted
- *  branch's Keep local mark is normalized like a plain delete's. */
+ *  string, so a caller without a pin sends no `expectedBranchTip`. `secondTry`
+ *  finishes a removal whose first try a file in use stopped: the backend then asks
+ *  nothing over what is left of an unlisted folder. The deleted branch's Keep local
+ *  mark is normalized like a plain delete's. */
 export const removeWorktree = async (
   repoPath: string,
   path: string,
   branch: string | null,
   force: boolean,
   expectedBranchTip?: string | null,
+  secondTry = false,
 ): Promise<WorktreeRemoveOutcome> => {
   const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
     repoPath,
@@ -137,6 +140,7 @@ export const removeWorktree = async (
     branch,
     force,
     ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
+    ...(secondTry ? { secondTry } : {}),
   });
   const facts = deleteFactsOf({
     keptLocal: out.branchKeptLocal,
@@ -209,7 +213,11 @@ function gitError(raw: string, code: number): AppError {
   };
 }
 
+/** The backend's removal answers these words by itself over an unlisted folder with
+ *  files (`remove_worktree_after`, git/worktree.rs), so both sides change together. */
 const UNCOMMITTED = "contains modified or untracked files";
+const uncommittedText = (path: string) =>
+  `fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`;
 
 /** Whether a refusal of {@link worktreeRemoveRefusalError} is about files that no commit
  *  has, for a caller that has better words for it than git. */
@@ -224,16 +232,19 @@ export const isUncommittedRefusal = (refusal: AppError): boolean =>
  *  refuse there in other words. A locked axis also needs the read's `lockReason`
  *  (never the list's, which before git 2.36 is the plain listing's quoted text);
  *  without it the refusal is null. A folder with files that git doesn't list answers
- *  as a dirty one: git can't check it, and the backend's removal deletes it whole. */
+ *  as a dirty one, as the backend's own unforced removal does: git can't check it. */
 export function worktreeRemoveRefusalError(
   path: string,
   refusal: WorktreeRemoveRefusal,
 ): AppError | null {
   const { lockReason } = refusal;
   const refused = (text: string): AppError => gitError(`${text}\n`, 128);
-  const uncommitted = () =>
-    refused(`fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`);
-  if (refusal.leftover === "files") return uncommitted();
+  // Ours, not git's: the backend's filter would drop it for a path that reads like a
+  // line-ending advisory.
+  if (refusal.leftover === "files") {
+    const message = uncommittedText(path);
+    return { kind: "git", message, code: 128, stderr: message };
+  }
   if (refusal.locked !== false)
     return refusal.locked === true && lockReason !== null
       ? refused(
@@ -248,7 +259,7 @@ export function worktreeRemoveRefusalError(
           "fatal: working trees containing submodules cannot be moved or removed",
         )
       : null;
-  return refusal.dirty === true ? uncommitted() : null;
+  return refusal.dirty === true ? refused(uncommittedText(path)) : null;
 }
 
 /** Prunes stale worktree admin entries (e.g. after a crash). */

@@ -44,9 +44,7 @@ const overtakenCleanups = new WeakSet<object>();
  *  from a surface's opening or a press: an observer would prune on any refetch,
  *  on a timer or a refocus. Filed under {@link worktreeKey} so every invalidation
  *  of the list marks it stale. Its answer becomes the visible list, unless that
- *  list changed meanwhile. A look that began before it can put a dropped row back
- *  until the list's next read; removing that row still asks
- *  (`certainRemoveRefusal`). An opening and a branch row's checkout may reuse one
+ *  list changed meanwhile. An opening and a branch row's checkout may reuse one
  *  under 30 s old; a write never does: see {@link clearMissingWorktrees}. */
 export function cleanedUserWorktreesOptions(repo: string) {
   return {
@@ -61,11 +59,22 @@ export function cleanedUserWorktreesOptions(repo: string) {
       const rows = await listUserWorktrees(repo, { prune: true });
       if (cleanup?.state.isInvalidated) overtakenCleanups.add(cleanup);
       else if (cleanup) overtakenCleanups.delete(cleanup);
+      const list = client.getQueryState(queryKey);
+      const isReading = list !== undefined && list.fetchStatus !== "idle";
       // A look that landed, or a write that marked the list stale, can know more than
-      // these rows, so the list reads again instead. `exact` spares the cleaned key.
-      if (landed() !== before || client.getQueryState(queryKey)?.isInvalidated)
-        void client.invalidateQueries({ queryKey, exact: true });
-      else client.setQueryData(queryKey, rows);
+      // these rows, so the list reads again instead.
+      const isOvertaken = landed() !== before || list?.isInvalidated === true;
+      if (!isOvertaken || list?.data === undefined)
+        client.setQueryData(queryKey, rows);
+      // A look still running can have begun before the prune: only a new one may land
+      // last. react-query replaces it only over data, and unobserved only on "all".
+      // `exact`, or this cleanup could cancel and restart itself, pruning each time.
+      if (isOvertaken || isReading)
+        void client.invalidateQueries({
+          queryKey,
+          exact: true,
+          refetchType: isReading ? "all" : "active",
+        });
       return rows;
     },
     networkMode: "always" as const,

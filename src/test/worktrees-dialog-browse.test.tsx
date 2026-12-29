@@ -423,6 +423,33 @@ describe("Delete worktree over a cleanup that dropped the row", () => {
     await waitFor(() => expect(forces()).toEqual([[FEAT.path, true]]));
   });
 
+  it("asks as well when the look failed and the removal itself refuses", async () => {
+    const { user, press, land } = await confirmDuringCleanup();
+    await land([MAIN]);
+    vi.mocked(worktreeRemoveRefusal).mockRejectedValue(
+      new Error("look failed"),
+    );
+    const refusal = `fatal: '${FEAT.path}' contains modified or untracked files, use --force to delete it`;
+    vi.mocked(removeWorktree)
+      .mockRejectedValueOnce({
+        kind: "git",
+        message: refusal,
+        code: 128,
+        stderr: refusal,
+      })
+      .mockResolvedValueOnce(OUTCOME);
+    await press();
+    await user.click(
+      await screen.findByRole("button", { name: "Force remove" }),
+    );
+    await waitFor(() =>
+      expect(forces()).toEqual([
+        [FEAT.path, false],
+        [FEAT.path, true],
+      ]),
+    );
+  });
+
   it("removes a folder without a file unasked", async () => {
     leftover("empty");
     const { press, land } = await confirmDuringCleanup();

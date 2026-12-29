@@ -1876,13 +1876,15 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
   branch other than the default one that isn't already archived — the dialog says so when
   it is). If you check the branch out again before the removal finishes, it stays
   unarchived. A worktree with uncommitted changes, or a locked one, asks before
-  force-removing. One that has another worktree in its folder, or that holds another
-  worktree's Git data, isn't removed, by force either: the message names that other one
-  and says what to do with it first. Removing a worktree can take a few minutes, and you
-  can close the dialog and carry on: the removal keeps a line at the top of the repository
-  view until it finishes, its row here reads **Removing…**, and the actions held while it
-  runs say *removal in progress*. It runs to completion once started, so there's nothing
-  to cancel. The main workspace, and whichever worktree you're currently in, can't be
+  force-removing. A folder that Git no longer lists as a worktree asks as well if it still
+  holds files, and it is left alone if another Git checkout is in its place. A worktree
+  that has another worktree in its folder, or that holds another worktree's Git data,
+  isn't removed, by force either: the message names that other one and says what to do
+  with it first. Removing a worktree can take a few minutes, and you can close the dialog
+  and carry on: the removal keeps a line at the top of the repository view until it
+  finishes, its row here reads **Removing…**, and the actions held while it runs say
+  *removal in progress*. It runs to completion once started, so there's nothing to
+  cancel. The main workspace, and whichever worktree you're currently in, can't be
   renamed or deleted — switch away first. A locked worktree can't be renamed until you
   unlock it.
 - **Promote to main workspace** brings a worktree's branch into your main checkout: it
