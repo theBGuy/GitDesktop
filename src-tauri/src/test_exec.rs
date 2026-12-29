@@ -206,6 +206,11 @@ mod tests {
             "an owner-only temp dir, and a test widening one",
         ),
         (
+            "git/init_folder.rs",
+            1,
+            "a folder a test made unreadable, then opened again",
+        ),
+        (
             "git/ops.rs",
             2,
             "a worktree directory made read-only, then restored",

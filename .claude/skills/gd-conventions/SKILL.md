@@ -635,6 +635,13 @@ chords).
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)
   and every line of a multi-line message.
+- An error whose cause the user can put right in Settings names it as `fix` in
+  `presentError`; a toast about that one error and its `ErrorDialog` then offer
+  Open Settings, one about several errors doesn't (`composedErrorPresentation`
+  keeps no `fix`). It opens through `src/lib/settings-opener.ts`, since
+  `toast.ts` can't import the ui store. An open of a folder the user named that
+  Git calls no repository ends in `openOrOfferInit`, never a toast of its own (a
+  Recents row keeps Locate and Remove, a submodule its own toast).
 - A caption over a GROUP of controls rides `LabeledGroup`
   (`src/components/form/labeled-group.tsx`), which ties the group to it via
   `role="group"` + `aria-labelledby` — a `<Label>` that associates with nothing
@@ -3770,10 +3777,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   runner applies it, and a test that spawns git itself calls `.test_git_env()` —
   no system, global or XDG config, and no inherited repository or config
   redirects. A test that needs global config passes a `GIT_CONFIG_GLOBAL`
-  file of its own: the runner panics on a `config --global` write without
-  one. The removal list covers git's `local_repo_env` (v2.51.1) except
-  `GIT_CONFIG_COUNT`, plus `GIT_TEMPLATE_DIR` and a few other repository-shape
-  names, and a test pins that coverage. Two names stay on purpose:
+  file of its own, or runs code that makes its git calls itself inside a
+  `TEST_GLOBAL_CONFIG` scope naming that file: the runner panics on a
+  `config --global` write without a pair of the call's own. The removal list
+  covers git's `local_repo_env` (v2.51.1) except `GIT_CONFIG_COUNT`, plus
+  `GIT_TEMPLATE_DIR`, a few other repository-shape names, and the author and
+  committer names and emails, which outrank every config a test sets; a test
+  pins the `local_repo_env` part. Two names stay on purpose:
   `GIT_CEILING_DIRECTORIES` (a caller sets that pair before the trait) and
   `GIT_CONFIG_COUNT` (the trait sets it, to allow the file transport submodule
   fixtures clone over; a test that needs git's refusal passes a count of `0`).

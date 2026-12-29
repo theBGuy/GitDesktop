@@ -44,6 +44,7 @@ const drop = vi.hoisted(() => ({
   open: vi.fn(async (_info: { path: string }, _stillCurrent: () => boolean) => {
     return undefined;
   }),
+  offer: vi.fn(async (_path: string, _stillCurrent: () => boolean) => false),
   toast: vi.fn(),
   toastError: vi.fn(),
 }));
@@ -70,6 +71,7 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   });
   return {
     claimRepoOpen: drop.claim,
+    openOrOfferInit: drop.offer,
     reserveRepoOpen: drop.reserve,
     useOpenRecordedRepo: () => drop.open,
   };
@@ -428,6 +430,7 @@ describe("useRepoDrop image hint", () => {
     drop.validate.mockReset();
     drop.validate.mockImplementation(async (path: string) => ({ path }));
     drop.open.mockClear();
+    drop.offer.mockClear();
     drop.toast.mockClear();
     drop.toastError.mockClear();
   });
@@ -562,11 +565,14 @@ describe("useRepoDrop image hint", () => {
     expect(stillCurrent()).toBe(true);
   });
 
-  it("names the error for a plain folder that is no repository", async () => {
+  it("hands a plain folder that is no repository on, with the drop's own claim", async () => {
     drop.validate.mockRejectedValueOnce(NOT_A_REPO);
     await dropPath("C:/x/project");
     expect(drop.claim).toHaveBeenCalledTimes(1);
-    expect(drop.toastError).toHaveBeenCalledWith(NOT_A_REPO);
+    expect(drop.offer.mock.calls).toEqual([
+      ["C:/x/project", drop.claim.mock.results[0]?.value, drop.open, drop.open],
+    ]);
+    expect(drop.toastError).not.toHaveBeenCalled();
     expect(drop.toast).not.toHaveBeenCalled();
   });
 

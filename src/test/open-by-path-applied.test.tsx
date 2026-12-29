@@ -42,6 +42,7 @@ vi.mock("@/lib/analytics", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   validateRepo: (path: string) => h.validate(path),
+  gitCheckFolder: async () => ({ kind: "home", above: false }),
 }));
 vi.mock("@/lib/last-checkout/store", () => ({
   getLastCheckoutSnapshot: () => h.records,
@@ -198,14 +199,21 @@ it("reports nothing for an open a newer claim retired", async () => {
   expect(onApplied).not.toHaveBeenCalled();
 });
 
-it("says a folder isn't a repository in the picker's words, with nothing to repair", async () => {
+it("says why a folder can't be made a repository, with nothing to repair", async () => {
   const onApplied = vi.fn();
   const open = renderOpen();
   await expect(
     open("C:\\plain folder", "terminal", undefined, { onApplied }),
   ).resolves.toBe(false);
   expect(vi.mocked(toast.error).mock.calls).toEqual([
-    ["C:\\plain folder is not a git repository."],
+    [
+      "plain folder isn't a Git repository",
+      {
+        description:
+          "It's your home folder. Choose a folder inside it to make a repository.",
+        duration: 10_000,
+      },
+    ],
   ]);
   expect(opened()).toEqual([]);
   expect(onApplied).not.toHaveBeenCalled();
