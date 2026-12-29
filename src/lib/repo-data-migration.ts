@@ -71,19 +71,26 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // and write of this window. The others hold just the store lock, which a re-read of this
 // window can go without: one that lands between the reload and the save puts the file's
 // values back in memory, and the file can keep its old key, so values that only that key
-// holds stay where the new location doesn't look. (An open that is still going re-reads only
-// a memory that it has just found without values.)
+// holds stay where the new location doesn't look. One between the delete and the read behind
+// it can leave what moved under both keys, so what is deleted later at the new location comes
+// back if the repository is moved back. (An open that is still going re-reads only a memory
+// that it has just found without values.)
 // A write of this window that got no lock can do more. One that read the new key before the
 // move and saves its own value under it after the move replaces what was moved. One that
 // re-reads between the first set and the delete, and saves between the delete and the second
 // set, leaves the file with neither key if our own save is then refused. That set comes only
-// when something that moved is gone by then: it overwrites what one saves between the read
-// ahead of it and itself, and brings back a moved record that one has just deleted.
+// when something that moved is gone by then: it overwrites whatever lands under the new key
+// between the read ahead of it and itself, and brings back a moved record that a write has
+// just deleted.
 // A store that throws twice, or once over a missing, empty or damaged file, keeps its
 // values under the old key, and so does every store that hasn't moved yet when the app
-// quits in the middle. Nothing retries: the recents row names the new place by then, so
-// the relocate isn't offered again, and the stores' own later folds and moves only
-// re-home the CURRENT checkout's raw-path key, never the departed `<oldPath>/.git` key.
+// quits in the middle. The two with a queue get a few more tries after a second refusal,
+// while the app runs (`tryLater`), and a file that such a try finds missing, empty or damaged
+// doesn't end them; a quit or a reload of the page does. If a new repository is made at the
+// old place and gets records there before such a try, those go along to the new place. Nothing
+// else retries: the recents row names the new place by then, so the relocate isn't offered
+// again, and the stores' own later folds and moves only re-home the CURRENT checkout's
+// raw-path key, never the departed `<oldPath>/.git` key.
 
 /** Load through `storeLoadOptions`: the plugin keeps one instance per file and the
  *  first opener fixes its options, so this load must not arm autosave on a
@@ -104,8 +111,12 @@ interface IdentityStore {
   file: string;
   merge: MergeClass;
   /** Runs the migration in the queue of the module that owns the store, on the store that has
-   *  open. It must not wait for that queue again from inside. Absent: it runs beside it. */
-  queue?: (move: (store: OpenedStore) => Promise<void>) => Promise<void>;
+   *  open, and has that module's lists under `newKey` read again. It must not wait for that queue
+   *  again from inside. Absent: it runs beside it. */
+  queue?: (
+    newKey: string,
+    move: (store: OpenedStore) => Promise<void>,
+  ) => Promise<void>;
   /** For nested layouts (automations.json), the top-level key holding the config
    *  object, plus how to read/write the per-repo `Record<repoKey, V>` within it. */
   nested?: {
@@ -250,8 +261,28 @@ function combine(
   return newVal !== undefined ? newVal : oldVals[0];
 }
 
-/** Whether `combine` has put something of the old values into `now`: it never takes anything out
- *  of that, so more entries say so. */
+/** What of `combined` came from the old values: an old entry that lost to one of `newVal` never
+ *  moved. Rests on `combine` keeping `newVal`'s records first, and its entries as they are. */
+function movedPart(
+  merge: MergeClass,
+  newVal: unknown,
+  combined: unknown,
+): unknown {
+  if (merge === "id-merge")
+    return Array.isArray(combined) && Array.isArray(newVal)
+      ? combined.slice(newVal.length)
+      : combined;
+  if (merge === "inner-key")
+    return isRecord(combined) && isRecord(newVal)
+      ? Object.fromEntries(
+          Object.entries(combined).filter(([k]) => !Object.hasOwn(newVal, k)),
+        )
+      : combined;
+  return newVal === undefined ? combined : undefined;
+}
+
+/** Whether `combine` has put something of the old values into `now`. It never takes anything out
+ *  of a value of the class's shape, so more entries say so. */
 function broughtBack(now: unknown, combined: unknown): boolean {
   if (now === undefined) return combined !== undefined;
   const count = (value: unknown) => Object.keys(value ?? {}).length;
@@ -261,29 +292,102 @@ function broughtBack(now: unknown, combined: unknown): boolean {
 /** Longer than the pause a store's opener makes before its last read of a held file. */
 const SECOND_TRY_MS = 300;
 
-type Migration = () => Promise<void>;
+/** The pause ahead of each later try of a store with a queue: another program can hold its file
+ *  for longer than opening the repository may wait. */
+const LATER_TRIES_MS = [2_000, 10_000, 60_000];
 
-/** Runs one store's migration. One that fails goes to `failed` for a second round, unless
- *  its file is missing, empty or damaged: that can be another instance in mid-save, but
- *  opening the repository doesn't wait on the chance. */
-async function attempt(migrate: Migration, failed: Migration[]): Promise<void> {
+/** Moves one store's records to a new key. */
+type MoveTo = (newKey: string) => Promise<void>;
+
+interface Migration {
+  migrate: () => Promise<void>;
+  /** The same for a later try, once the repository is open. Only a store with a queue has it:
+   *  the others move beside their modules' own writes. */
+  later?: MoveTo;
+}
+
+/** Whether a migration that failed in one of the two rounds gets another try. A file that is
+ *  missing, empty or damaged can be another instance in mid-save, but opening the repository
+ *  doesn't wait on the chance. */
+const canWorkYet = (error: unknown) =>
+  nothingToPreserve(error) === null && !isDamagedStore(error);
+
+/** Runs one store's migration. One that fails goes to `failed` for a second round, if another
+ *  try can work. */
+async function attempt(
+  migrate: Migration["migrate"],
+  failed: Migration[],
+  later?: Migration["later"],
+): Promise<void> {
   try {
     await migrate();
   } catch (e) {
-    if (nothingToPreserve(e) === null && !isDamagedStore(e))
-      failed.push(migrate);
+    if (canWorkYet(e)) failed.push({ migrate, later });
   }
+}
+
+interface OpenMove {
+  from: string;
+  to: string;
+}
+
+/** The relocates whose later tries aren't over. */
+const openMoves = new Set<OpenMove>();
+
+/** Has the open moves follow a relocate. One from the place that is taken now ends: that place's
+ *  records are another repository's too, or the repository is back. */
+function followRelocate(oldPath: string, newPath: string): void {
+  for (const move of openMoves) {
+    if (norm(move.from) === norm(newPath)) openMoves.delete(move);
+    else if (norm(move.to) === norm(oldPath)) move.to = newPath;
+  }
+}
+
+/** The key `move` leads to, or null once it has ended. Another relocate can change either while
+ *  this waits for the answer. */
+async function keyNow(move: OpenMove): Promise<string | null> {
+  let to: string;
+  let key: string;
+  do {
+    to = move.to;
+    key = await repoIdentity(to);
+  } while (to !== move.to);
+  return openMoves.has(move) ? key : null;
+}
+
+/** Tries again until it works, `move` has ended, or the last pause is over. A damaged file is no
+ *  reason to stop: the next refresh repairs it, and that puts the old key back into it. It never
+ *  fails, and logs nothing: the second round has. */
+async function tryLater(move: OpenMove, moveTo: MoveTo): Promise<void> {
+  for (const pause of LATER_TRIES_MS) {
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    const key = await keyNow(move);
+    if (key === null) return;
+    try {
+      return await moveTo(key);
+    } catch {
+      // On to the next pause.
+    }
+  }
+}
+
+/** Keeps `move` open until the last of its stores is done. */
+async function tryAllLater(move: OpenMove, stores: MoveTo[]): Promise<void> {
+  openMoves.add(move);
+  await Promise.all(stores.map((moveTo) => tryLater(move, moveTo)));
+  openMoves.delete(move);
 }
 
 /** The second round, after one pause for all: opening the repository waits for it. A held file
  *  of the two queued stores that their module hasn't opened adds the pause of a new open, in
  *  either round. The plugin shares one store per file, so an opener that can't read it closes
  *  ours too; this try opens it afresh. Each try reads the disk first, so a half-done one is no
- *  matter. */
-async function attemptAgain(failed: Migration[]): Promise<void> {
-  if (failed.length === 0) return;
+ *  matter. Answers the stores that get later tries. */
+async function attemptAgain(failed: Migration[]): Promise<MoveTo[]> {
+  const stores: MoveTo[] = [];
+  if (failed.length === 0) return stores;
   await new Promise((resolve) => setTimeout(resolve, SECOND_TRY_MS));
-  for (const migrate of failed) {
+  for (const { migrate, later } of failed) {
     try {
       await migrate();
     } catch (error) {
@@ -292,8 +396,10 @@ async function attemptAgain(failed: Migration[]): Promise<void> {
         "[repo-data-migration] couldn't move a store's records",
         error,
       );
+      if (later && canWorkYet(error)) stores.push(later);
     }
   }
+  return stores;
 }
 
 /** Migrate one identity-keyed store (optionally nested inside a config object). */
@@ -308,7 +414,7 @@ async function migrateIdentityStore(
       migrateIdentityStoreLocked(store, desc, oldPath, newKey),
     );
   }
-  return desc.queue((store) =>
+  return desc.queue(newKey, (store) =>
     withAppStoreLock(desc.file, () =>
       migrateIdentityStoreLocked(store, desc, oldPath, newKey),
     ),
@@ -355,11 +461,9 @@ async function migrateIdentityStoreLocked(
     // there, another write's value can be newer than ours, so there is no second set.
     if (combined !== undefined) await store.set(newKey, combined);
     for (const k of oldKeys) await store.delete(k);
-    // With keep-new, a value under the new key already means that nothing moved.
-    const moved =
-      desc.merge === "keep-new" && newVal !== undefined ? [] : oldVals;
+    const moved = movedPart(desc.merge, newVal, combined);
     const now = await store.get<unknown>(newKey);
-    const restored = combine(desc.merge, now, moved);
+    const restored = combine(desc.merge, now, [moved]);
     if (broughtBack(now, restored)) await store.set(newKey, restored);
     await store.save();
   });
@@ -412,6 +516,7 @@ export async function migrateRepoData(
   oldPath: string,
   newPath: string,
 ): Promise<void> {
+  followRelocate(oldPath, newPath);
   try {
     const failed: Migration[] = [];
     // A fallback (raw-path) new key still proceeds. Stores that fold legacy keys
@@ -425,8 +530,14 @@ export async function migrateRepoData(
     // resolve fails or answers raw.
     const known = peekRepoIdentity(newPath);
     const notesKey = known !== undefined && known !== newPath ? known : null;
-    for (const desc of IDENTITY_STORES)
-      await attempt(() => migrateIdentityStore(desc, oldPath, newKey), failed);
+    for (const desc of IDENTITY_STORES) {
+      const moveTo = (key: string) => migrateIdentityStore(desc, oldPath, key);
+      await attempt(
+        () => moveTo(newKey),
+        failed,
+        desc.queue ? moveTo : undefined,
+      );
+    }
     await attempt(async () => {
       if (COLD_START)
         await migrateIdentityStore(
@@ -448,7 +559,8 @@ export async function migrateRepoData(
       );
     // Task scopes are identity keys, so they re-home onto newKey, not newPath.
     await attempt(() => rehomeTaskScopes(oldPath, newKey), failed);
-    await attemptAgain(failed);
+    const stores = await attemptAgain(failed);
+    void tryAllLater({ from: oldPath, to: newPath }, stores);
     try {
       // Bounded only while the tab list is unread and empty, since its launch read
       // may be pending; the re-home then lands on the disk list later by itself.

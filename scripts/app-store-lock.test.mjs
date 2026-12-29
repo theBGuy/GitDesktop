@@ -16,7 +16,8 @@
 // before save, and conditional reloads remain positional blind spots. The dynamic
 // migrator is exempt only from the literal lock-file comparison: it pins the same
 // identifier expression at load and lock.
-// The generic plugin-store loader is scanned as a write-free infrastructure module.
+// The generic plugin-store loader is scanned as a write-free infrastructure module. Its one
+// lock names the file its store was opened as, which has no literal: that expression is pinned.
 // Exemptions pin these shapes: analytics owns one idempotent `distinct_id` key;
 // plan/research/notifications persist zustand whole-state snapshots; review
 // notes uses Rust commands except for its COLD_START plugin-store fallback.
@@ -879,7 +880,15 @@ function scanSource(source, file = "fixture.ts") {
       });
     }
 
-    if (openers.length > 0) {
+    if (infrastructure) {
+      const open = masked.indexOf("(", callback.call);
+      const close = matchingParen(masked, open);
+      if (firstArgumentText(source, masked, open, close) !== "opened.file")
+        failures.push({
+          line: lineOf(source, callback.call),
+          message: "infrastructure lock must name opened.file",
+        });
+    } else if (openers.length > 0) {
       const constants = constantStrings(source, masked);
       const openerFiles = openers.map((opener) => {
         const open = masked.indexOf("(", opener);
@@ -1501,6 +1510,15 @@ const fake = "store.set('string', 1)";`,
     infrastructureWrite.failures.map((failure) => failure.message).join("\n"),
     /infrastructure module must contain zero store writes/,
   );
+  const infrastructureLock = (file) =>
+    scanSource(
+      `import { load } from "@tauri-apps/plugin-store"; import { withAppStoreLock } from "@/lib/app-store-lock"; export function memoizedStoreLoader(file) { return () => load(file); } function reread(store, opened) { return withAppStoreLock(${file}, () => reread(store, opened)); }`,
+      INFRASTRUCTURE,
+    ).failures.map((failure) => failure.message);
+  assert.deepEqual(infrastructureLock("opened.file"), []);
+  assert.deepEqual(infrastructureLock("opened.name"), [
+    "infrastructure lock must name opened.file",
+  ]);
 
   const migratorUnlocked = scanSource(
     'import { load } from "@tauri-apps/plugin-store"; import { withAppStoreLock } from "@/lib/app-store-lock"; function loadStore(file) { return load(file); } async function migrate(file) { const store = await loadStore(file); await store.delete("x"); }',

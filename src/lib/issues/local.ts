@@ -3,6 +3,7 @@ import {
   mergeById,
   moveToIdentityKey,
   peekRepoIdentity,
+  readsUnder,
   repoIdentity,
 } from "@/lib/git/repo-identity";
 import {
@@ -10,6 +11,7 @@ import {
   reloadToleratingEmptyStore,
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
+import { queryClient } from "@/lib/query-client";
 
 export interface LocalIssueComment {
   id: string;
@@ -46,19 +48,46 @@ const getStore = memoizedStoreLoader(STORE_FILE);
 // writeAll force-saves (autosave is off for this store) so each reload sees a current one.
 // Each mutation also takes the cross-instance store lock against out-of-process writers.
 let opChain: Promise<unknown> = Promise.resolve();
+/** Runs `op` once everything asked for before it is over, with the store open: an open can ask for
+ *  the store lock itself, so none may happen under it. */
 function serialize<T>(op: () => Promise<T>): Promise<T> {
-  const run = opChain.then(op, op);
+  const next = async () => {
+    await getStore();
+    return op();
+  };
+  const run = opChain.then(next, next);
   // Keep the queue alive whether `op` fulfilled or rejected; callers still get `run`.
   opChain = run.catch(() => undefined);
   return run;
 }
 
-/** Runs a relocate's move of this store's records in the queue, as `queueLocalPrMove` in
- *  `@/lib/pulls/local` does, on the same terms. */
+/** Reads every repository's list again, or only those that read under `key`. It never fails, and
+ *  no operation may wait for it: the lists it starts wait in the queue. */
+async function rereadLists(key?: string): Promise<void> {
+  const predicate = key === undefined ? undefined : readsUnder(key);
+  try {
+    await queryClient.invalidateQueries({
+      queryKey: ["local-issues"],
+      predicate,
+    });
+  } catch {
+    // The lists stay as they are until their next read.
+  }
+}
+
+/** Runs a relocate's move of this store's records to `newKey` in the queue, as
+ *  `queueLocalPrMove` in `@/lib/pulls/local` does, on the same terms: after one that worked, only
+ *  the lists under `newKey` are read again, after one that failed every list. */
 export function queueLocalIssueMove(
+  newKey: string,
   move: (store: Awaited<ReturnType<typeof getStore>>) => Promise<void>,
 ): Promise<void> {
-  return serialize(async () => move(await getStore()));
+  const run = serialize(async () => move(await getStore()));
+  void run.then(
+    () => rereadLists(newKey),
+    () => rereadLists(),
+  );
+  return run;
 }
 
 async function reloadRaw(): Promise<void> {
@@ -116,7 +145,9 @@ async function writeAll(key: string, issues: LocalIssue[]): Promise<void> {
  *  Registered in `@/lib/mcp-writable-stores` so the focus sweep makes external
  *  writes visible without a relaunch. */
 export async function reloadLocalIssues(): Promise<void> {
-  return serialize(reloadRaw);
+  return serialize(async () => {
+    await reloadToleratingEmptyStore(await getStore(), { isUnlocked: true });
+  });
 }
 
 export async function createLocalIssue(

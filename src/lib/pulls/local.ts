@@ -3,10 +3,12 @@ import {
   mergeById,
   moveToIdentityKey,
   peekRepoIdentity,
+  readsUnder,
   repoIdentity,
 } from "@/lib/git/repo-identity";
 import {
   memoizedStoreLoader,
+  type ReloadCaller,
   reloadToleratingEmptyStore,
   type StoreFile,
 } from "@/lib/plugin-store";
@@ -242,11 +244,13 @@ interface Reach {
   isEveryList: boolean;
 }
 
-/** Reads every repository's list again. It never fails, and no operation may wait for it: the
- *  lists it starts wait in the queue behind that operation. One that rejects starts no more. */
-async function rereadEveryList(): Promise<void> {
+/** Reads every repository's list again, or only those that read under `key`. It never fails, and
+ *  no operation may wait for it: the lists it starts wait in the queue behind that operation. One
+ *  that rejects starts no more. */
+async function rereadLists(key?: string): Promise<void> {
+  const predicate = key === undefined ? undefined : readsUnder(key);
   try {
-    await queryClient.invalidateQueries({ queryKey: ["local-prs"] });
+    await queryClient.invalidateQueries({ queryKey: ["local-prs"], predicate });
   } catch {
     // The lists stay as they are until their next read.
   }
@@ -260,9 +264,14 @@ async function rereadEveryList(): Promise<void> {
 // Other writers (a second app instance, the MCP server) are kept out of the
 // reload→save window by the cross-instance store lock each mutation takes.
 let opChain: Promise<unknown> = Promise.resolve();
-/** Runs `op` once everything asked for before it is over. */
+/** Runs `op` once everything asked for before it is over, with the store open: an open can ask for
+ *  the store lock itself, so none may happen under it. */
 function nextInQueue<T>(op: () => Promise<T>): Promise<T> {
-  const run = opChain.then(op, op);
+  const next = async () => {
+    await getStore();
+    return op();
+  };
+  const run = opChain.then(next, next);
   // Keep the queue alive whether `op` fulfilled or rejected; callers still get `run`.
   opChain = run.catch(() => undefined);
   return run;
@@ -273,20 +282,33 @@ function nextInQueue<T>(op: () => Promise<T>): Promise<T> {
 function serialize<T>(op: (reach: Reach) => Promise<T>): Promise<T> {
   const reach: Reach = { isEveryList: false };
   const run = nextInQueue(() => op(reach));
-  void run.then(() => {
-    if (reach.isEveryList) void rereadEveryList();
-  }, rereadEveryList);
+  void run.then(
+    () => {
+      if (reach.isEveryList) void rereadLists();
+    },
+    () => rereadLists(),
+  );
   return run;
 }
 
-/** Runs a relocate's move of this store's records in the queue, on the store this module has
- *  open: every open, list, re-read and write of this window is in there, so none lands inside the
- *  move. A failed open rejects, for the relocate to try again. `move` takes the store lock
- *  itself, and must call nothing that waits for the queue: it would wait for itself. */
+/** Runs a relocate's move of this store's records to `newKey` in the queue, on the store this
+ *  module has open: every open, list, re-read and write of this window is in there, so none lands
+ *  inside the move. A failed open rejects; the relocate tries again unless the file was damaged.
+ *  `move` takes the store lock itself, and must call nothing that waits for the queue: it would
+ *  wait for itself. */
 export function queueLocalPrMove(
+  newKey: string,
   move: (store: LocalPrStore) => Promise<void>,
 ): Promise<void> {
-  return serialize(async () => move(await getStore()));
+  const run = serialize(async () => move(await getStore()));
+  // A list under `newKey` that was read since a failed try lacks what this one moved. The old
+  // location's list is left out, since that can still be on screen: whatever acts on it would
+  // take the moved records as deleted. After a failed move, `serialize` re-reads every list.
+  void run.then(
+    () => rereadLists(newKey),
+    () => undefined,
+  );
+  return run;
 }
 
 const RECORD_UNREADABLE =
@@ -300,15 +322,18 @@ const RECORD_LOOK_PAUSE_MS = 50;
 /** Whether the re-read found no file with a record in it, so that memory stands in for it. */
 const isGone = (found: StoreFile) => found === "empty" || found === "missing";
 
-async function reloadRaw(reach: Reach): Promise<StoreFile> {
+async function reloadRaw(
+  reach: Reach,
+  caller?: ReloadCaller,
+): Promise<StoreFile> {
   const store = await getStore();
-  const found = await reloadToleratingEmptyStore(store);
+  const found = await reloadToleratingEmptyStore(store, caller);
   if (found !== "rewritten" && found !== "set-aside") return found;
   // Memory's values without their approvals, or another window's newer ones.
   reach.isEveryList = true;
   if (found === "rewritten") return found;
   // That answer doesn't say so when the newer file is gone again, and memory is as it was.
-  const now = await reloadToleratingEmptyStore(store);
+  const now = await reloadToleratingEmptyStore(store, caller);
   // Twice in a row, nobody knows whose values memory holds: another window's approval is given
   // again, but a withdrawn one of ours must not come back.
   if (now === "set-aside") return "missing";
@@ -345,10 +370,11 @@ async function dropApprovals(store: LocalPrStore, reach: Reach): Promise<void> {
  *  next GUI mutation's save would clobber those writes.
  *  `ignoreDefaults` fully matches the store to disk (so external deletes drop).
  *  Serialized so it can't land between another mutation's set and its flush.
- *  Takes no store lock, so an empty or missing file, which may be another window's
- *  repair or an older version's save under way, leaves memory as it is. */
+ *  Takes the store lock only to repair a damaged file, so an empty or missing one, which
+ *  may be another window's repair or an older version's save under way, leaves memory as
+ *  it is. */
 export async function reloadLocalPrs(): Promise<void> {
-  await serialize(reloadRaw);
+  await serialize((reach) => reloadRaw(reach, { isUnlocked: true }));
 }
 
 /** The record as the file holds it now, for a check right before an action that rests on

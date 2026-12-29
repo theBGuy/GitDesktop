@@ -2763,8 +2763,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   that is away: the plugin reports both as missing). When the step saved
   the values in memory again, nothing is re-read, since that could drop what a
   writer has staged; otherwise the reload reads once more and goes by what the
-  file holds. It saves nothing itself, takes no lock, and so changes the file
-  from readers too. It rejects, without a second read, when the step fails.
+  file holds. It saves nothing itself, takes no lock (but for the two stores
+  below), and so changes the file from readers too. It rejects, without a
+  second read, when the step fails.
   For a store it did not open, it tolerates a missing or zero-byte file and
   rejects for a damaged one.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
@@ -2787,19 +2788,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   replacing one would fill a file nobody sees. Rust has the same list and refuses
   any other store, and one that was closed since: change both lists and the
   command's arguments together (`scripts/stores-saved-whole.test.mjs`).
+  A damaged file of theirs goes to `app_store_set_aside` only after the page has
+  asked for the store's lock, and nobody asks for it from inside it: a re-read
+  outside it passes `isUnlocked`, and both modules open their store in their
+  queue ahead of every operation, never under the lock.
   `savedWhole` also marks the store (`isSavedWhole`), and `writeWithRollback`
-  never saves a marked one after a failed write: the file is as the last whole save
-  left it (a write that first moves an old key saves twice), and memory goes back to
-  the file or, if that can't be read, to what it held before, approvals included.
+  never saves a marked one after a failed write: the file is as the last whole
+  save left it (a write that first moves an old key saves twice), and memory
+  goes back to the file or, if that can't be read, to what it held before,
+  approvals included.
   Memory may stand in for a lost `local-prs.json`, an approval in it never does.
   The page's write over an empty or missing file drops them first
   (`dropApprovals` in `src/lib/pulls/local.ts`) and always saves, also when it
   changes nothing; the Rust repair drops them itself. An operation that rejects,
   sets a damaged file aside or drops approvals over a lost one re-reads every
   `["local-prs"]` list by itself; a plain re-read of a whole file re-reads none.
-  `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so a
-  list never shows a change whose save can still be refused, and nothing that runs
-  in that queue may wait for a list.
+  A relocate's move of either store that failed re-reads every list of its kind;
+  one that worked re-reads only the lists under the new key (`readsUnder` in
+  `src/lib/git/repo-identity.ts`). The app can still be on the old location then,
+  and whatever acts on its list would take the moved records as deleted.
+  `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
+  a list never shows a change whose save can still be refused, and nothing that
+  runs in that queue may wait for a list.
 - **Plugin-store writes take the cross-process lock** — a store a second app
   instance (or the MCP server) can write wraps its read-modify-write in
   `withAppStoreLock` (`src/lib/app-store-lock.ts`): identity/git resolution

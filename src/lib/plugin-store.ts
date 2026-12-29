@@ -1,4 +1,5 @@
 import { load, type Store } from "@tauri-apps/plugin-store";
+import { withAppStoreLock } from "@/lib/app-store-lock";
 import type { RollbackableStore } from "@/lib/plugin-store-rollback";
 import { type AppError, invoke } from "@/lib/tauri/invoke";
 import { storeName } from "@/lib/test-mode";
@@ -19,7 +20,9 @@ const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
 
 /** Stores whose file is replaced only once its new version is complete, by their bare names.
  *  Rust keeps the same list, `SAVED_WHOLE` in `src-tauri/src/app_data_stores.rs`, and saves no
- *  other store that way: change both. Neither may be autosaved, which is the plugin's save. */
+ *  other store that way: change both. Neither may be autosaved, which is the plugin's save.
+ *  The page has a damaged file of theirs replaced only after it asked for the store's lock, so none
+ *  is ever opened by a caller that holds it: the open would ask for it again. */
 const SAVED_WHOLE: ReadonlySet<string> = new Set([
   "local-prs.json",
   "local-issues.json",
@@ -121,7 +124,8 @@ const SAVE_PAUSE_MS = 150;
 async function readAtOpen(store: Store): Promise<StoreOpenRead> {
   const isFilled = async () => (await store.length().catch(() => 0)) > 0;
   if (await isFilled()) return { found: withOwedLoss(store, "read") };
-  const first = await reloadToleratingEmptyStore(store).catch(() => null);
+  const reload = () => reloadToleratingEmptyStore(store, { isUnlocked: true });
+  const first = await reload().catch(() => null);
   if (first !== null && first !== "empty") return { found: first };
   await new Promise((resolve) => setTimeout(resolve, SAVE_PAUSE_MS));
   // Another opener or a relocate can have filled the memory meanwhile, and a re-read could drop
@@ -129,7 +133,7 @@ async function readAtOpen(store: Store): Promise<StoreOpenRead> {
   if (!MARKS_LOSS.has(openedAs.get(store)?.file ?? "") && (await isFilled()))
     return { found: withOwedLoss(store, "read") };
   try {
-    return { found: await reloadToleratingEmptyStore(store) };
+    return { found: await reload() };
   } catch (cause) {
     return { cause };
   }
@@ -252,6 +256,12 @@ export function nothingToPreserve(e: unknown): "missing" | "empty" | null {
   return text.endsWith(EMPTY_FILE_PARSE_ERROR) ? "empty" : null;
 }
 
+/** What a re-read is told of its caller. */
+export interface ReloadCaller {
+  /** It doesn't hold the store's lock. */
+  isUnlocked?: boolean;
+}
+
 /**
  * Re-read a store's file into its in-memory cache. Its job is the reload that precedes a
  * read-modify-write, so the write is based on current disk state rather than this
@@ -267,8 +277,13 @@ export function nothingToPreserve(e: unknown): "missing" | "empty" | null {
  * For a store that {@link memoizedStoreLoader} opened, a damaged or missing file goes to one
  * Rust step first ({@link setAside}), and where a loss is marked a zero-byte one too. It sets
  * a damaged file aside and writes what replaces it, marks a loss, and rejects for a missing
- * file that is only out of reach. It runs for readers and writers alike, without a lock here:
- * the caller can hold the store's, which isn't re-entrant.
+ * file that is only out of reach. It runs for readers and writers alike.
+ *
+ * From a caller that is `isUnlocked`, a damaged file of a store that is saved whole is read
+ * again under the store's lock, since another process can have repaired it, and handed over
+ * there: without it, the step could replace a record that the MCP server saves between its move
+ * and its save. The lock isn't re-entrant, so a caller that holds it says nothing. From an
+ * `isUnlocked` caller, a missing file and any other store's file go over without it.
  *
  * Everything else rejects, a step that failed included, which aborts the caller's
  * read-modify-write: we do not know what is on disk, and saving the in-memory cache over it
@@ -276,11 +291,12 @@ export function nothingToPreserve(e: unknown): "missing" | "empty" | null {
  */
 export async function reloadToleratingEmptyStore(
   store: Store,
+  { isUnlocked = false }: ReloadCaller = {},
 ): Promise<StoreFile> {
-  return withOwedLoss(store, await reread(store));
+  return withOwedLoss(store, await reread(store, isUnlocked));
 }
 
-async function reread(store: Store): Promise<StoreFile> {
+async function reread(store: Store, isUnlocked: boolean): Promise<StoreFile> {
   try {
     await store.reload({ ignoreDefaults: true });
     return "read";
@@ -294,6 +310,8 @@ async function reread(store: Store): Promise<StoreFile> {
     const marksLoss = MARKS_LOSS.has(opened.file);
     if (nothing === "empty" && !marksLoss) return nothing;
     if (nothing === null && !isDamagedStore(e)) throw e;
+    if (nothing === null && isUnlocked && isSavedWhole(opened.file))
+      return withAppStoreLock(opened.file, () => reread(store, false));
     return setAside(store, opened.name, marksLoss, { nothing, error: e });
   }
 }

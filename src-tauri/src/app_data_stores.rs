@@ -12,12 +12,13 @@
 //!
 //! The plugin's save empties the file and then fills it. The stores in [`SAVED_WHOLE`] hold
 //! records that exist nowhere else, so the page saves them with [`app_store_save`]: a new file,
-//! renamed over the old one. When the memory stands in for a lost local-prs.json, it does so
+//! renamed over the old one. The page hands their damaged files to the step only with the store's
+//! lock in hand, if it got it. When the memory stands in for a lost local-prs.json, it does so
 //! without the approvals ([`drop_approvals`]).
 //!
 //! Known limits:
-//! - A change set in memory whose save hasn't run at the quit is lost. Of [`SAVED_WHOLE`], a save
-//!   that is running then is waited for.
+//! - A change set in memory whose save hasn't run at the quit is lost, unless a repair at the quit
+//!   writes it. Of [`SAVED_WHOLE`], a save that is running then is waited for.
 //! - At a quit the memory can hold a change whose save has just been refused; a repair writes it.
 //! - A damaged store file that is a link is moved aside as the link, and the new file is a plain one.
 //! - Nothing is flushed to the disk, so a power cut can still lose the last save. It can also cost
@@ -36,7 +37,8 @@
 //!   process writes a new file right after the move, when it fills an empty one of [`SAVED_WHOLE`]
 //!   right before their save or that one can't be read then, when their save fails, and when their
 //!   file is missing or can't be read, since the guard writes neither. An earlier step whose save
-//!   and way back both failed leaves a missing file, unless its save left a cut-off one.
+//!   and way back both failed leaves a missing file, unless its save left a cut-off or an
+//!   empty one.
 //! - Bytes that were read here are overwritten only once they are kept elsewhere, but for the next
 //!   limit and for a cut-off file that another process left where a failed save is undone. Bytes
 //!   another process writes at the same moment can be replaced: between the claim of the store's
@@ -560,7 +562,8 @@ pub async fn app_store_set_aside(
     .await
 }
 
-/// Takes no store lock: the caller can hold the store's, which isn't re-entrant.
+/// Takes no store lock: the caller can hold the store's, which isn't re-entrant. The page
+/// has asked for it before it hands over a damaged file of a store in [`SAVED_WHOLE`].
 fn step<M: Memory>(
     files: &impl Files,
     path: &Path,
@@ -701,10 +704,11 @@ fn act(
     aside.map_or(Err(cause), |aside| Ok(Some(aside)))
 }
 
-/// [`act`]'s save of a store in [`SAVED_WHOLE`]. `false` = another process, which a step without
-/// the store's lock doesn't keep out, saved a whole file between two tries. After an error the
-/// approvals stay out of the memory: it can be all that is left of the store. What is written is
-/// stripped itself too, since a page's own `set` can put one back into the memory meanwhile.
+/// [`act`]'s save of a store in [`SAVED_WHOLE`]. `false` = another process, which nothing keeps out
+/// where either side didn't get the store's lock, saved a whole file between two tries. After an
+/// error the approvals stay out of the memory: it can be all that is left of the store. What is
+/// written is stripped itself too, since a page's own `set` can put one back into the memory
+/// meanwhile.
 fn replace_whole(
     files: &impl Files,
     path: &Path,
@@ -840,20 +844,18 @@ fn put_back(files: &impl Files, path: &Path, kept: &Path) -> bool {
     is_back
 }
 
-/// Creates the store file, empty, so that a newer one is never replaced. On Unix it gets the mode
-/// of the kept file it stands in for, since settings.json can hold tokens; its owner can always
-/// read and write it.
+/// Creates the store file, empty, so that a newer one is never replaced. On Unix it gets the group
+/// and the mode of the kept file it stands in for ([`fsops::open_up_like`]), since settings.json
+/// can hold tokens; its owner can always read and write it.
 fn claim(path: &Path, kept: &Path) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         let file = options.mode(0o600).open(path)?;
         if let Ok(kept) = std::fs::metadata(kept) {
-            let mode = kept.permissions().mode() & 0o777 | 0o600;
-            // Where it fails, the owner alone can read the file.
-            let _ = file.set_permissions(PermissionsExt::from_mode(mode));
+            fsops::open_up_like(&file, &kept, kept.mode() & 0o777 | 0o600);
         }
     }
     #[cfg(not(unix))]
@@ -1100,6 +1102,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::fsops::test_support::put_in_another_group;
     use crate::proc_tree::test_support::HANG_GUARD;
     use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Node, Scan};
 
@@ -2222,9 +2226,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_kept_file_keeps_its_mode_and_passes_it_on() {
+    fn a_kept_file_keeps_its_group_and_mode_and_passes_them_on() {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         for (before, after) in [
             (0o600, 0o600),
             (0o640, 0o640),
@@ -2234,13 +2237,23 @@ mod tests {
             for (name, kept) in [(NAME, KEPT), (PRS, PRS_KEPT)] {
                 for memory in [json!({}), json!({ "a": 1 })] {
                     let (folder, path) = Folder::with(name, DAMAGED);
+                    let group = put_in_another_group(&path);
                     std::fs::set_permissions(&path, PermissionsExt::from_mode(before)).unwrap();
                     step_of(&Steered::default(), &store(&path, memory), true).unwrap();
-                    assert_eq!(mode(&folder.path(kept)), before, "{name} {before:o}");
-                    assert_eq!(mode(&path), after, "{name} {before:o}");
+                    let kept = folder.path(kept);
+                    assert_eq!(rights(&kept), (group, before), "{name} {before:o}");
+                    assert_eq!(rights(&path), (group, after), "{name} {before:o}");
                 }
             }
         }
+    }
+
+    /// The group and the rights of the file at `path`.
+    #[cfg(unix)]
+    fn rights(path: &Path) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::metadata(path).unwrap();
+        (file.gid(), file.mode() & 0o777)
     }
 
     #[test]
@@ -3236,6 +3249,23 @@ mod tests {
                 let (text, kept) = (saved(&records(false)), format!("{name}.damaged"));
                 let left = [(name, &*text), (&*kept, DAMAGED)];
                 folder.holds(&left[..if bytes.is_empty() { 1 } else { 2 }]);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_by_the_page_or_at_the_quit_opens_the_file_to_no_other_group() {
+        use std::os::unix::fs::PermissionsExt;
+        for at_quit in [false, true] {
+            let (folder, path) = Folder::with(PRS, DAMAGED);
+            let group = put_in_another_group(&path);
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+            // It writes the same bytes into that file.
+            repaired(&folder, PRS, DAMAGED, at_quit, &Steered::default());
+            folder.holds(&[(PRS, &saved(&records(false))), (PRS_KEPT, DAMAGED)]);
+            for file in [&path, &folder.path(PRS_KEPT)] {
+                assert_eq!(rights(file), (group, 0o640), "{at_quit}");
             }
         }
     }

@@ -73,6 +73,16 @@ export function peekRepoIdentity(repoPath: string): string | undefined {
   return memo.peek(repoPath);
 }
 
+/** Picks the queries of a `[family, repo]` key whose list shows the records stored under
+ *  `key`: it reads those of its repository's identity and those of its own path. */
+export function readsUnder(key: string) {
+  return ({ queryKey }: { queryKey: readonly unknown[] }): boolean => {
+    const repo = queryKey[1];
+    if (typeof repo !== "string") return false;
+    return repo === key || peekRepoIdentity(repo) === key;
+  };
+}
+
 /** {@link peekRepoIdentity} bounded by age — the seam for a query READER that would
  *  rather show the last identity than an error while a re-validation is failing.
  *  Reader-only by design: a bound is affordable where running out of it renders an
@@ -116,8 +126,9 @@ export async function repoIdentity(repoPath: string): Promise<string> {
     // other stores foldIdentityKey's once-per-session guard can leave it there, or
     // nothing moves it, and nothing on screen says so. A reader running out of grace
     // only renders an error body, which is visible and self-corrects. So a path
-    // resolved once never answers the raw path again; the TTL still heals a reused
-    // path within its window whenever git is answering at all.
+    // resolved once never answers the raw path again, unless a later answer of the
+    // command's was that path itself, as for a folder that is gone; the TTL still heals a
+    // reused path within its window whenever git is answering at all.
     return peekRepoIdentity(repoPath) ?? repoPath;
   }
 }

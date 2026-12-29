@@ -106,7 +106,8 @@ fn replace_file(
 
 /// [`atomic_write`] that keeps two things a write into the old file would keep: a `path` that is
 /// a link stays one, and its target is replaced; and on Unix the new file has the old one's mode
-/// before it has the name. A link to nothing is an error. Nothing is flushed to the disk.
+/// and group before it has the name ([`mode_like`] says what another owner or group changes).
+/// A link to nothing is an error. Nothing is flushed to the disk.
 pub(crate) fn atomic_overwrite(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -128,23 +129,52 @@ fn end_of_links(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Creates `temp` with `contents`, on Unix with the mode of `old` when that exists, set before
-/// the first byte is written. The group of `old` isn't kept. A mode that can't be read is an
-/// error, since the file could be open to more users without it.
+/// The mode of a new file that takes the place of one with the mode `old`. In a group of its own
+/// it gives the group nothing: the old one's rights were for other users. A new owner can always
+/// read and write it: the app may have reached the old one through its group's rights alone.
+#[cfg(any(unix, test))]
+fn mode_like(old: u32, has_old_owner: bool, has_old_group: bool) -> u32 {
+    const OF_GROUP: u32 = 0o2070;
+    const OWNER_READS_AND_WRITES: u32 = 0o600;
+    let mode = if has_old_group { old } else { old & !OF_GROUP };
+    if has_old_owner {
+        mode
+    } else {
+        mode | OWNER_READS_AND_WRITES
+    }
+}
+
+/// Gives `file`, which its owner alone can read yet, the group of `old` and then `mode`, as far as
+/// [`mode_like`] lets it. macOS gives a new file its folder's group. The group comes first, since a
+/// change of it can clear bits of the mode. Where the mode can't be set, the file stays the
+/// owner's alone.
+#[cfg(unix)]
+pub(crate) fn open_up_like(file: &std::fs::File, old: &std::fs::Metadata, mode: u32) {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+    let new = file.metadata().ok();
+    let has_old_owner = new.as_ref().is_some_and(|new| new.uid() == old.uid());
+    let has_old_group = new.is_some_and(|new| new.gid() == old.gid())
+        || fchown(file, None, Some(old.gid())).is_ok();
+    let mode = mode_like(mode, has_old_owner, has_old_group);
+    let _ = file.set_permissions(PermissionsExt::from_mode(mode));
+}
+
+/// Creates `temp` with `contents`, on Unix with the group and the mode of `old` when that exists
+/// ([`mode_like`]), set before the first byte is written. A mode that can't be read is an error,
+/// since the file could be open to more users without it.
 fn write_like(old: &Path, temp: &Path, contents: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     match std::fs::metadata(old) {
         Ok(old) => {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let mut options = std::fs::OpenOptions::new();
             let mut file = options
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(temp)?;
-            // Where it fails, the file stays the owner's alone.
-            let _ = file.set_permissions(old.permissions());
+            open_up_like(&file, &old, old.mode());
             return file.write_all(contents);
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
@@ -2037,6 +2067,34 @@ pub async fn open_with_program(program: String, path: String) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+    use std::os::unix::fs::{chown, MetadataExt};
+    use std::path::Path;
+
+    /// Gives the file at `path` a group that a new one beside it doesn't get, and answers it. Root
+    /// can take any group, everybody else one that they are in; without one, the file stays in the
+    /// group it has.
+    pub(crate) fn put_in_another_group(path: &Path) -> u32 {
+        let own = std::fs::metadata(path).unwrap().gid();
+        std::iter::once(own + 1)
+            .chain(groups())
+            .find(|group| *group != own && chown(path, None, Some(*group)).is_ok())
+            .unwrap_or(own)
+    }
+
+    /// The groups this process is in.
+    fn groups() -> Vec<libc::gid_t> {
+        // SAFETY: a size of 0 asks for the count alone, and writes nothing.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(count).unwrap()];
+        // SAFETY: `groups` has room for `count` ids; a list that grew since is an error.
+        let count = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        groups.truncate(usize::try_from(count).unwrap());
+        groups
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2655,6 +2713,91 @@ mod tests {
         std::fs::remove_file(&old).unwrap();
         atomic_overwrite(&old, b"new").unwrap();
         assert_eq!(mode(&old), mode(&new), "nobody closed it to others");
+    }
+
+    #[test]
+    fn a_new_file_in_another_group_gives_that_group_nothing() {
+        for (old, in_another) in [
+            (0o600, 0o600),
+            (0o640, 0o600),
+            (0o660, 0o600),
+            (0o644, 0o604),
+            (0o666, 0o606),
+            (0o777, 0o707),
+            // As `st_mode` has it, with the bit that runs a file as its group.
+            (0o102_750, 0o100_700),
+        ] {
+            assert_eq!(mode_like(old, true, true), old, "{old:o}");
+            assert_eq!(mode_like(old, true, false), in_another, "{old:o}");
+        }
+    }
+
+    #[test]
+    fn a_new_file_of_another_owner_lets_that_owner_read_and_write_it() {
+        for (old, in_its_group, in_another) in [
+            (0o600, 0o600, 0o600),
+            (0o640, 0o640, 0o600),
+            (0o260, 0o660, 0o600),
+            (0o060, 0o660, 0o600),
+            (0o460, 0o660, 0o600),
+            (0o006, 0o606, 0o606),
+            (0o100_570, 0o100_770, 0o100_700),
+        ] {
+            assert_eq!(mode_like(old, true, true), old, "{old:o}");
+            assert_eq!(mode_like(old, false, true), in_its_group, "{old:o}");
+            assert_eq!(mode_like(old, false, false), in_another, "{old:o}");
+        }
+    }
+
+    /// Only root can give the old file another owner. Root can open every file, so the mode counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_never_closed_to_its_new_owner() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (old, temp) = (dir.path().join("old"), dir.path().join("temp"));
+        std::fs::write(&old, "old").unwrap();
+        let own = old.metadata().unwrap().uid();
+        let written = |mode| {
+            std::fs::set_permissions(&old, PermissionsExt::from_mode(mode)).unwrap();
+            write_like(&old, &temp, b"new").unwrap();
+            let new = temp.metadata().unwrap();
+            std::fs::remove_file(&temp).unwrap();
+            (new.uid(), new.mode() & 0o7777)
+        };
+        for mode in [0o260, 0o060, 0o400] {
+            assert_eq!(written(mode), (own, mode), "the owner's own choice");
+        }
+        // SAFETY: takes no argument and can't fail.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        chown(&old, Some(own + 1), None).unwrap();
+        for mode in [0o260, 0o060] {
+            assert_eq!(written(mode), (own, 0o660), "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_has_the_old_ones_group_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (old, temp) = (dir.path().join("old"), dir.path().join("temp"));
+        std::fs::write(&old, "old").unwrap();
+        for is_in_another in [false, true] {
+            let group = if is_in_another {
+                test_support::put_in_another_group(&old)
+            } else {
+                old.metadata().unwrap().gid()
+            };
+            std::fs::set_permissions(&old, PermissionsExt::from_mode(0o640)).unwrap();
+            write_like(&old, &temp, b"new").unwrap();
+            let new = temp.metadata().unwrap();
+            assert_eq!((new.gid(), new.mode() & 0o7777), (group, 0o640));
+            assert_eq!(std::fs::read(&temp).unwrap(), b"new");
+            std::fs::remove_file(&temp).unwrap();
+        }
     }
 
     #[test]

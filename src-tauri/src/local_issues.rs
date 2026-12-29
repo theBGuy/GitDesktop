@@ -1,12 +1,13 @@
 //! Local-issue storage core for the MCP server's write/read tools.
 //!
 //! **Local issues are GitDesktop's own app-data issue tracker** — no forge or remote
-//! writes are involved (they are NOT GitHub/GitLab issues). The GUI holds them in a Tauri
-//! Store plugin store that it saves through `app_store_save` (`src/lib/issues/local.ts`);
-//! this module is the headless mirror the MCP server uses to read/modify the SAME file.
-//! It is a direct parallel of [`crate::local_prs`] — see that module for the full
-//! storage-dir / Value-round-trip / statelessness contract, which applies identically
-//! here (only the store filename and the record shape differ).
+//! writes are involved (they are NOT GitHub/GitLab issues). The GUI holds them in a
+//! Tauri Store plugin store that it saves through `app_store_save`
+//! (`src/lib/issues/local.ts`); this module is the headless mirror the MCP server
+//! uses to read/modify the SAME file. It is a direct parallel of [`crate::local_prs`]
+//! — see that module for the full storage-dir / Value-round-trip / statelessness
+//! contract, which applies identically here (only the store filename and the record
+//! shape differ).
 //!
 //! ## Storage-dir mirroring contract
 //!

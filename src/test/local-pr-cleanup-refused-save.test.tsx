@@ -1,6 +1,7 @@
 // The cleanup of a deleted or closed pull request's unfinished update, over the real store: the
 // worktree holds the user's conflict work, so a delete or close whose save is refused must not
-// reach the hook through a list that is read while that save goes on.
+// reach the hook through a list that is read while that save goes on, nor may a relocate, which
+// takes the records away from the location that is still on screen.
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -22,6 +23,7 @@ vi.mock("@/lib/tauri/invoke", async (original) => {
     ...real,
     invoke: (async (command: string, args: { repoPath: string }) => {
       if (command === "git_repo_identity") return `${args.repoPath}/.git`;
+      if (command === "review_notes_relocate") return undefined;
       throw new Error(`unexpected ${command}`);
     }) as typeof real.invoke,
   });
@@ -139,6 +141,25 @@ it.each([
     await pause();
     expect(h.discard).not.toHaveBeenCalled();
     expect(file.text).toBe(fileWith(PR, OTHER));
+  },
+);
+
+it.each([
+  ["at the first try", []],
+  ["at the second", ["fails" as const]],
+])(
+  "keeps the worktree when a relocate has moved the records %s and the old location is still open",
+  async (_when, nextSaves) => {
+    const { file } = await mounted();
+    const { migrateRepoData } = await import("@/lib/repo-data-migration");
+    file.nextSaves = nextSaves;
+    const moved = "C:/repos/moved";
+    await act(() => migrateRepoData(REPO, moved));
+    expect(JSON.parse(file.text ?? "")).toEqual({
+      [`${moved}/.git`]: JSON.parse(JSON.stringify([PR, OTHER])),
+    });
+    await pause();
+    expect(h.discard).not.toHaveBeenCalled();
   },
 );
 

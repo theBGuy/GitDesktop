@@ -387,7 +387,7 @@ describe("an approval that only memory holds", () => {
   );
 
   it.each(UNPROVEN.slice(0, 2))(
-    "a withdrawal over a file that is %s reaches the file, with every other approval",
+    "a withdrawal over a file that is %s reaches the file, and every other approval goes too",
     async (_name, text) => {
       const { file, store } = await opened(TWO);
       file.text = text;
@@ -669,13 +669,13 @@ describe("an approval that only memory holds", () => {
     expect((await store.readLocalPrFromDisk(REPO, "a"))?.approved).toBe(false);
   });
 
-  it("the list's reload over a damaged file leaves them out, without the lock", async () => {
+  it("the list's reload over a damaged file leaves them out, and asks for the lock once", async () => {
     const { file, store } = await opened(TWO);
     file.text = DAMAGED;
     await store.reloadLocalPrs();
     expect(approvals(file.text)).toEqual([]);
     expect((await store.listLocalPrs(REPO))[0].approved).toBe(false);
-    expect(h.events).toEqual([]);
+    expect(h.events).toEqual(["lock local-prs.json", "release"]);
     expect(file.writes).toEqual([]);
   });
 
