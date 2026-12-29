@@ -922,6 +922,7 @@ const SLOT_HOSTS = [
   "src/features/agent/panel/ChangesPane.tsx",
   "src/features/compare/BranchDiffView.tsx",
   "src/features/history/CommitDetailView.tsx",
+  "src/features/history/CommitRangeView.tsx",
   "src/features/history/FileHistoryDialog.tsx",
   "src/features/pulls/PrCommitDetail.tsx",
   "src/features/pulls/RemotePrViewParts.tsx",

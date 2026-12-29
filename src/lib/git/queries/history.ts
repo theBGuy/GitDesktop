@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import * as api from "../api";
 import type { DiffStatEntry } from "../types";
@@ -108,22 +108,46 @@ const commitFileDiffOptions = (
     networkMode: "always",
   });
 
-export function useCommitDetails(repo: string, hash: string | null) {
-  return useQuery({
-    ...commitDetailsOptions(repo, hash ?? ""),
-    enabled: hash !== null,
-    // Keep the prior commit's content on screen while the next loads, so
-    // arrowing through history doesn't flash a skeleton on every step.
-    placeholderData: keepPreviousDataForRepo(repo),
-  });
+/** Keeps the prior commit's content on screen while the next loads, so arrowing
+ *  through history doesn't flash a skeleton on every step. The exception is a
+ *  view its host had hidden: the host changes `round` as it brings the view back,
+ *  and what a read showed before that takes no part until the read has answered
+ *  since. */
+function usePriorCommit(repo: string, round: number) {
+  const [answeredIn, setAnsweredIn] = useState(round);
+  const answered = answeredIn === round;
+  return {
+    placeholderData: answered ? keepPreviousDataForRepo(repo) : undefined,
+    /** Call in render with the read's data: while unanswered it is its own. */
+    note: (data: unknown) => {
+      if (!answered && data !== undefined) setAnsweredIn(round);
+    },
+  };
 }
 
-export function useCommitFiles(repo: string, hash: string | null) {
-  return useQuery({
+/** `round`: see {@link usePriorCommit}; left out by a host that never hides the
+ *  view under another. */
+export function useCommitDetails(repo: string, hash: string | null, round = 0) {
+  const prior = usePriorCommit(repo, round);
+  const query = useQuery({
+    ...commitDetailsOptions(repo, hash ?? ""),
+    enabled: hash !== null,
+    placeholderData: prior.placeholderData,
+  });
+  prior.note(query.data);
+  return query;
+}
+
+/** `round` as {@link useCommitDetails} takes it. */
+export function useCommitFiles(repo: string, hash: string | null, round = 0) {
+  const prior = usePriorCommit(repo, round);
+  const query = useQuery({
     ...commitFilesOptions(repo, hash ?? ""),
     enabled: hash !== null,
-    placeholderData: keepPreviousDataForRepo(repo),
+    placeholderData: prior.placeholderData,
   });
+  prior.note(query.data);
+  return query;
 }
 
 /** `enabled` lets a caller hold the fetch off while its `file` argument is still

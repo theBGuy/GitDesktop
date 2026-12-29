@@ -234,13 +234,17 @@ impl<O: Outside> Manager<O> {
 
     async fn ask_agent(&self, parent: &str, input: serde_json::Value) -> Result<One, Answer> {
         let asking = Asking::of_call(input).map_err(Answer::refused)?;
+        // Before the settings are read: the turn can end meanwhile.
+        let handle = self.list().row(parent).and_then(|row| row.handle);
+        let turn_id = match &handle {
+            Some(handle) => handle.turn_that_asks().await.ok().flatten(),
+            None => None,
+        };
         self.may_agents_ask().await?;
         // One without an actor has no turn that could ask.
-        let handle = self.list().row(parent).and_then(|row| row.handle);
-        let no_turn = || Answer::refused(asks_text::NO_TURN);
-        let handle = handle.ok_or_else(no_turn)?;
-        let turn_id = handle.turn_that_asks().await.ok().flatten();
-        let turn_id = turn_id.ok_or_else(no_turn)?;
+        let Some((handle, turn_id)) = handle.zip(turn_id) else {
+            return Err(Answer::refused(asks_text::NO_TURN));
+        };
         let (one, end) = self.0.asks.add(parent, turn_id, asking)?;
         if let Some(end) = end {
             tokio::spawn(self.clone().run_other(one.clone(), handle, end));

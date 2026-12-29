@@ -233,6 +233,24 @@ const REFSPEC_ALLOWLIST = [
       "validates with validate_branch_name in the Branch arm; the full ref is update-ref's compare-and-swap target, never a refspec",
   },
   {
+    file: "git/init_folder.rs",
+    fn: "first_branch",
+    rationale:
+      "read-only `check-ref-format` of a new repository's first branch (never a refspec); validates with validate_branch_name at fn entry",
+  },
+  {
+    file: "git/init_folder.rs",
+    fn: "init_on",
+    rationale:
+      "symbolic-ref's target in a repository just made (never a refspec); every caller passes a name that first_branch has validated",
+  },
+  {
+    file: "git/junction_guard.rs",
+    fn: "switch_targets",
+    rationale:
+      "read-only rev-parse and diff of where a switch leads (never a refspec); both callers (checkout_branch, switch_autostash) validate the name with validate_ref_name first",
+  },
+  {
     file: "git/ops.rs",
     fn: "fast_import_chain",
     rationale:
@@ -3744,7 +3762,6 @@ export const PLAIN_GIT_RUNNERS = new Set([
 ]);
 export const UNGUARDED_GIT_RUNNERS = new Set([
   "run_git_mutating",
-  "run_git_mutating_raw",
   "run_git_mutating_input",
   "run_git_raw_index_retry",
   "run_git_as_stored",

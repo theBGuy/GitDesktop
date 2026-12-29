@@ -349,7 +349,10 @@ mod child_repo {
         run_git_raw, run_git_raw_env, run_git_raw_input_env, GitOutput, DEFAULT_TIMEOUT,
     };
     use crate::git::types::SubmoduleCheckout;
-    use crate::git::worktree::{check_removal, remove_checked, REFUSED, SHOW_UNTRACKED};
+    use crate::git::worktree::{
+        check_before_removal, check_removal, live_worktree_is_there, remove_checked, REFUSED,
+        SHOW_UNTRACKED,
+    };
 
     /// Why a folder isn't usable: its checkout state, and git's or the check's line.
     pub(super) type Unusable = (SubmoduleCheckout, Option<String>);
@@ -547,9 +550,9 @@ mod child_repo {
             let removal = Removal::of_worktree_in(&linked.common, listed).await?;
             // Asked from the folder: with the module repo as cwd, git dies while that repo's
             // `core.worktree` names a folder that is gone.
-            let ask = || check_removal(listed, listed);
-            let check = match !force && removal.has_links() {
-                true => ask().await,
+            let is_asked = !force && removal.has_links();
+            let check = match is_asked {
+                true => check_before_removal(listed, listed).await,
                 false => Check::Unknown,
             };
             if let Check::Refuses(stderr) = check {
@@ -560,6 +563,15 @@ mod child_repo {
                 };
                 let is_gone = admin_gone(&self.git_dir);
                 return Ok(Some(linked_removal_result(Ok(refused), is_gone)));
+            }
+            // Over the same state `remove_worktree_after` refuses. Without the admin dir the
+            // folder has no list to read, and one that can't be read counts as live.
+            if is_asked
+                && check == Check::Unknown
+                && !admin_gone(&self.git_dir)
+                && live_worktree_is_there(listed, listed).await
+            {
+                return Ok(Some(Err(UNCHECKED.to_string())));
             }
             let pin = format!("--git-dir={}/", linked.common.trim_end_matches('/'));
             let mut argv = vec![pin.as_str(), "worktree", "remove"];
@@ -580,7 +592,8 @@ mod child_repo {
                     let mut argv = argv.clone();
                     argv.insert(argv.len() - 2, "--force");
                     let forced = run_git_raw(Some(&linked.common), &argv, timeout);
-                    Box::pin(remove_checked(&removal, git, ask(), forced)).await
+                    let again = check_removal(listed, listed);
+                    Box::pin(remove_checked(&removal, git, again, forced)).await
                 }
                 _ => removal.run(force, git).await,
             };
@@ -669,6 +682,9 @@ mod child_repo {
             .await
         }
     }
+
+    /// Why the data of a linked worktree stays that git's check gave no answer over.
+    pub(super) const UNCHECKED: &str = "git couldn't check its worktree for changes";
 
     /// V3's refusal clause.
     const NOT_ITS_WORK_TREE: &str =
@@ -2142,11 +2158,15 @@ mod tests {
                 stray.push(format!("{name}({cwd}"));
             }
         }
-        const FOLDER_SINKS: [&str; 4] = [
+        // `ChildRepo::resolve` takes it as the parent of a nested submodule, and `refuse_with`
+        // reads the disk there while its git runs through the `Git` it is given.
+        const FOLDER_SINKS: [&str; 6] = [
             "working_tree_lock",
             "network_lock",
             "crate::forge::credential_config_for_remote",
             "PathBuf::from",
+            "ChildRepo::resolve",
+            "refuse_with",
         ];
         const STRING_RECEIVERS: [&str; 2] = ["scratch", "file_name()"];
         // Display only: `kept` is the path Remove names in its report, never a cwd.
@@ -3499,6 +3519,49 @@ mod tests {
                     assert_linked(&link, &data);
                     assert!(link.join("a.txt").exists());
                 }
+            }
+        }
+
+        /// A change can show only behind the link, which is a folder while git looks.
+        #[tokio::test]
+        async fn a_live_worktree_that_nobody_could_check_keeps_its_data() {
+            for (unanswered, is_removed) in [(2, false), (1, true)] {
+                let f = Fixture::new("away\n").await;
+                let (link, data) = f.link("away", &f.away);
+                let (expiry, asked) = crate::git::worktree::unanswered_checks(unanswered);
+                let removed = crate::git::runner::GIT_RUN_EXPIRY.scope(expiry, f.remove(false));
+                let words = ["worktree", "remove"];
+                let (removed, gits) = spawns_with(&words, || (), removed).await;
+                assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+                if is_removed {
+                    assert_eq!(removed, Ok(()));
+                    assert!(!is_there(&f.folder) && !Path::new(&f.admin).exists());
+                } else {
+                    assert_eq!(removed, Err(child_repo::UNCHECKED.to_string()));
+                    assert_eq!(gits, Vec::<Vec<String>>::new());
+                    assert!(f.folder.join("dep.txt").exists());
+                    assert!(f.folder.join(".git").is_file());
+                    assert!(Path::new(&f.admin).is_dir());
+                    assert_linked(&link, &data);
+                }
+                assert_whole(&f.away);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_forced_removal_and_one_without_a_link_ask_nothing() {
+            for (force, is_linked) in [(true, true), (true, false), (false, false)] {
+                let f = Fixture::new("away\n").await;
+                if is_linked {
+                    f.link("away", &f.away);
+                }
+                let (removed, gits) = spawns_with(&[], || (), f.remove(force)).await;
+                assert_eq!(removed, Ok(()));
+                let case = format!("force={force} linked={is_linked}: {gits:?}");
+                println!("{case}");
+                assert_eq!(gits.len(), 1, "{case}");
+                assert!(gits[0].iter().any(|arg| arg == "remove"), "{case}");
+                assert_whole(&f.away);
             }
         }
 

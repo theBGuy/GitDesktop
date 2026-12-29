@@ -21,6 +21,8 @@ export interface ErrorPresentation {
   long: boolean;
   /** The next-step line a toast shows under the summary. */
   hint?: string;
+  /** Where the user can put the cause right. The toast and Details lead there. */
+  fix?: "git-identity";
   /** The composed toast's View target, carried so Details can still offer it:
    *  the toast is dismissed the moment Details opens. Never set by `presentError`. */
   link?: { url: string; label: string };
@@ -1079,6 +1081,52 @@ export function isDirtyTreeRefusal(e: unknown): boolean {
   return DIRTY_TREE_MARKERS.some((m) => lower.includes(m));
 }
 
+/** Why git refused a commit for want of an author, or null for any other error:
+ *  `missing` when it has no name or email, `unusable` when the name it was given is
+ *  blank or has nothing git keeps, which it says without the "tell me" line.
+ *  Whole lines, never substrings: a commit message or a path can quote them.
+ *  `identity_refusal` in src-tauri/src/git/init_folder.rs matches the same three
+ *  lines before a repository is made, and the two must stay the same. */
+function identityRefusal(error: unknown): "missing" | "unusable" | null {
+  if (!isAppError(error) || error.kind !== "git") return null;
+  const detail = appErrorDetail(error.kind, error.message ?? "");
+  const lines = `${detail}\n${gitStderr(error)}`.split(/\r?\n/);
+  if (lines.includes("*** Please tell me who you are.")) return "missing";
+  return lines.some(
+    (line) =>
+      line.startsWith("fatal: empty ident name") ||
+      line.startsWith("fatal: name consists only of disallowed characters"),
+  )
+    ? "unusable"
+    : null;
+}
+
+/** Whether git refused a commit because it has no usable name or email for it. */
+export function isIdentityUnknown(error: unknown): boolean {
+  return identityRefusal(error) !== null;
+}
+
+const IDENTITY_COPY = {
+  missing: {
+    summary: "Git doesn't have your name and email yet",
+    hint: "Add them in Settings.",
+  },
+  unusable: {
+    summary: "Git can't use your name",
+    hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
+  },
+};
+
+/** First lines from `git/ops.rs` that say where the user's work stands (edits put
+ *  aside, a branch or checkout not put back, a rebase left in progress). Only their
+ *  text says it, so they outrank a cause named below them. */
+const STANDING_VERDICTS = [
+  "are in Stashes",
+  "rollback also failed",
+  "rollback restored",
+  "left in progress",
+];
+
 /** The `PullWouldDrop` string fields the decision flow actually consumes — the
  *  five SHAs and refs it hands back to git, plus the message it may present. */
 const PULL_WOULD_DROP_STRINGS = [
@@ -1379,6 +1427,19 @@ export function presentError(e: unknown): ErrorPresentation {
     const rolledBack =
       !SUBJECT_ECHO_LINE.test(verdictLine) &&
       ROLLBACK_VERDICTS.some((v) => verdictLine.includes(v));
+    // Ahead of every arm but the standing verdicts: the rest name no cause the user
+    // can fix here.
+    const identity = STANDING_VERDICTS.some((v) => verdictLine.includes(v))
+      ? null
+      : identityRefusal(e);
+    if (identity !== null)
+      return {
+        label,
+        ...IDENTITY_COPY[identity],
+        fix: "git-identity",
+        fullText,
+        long: true,
+      };
     const isConflict =
       !rolledBack && CONFLICT_MARKERS.some((m) => m.test(combined));
     // A rejection reason is read from the COMBINED text: it rides the `stderr`

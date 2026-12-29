@@ -7093,6 +7093,17 @@ pub async fn gh_pr_checkout_worktree(
     let run = Box::pin(async {
         // That wait is long enough for the user to make this branch.
         refuse_changed_branch(&repo_path, &pr, local, existed, path).await?;
+        crate::git::pr_checkout::refuse_gh_worktree_over_links(
+            &state,
+            &repo_path,
+            &resolved,
+            local,
+            oid,
+            force,
+            number,
+            &gh_checkout_source_from(pr.clone(), lens.as_deref(), number)?,
+        )
+        .await?;
         let pre = checkout_pre_spawn_gate(
             &repo_path,
             path,
@@ -22983,6 +22994,7 @@ mod checkout_source_tests {
             }
             for name in [
                 "refuse_changed_branch",
+                "refuse_gh_worktree_over_links",
                 "checkout_pre_spawn_gate",
                 "run_gh",
                 "divergence_error",
@@ -23006,6 +23018,12 @@ mod checkout_source_tests {
             }
             if look.at().end > gate.at().start {
                 return Err("looks before the gate".into());
+            }
+            // It can wait for a fetch, and nothing may wait between the gate and gh.
+            let links = s.calls("refuse_gh_worktree_over_links");
+            let links = links.filter(|c| c.chain_names() == ["await", "?"]);
+            if !links.first().is_some_and(|c| c.at().end < gate.at().start) {
+                return Err("looks for junctions before the gate".into());
             }
             Ok(())
         };
@@ -23045,6 +23063,18 @@ mod checkout_source_tests {
                 "local, existed, path)",
                 "local, false, path)",
                 "looks at the branch as it was named",
+            ),
+            (
+                "a look for junctions that goes on",
+                "number)?,\n        )\n        .await?;",
+                "number)?,\n        )\n        .await.ok();",
+                "looks for junctions before the gate",
+            ),
+            (
+                "no look for junctions",
+                "refuse_gh_worktree_over_links(",
+                "other(",
+                "refuse_gh_worktree_over_links is in the run",
             ),
             (
                 "no drop",

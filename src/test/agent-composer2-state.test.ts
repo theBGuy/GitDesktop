@@ -447,6 +447,11 @@ describe("what draws the composer again", () => {
     ["a queued message", { kind: "queueChanged", queue: [queued("q")] }, true],
     ["a request", { kind: "requestOpened", request: approval() }, true],
     [
+      "a change that waits for the next turn",
+      { kind: "nextTurnChanged", nextTurn: ["permission"] },
+      true,
+    ],
+    [
       "the turn's end",
       { kind: "turnEnded", turnId: "t1", outcome: "interrupted" } as PageEvent,
       true,

@@ -57,7 +57,7 @@ pub(crate) async fn git_submodule_refs_core(
 /// missing object and lists nothing, while this one lists it and one batch-check
 /// sorts it out (measured). A failed remotes read fails the listing: a guessed
 /// split would leak session branches.
-async fn submodule_refs_capped(
+pub(super) async fn submodule_refs_capped(
     repo_path: &str,
     path: &str,
     cap: usize,

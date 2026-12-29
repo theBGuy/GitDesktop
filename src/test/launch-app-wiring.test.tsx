@@ -65,6 +65,7 @@ const h = vi.hoisted(() => {
     windowFocus: undefined as ((focused: boolean) => void) | undefined,
     cloneRepo: vi.fn<() => Promise<string>>(),
     forgeClone: vi.fn<() => Promise<string>>(),
+    /** Answers the new repository's folder; the mock below makes the answer of it. */
     createRepo: vi.fn<() => Promise<string>>(),
     /** What a path's validation waits for, when a test holds it. */
     validating: new Map<string, Promise<void>>(),
@@ -96,7 +97,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   },
   cloneRepo: () => h.cloneRepo(),
   forgeClone: () => h.forgeClone(),
-  createRepo: () => h.createRepo(),
+  createRepo: async () => ({ root: await h.createRepo(), setupError: null }),
+  gitCommitIdentity: async () => ({ kind: "known" }),
   validateRepo: async (path: string): Promise<RepoInfo> => {
     await h.validating.get(path);
     return { root: path, name: path.split("/").at(-1) ?? "" };

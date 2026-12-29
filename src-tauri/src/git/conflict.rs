@@ -13,6 +13,7 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
+use crate::git::junction_guard::{self, Writes};
 use crate::git::runner::{
     acquire_repo_lock, run_git, run_git_raw, run_git_raw_index_retry, GitOutput, DEFAULT_TIMEOUT,
     LOCK_WAIT_TIMEOUT,
@@ -820,6 +821,8 @@ pub(crate) async fn git_checkout_conflict_side_core(
         return Err(AppError::InvalidArgument(NOT_CONFLICTED_REFUSAL.into()));
     }
 
+    let side = Writes::Files(std::slice::from_ref(&path));
+    junction_guard::refuse(&repo_path, "Resolve", &[side]).await?;
     run_git(
         Some(&repo_path),
         &["checkout", flag, "--", &spec],

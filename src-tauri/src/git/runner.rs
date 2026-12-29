@@ -53,11 +53,12 @@ const TEST_GIT_ENV: [(&str, &str); 7] = [
 /// Inherited config and repository redirects removed from every test-build git spawned
 /// through the runner or [`TestGitEnv`], after [`TEST_GIT_ENV`] and before the caller's
 /// pairs. Bound: git's `local_repo_env` at v2.51.1 minus `GIT_CONFIG_COUNT`, plus
-/// `GIT_TEMPLATE_DIR` and the names below it. `GIT_CONFIG_COUNT` is absent because
+/// `GIT_TEMPLATE_DIR` and the names below it; the author and committer ones are there because
+/// they outrank every config a test sets. `GIT_CONFIG_COUNT` is absent because
 /// [`TEST_GIT_ENV`] sets it; `GIT_CEILING_DIRECTORIES` stays because it only narrows
 /// discovery and a site sets it before `.test_git_env()`.
 #[cfg(test)]
-const TEST_GIT_ENV_REMOVED: [&str; 21] = [
+const TEST_GIT_ENV_REMOVED: [&str; 25] = [
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_GRAFT_FILE",
     "GIT_NO_REPLACE_OBJECTS",
@@ -79,6 +80,10 @@ const TEST_GIT_ENV_REMOVED: [&str; 21] = [
     "GIT_DEFAULT_REF_FORMAT",
     "GIT_PREFIX",
     "GIT_QUARANTINE_PATH",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
 ];
 /// Gives a test-build git the hermetic env: `TEST_GIT_ENV`'s pairs, then
 /// `TEST_GIT_ENV_REMOVED`'s removals. Call it before the site's own `.env`s, which win.
@@ -634,6 +639,10 @@ pub(super) async fn run_git_spawn(
     // Before the caller's pairs, which win over it.
     #[cfg(test)]
     cmd.test_git_env();
+    #[cfg(test)]
+    let _ = TEST_GLOBAL_CONFIG.try_with(|file| {
+        cmd.env("GIT_CONFIG_GLOBAL", file);
+    });
     cmd.envs(envs.iter().copied());
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -950,27 +959,6 @@ pub async fn run_git_mutating(
     run_git_mutating_input(state, repo_path, args, None, timeout).await
 }
 
-/// `run_git_mutating` without its non-zero-exit verdict: same lock and same
-/// one-shot index.lock retry, but the raw output comes back so the caller can
-/// read STDOUT on failure. [`GitOutput::full_failure_text`] is the shaping those
-/// callers share; [`GitOutput::failure_text`] only suits the ones whose failure
-/// lands on stdout ALONE, which is merge.
-pub async fn run_git_mutating_raw(
-    state: &AppState,
-    repo_path: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> AppResult<GitOutput> {
-    let domain = state.working_tree_lock(repo_path).await;
-    let _guard = acquire_repo_lock(
-        &domain,
-        LOCK_WAIT_TIMEOUT,
-        holder_label(subcommand_of(args)),
-    )
-    .await?;
-    run_git_raw_index_retry(repo_path, args, timeout).await
-}
-
 /// How long a mutating run waits before its one retry over an index.lock.
 pub(crate) const INDEX_LOCK_RETRY_DELAY: Duration = Duration::from_millis(300);
 
@@ -1184,6 +1172,10 @@ tokio::task_local! {
     /// Told each git argv (without the runner's own `-c` pairs) just before it spawns,
     /// so a test can count and order the reads one operation makes.
     pub(crate) static GIT_SPAWN_LOG: Arc<dyn Fn(&[&str]) + Send + Sync>;
+
+    /// The test's own global config file, for every git in its scope: for code under test
+    /// that makes its runs itself, where no caller can pass a `GIT_CONFIG_GLOBAL` pair.
+    pub(crate) static TEST_GLOBAL_CONFIG: PathBuf;
 
     /// Asked, with each git argv (without the runner's own `-c` pairs), for a future that
     /// ends that run as its own budget's timeout when it completes; `None` leaves the run
@@ -2574,13 +2566,19 @@ mod config_tests {
 
     /// Every repository-local name git itself clears is removed, except
     /// `GIT_CONFIG_COUNT` (`TEST_GIT_ENV` sets it, so an inherited count never holds), and
-    /// so is the template dir.
+    /// so are the template dir and the names that outrank a test's own author and committer.
     #[test]
     fn removed_env_covers_gits_local_repo_env() {
         for name in GIT_LOCAL_REPO_ENV
             .into_iter()
             .filter(|n| *n != "GIT_CONFIG_COUNT")
-            .chain(["GIT_TEMPLATE_DIR"])
+            .chain([
+                "GIT_TEMPLATE_DIR",
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+            ])
         {
             assert!(
                 TEST_GIT_ENV_REMOVED.contains(&name),

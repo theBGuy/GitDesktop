@@ -181,6 +181,9 @@ const hist = () => st().navHistory;
 const entries = (): readonly NavEntry[] =>
   currentSegment(hist())?.entries ?? [];
 const lens = () => currentSegment(hist())?.lens ?? null;
+/** The user's own click on one row of History. */
+const pick = (hash: string) =>
+  st().pickCommits(hash, { hashes: [hash], anchor: hash, unbroken: true });
 const tabs = () => entries().map((e) => e.tab);
 const current = (): NavEntry => entries()[hist().index];
 
@@ -481,12 +484,7 @@ describe("unmarked same-tab selections update in place", () => {
       { selectedFile: file("a") },
       () => st().advanceSelectedFile(file("b")),
     ],
-    [
-      "selectCommit",
-      "history",
-      { selectedCommitHash: "a" },
-      () => st().selectCommit("b"),
-    ],
+    ["pickCommits", "history", { selectedCommitHash: "a" }, () => pick("b")],
     [
       "clearSelectedCommit",
       "history",
@@ -660,7 +658,7 @@ describe("marked selections", () => {
     const before = hist();
     st().selectIssue(issue(9));
     st().markLinkHop();
-    st().selectCommit("abc");
+    pick("abc");
     expect(hist()).toBe(before);
   });
 });
@@ -919,7 +917,7 @@ describe("History's commit reveal marker", () => {
   it("a pick inside History, a pruned selection and a repository switch each drop it", () => {
     enterRepo();
     st().openCommit(X);
-    st().selectCommit(Y);
+    pick(Y);
     expect(st().pendingCommitReveal).toBeNull();
 
     st().openCommit(X);
@@ -1039,7 +1037,7 @@ describe("in-store hop marks", () => {
   it("openCommit on the History tab pushes when the commit changes", () => {
     enterRepo();
     st().setRepoTab("history");
-    st().selectCommit("a");
+    pick("a");
     st().openCommit("b");
     expect(entries().map((e) => e.selection)).toEqual([
       { selectedFile: null },
@@ -1289,7 +1287,7 @@ describe("invariants over a scripted session", () => {
     st().setRepoTab("agent");
     for (let i = 0; i < NAV_HISTORY_CAP + 5; i++) {
       st().markLinkHop();
-      st().selectCommit(`c${i}`);
+      pick(`c${i}`);
       st().setRepoTab(i % 2 === 0 ? "history" : "tags");
     }
     st().goBack();

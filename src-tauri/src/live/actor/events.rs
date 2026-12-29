@@ -3,6 +3,7 @@
 use super::requests::allow_once;
 use super::*;
 use crate::live::artifacts;
+use crate::live::driver::opened_without;
 
 impl<H: Host> Actor<H> {
     pub(super) fn driver_event(&mut self, event: DriverEvent) -> AppResult<()> {
@@ -469,17 +470,14 @@ impl<H: Host> Actor<H> {
         self.held.clear();
         let prompt = plain_prompt(&prompt.unwrap_or_default());
         let mut turn = self.new_turn(new_id(), prompt.clone(), Trigger::Agent);
-        turn.agent = self.agent;
-        if let Some(runs) = &self.applied {
-            // The record may already say what the next turn is to run with.
-            turn.model.clone_from(&runs.model);
-            turn.effort.clone_from(&runs.effort);
-            (turn.access, turn.permission) = (runs.access, runs.permission);
-        }
+        // The record and the driver may already have what waits for the next turn of ours.
+        let has = self.cli_has.clone();
+        let has = has.unwrap_or_else(|| Has::of(&self.session.record));
+        has.write_to(&mut turn);
         self.others.begins();
         let id = turn.id.clone();
         self.record(SessionEvent::TurnStarted { turn })?;
-        let mut running = Running::new(id.clone(), prompt);
+        let mut running = Running::new(id.clone(), prompt, has);
         (running.asked, running.sent, running.heard) = (true, true, true);
         self.goes_on_with(running);
         self.told(&id)?;
@@ -610,6 +608,18 @@ impl<H: Host> Actor<H> {
         let id = turn.id.clone();
         let asked = turn.asked && turn.end.is_none() && !turn.stopping;
         turn.heard &= !asked;
+        // Only while it opens: a message that has gone out brings the rest.
+        let opening = turn.ready.as_ref().filter(|_| !turn.asked);
+        let without = opening.map(|ready| opened_without(self.agent, &ready.settings, false));
+        // The driver gives the new conversation the instructions it holds, which are this turn's.
+        self.handed = self.turn_record(&id).map(mode_of);
+        let style = self.turn_record(&id).map(|turn| turn.research_style);
+        if let (Some(has), Some(style)) = (&mut self.cli_has, style) {
+            has.surely_takes_style(style);
+            if let Some(without) = &without {
+                has.was_opened_without(without);
+            }
+        }
         self.note(&id, "fresh", reason)?;
         // The driver holds the prompt until it gets the conversation with it.
         if asked {

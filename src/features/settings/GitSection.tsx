@@ -1,5 +1,12 @@
-import { useEffect, useEffectEvent } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { SelectClipText } from "@/components/select-clip-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +28,7 @@ import {
   useSetGlobalIdentity,
   useSetLocalIdentity,
 } from "@/lib/git/queries";
+import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 
 /** core.autocrlf choices; the sentinel "default" maps to an unset value (Base
@@ -45,6 +53,8 @@ const AUTOCRLF_ITEMS: Record<string, string> = Object.fromEntries(
   AUTOCRLF_OPTIONS.map((o) => [o.value, o.label]),
 );
 
+const IDENTITY_FIELDS = ["name", "email"] as const;
+
 /**
  * Global git identity (config --global user.name/email). Lives in gitconfig,
  * not app settings, so it applies immediately with its own Save — same
@@ -58,10 +68,11 @@ export function GitIdentitySection() {
     defaultValues: { name: "", email: "" },
     onSubmit: async ({ value }) => {
       try {
-        await setIdentity.mutateAsync({
-          name: value.name.trim(),
-          email: value.email.trim(),
-        });
+        const saved = { name: value.name.trim(), email: value.email.trim() };
+        await setIdentity.mutateAsync(saved);
+        // Not one the user typed in while this ran.
+        for (const key of IDENTITY_FIELDS)
+          if (form.getFieldValue(key) === value[key]) settle(key, saved[key]);
         toast.success("Git identity updated");
       } catch (e) {
         toastError(e);
@@ -69,17 +80,57 @@ export function GitIdentitySection() {
     },
   });
 
-  // Seed once the saved identity arrives. keepDefaultValues: otherwise the
-  // per-render options sync clobbers the seeded values (untouched form).
-  const seed = useEffectEvent((name: string, email: string) =>
-    form.reset({ name, email }, { keepDefaultValues: true }),
-  );
+  /** Shows a saved value in a field, which counts as untouched from then on. */
+  function settle(key: (typeof IDENTITY_FIELDS)[number], value: string) {
+    // Takes the field's error too: a submit ahead of the first read leaves one.
+    form.resetField(key);
+    form.setFieldValue(key, value, {
+      dontUpdateMeta: true,
+      dontValidate: true,
+    });
+  }
+
+  // What the user typed stays, however late the saved identity arrives: a deep link
+  // puts the focus in Name before it is read.
+  const seed = useEffectEvent((saved: { name: string; email: string }) => {
+    for (const key of IDENTITY_FIELDS)
+      if (!form.getFieldMeta(key)?.isDirty) settle(key, saved[key]);
+  });
   useEffect(() => {
-    if (identity.data) seed(identity.data.name, identity.data.email);
+    if (identity.data) seed(identity.data);
   }, [identity.data]);
 
+  const nameId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  const landingFrame = useRef<number | null>(null);
+  const settingsAnchor = useUiStore((s) => s.settingsAnchor);
+  const clearSettingsAnchor = useUiStore((s) => s.clearSettingsAnchor);
+
+  // A deep link lands here once: a frame after the scroll (a closing dialog's focus
+  // return would steal an earlier focus) the Name field takes focus. No cleanup is
+  // returned here: clearing the anchor re-runs this effect, which would cancel the
+  // frame.
+  useLayoutEffect(() => {
+    if (settingsAnchor !== "git-identity") return;
+    sectionRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+    clearSettingsAnchor();
+    if (landingFrame.current !== null)
+      cancelAnimationFrame(landingFrame.current);
+    landingFrame.current = requestAnimationFrame(() => {
+      landingFrame.current = null;
+      landFocus(document.getElementById(nameId));
+    });
+  }, [settingsAnchor, clearSettingsAnchor, nameId]);
+  useEffect(
+    () => () => {
+      if (landingFrame.current !== null)
+        cancelAnimationFrame(landingFrame.current);
+    },
+    [],
+  );
+
   return (
-    <section className="space-y-4">
+    <section ref={sectionRef} className="scroll-mt-6 space-y-4">
       <div>
         <h2 className="text-sm font-medium">Git identity</h2>
         <p className="text-xs text-muted-foreground">
@@ -101,7 +152,11 @@ export function GitIdentitySection() {
             validators={{ onChange: ({ value }) => required(value) }}
           >
             {(field) => (
-              <field.TextField label="Name" placeholder="Your name" />
+              <field.TextField
+                id={nameId}
+                label="Name"
+                placeholder="Your name"
+              />
             )}
           </form.AppField>
           <form.AppField
@@ -143,7 +198,8 @@ export function GitSection() {
   });
 
   // Seed once git config arrives. "" (unset) is a valid value, so guard on
-  // `!== undefined`, not truthiness. keepDefaultValues: see GitIdentitySection.
+  // `!== undefined`, not truthiness. keepDefaultValues: otherwise the per-render
+  // options sync clobbers the seeded value (untouched form).
   const seed = useEffectEvent((branch: string) =>
     form.reset({ defaultBranch: branch }, { keepDefaultValues: true }),
   );
@@ -292,7 +348,7 @@ export function RepoIdentitySection({ repoPath }: { repoPath: string }) {
 
   // Reseed when the override (or the repo) changes. local.data is always an
   // object once loaded — empty strings mean "no override". keepDefaultValues:
-  // see GitIdentitySection.
+  // see GitSection.
   const seed = useEffectEvent((name: string, email: string) =>
     form.reset({ name, email }, { keepDefaultValues: true }),
   );

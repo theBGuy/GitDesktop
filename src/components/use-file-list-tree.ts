@@ -53,6 +53,7 @@ export type FileTreeKind =
   | "pr-files"
   | "pr-commit"
   | "commit-detail"
+  | "commit-range"
   | "branch-diff"
   | "stash"
   | "worktree";

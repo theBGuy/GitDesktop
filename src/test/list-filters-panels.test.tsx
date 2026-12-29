@@ -1570,7 +1570,8 @@ describe("History search keeps its text per tab", () => {
 
       // Back with no detail selection, so no row is marked on its account.
       act(() => {
-        awayAndBack();
+        st().openRepo({ root: B, name: "b" });
+        st().openRepo({ root: A, name: "a" });
         useUiStore.setState({ selectedCommitHash: null });
       });
       await ticks(3);
@@ -1630,7 +1631,10 @@ describe("History search keeps its text per tab", () => {
       await user.keyboard("{/Control}");
       await waitFor(() => expect(marked()).toBe(3));
 
-      landOn(B, { selectedCommitHash: null });
+      act(() => {
+        st().openRepo({ root: B, name: "b" });
+        useUiStore.setState({ selectedCommitHash: null });
+      });
       expect(screen.queryByText("Own")).toBeNull();
       await ticks(3);
       expect(marked()).toBe(0);
@@ -2593,6 +2597,9 @@ describe("the code TODOs list keeps its scroll per tab", () => {
 });
 
 describe("History's commit list keeps its scroll per tab", () => {
+  /** The store's commit as a restored place sets it: no pick, and no reveal armed. */
+  const setCommit = (hash: string) =>
+    useUiStore.setState({ selectedCommitHash: hash, commitPicks: null });
   let shims: ReturnType<typeof layoutShims>;
   const hashOf = (repo: string, i: number) =>
     `${repo === A ? "a" : "b"}${String(i).padStart(39, "0")}`;
@@ -2625,7 +2632,7 @@ describe("History's commit list keeps its scroll per tab", () => {
   it("a return keeps the offset, and a later pick still reveals", async () => {
     renderLive((repo) => <HistoryPanel repoPath={repo} />);
     const { scroller } = await virtualReturn(shims, drawn, () =>
-      st().selectCommit(hashOf(A, 140)),
+      setCommit(hashOf(A, 140)),
     );
     expect(scroller.scrollTop).toBe(300);
     expect(shims.calls.map((c) => c.top)).toContain(300);
@@ -2656,7 +2663,7 @@ describe("History's commit list keeps its scroll per tab", () => {
     act(() => st().setRepoTab("history"));
     await waitFor(() => drawn(A));
     shims.calls.length = 0;
-    act(() => st().selectCommit(hashOf(A, 140)));
+    act(() => setCommit(hashOf(A, 140)));
     await waitFor(() => expect(shims.calls.length).toBeGreaterThan(0));
     const scroller = shims.calls[0].el;
     scroller.scrollTop = 300;

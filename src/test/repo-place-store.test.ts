@@ -268,6 +268,7 @@ const PLACE_KEYS = [
   "navHistory",
 ] as const;
 const TRANSIENT_KEYS = [
+  "commitPicks",
   "localPrCreate",
   "commitDialogOpen",
   "pendingPrSection",
@@ -291,8 +292,8 @@ const TRANSIENT_KEYS = [
 ] as const;
 
 describe("AC2: the reset is closed and classed", () => {
-  it("an untabbed open resets exactly the 35 fields beside the landing's own", () => {
-    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(35);
+  it("an untabbed open resets exactly the 36 fields beside the landing's own", () => {
+    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(36);
     expect(
       PLACE_KEYS.filter((k) =>
         (TRANSIENT_KEYS as readonly string[]).includes(k),

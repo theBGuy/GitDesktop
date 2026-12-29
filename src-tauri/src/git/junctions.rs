@@ -49,9 +49,11 @@ use crate::git::submodule::place_in;
 use crate::git::worktree::{recorded_path, strip_verbatim};
 
 #[cfg(not(windows))]
-pub(crate) use elsewhere::{leads_to_a_clone, Removal};
+pub(crate) use elsewhere::{leads_to_a_clone, Removal, TakenOut};
 #[cfg(windows)]
-pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal};
+pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal, TakenOut};
+#[cfg(windows)]
+pub(super) use on_windows::{links_out_of, target_of, Disk, REAL, WAITS_MS};
 
 /// What git's own check says of an unforced `worktree remove`, asked before anything was touched.
 /// After [`Self::Refuses`], which holds git's stderr for it, no `worktree remove` runs: without a
@@ -121,6 +123,25 @@ mod elsewhere {
         false
     }
 
+    /// There is never a link in it.
+    pub(crate) struct TakenOut;
+
+    impl TakenOut {
+        pub(crate) fn done(self) {}
+
+        pub(crate) fn is_empty(&self) -> bool {
+            true
+        }
+
+        pub(crate) fn took(&self, _place: &Path) -> bool {
+            false
+        }
+
+        pub(crate) async fn put_back(self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
     pub(crate) struct Removal;
 
     impl Removal {
@@ -176,9 +197,11 @@ mod elsewhere {
 }
 
 #[cfg(windows)]
+pub(super) use on_windows::{is_junction, may_hold_a_junction};
+#[cfg(windows)]
 mod on_windows {
     use std::collections::HashSet;
-    use std::fs::{DirEntry, File};
+    use std::fs::{DirEntry, File, Metadata};
     use std::future::Future;
     use std::io;
     use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
@@ -188,7 +211,8 @@ mod on_windows {
 
     use windows_sys::Win32::Foundation::{ERROR_CANT_ACCESS_FILE, ERROR_NOT_A_REPARSE_POINT};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
         MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
     };
@@ -199,7 +223,7 @@ mod on_windows {
 
     use crate::error::{AppError, AppResult};
     use crate::git::runner::{ending_with_its_tree, run_git_raw, GitOutput, WORKTREE_OP_TIMEOUT};
-    use crate::git::worktree::{spelled_out, strip_verbatim};
+    use crate::git::worktree::{normalize_wt_path, spelled_out, strip_verbatim};
 
     use super::{common_dir, has_no_drive, recorded_folder};
 
@@ -338,20 +362,8 @@ mod on_windows {
             if there.is_err() {
                 return Ok(self);
             }
-            let Below {
-                mut junctions,
-                walked,
-            } = below(disk, &self.root).map_err(|(at, e)| self.cant_walk(&at, &e))?;
-            self.met = !junctions.is_empty();
-            // Inside = it ends in a folder this walk was in. Resolved, a volume that is mounted
-            // on a folder here has that folder's own path, so a path below the root proves
-            // nothing.
-            let is_inside = |link: &PathBuf| {
-                resolved.is_some()
-                    && std::fs::canonicalize(link).is_ok_and(|end| walked.contains(&end))
-            };
-            junctions.retain(|link| !is_inside(link));
-            self.links = junctions;
+            let found = leading_out(disk, &self.root, resolved.is_some());
+            (self.links, self.met) = found.map_err(|(at, e)| self.cant_walk(&at, &e))?;
             Ok(self)
         }
 
@@ -410,12 +422,8 @@ mod on_windows {
             is_forced: bool,
             git: impl Future<Output = AppResult<GitOutput>>,
         ) -> AppResult<GitOutput> {
-            // A forced exit 0 is the end of a link in the folder's own place: git removed it, or
-            // `git rm` is about to, which would refuse one put back. Unforced, it can be a deinit
-            // that passed over a folder no section names, and `git rm` is still to refuse it.
-            let ends_link = self.is_link && is_forced;
             let links = self.links.clone();
-            let (answer, failed) = self.without(links, is_forced, ends_link, git).await?;
+            let (answer, failed) = self.without(links, is_forced, true, git).await?;
             told_with(answer, &failed)
         }
 
@@ -452,12 +460,13 @@ mod on_windows {
         }
 
         /// Runs `git` with `links` turned into folders. Gives its answer, and what to say of
-        /// each link that couldn't be turned back; Err when git never ran.
+        /// each link that couldn't be turned back; Err when git never ran. `may_delete`: git can
+        /// delete the folder, not only answer.
         async fn without(
             &self,
             links: Vec<PathBuf>,
             is_forced: bool,
-            ends_link: bool,
+            may_delete: bool,
             git: impl Future<Output = AppResult<GitOutput>>,
         ) -> AppResult<(AppResult<GitOutput>, Vec<String>)> {
             let git = Box::pin(git);
@@ -468,7 +477,15 @@ mod on_windows {
                 links,
                 ..self.clone()
             };
-            let clearing = tokio::task::spawn_blocking(move || this.clear(is_forced));
+            // Deinit deletes a submodule's folder and makes an empty one, which is to be the link
+            // again. Where nothing is deleted another folder in its place is somebody else's.
+            let any_folder_is_it = may_delete && self.is_link;
+            // A forced exit 0 is the end of a link in the folder's own place: git removed it, or
+            // `git rm` is about to, which would refuse one put back. Unforced, it can be a deinit
+            // that passed over a folder no section names, and `git rm` is still to refuse it.
+            let ends_link = any_folder_is_it && is_forced;
+            let clearing =
+                tokio::task::spawn_blocking(move || this.clear(is_forced, !any_folder_is_it));
             // Dropped after the git run, which ends its processes first.
             let mut cleared = clearing
                 .await
@@ -544,14 +561,11 @@ mod on_windows {
         }
 
         /// All of them, or none: those cleared before one that can't be are put back.
-        fn clear(&self, is_forced: bool) -> AppResult<Cleared> {
+        /// `keeps_id`: only the folder that a link was turned into becomes the link again.
+        fn clear(&self, is_forced: bool, keeps_id: bool) -> AppResult<Cleared> {
             let mut cleared = Cleared::default();
             for link in &self.links {
-                let target = std::fs::read_link(link).ok();
-                let target = target.map(|to| strip_verbatim(&to.to_string_lossy()));
-                // Deinit deletes a submodule's folder and makes an empty one, which is to be the
-                // link again.
-                let keeps_id = !self.is_link;
+                let target = target_of(link);
                 if let Err(e) = cleared.clear(link, target.clone(), keeps_id, is_forced) {
                     let mut said = vec![self.cant_clear(link, target.as_deref(), &e)];
                     said.extend(cleared.put_back());
@@ -679,23 +693,67 @@ mod on_windows {
     }
 
     /// What a listing gave, and what stopped it, if anything did.
-    type Listed<T> = (Vec<T>, Option<io::Error>);
+    pub(in crate::git) type Listed<T> = (Vec<T>, Option<io::Error>);
 
     /// How a look reads the disk, and how it waits, in milliseconds.
-    pub(super) struct Disk<'a> {
-        pub(super) is_there: &'a dyn Fn(&Path) -> io::Result<()>,
-        pub(super) list: &'a dyn Fn(&Path) -> Listed<DirEntry>,
-        pub(super) wait: &'a dyn Fn(u64),
+    pub(in crate::git) struct Disk<'a> {
+        /// What is there, never what a link leads to.
+        pub(in crate::git) is_there: &'a dyn Fn(&Path) -> io::Result<Metadata>,
+        pub(in crate::git) list: &'a dyn Fn(&Path) -> Listed<DirEntry>,
+        pub(in crate::git) wait: &'a dyn Fn(u64),
     }
 
-    pub(super) const REAL: Disk = Disk {
-        is_there: &|at| at.symlink_metadata().map(drop),
+    pub(in crate::git) const REAL: Disk = Disk {
+        is_there: &|at| at.symlink_metadata(),
         list: &list,
         wait: &|ms| std::thread::sleep(Duration::from_millis(ms)),
     };
 
     /// Another program can hold something for a moment, and so can a git that was killed.
-    const WAITS_MS: [u64; 3] = [50, 150, 400];
+    pub(in crate::git) const WAITS_MS: [u64; 3] = [50, 150, 400];
+
+    /// The junctions in `folder` that lead out of it, under its name as given. Blocks.
+    pub(in crate::git) fn links_out_of(
+        disk: &Disk,
+        folder: &Path,
+    ) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+        let resolved = std::fs::canonicalize(folder);
+        let is_resolved = resolved.is_ok();
+        let root = resolved.unwrap_or_else(|_| folder.to_path_buf());
+        let (links, _) = leading_out(disk, &root, is_resolved)?;
+        let as_given = |link: PathBuf| match link.strip_prefix(&root) {
+            Ok(inside) => folder.join(inside),
+            Err(_) => link,
+        };
+        Ok(links.into_iter().map(as_given).collect())
+    }
+
+    /// The junctions in `root` that lead out of it, and whether it holds any at all.
+    /// `is_resolved`: `root` is as the disk spells it. Otherwise every one counts as leading out.
+    fn leading_out(
+        disk: &Disk,
+        root: &Path,
+        is_resolved: bool,
+    ) -> Result<(Vec<PathBuf>, bool), (PathBuf, io::Error)> {
+        let Below {
+            mut junctions,
+            walked,
+        } = below(disk, root)?;
+        let met = !junctions.is_empty();
+        // Inside = it ends in a folder this walk was in. Resolved, a volume that is mounted on a
+        // folder here has that folder's own path, so a path below the root proves nothing.
+        let is_inside = |link: &PathBuf| {
+            is_resolved && std::fs::canonicalize(link).is_ok_and(|end| walked.contains(&end))
+        };
+        junctions.retain(|link| !is_inside(link));
+        Ok((junctions, met))
+    }
+
+    /// Where the link at `link` leads, as Windows spells it.
+    pub(in crate::git) fn target_of(link: &Path) -> Option<String> {
+        let target = std::fs::read_link(link).ok()?;
+        Some(strip_verbatim(&target.to_string_lossy()))
+    }
 
     /// What [`below`] found.
     struct Below {
@@ -953,10 +1011,133 @@ mod on_windows {
                 return Ok(());
             }
             self.drop_note()?;
-            let folder = open_itself(&self.at, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
-            control(&folder, FSCTL_SET_REPARSE_POINT, &self.data, &mut [])?;
+            become_link(&self.at, &self.data)
+        }
+    }
+
+    /// Junctions that were deleted, so that git finds nothing in their places. They are made again
+    /// when this is dropped, unless [`Self::done`] says that they stay gone.
+    pub(crate) struct TakenOut(Vec<ClearedLink>);
+
+    impl Drop for TakenOut {
+        fn drop(&mut self) {
+            self.make_again();
+        }
+    }
+
+    impl TakenOut {
+        /// All of `links`, or none: Err has the one that couldn't be, and what to say of each one
+        /// before it that couldn't be made again. One that is gone, or no junction any more, is
+        /// nothing to do. Blocks.
+        pub(in crate::git) fn take(
+            links: &[PathBuf],
+        ) -> Result<Self, (PathBuf, io::Error, Vec<String>)> {
+            let mut taken = Self(Vec::new());
+            for link in links {
+                if let Err(e) = taken.take_one(link) {
+                    return Err((link.clone(), e, taken.make_again()));
+                }
+            }
+            Ok(taken)
+        }
+
+        fn take_one(&mut self, at: &Path) -> io::Result<()> {
+            let link = match open_itself(at, FILE_READ_ATTRIBUTES) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                link => link?,
+            };
+            let Some(data) = junction_data(&link)? else {
+                return Ok(());
+            };
+            let one = ClearedLink {
+                at: at.to_path_buf(),
+                target: target_of(at),
+                data,
+                was_read_only: link.metadata()?.permissions().readonly(),
+                id: None,
+            };
+            drop(link);
+            let taken = patiently(|| delete_link(at));
+            if taken.is_err() && one.was_read_only {
+                let _ = set_read_only_at(at);
+            }
+            taken?;
+            self.0.push(one);
             Ok(())
         }
+
+        /// The links stay gone.
+        pub(crate) fn done(mut self) {
+            self.0.clear();
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// Whether `place` is one of the links, or lies below one. By its spelling alone, in any
+        /// letter case and verbatim or not: nothing is there to resolve it.
+        pub(crate) fn took(&self, place: &Path) -> bool {
+            let plain = |path: &Path| {
+                PathBuf::from(normalize_wt_path(&strip_verbatim(&path.to_string_lossy())))
+            };
+            let place = plain(place);
+            self.0.iter().any(|one| place.starts_with(plain(&one.at)))
+        }
+
+        /// Makes each one again, byte for byte, where nothing stands. What stands there stays.
+        /// Gives what to say of each one that couldn't be made.
+        pub(crate) async fn put_back(mut self) -> Vec<String> {
+            let making = tokio::task::spawn_blocking(move || self.make_again());
+            making.await.unwrap_or_default()
+        }
+
+        fn make_again(&mut self) -> Vec<String> {
+            let mut failed = Vec::new();
+            while let Some(one) = self.0.pop() {
+                if let Err(e) = patiently(|| one.make_again()) {
+                    let at = strip_verbatim(&one.at.to_string_lossy());
+                    let target = one.target.as_deref().unwrap_or("another folder");
+                    failed.push(format!(
+                        "{at} led to {target}, and GitDesktop couldn't make that link again: {e}. \
+                         What it led to wasn't touched."
+                    ));
+                }
+            }
+            failed
+        }
+    }
+
+    impl ClearedLink {
+        /// For a link that was deleted. Only a folder made here becomes it, never one of the user's.
+        fn make_again(&self) -> io::Result<()> {
+            if let Some(parent) = self.at.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match std::fs::create_dir(&self.at) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let is_it = is_junction(&self.at) && target_of(&self.at) == self.target;
+                    let other = || io::Error::new(e.kind(), "something else is there now");
+                    return is_it.then_some(()).ok_or_else(other);
+                }
+                made => made?,
+            }
+            if let Err(e) = become_link(&self.at, &self.data) {
+                let _ = std::fs::remove_dir(&self.at);
+                return Err(e);
+            }
+            if self.was_read_only {
+                let _ = patiently(|| set_read_only_at(&self.at));
+            }
+            Ok(())
+        }
+    }
+
+    /// Turns the empty folder at `at` into the junction whose reparse data is `data`.
+    fn become_link(at: &Path, data: &[u8]) -> io::Result<()> {
+        let folder = open_itself(at, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
+        control(&folder, FSCTL_SET_REPARSE_POINT, data, &mut [])?;
+        Ok(())
     }
 
     fn patiently(attempt: impl Fn() -> io::Result<()>) -> io::Result<()> {
@@ -1020,11 +1201,52 @@ mod on_windows {
     }
 
     /// Whether the link at `path` is a junction. In doubt it is.
-    fn is_junction(path: &Path) -> bool {
-        match open_itself(path, FILE_READ_ATTRIBUTES).and_then(|link| junction_data(&link)) {
-            Ok(data) => data.is_some(),
+    pub(in crate::git) fn is_junction(path: &Path) -> bool {
+        match open_itself(path, FILE_READ_ATTRIBUTES).and_then(|link| tag_of(&link)) {
+            Ok(tag) => tag.to_le_bytes() == JUNCTION_TAG,
             Err(e) => e.kind() != io::ErrorKind::NotFound,
         }
+    }
+
+    /// The reparse tag, 0 for what has none. A Linux link on a WSL share gives this one but not its
+    /// data.
+    fn tag_of(there: &File) -> io::Result<u32> {
+        let mut told = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: `there` keeps the handle open for the whole call, which writes to `told` alone
+        // and is given its size.
+        let is_told = unsafe {
+            GetFileInformationByHandleEx(
+                there.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut told).cast(),
+                size_of_val(&told) as u32,
+            )
+        };
+        match is_told {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(told.ReparseTag),
+        }
+    }
+
+    /// Whether a junction is in `root`, one that leads inside it too, or a place there couldn't be
+    /// read. Ends at the first one, and follows no link but `root` itself.
+    pub(in crate::git) fn may_hold_a_junction(root: &Path) -> bool {
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            let (held, failed) = list(&folder);
+            if failed.is_some_and(|e| e.kind() != io::ErrorKind::NotFound) {
+                return true;
+            }
+            for entry in held {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_symlink_dir() && is_junction(&entry.path()) => return true,
+                    Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        false
     }
 
     /// Opens the folder or link at `path`, never what a link leads to.
@@ -1090,6 +1312,25 @@ mod on_windows {
         }
     }
 
+    /// Makes `link` a junction to `target`, a full path as Windows spells it.
+    #[cfg(test)]
+    pub(crate) fn make_link(link: &Path, target: &str) -> io::Result<()> {
+        // A REPARSE_DATA_BUFFER with its mount point part: the offset and the length of each of
+        // the two names, in bytes and without the zero that ends it, and then the names.
+        let wide = |text: &str| -> Vec<u8> {
+            let ended = text.encode_utf16().chain([0]);
+            ended.flat_map(u16::to_le_bytes).collect()
+        };
+        let (substitute, print) = (wide(&format!(r"\??\{target}")), wide(target));
+        let (first, second) = (substitute.len(), print.len());
+        let places = [0, first - 2, first, second - 2].map(|n| (n as u16).to_le_bytes());
+        let body = [places.concat(), substitute, print].concat();
+        let length = (body.len() as u16).to_le_bytes();
+        let data = [&JUNCTION_TAG[..], &length, &[0, 0], &body].concat();
+        std::fs::create_dir(link)?;
+        become_link(link, &data)
+    }
+
     #[cfg(test)]
     pub(super) fn data_of(link: &Path) -> Option<Vec<u8>> {
         junction_data(&open_itself(link, FILE_READ_ATTRIBUTES).unwrap()).unwrap()
@@ -1108,6 +1349,8 @@ pub(crate) mod test_support {
     use crate::git::runner::{run_git, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD};
 
     pub(crate) const NOTE: &str = on_windows::NOTE;
+
+    pub(crate) use on_windows::make_link;
 
     /// Makes `link` a junction to `target`, both of them inside `base`, and gives its bytes.
     pub(crate) fn link_inside(base: &Path, link: &Path, target: &Path) -> Vec<u8> {
@@ -1309,7 +1552,7 @@ mod linked_away {
 
     use super::on_windows::{data_of, listed_patiently, looked, ClearedLink, Disk, REAL};
     use super::test_support::*;
-    use super::{leads_to_a_clone, Removal};
+    use super::{leads_to_a_clone, links_out_of, Removal, TakenOut};
     use crate::error::{AppError, AppResult};
     use crate::git::runner::GitOutput;
     use crate::git::worktree::strip_verbatim;
@@ -2090,6 +2333,175 @@ mod linked_away {
         assert_whole(&f.away);
     }
 
+    /// A question deletes nothing, so a folder that is there meanwhile is somebody else's.
+    #[tokio::test]
+    async fn a_question_leaves_another_folder_at_the_links_place() {
+        let f = Fixture::new();
+        for (name, is_forced, text) in [
+            ("forced", true, None),
+            ("unforced", false, None),
+            ("held", true, Some("mine")),
+        ] {
+            let (link, _) = f.link(name, &f.away);
+            let itself = Removal::of_submodule(&link.to_string_lossy()).await;
+            let itself = itself.unwrap();
+            let asked = itself.ask(is_forced, async {
+                std::fs::remove_dir_all(&link).unwrap();
+                std::fs::create_dir(&link).unwrap();
+                if let Some(text) = text {
+                    std::fs::write(link.join(NOTE), text).unwrap();
+                }
+                answer(0, "fine")
+            });
+            assert_eq!(asked.await.unwrap().stderr, "fine", "{name}");
+            assert!(link.symlink_metadata().unwrap().is_dir(), "{name}");
+            let held = std::fs::read_to_string(link.join(NOTE)).ok();
+            assert_eq!(held.as_deref(), text, "{name}");
+        }
+        assert_whole(&f.away);
+    }
+
+    /// The folder is given back as it was spelled, whatever the disk calls it.
+    #[test]
+    fn the_links_that_lead_out_of_a_folder_have_its_name() {
+        let f = Fixture::new();
+        let store = f.folder.join("store");
+        std::fs::create_dir(&store).unwrap();
+        f.link("inside", &store);
+        let folder = f.base.path().join("WT");
+        assert_eq!(links_out_of(&REAL, &folder).unwrap(), [] as [PathBuf; 0]);
+        f.link("deep/out", &f.away);
+        let out = [folder.join("deep").join("out")];
+        assert_eq!(links_out_of(&REAL, &folder).unwrap(), out);
+    }
+
+    #[tokio::test]
+    async fn a_link_that_was_taken_out_is_made_again() {
+        let f = Fixture::new();
+        let (plain, plain_data) = f.link("plain", &f.away);
+        let (deep, deep_data) = f.link("deep/er/read-only", &f.away);
+        set_read_only(&deep);
+        let links = [plain.clone(), deep.clone()];
+        let take = || TakenOut::take(&links).expect("nothing holds them");
+        for ending in ["put back", "parent gone", "dropped"] {
+            let taken = take();
+            assert!(!taken.is_empty());
+            assert!(!is_there(&plain) && !is_there(&deep), "{ending}");
+            assert_whole(&f.away);
+            if ending == "parent gone" {
+                std::fs::remove_dir_all(f.folder.join("deep")).unwrap();
+            }
+            match ending {
+                "dropped" => drop(taken),
+                _ => assert_eq!(taken.put_back().await, [] as [String; 0]),
+            }
+            assert_linked(&plain, &plain_data);
+            assert_linked(&deep, &deep_data);
+            assert!(is_read_only(&deep) && !is_read_only(&plain), "{ending}");
+        }
+        take().done();
+        assert!(!is_there(&plain) && !is_there(&deep));
+        assert!(take().is_empty(), "nothing is there to take");
+        assert_whole(&f.away);
+    }
+
+    #[test]
+    fn what_was_taken_is_known_by_any_spelling_of_its_place() {
+        let f = Fixture::new();
+        let (plain, _) = f.link("deep/Away", &f.away);
+        let verbatim = crate::fsops::verbatim_path(&plain).unwrap();
+        let shouted = plain.to_string_lossy().to_uppercase().replace('\\', "/");
+        let spellings = [plain.clone(), verbatim, PathBuf::from(shouted)];
+        for link in &spellings {
+            let taken = TakenOut::take(std::slice::from_ref(link)).unwrap();
+            for place in &spellings {
+                assert!(taken.took(place), "{link:?} {place:?}");
+                assert!(taken.took(&place.join("sub/deep.txt")), "{place:?}");
+                assert!(!taken.took(place.parent().unwrap()), "{place:?}");
+                assert!(!taken.took(&place.with_file_name("away-2")), "{place:?}");
+            }
+        }
+        assert!(!TakenOut::take(&[]).unwrap().took(&plain));
+    }
+
+    #[tokio::test]
+    async fn what_stands_in_a_taken_links_place_stays() {
+        let f = Fixture::new();
+        let [file, empty, held, blocked] =
+            ["file", "empty", "held", "in/blocked"].map(|name| f.link(name, &f.away).0);
+        let links = [&file, &empty, &held, &blocked].map(PathBuf::clone);
+        let taken = TakenOut::take(&links).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::create_dir(&held).unwrap();
+        std::fs::write(held.join("mine.txt"), "mine").unwrap();
+        std::fs::remove_dir(f.folder.join("in")).unwrap();
+        std::fs::write(f.folder.join("in"), "mine").unwrap();
+        let mut said = taken.put_back().await;
+        said.sort();
+        let told = |link: &Path, why: &str| {
+            format!(
+                "{} led to {}, and GitDesktop couldn't make that link again: {why}",
+                link.display(),
+                f.away.display()
+            )
+        };
+        let why = "something else is there now. What it led to wasn't touched.";
+        let expected = [&empty, &file, &held].map(|link| told(link, why));
+        assert_eq!(said[..3], expected);
+        assert_eq!(said.len(), 4);
+        assert!(said[3].starts_with(&told(&blocked, "")), "{said:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert!(empty.symlink_metadata().unwrap().is_dir());
+        assert_eq!(std::fs::read(held.join("mine.txt")).unwrap(), b"mine");
+        assert_whole(&f.away);
+    }
+
+    /// Somebody else made it first.
+    #[tokio::test]
+    async fn a_taken_link_that_is_there_again_is_nothing_to_tell_of() {
+        let f = Fixture::new();
+        let (same, data) = f.link("same", &f.away);
+        let (other, _) = f.link("other", &f.away);
+        let taken = TakenOut::take(&[same.clone(), other.clone()]).unwrap();
+        f.link("same", &f.away);
+        let elsewhere = outside(f.base.path(), "elsewhere");
+        f.link("other", &elsewhere);
+        let said = taken.put_back().await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        let lead = format!("{} led to {}, ", other.display(), f.away.display());
+        assert!(said[0].starts_with(&lead), "{said:?}");
+        assert_linked(&same, &data);
+        assert_whole(&f.away);
+        assert_whole(&elsewhere);
+    }
+
+    #[tokio::test]
+    async fn a_link_that_cant_be_taken_out_keeps_all_of_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let f = Fixture::new();
+        let (first, first_data) = f.link("first", &f.away);
+        let (second, second_data) = f.link("second", &f.away);
+        set_read_only(&second);
+        let mut unshared = std::fs::OpenOptions::new();
+        unshared.read(true).share_mode(0);
+        unshared.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        let held = unshared.open(&second).unwrap();
+        let (at, e, told) = TakenOut::take(&[first.clone(), second.clone()])
+            .err()
+            .expect("the second one is held");
+        drop(held);
+        assert_eq!((at, e.raw_os_error()), (second.clone(), Some(HELD)));
+        assert_eq!(told, [] as [String; 0]);
+        assert_linked(&first, &first_data);
+        assert_linked(&second, &second_data);
+        assert!(is_read_only(&second));
+        assert_whole(&f.away);
+    }
+
     /// Git can move a `.git` whole, and what is in it moves along.
     #[tokio::test]
     async fn a_link_below_a_git_directory_stays_one_while_git_is_asked() {
@@ -2286,7 +2698,7 @@ mod linked_away {
 
 /// Every git call that deletes a folder is one that [`Removal`] guards.
 #[cfg(test)]
-mod scan {
+pub(in crate::git) mod scan {
     use std::ops::Range;
     use std::path::Path;
 
@@ -2486,7 +2898,7 @@ mod scan {
     }
 
     /// Where `text` is compiled for tests alone: each item under a `cfg` that needs `test`.
-    fn test_code(file: &str, text: &str) -> Vec<Range<usize>> {
+    pub(in crate::git) fn test_code(file: &str, text: &str) -> Vec<Range<usize>> {
         fn needs_test(attr: &syn::Attribute) -> bool {
             let syn::Meta::List(list) = &attr.meta else {
                 return false;
@@ -2517,7 +2929,7 @@ mod scan {
 
     /// Every `.rs` file under `folder`, by its path from `src`. A file or folder named `tests` is
     /// a module of tests.
-    fn read_all(src: &Path, folder: &Path, out: &mut Vec<(String, String)>) {
+    pub(in crate::git) fn read_all(src: &Path, folder: &Path, out: &mut Vec<(String, String)>) {
         let entries = std::fs::read_dir(folder).unwrap_or_else(|e| panic!("{folder:?}: {e}"));
         for entry in entries {
             let path = entry.unwrap_or_else(|e| panic!("{folder:?}: {e}")).path();
@@ -2536,7 +2948,7 @@ mod scan {
         }
     }
 
-    fn sources() -> Vec<(String, String)> {
+    pub(in crate::git) fn sources() -> Vec<(String, String)> {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         read_all(&src, &src, &mut files);

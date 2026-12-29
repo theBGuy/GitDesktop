@@ -92,6 +92,10 @@ async fn bare_pull_fallthrough(
             crate::git::pull_guard::Fallback::Bare { network, fetched } => (network, fetched),
             crate::git::pull_guard::Fallback::Legacy => (None, Vec::new()),
         };
+    // A merge that git blocks itself writes nothing.
+    if merge_unblocked || mode == "rebase" {
+        crate::git::junction_guard::refuse_bare_pull(&repo_path, mode, &fetched, false).await?;
+    }
     if merge_unblocked {
         ignored_guard::refuse_ignored_before_bare_pull(&repo_path, mode != "merge", &fetched)
             .await?;
@@ -1260,7 +1264,7 @@ mod tests {
         match crate::git::autostash::git_pull_autostash_core(&state, repo.into(), mode.into())
             .await?
         {
-            AutostashOutcome::OpFailedRestored { stderr }
+            AutostashOutcome::OpFailedRestored { stderr, .. }
             | AutostashOutcome::OpFailedStashKept { stderr, .. } => Err(AppError::Command(stderr)),
             _ => Ok(()),
         }
@@ -2103,7 +2107,8 @@ mod tests {
             b"PRECIOUS",
             "{outcome:?}"
         );
-        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr } = &outcome else {
+        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr, .. } = &outcome
+        else {
             panic!("expected the merge's refusal, restored: {outcome:?}");
         };
         assert_eq!(stderr, &crate::git::autostash::stash_changes_config("pull"));
@@ -2133,7 +2138,8 @@ mod tests {
         outcome: &crate::git::autostash::AutostashOutcome,
         row: &str,
     ) {
-        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr } = outcome else {
+        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr, .. } = outcome
+        else {
             panic!("{row}: expected the config refusal, restored: {outcome:?}");
         };
         assert_eq!(
@@ -2323,7 +2329,7 @@ mod tests {
                 .await
                 .expect("an outcome");
             assert!(
-                matches!(outcome, AutostashOutcome::Reapplied),
+                matches!(outcome, AutostashOutcome::Reapplied { .. }),
                 "{row}: {outcome:?}"
             );
             assert_eq!(head_shape(&twins.app).await.0, 2, "{row}: merged");
@@ -2341,7 +2347,7 @@ mod tests {
         use crate::git::autostash::AutostashOutcome;
         match (stash, result) {
             (_, Err(err)) => err.to_string(),
-            (true, Ok(AutostashOutcome::OpFailedRestored { stderr })) => stderr,
+            (true, Ok(AutostashOutcome::OpFailedRestored { stderr, .. })) => stderr,
             (_, Ok(other)) => panic!("{label}: expected a failure, got {other:?}"),
         }
     }
@@ -2663,7 +2669,7 @@ mod tests {
     }
 
     /// Pins today's behaviour: the autostash core stashes the untracked file, the merge
-    /// adds the origin's, and the pop can't restore it: the outcome reports a reapply that
+    /// adds the origin's, and the put-back can't restore it: the outcome reports a reapply that
     /// left no conflict, and the user's bytes stay in the kept stash entry's untracked tree.
     #[tokio::test]
     async fn an_autostash_merge_pull_over_an_untracked_file_keeps_it_in_the_stash() {
@@ -3995,7 +4001,7 @@ mod tests {
                 )
                 .await?
                 {
-                    AutostashOutcome::OpFailedRestored { stderr }
+                    AutostashOutcome::OpFailedRestored { stderr, .. }
                     | AutostashOutcome::OpFailedStashKept { stderr, .. } => {
                         Err(AppError::Command(stderr))
                     }
@@ -4191,7 +4197,10 @@ mod tests {
                     .await
                     .unwrap();
                     assert!(
-                        matches!(outcome, crate::git::autostash::AutostashOutcome::Reapplied),
+                        matches!(
+                            outcome,
+                            crate::git::autostash::AutostashOutcome::Reapplied { .. }
+                        ),
                         "{outcome:?}"
                     );
                 } else {
@@ -4836,7 +4845,8 @@ mod tests {
             b"PRECIOUS",
             "{outcome:?}"
         );
-        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr } = &outcome else {
+        let crate::git::autostash::AutostashOutcome::OpFailedRestored { stderr, .. } = &outcome
+        else {
             panic!("expected the merge's refusal, restored: {outcome:?}");
         };
         assert_eq!(stderr, &crate::git::autostash::stash_changes_config("pull"));

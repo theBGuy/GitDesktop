@@ -635,6 +635,19 @@ chords).
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)
   and every line of a multi-line message.
+- An error shown under a field that takes the focus is revealed together with
+  it. `landFocus` reveals the field alone, so in a short window (640 by 600 is
+  the smallest) the text below it can stay out of sight: after the landing, call
+  `revealFocusLanding` (`src/components/confirm-swap-focus.tsx`) on the element
+  that holds both. The author name in `src/features/welcome/CreateRepoDialog.tsx`
+  is the reference.
+- An error whose cause the user can put right in Settings names it as `fix` in
+  `presentError`; a toast about that one error and its `ErrorDialog` then offer
+  Open Settings, one about several errors doesn't (`composedErrorPresentation`
+  keeps no `fix`). It opens through `src/lib/settings-opener.ts`, since
+  `toast.ts` can't import the ui store. An open of a folder the user named that
+  Git calls no repository ends in `openOrOfferInit`, never a toast of its own (a
+  Recents row keeps Locate and Remove, a submodule its own toast).
 - A caption over a GROUP of controls rides `LabeledGroup`
   (`src/components/form/labeled-group.tsx`), which ties the group to it via
   `role="group"` + `aria-labelledby` — a `<Label>` that associates with nothing
@@ -732,27 +745,35 @@ chords).
   the reveal, so while `revealing` the host paints its loading frame, never
   the stale item, and `active` stays false until a visible commit painted the
   view's item, so that move shows the new item directly instead of holding
-  one the user never saw on screen. File rails (History's commit and
-  file-history panes, Compare, stashes, the agent worktree, a pull request's
-  Files pane and commit drill-in) hold through `FileSlots`, not `useEntityHold`:
-  they are arrowed at keyboard speed, and the diff pane's bound re-arms per
-  target where the entity hold's runs from the hold's start. A change of the
-  entity a host's `keyedPaneView` carries never holds (it is whatever the rail
-  lists files of: a commit, comparison, stash or pull request; file history's
-  entity is its file, so its commit moves hold, and the agent view's is the
-  worktree): the shown slot re-targets in place under its slot id, so a read
-  that keeps previous data serves it there (History's commit view and Compare
-  dim it, never over a held slot). Each slot child paints its own file: it owns
-  that file's read or takes the host's (the pull request Files pane's patch and
-  composer belong to the parent and are handed down), and builds the comment
-  anchors for its own path. It calls `useSlotRead` with the read it shows (a
-  not-pending stand-in for an in-memory patch), so the host's busy and dim
-  follow the shown slot and a previous entity's answer never counts as settled,
-  and passes any line widget through `useSlotWidget`, so a held slot's composer
-  stays as it was. A value only the shown slot's read supplies, kept for when
-  the slot is held, goes through `useSlotRetained` (`heldRetained`): it comes
-  back only to a held slot of the entity and path it was read under, never to a
-  shown or preparing one. `scripts/diff-pane-hold.test.mjs` pins the host roster
+  one the user never saw on screen. History's detail pane
+  (`src/features/history/HistoryDetailPane.tsx`) holds through `HeldFrame`
+  without `useEntityHold` or `useRevealGuard`: its transitions live in
+  `history-detail-view.ts`, its 400 ms run from the moment the user stops
+  picking or from the first commit asked for, whichever came first, and its
+  commit view stays mounted in a hidden `TabPanel` under a range. File rails
+  (History's commit, several-commit and file-history panes, Compare,
+  stashes, the agent worktree, a pull request's Files pane and commit
+  drill-in) hold through `FileSlots`, not `useEntityHold`: they are arrowed
+  at keyboard speed, and the diff pane's bound re-arms per target where the
+  entity hold's runs from the hold's start. A change of the entity a host's
+  `keyedPaneView` carries never holds (it is whatever the rail lists files
+  of: a commit, comparison, stash or pull request; file history's entity is
+  its file, so its commit moves hold, and the agent view's is the worktree):
+  the shown slot re-targets in place under its slot id, so a read that keeps
+  previous data serves it there (History's commit view and Compare dim it,
+  never over a held slot; the several-commit view keys its slot child on the
+  range, so it starts empty there instead). Each slot child paints its own
+  file: it owns that file's read or takes the host's (the pull request Files
+  pane's patch and composer belong to the parent and are handed down), and
+  builds the comment anchors for its own path. It calls `useSlotRead` with
+  the read it shows (a not-pending stand-in for an in-memory patch), so the
+  host's busy and dim follow the shown slot and a previous entity's answer
+  never counts as settled, and passes any line widget through
+  `useSlotWidget`, so a held slot's composer stays as it was. A value only
+  the shown slot's read supplies, kept for when the slot is held, goes
+  through `useSlotRetained` (`heldRetained`): it comes back only to a held
+  slot of the entity and path it was read under, never to a shown or
+  preparing one. `scripts/diff-pane-hold.test.mjs` pins the host roster
   (`SLOT_HOSTS`, closed by the lazy diff wrapper's consumers). A placeholder
   across a key whose response can't prove identity may drive RENDERING only,
   with every interactive or forge consumer gated on `!isPlaceholderData`
@@ -1255,19 +1276,19 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   store contract on `UiState.interactionEpoch`): a late bump retires whatever
   newer action is pending, a repo open included. Automatic corrections and
   prunes write through setters that never bump (`clearSelectedFile`,
-  `advanceSelectedFile`, `clearSelectedCommit`, `defaultCompareBranch` and
-  `clearRemoteSelections`), and a navigator's `beforeSelect` never bumps
-  (`noteUserInteraction` is a no-op there; the navigator already counted the
-  gesture). A continuation that would bump after its await bumps at its
-  request instead, re-checks the epoch and live repo after the await, and
-  lands through a non-bumping write (`useAmendCommit` + `landAmend` is the
-  reference); the guarded post-await writes in the bullet above still bump
-  late, a tracked follow-up. The store's one sanctioned late bump: a held
-  cross-repo navigator's settle-time Settings re-check, up to the warm-up
-  budget after the request and only while Settings' leave guard is
-  registered (it asks about unsaved edits, or holds the move while a save is
-  writing). Review-enforced, not guarded: a regex over effect and
-  continuation bodies would fail open.
+  `advanceSelectedFile`, `clearSelectedCommit`, `landSelectedCommit`,
+  `updateCommitPicks`, `defaultCompareBranch` and `clearRemoteSelections`), and a
+  navigator's `beforeSelect` never bumps (`noteUserInteraction` is a no-op
+  there; the navigator already counted the gesture). A continuation that would
+  bump after its await bumps at its request instead, re-checks the epoch and
+  live repo after the await, and lands through a non-bumping write
+  (`useAmendCommit` + `landAmend` is the reference); the guarded post-await
+  writes in the bullet above still bump late, a tracked follow-up. The store's
+  one sanctioned late bump: a held cross-repo navigator's settle-time Settings
+  re-check, up to the warm-up budget after the request and only while Settings'
+  leave guard is registered (it asks about unsaved edits, or holds the move
+  while a save is writing). Review-enforced, not guarded: a regex over effect
+  and continuation bodies would fail open.
 - A follow-up that needs the DOM from a state flip (focus a just-revealed
   input, re-pin a grown scroll region) never rides a bare
   `requestAnimationFrame` from the event handler: when the state lives in
@@ -1934,8 +1955,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
   has no URL only when git exits 2, no such remote, or prints the remote's own
   name; any other failure is an Err).
-- **Diff file menus** — a commit's, a comparison's or a pull request's file list
-  wraps its rows in `FileRowActions`
+- **Diff file menus** — the file list of a commit, a run of commits read as one
+  diff, a comparison or a pull request wraps its rows in `FileRowActions`
   (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
   group shows only with both props: `workingTree`, true only while the diff
   belongs to the branch checked out here (for a pull request the `checkedOut`
@@ -1943,8 +1964,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   branch can share a fork head's name), and `rowsOf`, the name of the diff
   the rows list, undefined while they are still another's (a placeholder). A
   commit and a comparison leave `blameRev` undefined then too; a pull request
-  always passes it, since its rows and head come from one read. The path comes
-  from someone's commit, so every click checks it on disk again with
+  always passes it, since its rows and head come from one read, and so do several
+  commits, whose view never draws another range's rows. For those, both
+  `workingTree` and `blameRev` go by the newest commit. The path comes from
+  someone's commit, so every click checks it on disk again with
   `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
   reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
@@ -3132,17 +3155,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   show, if focus is lost (`focusIsLost`), the labelled field or control that had
   it gets it back. Anything else in a row, and another record's rows that
   arrived meanwhile, leave it to the diff's own group. A line box, a comment
-  edit or a draft edit not redrawn since it opened takes focus itself on every
-  show, whatever had it: the line box through `MarkdownEditor`'s autofocus
-  effect, which a show runs again (in Write mode only), the edits through the
-  one in `src/features/conversations/CommentEditor.tsx`, a frame later. The
-  agent's Changes panel (`src/features/agent/panel/`) differs: its line widget
-  only reports the picked lines and closes at once, so a "+" there opens one
-  more editor and asks nothing. Its editors sit in anchor rows, several at a
-  time, with text and caret in the panel's `store.ts`, and call `useKeptDraft`
-  so the diff counts them. On a show the field that had focus takes it back only
-  if it is lost; their Cancel and save buttons carry no `aria-label`, so focus
-  that was on one goes to the diff's own group.
+  edit or a draft edit not redrawn since it opened takes focus itself as it
+  opens, and at a later show only when nothing else has it (`focusIsFreeFor` in
+  `src/lib/focus-lost.ts`: lost, or on a box around the editor, where the view's
+  own landing puts lost focus first): the line box through `MarkdownEditor`'s
+  autofocus effect, which a show runs again (in Write mode only), the edits
+  through the one in `src/features/conversations/CommentEditor.tsx`, a frame
+  later. The agent's Changes panel (`src/features/agent/panel/`) differs: its
+  line widget only reports the picked lines and closes at once, so a "+" there
+  opens one more editor and asks nothing. Its editors sit in anchor rows,
+  several at a time, with text and caret in the panel's `store.ts`, and call
+  `useKeptDraft` so the diff counts them. On a show the field that had focus
+  takes it back only if it is lost; their Cancel and save buttons carry no
+  `aria-label`, so focus that was on one goes to the diff's own group.
   While an editor holds rows or an arm, the pane draws one held paint, data
   only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
   placement (side, line, `items`, editor `ids`, compared by value), and its body
@@ -3758,10 +3783,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   runner applies it, and a test that spawns git itself calls `.test_git_env()` —
   no system, global or XDG config, and no inherited repository or config
   redirects. A test that needs global config passes a `GIT_CONFIG_GLOBAL`
-  file of its own: the runner panics on a `config --global` write without
-  one. The removal list covers git's `local_repo_env` (v2.51.1) except
-  `GIT_CONFIG_COUNT`, plus `GIT_TEMPLATE_DIR` and a few other repository-shape
-  names, and a test pins that coverage. Two names stay on purpose:
+  file of its own, or runs code that makes its git calls itself inside a
+  `TEST_GLOBAL_CONFIG` scope naming that file: the runner panics on a
+  `config --global` write without a pair of the call's own. The removal list
+  covers git's `local_repo_env` (v2.51.1) except `GIT_CONFIG_COUNT`, plus
+  `GIT_TEMPLATE_DIR`, a few other repository-shape names, and the author and
+  committer names and emails, which outrank every config a test sets; a test
+  pins the `local_repo_env` part. Two names stay on purpose:
   `GIT_CEILING_DIRECTORIES` (a caller sets that pair before the trait) and
   `GIT_CONFIG_COUNT` (the trait sets it, to allow the file transport submodule
   fixtures clone over; a test that needs git's refusal passes a count of `0`).

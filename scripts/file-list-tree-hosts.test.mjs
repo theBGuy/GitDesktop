@@ -54,6 +54,8 @@ const HOSTS = {
     "src/features/compare/BranchDiffView.tsx",
   "src/features/history/CommitDetailView.tsx":
     "src/features/history/CommitDetailView.tsx",
+  "src/features/history/CommitRangeView.tsx":
+    "src/features/history/CommitRangeView.tsx",
   "src/features/pulls/PrCommitDetail.tsx":
     "src/features/pulls/PrCommitDetail.tsx",
   "src/features/pulls/RemotePrView.tsx":

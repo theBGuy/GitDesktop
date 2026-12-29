@@ -1,8 +1,8 @@
 // Pins the stash-drop outcome copy (src/features/repository/stash-drop-copy.ts):
 // the banner's sentences stay byte-identical, the dialog's gone variant drops the
 // "backup" claim its population can't make, the restore-failed sentence names the
-// lost entry by its 7-char sha, and both surfaces read the module rather than
-// spelling a copy of their own.
+// lost entry by its 7-char sha, as the stash and reapply's own lost-entry sentence
+// does, and the surfaces read the module rather than spelling a copy of their own.
 //
 // The import reaches straight into `src/` under Node's type stripping, so the
 // module must stay free of runtime imports.
@@ -13,6 +13,7 @@ import {
   STASH_DROP_GONE,
   STASH_DROP_MOVED,
   stashDropRestoreFailed,
+  stashLost,
 } from "../src/features/repository/stash-drop-copy.ts";
 
 const MOVED = "The stash list changed — nothing was dropped.";
@@ -22,6 +23,10 @@ const GONE_DIALOG = "That stash is already gone, so there was nothing to drop.";
 const RESTORE_FAILED_LEAD = "The stash list changed — a different stash (";
 const RESTORE_FAILED_TAIL =
   ") was dropped and couldn't be restored. Recover it under View stashes → Recoverable.";
+
+const LOST_LEAD = "A stash (";
+const LOST_TAIL =
+  ") is no longer in the stash list and couldn't be put back there. Recover it under View stashes → Recoverable.";
 
 const source = (rel) =>
   readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
@@ -47,6 +52,16 @@ test("restore-failed names the first 7 characters of the sha only", () => {
   const text = stashDropRestoreFailed(sha);
   assert.ok(text.includes(`(${"f".repeat(7)})`), text);
   assert.ok(!text.includes("e".repeat(2) + ")"), text);
+});
+
+test("a stash and reapply's lost entry is named by its first 7 characters", () => {
+  for (const length of [40, 64]) {
+    const sha = "0123456789abcdef".repeat(4).slice(0, length);
+    assert.equal(
+      stashLost(sha),
+      `${LOST_LEAD}0123456${LOST_TAIL}`,
+    );
+  }
 });
 
 for (const file of [

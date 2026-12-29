@@ -5,6 +5,7 @@ import {
 } from "@/lib/query-cache-times";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import * as api from "../api";
+import { FULL_OID_RE } from "../oid";
 import { readViewDiff } from "../whitespace-diff";
 import { keepPreviousDataForRepo, repoKeys } from "./core";
 
@@ -118,10 +119,42 @@ export function useBranchFileDiff(
   });
 }
 
+// Never stale: for fixed ids only a change to the history itself, such as deepening
+// a shallow clone, can change the answer.
+export function commitRangeOptions(repo: string, commits: readonly string[]) {
+  return {
+    queryKey: ["repo", repo, "commit-range", ...commits] as const,
+    queryFn: () => api.gitCommitRange(repo, commits),
+    staleTime: Number.POSITIVE_INFINITY,
+    networkMode: "always" as const,
+  };
+}
+
+/** What several selected commits come to as one diff, `commits` as
+ *  `gitCommitRange` takes them. Null or fewer than two holds the read. No
+ *  placeholder: another selection's answer would name the wrong commits. */
+export function useCommitRange(
+  repo: string,
+  commits: readonly string[] | null,
+) {
+  return useQuery({
+    ...commitRangeOptions(repo, commits ?? []),
+    enabled: commits !== null && commits.length > 1,
+  });
+}
+
 /** When a range read runs, and how often it re-reads while it does. */
 interface RangeReadOptions {
   enabled: boolean;
   poll: number | false;
+}
+
+/** A range between two fixed commits never goes stale; a ref name moves, and the
+ *  working tree (`to` null) changes under the same key. */
+function rangeStaleTime(from: string | null, to: string | null) {
+  const fixed =
+    (from === "" || FULL_OID_RE.test(from ?? "")) && FULL_OID_RE.test(to ?? "");
+  return fixed ? Number.POSITIVE_INFINITY : 0;
 }
 
 /** The files that differ between two trees in `dir`, the ends as `gitRangeFiles`
@@ -136,6 +169,7 @@ export function useRangeFiles(
     queryKey: ["repo", dir, "range", from, to, "files"] as const,
     queryFn: () => api.gitRangeFiles(dir, from ?? "", to),
     enabled: enabled && from !== null,
+    staleTime: rangeStaleTime(from, to),
     placeholderData: keepPreviousDataForRepo(dir),
     refetchInterval: poll,
     refetchIntervalInBackground: false,
@@ -168,6 +202,7 @@ export function useRangeFileDiff(
         api.gitRangeFileDiff(dir, from ?? "", to, file, iw),
       ),
     enabled: enabled && from !== null && file !== "",
+    staleTime: rangeStaleTime(from, to),
     placeholderData: keepPreviousDataForRepo(dir),
     // An errored read stops polling, so its failure notice and Retry stay put; a
     // success re-arms it.
