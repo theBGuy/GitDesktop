@@ -1161,14 +1161,128 @@ fn agent_home_root(app: &AppHandle) -> AppResult<PathBuf> {
         .join("agent-home"))
 }
 
-/// A persistent host npm cache mounted at `~/.npm` in every container, so an
-/// `npx` MCP server downloads once rather than every turn (the per-session home
-/// is wiped on discard). Shared — npm's cache is concurrency-safe. Best-effort:
-/// `None` if it can't be created, and the session still runs.
-pub(crate) fn npm_cache_dir(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app.path().app_data_dir().ok()?.join("agent-npm-cache");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir)
+/// A conversation's own npm cache, mounted at `~/.npm`, so an `npx` MCP server downloads once
+/// in it rather than every turn. It goes with the conversation's folder. `None` when it can't
+/// be made in real folders of the conversation's own, or when a cut-off install can't be moved
+/// out of it: the session still runs, and npm uses the container's own folder. Call it after a
+/// leftover container was told to go: it may delete the conversation's `npx` installs.
+pub(crate) async fn npm_cache_dir(app: &AppHandle, session_id: &str) -> Option<PathBuf> {
+    npm_cache_in(&agent_home_root(app).ok()?, session_id).await
+}
+
+/// Makes the cache in `homes`, gives its owner back the rights an agent can take away, and
+/// drops its installs when the end of a turn cut one off. `None` when those can't be dropped:
+/// mounted, the broken install would run. `None` too when a folder can't be made or is a link.
+async fn npm_cache_in(homes: &Path, session_id: &str) -> Option<PathBuf> {
+    crate::sessions::validate_id(session_id).ok()?;
+    let home = homes.join(session_id);
+    let dir = home.join("npm");
+    for folder in [&home, &dir] {
+        std::fs::create_dir_all(folder).ok()?;
+        // Through a link, all that follows would happen in another folder.
+        if !look(folder).ok()??.is_dir() {
+            return None;
+        }
+    }
+    crate::fsops::own_again(&dir);
+    drop_cut_off_installs(&dir).await.then_some(dir)
+}
+
+/// Deletes `cache`'s `npx` installs when one of them was cut off: `npx` takes a half-written one
+/// for whole and starts it. Finished downloads stay for the next install. The folder is moved out
+/// of the mount first, so the removal goes only by names no container can change.
+/// Answers whether the cache can be used: not when a cut-off install couldn't be moved, or when
+/// the pass panicked. A leftover beside the cache that can't be deleted matters only when an
+/// install has to be moved there.
+async fn drop_cut_off_installs(cache: &Path) -> bool {
+    let installs = cache.join("_npx");
+    let aside = cache.with_file_name("npx-cut-off");
+    let pass = move || {
+        // What a removal that was stopped left.
+        let _ = crate::fsops::remove_entry(&aside);
+        // A folder closed to its owner can't be listed or moved.
+        crate::fsops::own_again(&installs);
+        if !holds_cut_off_install(&installs) {
+            return true;
+        }
+        let moved = std::fs::rename(&installs, &aside).is_ok();
+        if moved {
+            let _ = crate::fsops::remove_entry(&aside);
+        }
+        moved
+    };
+    tokio::task::spawn_blocking(pass).await.unwrap_or(false)
+}
+
+/// Whether a real folder in the real folder `installs` holds an install that was cut off. What
+/// can't be told counts as cut off, at every level, and no link is followed.
+fn holds_cut_off_install(installs: &Path) -> bool {
+    let holds = || -> std::io::Result<bool> {
+        if !look(installs)?.is_some_and(|at| at.is_dir()) {
+            return Ok(false);
+        }
+        for entry in std::fs::read_dir(installs)? {
+            let install = entry?.path();
+            if look(&install)?.is_some_and(|at| at.is_dir()) && is_cut_off(&install)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    holds().unwrap_or(true)
+}
+
+/// Whether the install in the folder `install` was cut off: always when npm's lock is there.
+/// With neither the lock nor `node_modules` there is no install: `npx` makes the folder before it
+/// decides whether to install. A finished one has npm's record. Its `package.json` can be missing,
+/// since npm 10 may finish without one, but not empty: npm 11 can be stopped while it writes it,
+/// and then fails on it for good.
+fn is_cut_off(install: &Path) -> std::io::Result<bool> {
+    if look(&install.join(NPX_LOCK))?.is_some() {
+        return Ok(true);
+    }
+    let modules = install.join("node_modules");
+    let Some(there) = look(&modules)? else {
+        return Ok(false);
+    };
+    // Nothing is looked up beneath a link.
+    if !there.is_dir() {
+        return Ok(true);
+    }
+    let has_record = look(&modules.join(NPM_RECORD))?.is_some_and(|at| at.is_file());
+    let package = look(&install.join("package.json"))?;
+    let is_whole = package.is_none_or(|at| at.is_file() && at.len() > 0);
+    Ok(!has_record || !is_whole)
+}
+
+/// What is at `path`, a link as a link. `None` only when nothing is there: any other failure
+/// stays an error.
+fn look(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        there => there.map(Some),
+    }
+}
+
+/// npm's own record of an install, in the install's `node_modules`. npm 10 and 11 write it
+/// whatever the project's `.npmrc` says about lock files, and npm 11 writes the install's
+/// `package.json` once more after it.
+const NPM_RECORD: &str = ".package-lock.json";
+
+/// npm 11's own lock in an install's folder, held while `npx` looks at the install or makes it.
+/// Only a hard stop leaves it, and the next `npx` waits until it is a minute old.
+const NPX_LOCK: &str = "concurrency.lock";
+
+/// Deletes the npm cache folder that containers no longer mount. Best-effort: an older GitDesktop
+/// that runs beside this one mounts that folder and makes it again.
+pub(crate) async fn forget_shared_npm_cache(app: &AppHandle) {
+    if let Ok(data) = app.path().app_data_dir() {
+        forget_shared_npm_cache_in(&data).await;
+    }
+}
+
+async fn forget_shared_npm_cache_in(data: &Path) {
+    let _ = crate::fsops::remove_off_thread(&data.join("agent-npm-cache")).await;
 }
 
 /// `<app_data>/agent-home/<session>/<agent>` — mounted at the container's
@@ -1336,16 +1450,16 @@ fn seeded_creds(home: &Path, agent: &str) -> Option<PathBuf> {
     Some(home.join(sign_in_file(agent)?))
 }
 
-/// Removes a session's claude-home (on discard / kept-record delete) and force-
-/// removes any lingering container. Best-effort.
+/// Removes a session's folder, its agents' homes and its npm cache (on discard / kept-record
+/// delete), and force-removes any lingering container. Best-effort.
 pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) -> AppResult<()> {
     // This deletes a directory by id, so reject any traversal before touching FS.
     crate::sessions::validate_id(&session_id)?;
     let home = agent_home_root(&app).map(|r| r.join(&session_id)).ok();
     // No change of rights here: until the containers are told to go, a running agent could
     // close its folders again.
-    if let Some(dir) = &home {
-        let _ = std::fs::remove_dir_all(dir);
+    if let Some(dir) = home.clone() {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
     }
     // Drop the generated MCP config too (it may hold resolved secrets).
     crate::mcp::cleanup_host_config(&app, &session_id);
@@ -1959,7 +2073,7 @@ pub(crate) fn build_run_args(
     image: &str,
     // Host path to the global skills store to mount read-only (None = don't mount).
     skills_src: Option<&str>,
-    // Host path to the shared npm cache to mount at `~/.npm` (None = don't mount).
+    // Host path to the session's npm cache to mount at `~/.npm` (None = don't mount).
     npm_cache_src: Option<&str>,
     // Extra container env (`-e K=V`) — e.g. opencode's `OPENCODE_CONFIG`. Values are
     // non-secret (paths, feature flags); secrets and large values go by name.
@@ -2422,14 +2536,56 @@ mod tests {
     }
 
     #[test]
-    fn mounts_npm_cache_and_sets_container_env() {
-        let home = PathBuf::from("/data/agent-home/s1/opencode");
+    fn every_agents_run_mounts_the_npm_cache_ahead_of_the_image() {
+        let home = PathBuf::from("/data/agent-home/s1/home");
         let inner = vec!["run".to_string()];
         let cache = if cfg!(windows) {
-            "C:\\data\\agent-npm-cache"
+            "C:\\data\\agent-home\\s1\\npm"
         } else {
-            "/data/agent-npm-cache"
+            "/data/agent-home/s1/npm"
         };
+        let limit = ("MCP_TIMEOUT", "120000".to_string());
+        let config = (
+            "OPENCODE_CONFIG",
+            "/home/node/.local/share/opencode/opencode-mcp.json".to_string(),
+        );
+        for runtime in ["docker", "podman"] {
+            // Read-write (no :ro).
+            let mount = format!("{}:/home/node/.npm", to_mount_source(cache, runtime));
+            for (agent, filled) in [
+                ("claude", [limit.clone()]),
+                ("codex", [config.clone()]),
+                ("copilot", [config.clone()]),
+                ("opencode", [config.clone()]),
+            ] {
+                for env in [&filled[..0], &filled[..]] {
+                    let a = build_run_args(
+                        runtime,
+                        agent,
+                        &Workspace::at("/repos/wt"),
+                        &home,
+                        "n",
+                        IMAGE,
+                        None,
+                        Some(cache),
+                        env,
+                        &inner,
+                    );
+                    let who = format!("{runtime}, {agent}, {env:?}: {a:?}");
+                    let pair = a.windows(2).position(|w| w == ["-v", mount.as_str()]);
+                    let image = a.iter().position(|arg| arg == IMAGE);
+                    assert!(pair.is_some(), "no mount: {who}");
+                    // The engine hands what follows the image to the command.
+                    assert!(pair < image, "after the image: {who}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sets_container_env_and_mounts_no_npm_cache_without_a_source() {
+        let home = PathBuf::from("/data/agent-home/s1/opencode");
+        let inner = vec!["run".to_string()];
         let env = [(
             "OPENCODE_CONFIG",
             "/home/node/.local/share/opencode/opencode-mcp.json".to_string(),
@@ -2442,12 +2598,10 @@ mod tests {
             "n",
             IMAGE,
             None,
-            Some(cache),
+            None,
             &env,
             &inner,
         );
-        // npm cache mounts read-write at ~/.npm (no :ro), beside the home mount.
-        assert!(a.iter().any(|m| m.ends_with(":/home/node/.npm")));
         // container env is `-e KEY=VALUE` (a path, in argv — it's not a secret).
         assert!(a
             .iter()
@@ -3939,8 +4093,11 @@ mod tests {
         const ONE_PLAIN: &str = "one plain removal";
         const ONE_OFF: &str = "one removal off the thread";
         const RUNS: &str = "the removal off the thread is awaited";
+        const FIRST_RUNS: &str = "the plain removal is awaited off the thread before the engines";
         const PLAIN: &str = "std::fs::remove_dir_all(dir)";
         const OFF: &str = "crate::fsops::remove_off_thread(&dir).await";
+        const PLAIN_RUN: &str =
+            "let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;";
         // The loop over the engines, whole.
         fn engines(scan: &Scan) -> std::ops::Range<usize> {
             let asked = scan.calls("run_capture").expect_one().at();
@@ -3959,12 +4116,16 @@ mod tests {
             let lets = scan.nodes().kind(Kind::Local);
             let run = format!("let _ = {OFF};");
             let awaited = lets.iter().any(|stmt| stmt.is(&run));
+            let first_awaited = lets
+                .iter()
+                .any(|stmt| stmt.is(PLAIN_RUN) && stmt.at().end <= engines.start);
             first_failing(&[
                 (before, FIRST),
                 (after, SECOND),
                 (plain.len() == 1, ONE_PLAIN),
                 (off.len() == 1, ONE_OFF),
                 (awaited, RUNS),
+                (first_awaited, FIRST_RUNS),
             ])
         };
         let source = include_str!("agent_sandbox.rs");
@@ -3999,6 +4160,696 @@ mod tests {
             "a second off the thread",
             ONE_OFF,
         );
+        let unawaited = PLAIN_RUN.replacen(".await", "", 1);
+        let left = text.replacen(PLAIN_RUN, &unawaited, 1);
+        flips(&check, &scan, &left, "a first one not awaited", FIRST_RUNS);
+        let bare = text.replacen(PLAIN_RUN, &format!("let _ = {PLAIN};"), 1);
+        flips(
+            &check,
+            &scan,
+            &bare,
+            "a first one on the thread",
+            FIRST_RUNS,
+        );
+    }
+
+    #[tokio::test]
+    async fn each_conversation_keeps_an_npm_cache_of_its_own() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let one = npm_cache_in(homes.path(), "one").await.unwrap();
+        let two = npm_cache_in(homes.path(), "two").await.unwrap();
+        let own = |id: &str| homes.path().join(id).join("npm");
+        assert_eq!((&one, &two), (&own("one"), &own("two")));
+        std::fs::write(one.join("tool"), "kept").unwrap();
+        let again = npm_cache_in(homes.path(), "one").await;
+        assert_eq!(again.as_ref(), Some(&one));
+        let tool = std::fs::read_to_string(one.join("tool")).unwrap();
+        assert_eq!(tool, "kept");
+        assert_eq!(std::fs::read_dir(&two).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_no_folder_name_gets_no_npm_cache() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = dir.path().join("homes");
+        std::fs::create_dir(&homes).unwrap();
+        for id in ["../up", ""] {
+            assert_eq!(npm_cache_in(&homes, id).await, None, "{id:?}");
+        }
+        assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_in_the_npm_caches_place_stays_and_there_is_no_cache() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let file = homes.path().join("one").join("npm");
+        std::fs::create_dir(homes.path().join("one")).unwrap();
+        std::fs::write(&file, "old").unwrap();
+        assert_eq!(npm_cache_in(homes.path(), "one").await, None);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_npm_cache_is_written_by_the_next_turn_and_goes_with_its_conversation() {
+        if writes_anywhere() {
+            return;
+        }
+        for mode in [NO_WRITE, NO_RIGHTS] {
+            let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+            let cache = npm_cache_in(homes.path(), "one").await.unwrap();
+            std::fs::write(cache.join("tool"), "").unwrap();
+            close(&cache, mode);
+            let control = std::fs::write(cache.join("more"), "");
+            assert!(control.is_err(), "control: {mode:o} is closed");
+            let again = npm_cache_in(homes.path(), "one").await;
+            assert_eq!(again.as_ref(), Some(&cache));
+            let written = std::fs::write(cache.join("more"), "");
+            assert!(written.is_ok(), "{mode:o}: {written:?}");
+            close(&cache, mode);
+            let home = homes.path().join("one");
+            let removed = crate::fsops::remove_off_thread(&home).await;
+            assert!(removed.is_ok(), "{mode:o}: {removed:?}");
+            assert!(look(&home).unwrap().is_none(), "{mode:o}: still there");
+        }
+    }
+
+    /// Puts an install in `folder`, with npm's record of it when `finished`.
+    fn put_install(folder: &Path, finished: bool) {
+        let modules = folder.join("node_modules");
+        std::fs::create_dir_all(modules.join("tool")).unwrap();
+        std::fs::write(modules.join("tool").join("index.js"), "kept").unwrap();
+        // Neither of these makes an install finished.
+        std::fs::write(folder.join("package.json"), "{}").unwrap();
+        std::fs::write(folder.join("package-lock.json"), "{}").unwrap();
+        if finished {
+            // By its literal name: a wrong one in the constant must show.
+            std::fs::write(modules.join(".package-lock.json"), "{}").unwrap();
+        }
+    }
+
+    fn assert_install_kept(folder: &Path) {
+        let tool = folder.join("node_modules").join("tool").join("index.js");
+        let kept = std::fs::read_to_string(&tool);
+        assert_eq!(kept.ok().as_deref(), Some("kept"), "{}", tool.display());
+    }
+
+    /// Puts an npm cache for `id` in `homes` with `installs`, each a name and whether it is
+    /// finished, and with a download and a file beside them.
+    async fn put_cache(homes: &Path, id: &str, installs: &[(&str, bool)]) -> PathBuf {
+        let cache = npm_cache_in(homes, id).await.unwrap();
+        for (name, finished) in installs {
+            put_install(&cache.join("_npx").join(name), *finished);
+        }
+        std::fs::create_dir(cache.join("_cacache")).unwrap();
+        for other in ["_cacache/download", "file"] {
+            std::fs::write(cache.join(other), "kept").unwrap();
+        }
+        cache
+    }
+
+    /// The next turn gets the same cache, with its downloads, and nothing stays aside.
+    async fn assert_next_turn(homes: &Path, id: &str, cache: &Path) {
+        assert_eq!(npm_cache_in(homes, id).await.as_deref(), Some(cache));
+        for other in ["_cacache/download", "file"] {
+            let kept = std::fs::read_to_string(cache.join(other)).unwrap();
+            assert_eq!(kept, "kept", "{id}: {other}");
+        }
+        let beside = names_in(&homes.join(id));
+        assert_eq!(beside, ["npm"], "{id}: only the cache is there");
+    }
+
+    /// The names in `folder`, sorted.
+    fn names_in(folder: &Path) -> Vec<std::ffi::OsString> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    }
+
+    fn assert_still_a_link(at: &Path) {
+        let there = look(at).unwrap();
+        let is_link = there.is_some_and(|there| there.is_symlink());
+        assert!(is_link, "{}: the link stays", at.display());
+    }
+
+    fn assert_installs_gone(cache: &Path) {
+        let there = look(&cache.join("_npx")).unwrap();
+        assert!(there.is_none(), "{}: `_npx` is gone", cache.display());
+    }
+
+    #[tokio::test]
+    async fn a_turn_drops_all_installs_when_one_was_cut_off_and_keeps_finished_ones() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = homes.path();
+        let installs = [("first", true), ("cut", false), ("last", true)];
+        let cut = put_cache(homes, "cut", &installs).await;
+        assert_next_turn(homes, "cut", &cut).await;
+        assert_installs_gone(&cut);
+
+        let whole = put_cache(homes, "whole", &[("first", true), ("last", true)]).await;
+        assert_next_turn(homes, "whole", &whole).await;
+        for name in ["first", "last"] {
+            let install = whole.join("_npx").join(name);
+            assert_install_kept(&install);
+            assert!(install.join("node_modules").join(NPM_RECORD).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_modules_holds_no_install_and_the_finished_ones_stay() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = homes.path();
+        for (id, has_package) in [("empty", false), ("package", true)] {
+            let cache = put_cache(homes, id, &[("finished", true)]).await;
+            let bare = cache.join("_npx").join("bare");
+            std::fs::create_dir(&bare).unwrap();
+            if has_package {
+                std::fs::write(bare.join("package.json"), "{}").unwrap();
+            }
+            assert_next_turn(homes, id, &cache).await;
+            assert_install_kept(&cache.join("_npx").join("finished"));
+            let inside = std::fs::read_dir(&bare).unwrap().count();
+            assert_eq!(inside, usize::from(has_package), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_holds_only_npms_lock_counts_as_cut_off() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = put_cache(homes.path(), "one", &[("finished", true)]).await;
+        // By its literal name: a wrong one in the constant must show.
+        let lock = cache.join("_npx").join("bare").join("concurrency.lock");
+        std::fs::create_dir_all(&lock).unwrap();
+        assert_next_turn(homes.path(), "one", &cache).await;
+        assert_installs_gone(&cache);
+    }
+
+    #[tokio::test]
+    async fn a_finished_install_that_holds_npms_lock_counts_as_cut_off() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = put_cache(homes.path(), "one", &[("finished", true)]).await;
+        let install = cache.join("_npx").join("finished");
+        std::fs::create_dir(install.join("concurrency.lock")).unwrap();
+        assert_next_turn(homes.path(), "one", &cache).await;
+        assert_installs_gone(&cache);
+    }
+
+    #[tokio::test]
+    async fn an_install_whose_modules_are_a_file_counts_as_cut_off() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = put_cache(homes.path(), "one", &[("install", true)]).await;
+        let modules = cache.join("_npx").join("install").join("node_modules");
+        std::fs::remove_dir_all(&modules).unwrap();
+        std::fs::write(&modules, "").unwrap();
+        assert_next_turn(homes.path(), "one", &cache).await;
+        assert_installs_gone(&cache);
+    }
+
+    #[tokio::test]
+    async fn an_install_with_the_record_and_an_empty_package_json_counts_as_cut_off() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = put_cache(homes.path(), "one", &[("install", true)]).await;
+        let package = cache.join("_npx").join("install").join("package.json");
+        std::fs::write(&package, "").unwrap();
+        assert_next_turn(homes.path(), "one", &cache).await;
+        assert_installs_gone(&cache);
+    }
+
+    #[tokio::test]
+    async fn an_install_with_the_record_and_no_package_json_is_finished() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = put_cache(homes.path(), "one", &[("install", true)]).await;
+        let install = cache.join("_npx").join("install");
+        std::fs::remove_file(install.join("package.json")).unwrap();
+        assert_next_turn(homes.path(), "one", &cache).await;
+        assert_install_kept(&install);
+        assert!(install.join("node_modules").join(NPM_RECORD).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_counts_as_cut_off() {
+        if writes_anywhere() {
+            return;
+        }
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let installs = dir.path().join("_npx");
+        let install = installs.join("install");
+        put_install(&install, true);
+        for closed in [&installs, &install] {
+            close(closed, NO_RIGHTS);
+            let answer = holds_cut_off_install(&installs);
+            close(closed, 0o700);
+            assert!(answer, "{} is closed", closed.display());
+            assert!(!holds_cut_off_install(&installs), "open again");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_install_whose_package_json_is_a_link_counts_as_cut_off() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        std::fs::write(&outside, "kept").unwrap();
+        let cache = put_cache(&homes, "one", &[("install", true)]).await;
+        let package = cache.join("_npx").join("install").join("package.json");
+        std::fs::remove_file(&package).unwrap();
+        std::os::unix::fs::symlink(&outside, &package).unwrap();
+        assert_next_turn(&homes, "one", &cache).await;
+        assert_installs_gone(&cache);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cut_off_install_that_cannot_be_moved_leaves_the_turn_without_the_cache() {
+        if writes_anywhere() {
+            return;
+        }
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = homes.path();
+        let cache = put_cache(homes, "one", &[("install", false)]).await;
+        let home = homes.join("one");
+        close(&home, NO_WRITE);
+        let answer = npm_cache_in(homes, "one").await;
+        let install = cache.join("_npx").join("install");
+        assert_eq!(answer, None, "the broken install would be mounted");
+        assert_install_kept(&install);
+        close(&home, 0o700);
+        assert_next_turn(homes, "one", &cache).await;
+        assert_installs_gone(&cache);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_leftover_that_cannot_be_deleted_keeps_no_finished_install_from_its_turn() {
+        if writes_anywhere() {
+            return;
+        }
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = homes.path();
+        for (id, has_leftover) in [("none", false), ("leftover", true)] {
+            let cache = put_cache(homes, id, &[("install", true)]).await;
+            let home = homes.join(id);
+            let leftover = home.join("npx-cut-off");
+            if has_leftover {
+                put_install(&leftover.join("old"), false);
+            }
+            close(&home, NO_WRITE);
+            let answer = npm_cache_in(homes, id).await;
+            assert_eq!(answer.as_ref(), Some(&cache), "{id}");
+            let there = look(&leftover).unwrap();
+            assert_eq!(there.is_some(), has_leftover, "{id}");
+            assert_install_kept(&cache.join("_npx").join("install"));
+            close(&home, 0o700);
+            assert_next_turn(homes, id, &cache).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_whose_modules_are_a_link_counts_as_cut_off() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        put_install(&outside, true);
+        let cache = put_cache(&homes, "one", &[]).await;
+        let install = cache.join("_npx").join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        // All else is as in a finished install, so only the link decides.
+        std::fs::write(install.join("package.json"), "{}").unwrap();
+        link_to_folder(&outside.join("node_modules"), &install.join("node_modules"));
+        assert_next_turn(&homes, "one", &cache).await;
+        assert_installs_gone(&cache);
+        assert_install_kept(&outside);
+        assert!(outside.join("node_modules").join(NPM_RECORD).is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_install_whose_record_is_a_link_counts_as_cut_off() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        std::fs::write(&outside, "kept").unwrap();
+        let cache = put_cache(&homes, "one", &[("install", false)]).await;
+        let modules = cache.join("_npx").join("install").join("node_modules");
+        std::os::unix::fs::symlink(&outside, modules.join(NPM_RECORD)).unwrap();
+        assert_next_turn(&homes, "one", &cache).await;
+        assert_installs_gone(&cache);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    }
+
+    #[tokio::test]
+    async fn dropping_cut_off_installs_follows_no_link() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        put_install(&outside.join("install"), false);
+        let linked = put_cache(&homes, "linked", &[]).await;
+        let holds = put_cache(&homes, "holds", &[]).await;
+        std::fs::create_dir(holds.join("_npx")).unwrap();
+        let links = [linked.join("_npx"), holds.join("_npx").join("link")];
+        link_to_folder(&outside, &links[0]);
+        link_to_folder(&outside.join("install"), &links[1]);
+        for (id, cache, link) in [("linked", &linked, &links[0]), ("holds", &holds, &links[1])] {
+            assert_next_turn(&homes, id, cache).await;
+            assert_install_kept(&outside.join("install"));
+            assert_still_a_link(link);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_linked_npm_folder_is_no_cache_and_the_folder_it_names_stays_as_it_is() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        let install = outside.join("_npx").join("install");
+        put_install(&install, false);
+        let link = homes.join("one").join("npm");
+        std::fs::create_dir_all(homes.join("one")).unwrap();
+        link_to_folder(&outside, &link);
+        assert_eq!(npm_cache_in(&homes, "one").await, None);
+        assert_install_kept(&install);
+        assert_eq!(names_in(&outside), ["_npx"]);
+        assert_still_a_link(&link);
+    }
+
+    #[tokio::test]
+    async fn a_linked_conversation_folder_gets_no_cache_and_what_it_names_stays_as_it_is() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        let install = outside.join("npm").join("_npx").join("install");
+        let old = outside.join("npx-cut-off").join("old");
+        put_install(&install, false);
+        put_install(&old, false);
+        let link = homes.join("one");
+        std::fs::create_dir(&homes).unwrap();
+        link_to_folder(&outside, &link);
+        assert_eq!(npm_cache_in(&homes, "one").await, None);
+        assert_install_kept(&install);
+        assert_install_kept(&old);
+        assert_eq!(names_in(&outside), ["npm", "npx-cut-off"]);
+        assert_eq!(names_in(&outside.join("npm")), ["_npx"]);
+        assert_still_a_link(&link);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_made_in_the_folder_a_linked_conversation_folder_names() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        for folder in [&homes, &outside] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let link = homes.join("one");
+        link_to_folder(&outside, &link);
+        assert_eq!(npm_cache_in(&homes, "one").await, None);
+        assert!(names_in(&outside).is_empty(), "something was made");
+        assert_still_a_link(&link);
+    }
+
+    /// The app's data may be kept on another disk through a link.
+    #[tokio::test]
+    async fn conversations_kept_through_a_link_have_their_caches_as_always() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (homes, outside) = (dir.path().join("homes"), dir.path().join("outside"));
+        std::fs::create_dir(&outside).unwrap();
+        link_to_folder(&outside, &homes);
+        let cache = put_cache(&homes, "one", &[("install", false)]).await;
+        assert_next_turn(&homes, "one", &cache).await;
+        assert_installs_gone(&cache);
+        assert_still_a_link(&homes);
+    }
+
+    #[tokio::test]
+    async fn what_a_stopped_removal_left_goes_at_the_next_turn() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let homes = homes.path();
+        for (id, finished) in [("whole", true), ("cut", false)] {
+            let cache = put_cache(homes, id, &[("install", finished)]).await;
+            put_install(&homes.join(id).join("npx-cut-off").join("old"), false);
+            assert_next_turn(homes, id, &cache).await;
+            let there = look(&cache.join("_npx")).unwrap();
+            assert_eq!(there.is_some(), finished, "{id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cut_off_install_closed_to_its_owner_goes_too() {
+        if writes_anywhere() {
+            return;
+        }
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        for (id, closed) in [("install", "_npx/install"), ("all", "_npx")] {
+            let cache = put_cache(homes.path(), id, &[("install", false)]).await;
+            close(&cache.join(closed), NO_RIGHTS);
+            assert_next_turn(homes.path(), id, &cache).await;
+            assert_installs_gone(&cache);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cache_without_a_folder_of_installs_is_returned_as_it_is() {
+        let homes = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let cache = npm_cache_in(homes.path(), "one").await.unwrap();
+        let again = npm_cache_in(homes.path(), "one").await;
+        assert_eq!(again.as_ref(), Some(&cache));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        std::fs::write(cache.join("_npx"), "kept").unwrap();
+        let again = npm_cache_in(homes.path(), "one").await;
+        assert_eq!(again.as_ref(), Some(&cache));
+        let file = std::fs::read_to_string(cache.join("_npx")).unwrap();
+        assert_eq!(file, "kept");
+    }
+
+    #[tokio::test]
+    async fn the_unused_npm_cache_goes_and_what_a_link_in_it_names_stays() {
+        let dir = private_temp_dir("gd-test-npm-cache-").unwrap();
+        let (data, outside) = (dir.path().join("data"), dir.path().join("outside"));
+        let (old, neighbour) = (data.join("agent-npm-cache"), data.join("agent-home"));
+        for folder in [&outside, &neighbour, &old.join("nested")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("file"), "kept").unwrap();
+        }
+        std::fs::write(old.join("file"), "").unwrap();
+        link_to_folder(&outside, &old.join("link"));
+        // The second time there is no such folder.
+        for _ in 0..2 {
+            forget_shared_npm_cache_in(&data).await;
+            assert!(look(&old).unwrap().is_none(), "the unused cache is gone");
+            for folder in [&outside, &neighbour] {
+                let kept = std::fs::read_to_string(folder.join("file")).unwrap();
+                assert_eq!(kept, "kept", "{}", folder.display());
+            }
+            assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_apps_start_deletes_the_unused_npm_cache() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+        const ONCE: &str = "one removal of the unused cache";
+        const RUNS: &str = "the removal is awaited";
+        const SPAWNED: &str = "the removal is spawned";
+        const SPAWN: &str = "tauri::async_runtime::spawn(async move { agent_sandbox::forget_shared_npm_cache(&app).await; });";
+        const CALL: &str = "agent_sandbox::forget_shared_npm_cache(&app).await;";
+        let check = |scan: &Scan| {
+            let removals = scan.reach("forget_shared_npm_cache");
+            let runs = removals
+                .iter()
+                .all(|call| call.parent().is_some_and(|by| by.kind() == Kind::Await));
+            let spawned = scan
+                .nodes()
+                .kind(Kind::Stmt)
+                .iter()
+                .any(|stmt| stmt.is(SPAWN));
+            first_failing(&[
+                (removals.len() == 1, ONCE),
+                (runs, RUNS),
+                (spawned, SPAWNED),
+            ])
+        };
+        let scan = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
+        assert_eq!(check(&scan), Ok(()));
+        let without = open_text(&scan).replacen(CALL, "", 1);
+        flips(&check, &scan, &without, "no removal", ONCE);
+        let unawaited = CALL.replacen(".await", "", 1);
+        let left = open_text(&scan).replacen(CALL, &unawaited, 1);
+        flips(&check, &scan, &left, "not awaited", RUNS);
+        let stmt = scan
+            .nodes()
+            .kind(Kind::Stmt)
+            .filter(|stmt| stmt.is(SPAWN))
+            .expect_one();
+        let dropped = stmt
+            .src()
+            .replacen("tauri::async_runtime::spawn", "std::mem::drop", 1);
+        let left = spliced(&open_text(&scan), stmt.at(), &dropped);
+        flips(&check, &scan, &left, "dropped", SPAWNED);
+    }
+
+    #[test]
+    fn the_npm_cache_functions_go_to_the_apps_own_folders() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const ONE: &str = "one call";
+        const HOMES: &str = "the conversation's folder in the app's home root";
+        const DATA: &str = "the app's data folder";
+        const FOUND: &str = "let Ok(data) = app.path().app_data_dir()";
+        let source = include_str!("agent_sandbox.rs");
+
+        let cache = |scan: &Scan| {
+            let calls = scan.reach("npm_cache_in");
+            let own = calls
+                .iter()
+                .all(|call| call.args_are(&["&agent_home_root(app).ok()?", "session_id"]));
+            first_failing(&[(calls.len() == 1, ONE), (own, HOMES)])
+        };
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "npm_cache_dir");
+        assert_eq!(cache(&scan), Ok(()));
+        let other = open_text(&scan).replacen(", session_id)", ", other)", 1);
+        flips(&cache, &scan, &other, "another id", HOMES);
+
+        let forget = |scan: &Scan| {
+            let calls = scan.reach("forget_shared_npm_cache_in");
+            let ifs = scan.nodes().kind(Kind::If);
+            let found = ifs.filter(|by| by.cond().is_some_and(|cond| cond.is(FOUND)));
+            let own = found.first().is_some_and(|by| {
+                let run = "forget_shared_npm_cache_in(&data).await;";
+                by.stmts().iter().any(|stmt| stmt.is(run))
+            });
+            first_failing(&[(calls.len() == 1, ONE), (own, DATA)])
+        };
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "forget_shared_npm_cache");
+        assert_eq!(forget(&scan), Ok(()));
+        let other = open_text(&scan).replacen("app_data_dir", "app_local_data_dir", 1);
+        flips(&forget, &scan, &other, "another folder", DATA);
+    }
+
+    #[test]
+    fn every_container_turn_asks_for_its_own_conversations_npm_cache() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const ONCE: &str = "one npm cache";
+        const OWN: &str = "the npm cache of this conversation";
+        const READY: &str = "the npm cache is awaited";
+        const MOUNTED: &str = "the run gets that npm cache";
+        const CALL: &str = "crate::agent_sandbox::npm_cache_dir(&app, &session_id)";
+        const GIVEN: &str = "npm_cache.as_deref().and_then(Path::to_str)";
+        // Where `build_run_args` takes the cache.
+        const AT: usize = 7;
+        // The one `let` of that name binds this code.
+        let binds = |scan: &Scan, name: &str, code: &str| {
+            let head = format!("let {name} ");
+            let lets = scan.nodes().kind(Kind::Local);
+            let lets = lets.filter(|stmt| stmt.src().starts_with(&head));
+            lets.len() == 1 && lets.iter().all(|stmt| stmt.is(&format!("{head}= {code};")))
+        };
+        let check = |scan: &Scan| {
+            let caches = scan.reach("npm_cache_dir");
+            let own = caches
+                .iter()
+                .all(|call| call.args_are(&["&app", "&session_id"]));
+            let ready = caches
+                .iter()
+                .all(|call| call.parent().is_some_and(|by| by.kind() == Kind::Await));
+            // opencode 2's run is pinned to take `npm_cache_src` by a test of its own.
+            let runs = scan.calls("build_run_args");
+            let given = match runs.first() {
+                Some(run) => runs.len() == 1 && run.arg(AT).is_some_and(|arg| arg.is(GIVEN)),
+                None => binds(scan, "npm_cache_src", GIVEN),
+            };
+            let mounted = given && binds(scan, "npm_cache", &format!("{CALL}.await"));
+            first_failing(&[
+                (caches.len() == 1, ONCE),
+                (own, OWN),
+                (ready, READY),
+                (mounted, MOUNTED),
+            ])
+        };
+        let source = include_str!("agent.rs");
+        for turn in ["agent_session", "opencode2_container_session"] {
+            let scan = Scan::of_fn("agent.rs", source, turn);
+            assert_eq!(check(&scan), Ok(()), "{turn}");
+            let text = open_text(&scan);
+            let other = text.replacen(CALL, "crate::agent_sandbox::npm_cache_dir(&app, &name)", 1);
+            flips(&check, &scan, &other, "another folder", OWN);
+            let awaited = format!("{CALL}.await");
+            let without = text.replacen(&awaited, "None::<PathBuf>", 1);
+            flips(&check, &scan, &without, "no cache", ONCE);
+            let left = text.replacen(&awaited, CALL, 1);
+            flips(&check, &scan, &left, "not awaited", READY);
+            let dropped = text.replacen(GIVEN, "None", 1);
+            flips(&check, &scan, &dropped, "a run without it", MOUNTED);
+        }
+    }
+
+    /// `agent_session` dispatches opencode 2's turn after its removal, as a test in `agent.rs` pins.
+    #[test]
+    fn a_container_turns_npm_cache_is_made_ready_after_the_leftover_container_goes() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        const ONE_REMOVAL: &str = "one removal of a leftover container";
+        const ONE_CACHE: &str = "one npm cache";
+        const AFTER: &str = "the npm cache after the leftover's removal";
+        const REMOVAL: &str = r#"run_capture(&runtime, &["rm", "-f", &name], DETECT_TIMEOUT)"#;
+        const CACHE: &str =
+            "let npm_cache = crate::agent_sandbox::npm_cache_dir(&app, &session_id).await;";
+        let check = |scan: &Scan| {
+            let removals = scan.calls("run_capture").filter(|call| call.is(REMOVAL));
+            let caches = scan.reach("npm_cache_dir");
+            first_failing(&[
+                (removals.len() == 1, ONE_REMOVAL),
+                (caches.len() == 1, ONE_CACHE),
+                (scan.ordered(&[&removals, &caches]), AFTER),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let removal = format!("let _ = {REMOVAL}.await;");
+        let without = text.replacen(&removal, "", 1);
+        flips(&check, &scan, &without, "no removal", ONE_REMOVAL);
+        let ahead = format!("{CACHE}{removal}");
+        let early = text.replacen(CACHE, "", 1).replacen(&removal, &ahead, 1);
+        flips(&check, &scan, &early, "the cache first", AFTER);
+    }
+
+    /// The read-back's container ends while a tool may still be installing.
+    #[test]
+    fn opencodes_run_mounts_the_npm_cache_and_its_read_back_does_not() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Scan};
+        const TWO: &str = "a read-back and a run";
+        const BACK: &str = "the read-back without the npm cache";
+        const RUN: &str = "the run with the npm cache";
+        const CACHE: &str = "npm_cache_src";
+        // Where `build_run_args_full` takes the cache.
+        const AT: usize = 7;
+        let check = |scan: &Scan| {
+            let calls = scan.calls("build_run_args_full");
+            let takes = |nth: usize, code: &str| {
+                let call = calls.iter().nth(nth);
+                call.and_then(|call| call.arg(AT))
+                    .is_some_and(|arg| arg.is(code))
+            };
+            first_failing(&[
+                (calls.len() == 2, TWO),
+                (takes(0, "None"), BACK),
+                (takes(1, CACHE), RUN),
+            ])
+        };
+        let source = include_str!("agent.rs");
+        let scan = Scan::of_fn("agent.rs", source, "opencode2_container_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let places: Vec<_> = scan
+            .calls("build_run_args_full")
+            .iter()
+            .map(|call| call.arg(AT).unwrap().at())
+            .collect();
+        // The later place first, so that the earlier one's offsets still hold.
+        let with = |back: &str, run: &str| {
+            let text = spliced(&text, places[1].clone(), run);
+            spliced(&text, places[0].clone(), back)
+        };
+        flips(&check, &scan, &with(CACHE, "None"), "swapped", BACK);
+        flips(&check, &scan, &with(CACHE, CACHE), "both", BACK);
+        flips(&check, &scan, &with("None", "None"), "neither", RUN);
     }
 
     #[test]
