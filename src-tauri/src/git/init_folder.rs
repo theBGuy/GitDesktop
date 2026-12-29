@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::git::repo::{validate_repo, GITIGNORE_TEMPLATES};
 use crate::git::repositories_inside::{repositories_below, Found, LISTING};
-use crate::git::runner::{run_git, run_git_raw, run_git_raw_env, GitOutput, DEFAULT_TIMEOUT};
+use crate::git::runner::{run_git, run_git_raw, run_git_raw_env, DEFAULT_TIMEOUT};
 use crate::git::submodule::{head_kind, Head};
 use crate::git::types::{CommitAuthor, RepoInfo};
 use crate::git::worktree::{same_wt_path, strip_verbatim};
@@ -23,6 +23,11 @@ const SCAN_BUDGET: Duration = Duration::from_secs(60);
 
 /// How many of the repositories inside are named; the rest are only counted.
 const NAMED: usize = 3;
+
+/// How often a folder that may be in the middle of its deletion is looked at again, and how far
+/// apart.
+const LOOKS_AGAIN: usize = 5;
+const PAUSE: Duration = Duration::from_millis(20);
 
 /// How much of a `config` is read; git writes a few hundred bytes into a new one.
 const CONFIG_SIZE: u64 = 1 << 20;
@@ -173,6 +178,26 @@ pub(super) fn is_absent(error: &io::Error) -> bool {
 /// is an error, so an unreadable place never reads as empty.
 pub(super) fn is_there(path: &Path) -> io::Result<bool> {
     Ok(found_at(path)?.is_some())
+}
+
+/// What `look` answers, asked again while `is_unsure` and `until` leaves time. Windows says "access
+/// denied" for a folder in the middle of its deletion, and nothing is there a moment later. It
+/// sleeps, so never on an async worker.
+pub(super) fn settled<T>(
+    until: Instant,
+    mut look: impl FnMut() -> T,
+    is_unsure: impl Fn(&T) -> bool,
+) -> T {
+    let mut answer = look();
+    for _ in 0..LOOKS_AGAIN {
+        let has_time = Instant::now() + PAUSE < until;
+        if !cfg!(windows) || !has_time || !is_unsure(&answer) {
+            break;
+        }
+        std::thread::sleep(PAUSE);
+        answer = look();
+    }
+    answer
 }
 
 /// `path` with every link resolved, spelled the way Git and the user do.
@@ -414,7 +439,7 @@ async fn repositories_inside(folder: &Path, scratch: &Path, budget: Duration) ->
         .map_err(late)?;
     let (folder, scratch) = (folder.to_path_buf(), scratch.to_path_buf());
     blocking(move || {
-        refuse_unread(&folder, &listed.stderr)?;
+        refuse_unread(&folder, &listed.stderr, until)?;
         look_inside(&folder, &scratch, &listed.stdout)
     })
     .await
@@ -441,11 +466,16 @@ pub(super) fn linked_rules(folder: &Path, way: &[u8]) -> AppError {
     ))
 }
 
-/// The rest of the folder stays unknown, and a repository could be in it.
-pub(super) fn broken_off(folder: &Path, error: &io::Error) -> AppError {
+/// The rest of `folder` stays unknown, and a repository could be in it. No rule can leave out the
+/// chosen folder itself (`is_root`).
+pub(super) fn broken_off(folder: &Path, is_root: bool, error: &io::Error) -> AppError {
+    let way_out = match is_root {
+        true => "Try again.",
+        false => "Try again, or leave that folder out with a .gitignore file.",
+    };
     AppError::Command(format!(
-        "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in it. Try \
-         again.\n{error}",
+        "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in it. \
+         {way_out}\n{error}",
         shown(folder)
     ))
 }
@@ -463,8 +493,9 @@ fn out_of_time(folder: &Path, budget: Duration) -> AppError {
 
 /// Git only warns about a folder it can't open and lists the rest (exit 0; measured, git
 /// 2.51.1), so what is in there stays unknown. A link is let through, since Windows keeps
-/// ones nobody may list ("My Music") in every Documents folder.
-fn refuse_unread(folder: &Path, stderr: &str) -> AppResult<()> {
+/// ones nobody may list ("My Music") in every Documents folder, and so is a folder that is gone by
+/// now. One that opens by now isn't: git left it out.
+fn refuse_unread(folder: &Path, stderr: &str, until: Instant) -> AppResult<()> {
     for line in stderr.lines() {
         let Some(rest) = line.strip_prefix("warning: could not open directory '") else {
             continue;
@@ -472,15 +503,37 @@ fn refuse_unread(folder: &Path, stderr: &str) -> AppResult<()> {
         let name = rest.rsplit_once("': ").map_or(rest, |(name, _)| name);
         let name = name.trim_end_matches('/');
         let at = folder.join(name);
-        if !std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_symlink()) {
-            return Err(AppError::Command(format!(
-                "Git can't open the folder {}, so GitDesktop can't tell whether it holds a \
-                 repository. Give yourself access to it, or leave it out with a .gitignore file.",
-                shown(&tidied(&at))
-            )));
+        // Git puts a `?` for some characters, and what isn't text got lost on the way here: nothing
+        // is found under such a name.
+        let is_exact = !name.contains(['?', char::REPLACEMENT_CHARACTER]);
+        let at = tidied(&at);
+        if !is_link(&at) && !(is_exact && is_gone(&at, until)) {
+            return Err(closed(&at));
         }
     }
     Ok(())
+}
+
+/// Whether nothing is at `path`, which was there a moment ago. In doubt something is.
+fn is_gone(path: &Path, until: Instant) -> bool {
+    // Windows would look for `tool` in place of `tool `.
+    #[cfg(windows)]
+    let path = &crate::fsops::verbatim_path(path).unwrap_or(path.to_path_buf());
+    let look = || is_there(path).unwrap_or(true);
+    !settled(until, look, |is_there| *is_there)
+}
+
+pub(super) fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
+}
+
+/// A repository could be in `folder`, which nobody may list.
+pub(super) fn closed(folder: &Path) -> AppError {
+    AppError::Command(format!(
+        "Git can't open the folder {}, so GitDesktop can't tell whether it holds a repository. Give \
+         yourself access to it, or leave it out with a .gitignore file.",
+        shown(folder)
+    ))
 }
 
 /// Whether git's `-z` listing of `folder` holds files. An entry ending in `/` is a repository that
@@ -662,8 +715,8 @@ async fn init_folder(
 /// Makes the repository in `folder`, the one the check looked at. The answer is `given`, the path
 /// the user knows it by, unless that leads elsewhere by now: the page opens what it is told.
 ///
-/// When another program made one there first, or `folder` itself leads elsewhere by now, no file is
-/// written and a fresh check is the answer.
+/// When something is at its `.git` by now, or `folder` itself leads elsewhere, nothing is written and a
+/// fresh check is the answer.
 async fn make_repository(
     folder: PathBuf,
     home: Option<PathBuf>,
@@ -671,15 +724,12 @@ async fn make_repository(
     branch: &str,
     files: Vec<(&'static str, String)>,
 ) -> AppResult<InitFolderOutcome> {
-    // The check's scan comes after its look for a `.git` and can take a minute, time enough for
-    // another program to make one, or to put a link in the folder's place.
+    // The check's scan can take a minute, time enough for another program to put a link in the
+    // folder's place.
     let agreed = folder.clone();
-    let is_as_checked = blocking(move || {
-        let is_itself = resolved(&agreed).is_ok_and(|now| now == agreed);
-        Ok(is_itself && !is_there(&agreed.join(".git"))?)
-    });
+    let is_itself = blocking(move || Ok(resolved(&agreed).is_ok_and(|now| now == agreed)));
     let path = shown(&folder);
-    if !is_as_checked.await? {
+    if !is_itself.await? {
         let check = check_folder(&path, home.clone()).await?;
         if !matches!(&check, FolderCheck::Ready { folder, .. } if *folder == path) {
             return Ok(InitFolderOutcome::Refused { check });
@@ -752,65 +802,102 @@ pub(super) async fn first_branch(name: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
-/// What a `git init` that succeeded found.
+/// What [`init_repository`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Initialized {
     New,
-    /// Another program's repository. Git keeps its HEAD, commits and branches, but adds the parts it
-    /// lacks, the user's template hooks too, and can set config values anew. Nothing of ours belongs
-    /// in it.
+    /// Something was at `.git`, a whole repository or not. No `git init` ran, and nothing was touched.
     Existing,
 }
 
-/// `git init` in `folder`, which held no `.git` at the last look. The place isn't taken with a folder
-/// of our own first, since git hides a `.git` on Windows only when it makes it itself. So another
-/// program's repository made since is told by git's answer, and only once it has a `HEAD`. With a
-/// `HEAD` in the user's template git gives that answer every time, and none is told.
+/// Makes a repository in `folder` that starts on `branch`. We make its `.git` ourselves before git
+/// runs: that fails when anything is there, so what git writes goes into a folder of ours. It can't
+/// keep out a program that starts its own `git init` after that, which joins ours.
 ///
-/// A run that fails can leave a `.git` behind, which the next try would take for a damaged
-/// repository, so the error names it. It can be the other program's: nothing is deleted, and the
-/// error says so.
+/// When git fails, the `.git` goes away again if it is empty. Else the error names it, since the next
+/// try would take it for a damaged repository: what git wrote is never deleted, as such a program
+/// could have written there too. The `.git` is hidden only once git is done, so that the user can see
+/// the one to delete.
 pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<Initialized> {
-    let made = run_git(Some(folder), &["init", "-b", branch], DEFAULT_TIMEOUT).await;
-    let error = match made {
-        Ok(said) if is_reinitialized(&said) => {
-            return Ok(match says_so_of_a_new_one(folder, branch).await {
-                true => Initialized::New,
-                false => Initialized::Existing,
-            });
-        }
-        Ok(_) => return Ok(Initialized::New),
-        Err(error) => error,
-    };
     let dot_git = Path::new(folder).join(".git");
-    // Git's reason is the one to tell when the look fails as well.
-    let left = blocking(move || Ok(is_there(&dot_git)?)).await;
-    if !left.unwrap_or(false) {
-        return Err(error);
+    match tokio::fs::create_dir(&dot_git).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(Initialized::Existing),
+        Err(e) => {
+            return Err(AppError::Command(format!(
+                "GitDesktop couldn't make a .git folder in {folder}.\n{e}"
+            )))
+        }
+    }
+    let Err(error) = init_on(folder, branch).await else {
+        #[cfg(windows)]
+        hide(folder, dot_git).await;
+        return Ok(Initialized::New);
+    };
+    match tokio::fs::remove_dir(&dot_git).await {
+        Ok(()) => return Err(error),
+        Err(e) if is_absent(&e) => return Err(error),
+        Err(_) => {}
     }
     Err(AppError::Command(format!(
-        "Git couldn't finish making the repository, and {folder} holds a .git folder now. If no \
-         other program made it, delete that .git folder before you try again.\n{error}"
+        "Git couldn't finish making the repository and left an incomplete .git folder in {folder}. \
+         Delete that .git folder before you try again.\n{error}"
     )))
 }
 
-fn is_reinitialized(said: &GitOutput) -> bool {
-    // "existing shared" for one with `core.sharedRepository`.
-    said.stdout.starts_with(b"Reinitialized existing ")
+/// `git init` in `folder`, which holds an empty `.git`, with `branch` as the first one. With a `HEAD`
+/// in the user's template git ignores `-b` and keeps that one (measured, git 2.51.1), so the branch is
+/// set afterwards. That fails for a `HEAD` git can't read, with which there is no repository.
+async fn init_on(folder: &str, branch: &str) -> AppResult<()> {
+    run_git(Some(folder), &["init", "-b", branch], DEFAULT_TIMEOUT).await?;
+    let first = format!("refs/heads/{branch}");
+    // Without it git would go on to a repository above `folder`, and change the branch of that.
+    let own = "--git-dir=.git";
+    let asked = [own, "symbolic-ref", "--quiet", "HEAD"];
+    let head = run_git_raw(Some(folder), &asked, DEFAULT_TIMEOUT).await?;
+    if head.code != 0 || head.stdout_lossy().trim_end() != first {
+        let set = [own, "symbolic-ref", "HEAD", &first];
+        run_git(Some(folder), &set, DEFAULT_TIMEOUT).await?;
+    }
+    Ok(())
 }
 
-/// Whether git calls a repository in an empty folder of ours an existing one too: it copies the
-/// user's template before it looks for a `HEAD` (measured, git 2.51.1). It runs in `folder`, where
-/// it writes nothing, since a relative template path starts there. A run that fails tells nothing,
-/// so it is a no, on which nothing is written.
-async fn says_so_of_a_new_one(folder: &str, branch: &str) -> bool {
-    let Ok(empty) = tempfile::tempdir() else {
-        return false;
-    };
-    let git_dir = format!("--git-dir={}", shown(&empty.path().join(".git")));
-    let args = [&git_dir, "init", "-b", branch];
-    let made = run_git(Some(folder), &args, DEFAULT_TIMEOUT).await;
-    made.is_ok_and(|said| is_reinitialized(&said))
+/// Hides `dot_git`, the finished repository's, as git does with one that it makes itself: unless
+/// `core.hideDotFiles` is a no, in a file that `includeIf "gitdir:…"` brings in too. In doubt it is
+/// hidden, and one that can't be is left as it is.
+#[cfg(windows)]
+async fn hide(folder: &str, dot_git: PathBuf) {
+    // Never the config of a repository above `folder`, which `git init` doesn't read either.
+    let asked = [
+        "--git-dir=.git",
+        "config",
+        "--type=bool",
+        "--get",
+        "core.hideDotFiles",
+    ];
+    let answer = run_git_raw(Some(folder), &asked, DEFAULT_TIMEOUT).await;
+    if answer.is_ok_and(|said| said.code == 0 && said.stdout.trim_ascii() == b"false") {
+        return;
+    }
+    let _ = blocking(move || Ok(set_hidden(&dot_git)?)).await;
+}
+
+/// Adds "hidden" to what `path` is marked with already.
+#[cfg(windows)]
+fn set_hidden(path: &Path) -> io::Result<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+
+    let path = std::path::absolute(path)?;
+    // For one longer than Windows takes otherwise.
+    let path = crate::fsops::verbatim_path(&path).unwrap_or(path);
+    let with = std::fs::symlink_metadata(&path)?.file_attributes() | FILE_ATTRIBUTE_HIDDEN;
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `path` ends in a zero and outlives the call.
+    match unsafe { SetFileAttributesW(path.as_ptr(), with) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// The git dir to ask about a commit in `repo_path`, which need not exist. Git honours an
@@ -953,7 +1040,102 @@ async fn names_authors_per_folder(git_dir: &str) -> bool {
 }
 
 #[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use crate::git::runner::TEST_GIT_HANG_GUARD;
+
+    pub(crate) fn link(at: &Path, to: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(at, to);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+
+    /// Everything below `at` with its bytes, or where it leads, in order. No link is followed.
+    pub(crate) fn snapshot(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            let what = if is_link(&path) {
+                let to = std::fs::read_link(&path).unwrap();
+                to.into_os_string().into_encoded_bytes()
+            } else if path.is_dir() {
+                all.append(&mut snapshot(&path));
+                b"a folder".to_vec()
+            } else {
+                std::fs::read(&path).unwrap()
+            };
+            all.push((path, what));
+        }
+        all.sort();
+        all
+    }
+
+    /// Puts the folder at `at` in the middle of its deletion, which ends when the answer is dropped.
+    #[cfg(windows)]
+    pub(crate) fn deleting(at: &Path) -> std::fs::File {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        let mut open = std::fs::OpenOptions::new();
+        open.access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        let held = open.open(at).unwrap();
+        let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: the handle is open, and `delete` is of the kind and size named.
+        let done = unsafe {
+            SetFileInformationByHandle(
+                held.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const delete).cast(),
+                size_of_val(&delete) as u32,
+            )
+        };
+        assert_ne!(done, 0, "{}", io::Error::last_os_error());
+        let opened = std::fs::read_dir(at).unwrap_err();
+        assert_eq!(opened.kind(), ErrorKind::PermissionDenied);
+        held
+    }
+
+    /// What can be at a `.git` before we make ours.
+    pub(crate) const THINGS: [&str; 5] = [
+        "a repository",
+        "one without a HEAD",
+        "an empty folder",
+        "a file",
+        "a dead link",
+    ];
+
+    pub(crate) async fn put_at_git(folder: &Path, thing: &str) {
+        let dot_git = folder.join(".git");
+        match thing {
+            "an empty folder" => std::fs::create_dir(&dot_git).unwrap(),
+            "a file" => std::fs::write(&dot_git, "gitdir: ../gone/.git\n").unwrap(),
+            "a dead link" => {
+                let gone = folder.with_file_name("gone");
+                std::fs::create_dir(&gone).unwrap();
+                link(&dot_git, &gone);
+                std::fs::remove_dir(&gone).unwrap();
+            }
+            _ => {
+                let init = ["init", "-q", "-b", "main"];
+                let made = run_git(folder.to_str(), &init, TEST_GIT_HANG_GUARD).await;
+                made.unwrap();
+                if thing == "one without a HEAD" {
+                    std::fs::remove_file(dot_git.join("HEAD")).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::test_support::deleting;
+    use super::test_support::{link, put_at_git, snapshot, THINGS};
     use super::*;
     use crate::git::repo::validate_repo_tests::outside_any_repo;
     use crate::git::runner::{
@@ -1005,13 +1187,6 @@ mod tests {
             "--allow-empty",
         ];
         git(at, &[&ident[..], &commit, &["-m", "x"]].concat()).await;
-    }
-
-    fn link(at: &Path, to: &Path) {
-        #[cfg(windows)]
-        crate::test_junction::make_junction(at, to);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(to, at).unwrap();
     }
 
     /// Makes the link `at` lead to `to` instead.
@@ -1828,6 +2003,12 @@ mod tests {
         has_run(runs, "ls-files")
     }
 
+    /// Whether git was to make the repository. The scratch one of the look is a bare one.
+    fn has_started(runs: &[Vec<String>]) -> bool {
+        runs.iter()
+            .any(|run| run.starts_with(&["init".into(), "-b".into()]))
+    }
+
     /// As [`held_unlisted`], and what is ignored isn't asked either.
     #[cfg(windows)]
     async fn held_unasked(p: &Place) -> (Vec<String>, usize, bool) {
@@ -2053,39 +2234,136 @@ mod tests {
         p._dir.close().unwrap();
     }
 
+    /// Folders that nobody may list, until it is dropped: the temp folder can't be removed before.
+    #[derive(Clone, Default)]
+    struct Denied(Arc<Mutex<Vec<PathBuf>>>);
+
+    impl Denied {
+        #[cfg(windows)]
+        fn add(&self, at: PathBuf, right: &str) {
+            let deny = ["/deny", &format!("*S-1-1-0:({right})")];
+            let done = std::process::Command::new("icacls")
+                .arg(&at)
+                .args(deny)
+                .output();
+            self.0.lock().unwrap().push(at);
+            let done = done.unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+
+        fn close(&self, at: &Path) {
+            #[cfg(windows)]
+            self.add(at.to_path_buf(), "RD");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let nothing = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(at, nothing).unwrap();
+                self.0.lock().unwrap().push(at.to_path_buf());
+            }
+        }
+
+        fn open_all(&self) {
+            for at in std::mem::take(&mut *self.0.lock().unwrap()).iter().rev() {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("icacls")
+                    .arg(at)
+                    .args(["/remove:d", "*S-1-1-0"])
+                    .output();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let all = std::fs::Permissions::from_mode(0o700);
+                    let _ = std::fs::set_permissions(at, all);
+                }
+            }
+        }
+    }
+
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            self.open_all();
+        }
+    }
+
+    /// Closed only while we look: git, which comes later, would list what is in there as files.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_opened_ends_the_look_before_git_lists() {
+        let p = place();
+        let near = p.folder.join("m").join("near");
+        let far = p.folder.join("a").join("b").join("far");
+        bare(&near.join("b")).await;
+        bare(&far.join("b")).await;
+        let denied = Denied::default();
+        denied.close(&far);
+        // Root reads it anyway.
+        if std::fs::read_dir(&far).is_ok() {
+            return;
+        }
+        denied.open_all();
+        let (for_the_look, to_close) = (denied.clone(), [near.clone(), far]);
+        let hook = move |args: &[&str]| {
+            if args.contains(&"check-ignore") {
+                for_the_look.open_all();
+                to_close.iter().for_each(|at| for_the_look.close(at));
+            }
+            if args.contains(&"ls-files") {
+                for_the_look.open_all();
+            }
+        };
+        let at = s(&p.folder);
+        let (check, runs) = logged(hook, check_folder(&at, None)).await;
+        let expected = format!(
+            "Git can't open the folder {}, so GitDesktop can't tell whether it holds a repository. \
+             Give yourself access to it, or leave it out with a .gitignore file.",
+            s(&near)
+        );
+        let expected = AppError::Command(expected).to_string();
+        assert_eq!(check.unwrap_err().to_string(), expected);
+        assert!(!has_listed(&runs), "{runs:?}");
+        // One that git leaves out is in nobody's way, and a repository found is the answer.
+        denied.open_all();
+        write(p.folder.join(".gitignore"), "/a/\n/m/\n");
+        denied.close(&near);
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+        write(p.folder.join(".gitignore"), "/a/\n");
+        repo(&p.folder.join("api")).await;
+        assert_eq!(held_unlisted(&p).await, holds(&["api"], true));
+    }
+
+    /// Git leaves it out by a rule that we can't ask about.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_closed_folder_under_a_name_that_windows_would_change_is_left_to_git() {
+        let p = place();
+        let odd = crate::fsops::verbatim_path(&p.folder.join("tool ")).unwrap();
+        let inside = odd.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        let denied = Denied::default();
+        denied.close(&inside);
+        assert!(std::fs::read_dir(&inside).is_err());
+        // We can ask about what lies in it.
+        let (check, runs) = logged(|_| (), check_folder(&s(&p.folder), None)).await;
+        assert!(matches!(&check, Err(AppError::Command(_))), "{check:?}");
+        assert!(!has_listed(&runs), "{runs:?}");
+        denied.open_all();
+        write(p.folder.join(".gitignore"), "/tool\\ /\n");
+        denied.close(&odd);
+        assert!(std::fs::read_dir(&odd).is_err());
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+    }
+
     /// Git may not list it either, but would still open what a link named `.git` there leads to.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_folder_that_cannot_be_looked_into_counts() {
-        /// The temp folder can't be removed while these are denied.
-        struct Denied(Vec<PathBuf>);
-        impl Denied {
-            fn add(&mut self, at: PathBuf, right: &str) {
-                let deny = ["/deny", &format!("*S-1-1-0:({right})")];
-                let done = std::process::Command::new("icacls")
-                    .arg(&at)
-                    .args(deny)
-                    .output();
-                self.0.push(at);
-                let done = done.unwrap();
-                assert!(done.status.success(), "{done:?}");
-            }
-        }
-        impl Drop for Denied {
-            fn drop(&mut self) {
-                for at in self.0.iter().rev() {
-                    let _ = std::process::Command::new("icacls")
-                        .arg(at)
-                        .args(["/remove:d", "*S-1-1-0"])
-                        .output();
-                }
-            }
-        }
         let p = place();
         let at = p.folder.join("x");
         write(at.join(".git"), "x");
         write(at.join("a.txt"), "x");
-        let mut denied = Denied(Vec::new());
+        let denied = Denied::default();
         denied.add(at.join(".git"), "RA");
         denied.add(at.clone(), "RD");
         assert!(is_there(&at.join(".git")).is_err());
@@ -2293,18 +2571,95 @@ mod tests {
         assert_eq!(inside.unwrap(), named);
     }
 
+    fn in_good_time() -> Instant {
+        Instant::now() + TEST_GIT_HANG_GUARD
+    }
+
+    fn unread(name: &str) -> String {
+        format!("warning: could not open directory '{name}/': Permission denied\n")
+    }
+
+    /// The end of the deletion comes with the third look.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_in_the_middle_of_its_deletion_is_looked_at_until_it_is_gone() {
+        let p = place();
+        let at = p.folder.join("a");
+        std::fs::create_dir(&at).unwrap();
+        let mut held = Some(deleting(&at));
+        let mut looks = 0;
+        let look = || {
+            looks += 1;
+            if looks == 3 {
+                drop(held.take());
+            }
+            std::fs::read_dir(&at).map(|_| ())
+        };
+        let is_denied = |opened: &io::Result<()>| {
+            let denied = opened.as_ref().err().map(io::Error::kind);
+            denied == Some(ErrorKind::PermissionDenied)
+        };
+        let answer = settled(in_good_time(), look, is_denied);
+        assert_eq!(answer.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(looks, 3);
+    }
+
+    #[test]
+    fn a_look_is_taken_again_only_when_unsure_and_in_time() {
+        let looks = |until, is_unsure| {
+            let mut looks = 0;
+            settled(until, || looks += 1, |()| is_unsure);
+            looks
+        };
+        let again = if cfg!(windows) { LOOKS_AGAIN } else { 0 };
+        assert_eq!(looks(in_good_time(), true), 1 + again);
+        assert_eq!(looks(in_good_time(), false), 1);
+        assert_eq!(looks(Instant::now(), true), 1);
+    }
+
+    /// The warning is about a moment that is over.
+    #[test]
+    fn a_folder_git_could_not_open_is_passed_over_when_it_is_gone() {
+        let p = place();
+        let refused = |name: &str| refuse_unread(&p.folder, &unread(name), in_good_time()).is_err();
+        assert!(!refused("gone"));
+        assert!(!refused("gone/in"));
+        // Not found under the name that git gives, which isn't its own.
+        assert!(refused("gone?"));
+        assert!(refused("gone\u{fffd}"));
+        std::fs::create_dir(p.folder.join("there")).unwrap();
+        let began = Instant::now();
+        assert!(refused("there"));
+        if cfg!(windows) {
+            assert!(began.elapsed() >= PAUSE * LOOKS_AGAIN as u32);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_git_could_not_open_is_looked_for_under_its_own_name() {
+        let p = place();
+        for name in ["tool ", "n."] {
+            let at = crate::fsops::verbatim_path(&p.folder.join(name)).unwrap();
+            std::fs::create_dir(&at).unwrap();
+            let read = refuse_unread(&p.folder, &unread(name), in_good_time());
+            assert!(read.is_err(), "{name}");
+            std::fs::remove_dir(&at).unwrap();
+            let read = refuse_unread(&p.folder, &unread(name), in_good_time());
+            assert!(read.is_ok(), "{name}");
+        }
+    }
+
     /// Git only warns about a folder it can't open, so the warning decides.
     #[test]
     fn a_folder_git_could_not_open_is_an_error_unless_it_is_a_link() {
         let p = place();
-        let warning =
-            |name| format!("warning: could not open directory '{name}/': Permission denied\n");
         std::fs::create_dir_all(p.folder.join("a/closed")).unwrap();
         link(&p.folder.join("My Music"), &p.home);
-        assert!(refuse_unread(&p.folder, "").is_ok());
-        assert!(refuse_unread(&p.folder, &warning("My Music")).is_ok());
-        let both = warning("My Music") + &warning("a/closed");
-        match refuse_unread(&p.folder, &both) {
+        let read = |stderr: &str| refuse_unread(&p.folder, stderr, in_good_time());
+        assert!(read("").is_ok());
+        assert!(read(&unread("My Music")).is_ok());
+        match read(&(unread("My Music") + &unread("a/closed"))) {
             Err(AppError::Command(message)) => {
                 let closed = s(&p.folder.join("a").join("closed"));
                 assert!(
@@ -2313,23 +2668,6 @@ mod tests {
                 );
             }
             other => panic!("expected a refusal, got {other:?}"),
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_unreadable_folder_inside_is_never_ready() {
-        use std::os::unix::fs::PermissionsExt;
-        let p = place();
-        let closed = p.folder.join("closed");
-        std::fs::create_dir(&closed).unwrap();
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let readable = std::fs::read_dir(&closed).is_ok();
-        let check = check_folder(&s(&p.folder), None).await;
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // Root reads it anyway.
-        if !readable {
-            assert!(matches!(check, Err(AppError::Command(_))), "{check:?}");
         }
     }
 
@@ -2473,72 +2811,82 @@ mod tests {
         }
     }
 
-    /// Git runs an init over it, and one that fails would call it a leftover to delete.
+    /// Our files would be changes in it, and git would write into it.
     #[tokio::test]
-    async fn a_repository_made_during_the_look_is_left_alone() {
-        let p = place();
-        let make = || {
+    async fn what_is_at_git_already_is_left_alone() {
+        for (thing, has_template) in THINGS.iter().flat_map(|one| [(one, false), (one, true)]) {
+            let p = place();
+            write(p.root.join("template/HEAD"), "ref: refs/heads/main\n");
+            let config = match has_template {
+                true => template_config(&p),
+                false => String::new(),
+            };
+            put_at_git(&p.folder, thing).await;
+            let before = snapshot(&p.folder);
             let files = vec![("README.md", "x".to_string())];
-            make_repository(p.folder.clone(), None, s(&p.folder), "trunk", files)
-        };
-        let check = |made: AppResult<InitFolderOutcome>| match made {
-            Ok(InitFolderOutcome::Refused { check }) => check,
-            other => panic!("expected a refusal, got {other:?}"),
-        };
-        repo(&p.folder).await;
-        let root = s(&p.folder);
-        assert_eq!(check(make().await), FolderCheck::Repository { root });
-        // One that isn't whole yet.
-        std::fs::remove_file(p.folder.join(".git").join("HEAD")).unwrap();
-        let broken = check(make().await);
-        let is_here = matches!(&broken, FolderCheck::Broken { above: false, .. });
-        assert!(is_here, "{broken:?}");
-        assert!(!p.folder.join("README.md").exists());
-        std::fs::remove_dir_all(p.folder.join(".git")).unwrap();
-        let made = make().await.unwrap();
-        assert!(
-            matches!(made, InitFolderOutcome::Created { .. }),
-            "{made:?}"
-        );
+            let make = make_repository(p.folder.clone(), None, s(&p.folder), "trunk", files);
+            let (made, runs) = logged(|_| (), with_global(&p, &config, make)).await;
+            let is_told = match &made {
+                Ok(InitFolderOutcome::Refused { check }) if *thing == "a repository" => {
+                    matches!(check, FolderCheck::Repository { .. })
+                }
+                Ok(InitFolderOutcome::Refused { check }) => {
+                    matches!(check, FolderCheck::Broken { above: false, .. })
+                }
+                _ => false,
+            };
+            assert!(is_told, "{thing}: {made:?}");
+            assert!(!has_run(&runs, "init"), "{thing}: {runs:?}");
+            assert_eq!(snapshot(&p.folder), before, "{thing}");
+        }
     }
 
-    /// Git runs an init over it and says so. Our files would be changes in it.
+    /// The listing is git's last run before that.
     #[tokio::test]
-    async fn a_repository_made_as_the_init_starts_is_left_alone() {
+    async fn a_repository_made_right_before_ours_is_left_alone() {
         let p = place();
         let theirs = p.root.join("theirs");
         repo(&theirs).await;
         let (from, to) = (theirs.join(".git"), p.folder.join(".git"));
+        let whole = |at: &Path| -> Vec<_> {
+            let all = snapshot(at).into_iter();
+            all.map(|(path, what)| (path.strip_prefix(at).unwrap().to_path_buf(), what))
+                .collect()
+        };
+        let before = whole(&from);
         let options = InitFolderOptions {
             readme: true,
             gitignore: Some("Go".into()),
             ..p.options()
         };
-        let before = move |args: &[&str]| {
-            if args.starts_with(&["init", "-b"]) {
+        let hook = move |args: &[&str]| {
+            if args.contains(&"ls-files") {
                 std::fs::rename(&from, &to).unwrap();
             }
         };
-        let (made, _) = logged(before, p.init(options)).await;
+        let (made, runs) = logged(hook, p.init(options)).await;
         let root = s(&p.folder);
         let check = FolderCheck::Repository { root };
         assert_eq!(made.unwrap(), InitFolderOutcome::Refused { check });
+        assert!(!has_started(&runs), "{runs:?}");
         assert_eq!(names_in(&p.folder), [".git"]);
-        let head = std::fs::read_to_string(p.folder.join(".git/HEAD")).unwrap();
-        assert_eq!(head, "ref: refs/heads/main\n");
+        assert_eq!(whole(&p.folder.join(".git")), before);
     }
 
-    /// Git copies the `HEAD` first and then takes the repository for one that was there.
+    /// Git keeps that `HEAD` and ignores the branch it is given.
     #[tokio::test]
-    async fn a_head_in_the_users_template_makes_no_existing_repository() {
-        for is_relative in [false, true] {
+    async fn the_chosen_branch_is_the_first_whatever_the_users_template_names() {
+        for (head, is_relative) in [
+            ("refs/heads/main", false),
+            ("refs/heads/main", true),
+            ("refs/heads/gd/session/x", false),
+        ] {
             let p = place();
-            write(p.root.join("template/HEAD"), "ref: refs/heads/main\n");
-            let template = match is_relative {
-                true => "../template".into(),
-                false => slashed(&p.root.join("template")),
+            write(p.root.join("template/HEAD"), &format!("ref: {head}\n"));
+            let config = match is_relative {
+                true => "[init]\n\ttemplateDir = ../template\n".into(),
+                false => template_config(&p),
             };
-            let config = format!("[init]\n\ttemplateDir = {template}\n");
             let init = p.init(InitFolderOptions {
                 readme: true,
                 gitignore: Some("Go".into()),
@@ -2549,30 +2897,100 @@ mod tests {
                 unwritten: None,
             };
             let made = with_global(&p, &config, init).await.unwrap();
-            assert_eq!(made, created, "{template}");
+            assert_eq!(made, created, "{config}");
             assert_eq!(names_in(&p.folder), [".git", ".gitignore", "README.md"]);
+            let first = git(&p.folder, &["symbolic-ref", "HEAD"]).await;
+            assert_eq!(first.trim(), "refs/heads/trunk", "{config}");
         }
     }
 
-    /// The template goes bad after the first run, so the second one tells nothing.
+    /// Git says that the init went well, but there is no repository then. It goes on to one above,
+    /// whose branch isn't ours to change.
     #[tokio::test]
-    async fn an_existing_repository_stays_one_when_the_second_run_fails() {
+    async fn a_head_in_the_users_template_that_git_cannot_read_is_a_failed_init() {
+        for head in ["rubbish\n", ""] {
+            let p = place();
+            write(p.root.join("template/HEAD"), head);
+            let above = p.root.join("above");
+            repo(&above).await;
+            let inside = above.join("inside");
+            std::fs::create_dir(&inside).unwrap();
+            let at = s(&inside);
+            let init = init_repository(&at, "trunk");
+            let made = with_global(&p, &template_config(&p), init).await;
+            assert_unfinished(made, &inside, "fatal: not a git repository");
+            assert!(inside.join(".git").is_dir());
+            // The user is asked to delete it.
+            #[cfg(windows)]
+            assert!(!is_hidden(&inside.join(".git")));
+            let head = std::fs::read_to_string(above.join(".git/HEAD")).unwrap();
+            assert_eq!(head, "ref: refs/heads/main\n");
+        }
+    }
+
+    /// A hook of the user's runs for every such write.
+    #[tokio::test]
+    async fn an_ordinary_create_asks_for_the_branch_and_never_writes_it() {
         let p = place();
-        let theirs = p.root.join("theirs");
-        repo(&theirs).await;
-        let template = p.root.join("template");
-        std::fs::create_dir(&template).unwrap();
-        let config = format!("[init]\n\ttemplateDir = {}\n", slashed(&template));
-        let (from, to) = (theirs.join(".git"), p.folder.join(".git"));
-        let before = move |args: &[&str]| match args.starts_with(&["init", "-b"]) {
-            true => std::fs::rename(&from, &to).unwrap(),
-            false => write(template.join("config"), "rubbish [[[\n"),
+        let (made, runs) = logged(|_| (), p.init(p.options())).await;
+        assert!(matches!(made, Ok(InitFolderOutcome::Created { .. })));
+        let mut about = runs.iter();
+        let about = about.position(|run| run.iter().any(|arg| arg == "symbolic-ref"));
+        assert!(about.is_some(), "{runs:?}");
+        let is_write = |run: &Vec<String>| {
+            run.iter().any(|arg| arg == "symbolic-ref")
+                && run.iter().any(|arg| arg.starts_with("refs/heads/"))
         };
-        let folder = s(&p.folder);
-        let init = with_global(&p, &config, init_repository(&folder, "trunk"));
-        let (made, _) = logged(before, init).await;
-        assert!(p.root.join("template/config").is_file());
-        assert_eq!(made.unwrap(), Initialized::Existing);
+        assert!(!runs.iter().any(is_write), "{runs:?}");
+    }
+
+    #[cfg(windows)]
+    fn is_hidden(at: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        std::fs::metadata(at).unwrap().file_attributes() & 2 != 0
+    }
+
+    /// A repository above has no say in it, as with git's own.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_git_folder_is_hidden_unless_the_user_says_no() {
+        for (setting, hides) in [
+            ("", true),
+            ("hideDotFiles = dotGitOnly", true),
+            ("hideDotFiles = true", true),
+            ("hideDotFiles = false", false),
+            ("hideDotFiles = no", false),
+            ("hideDotFiles = 0", false),
+            ("[includeIf \"gitdir:inside/\"]\n\tpath = no.config", false),
+            ("[includeIf \"gitdir:other/\"]\n\tpath = no.config", true),
+        ] {
+            let p = place();
+            write(p.root.join("no.config"), "[core]\n\thideDotFiles = false\n");
+            let above = p.root.join("above");
+            repo(&above).await;
+            git(&above, &["config", "core.hideDotFiles", "false"]).await;
+            let inside = above.join("inside");
+            std::fs::create_dir(&inside).unwrap();
+            let config = format!("[core]\n\t{setting}\n");
+            let at = s(&inside);
+            let made = with_global(&p, &config, init_repository(&at, "trunk")).await;
+            assert_eq!(made.unwrap(), Initialized::New);
+            let dot_git = inside.join(".git");
+            assert_eq!(is_hidden(&dot_git), hides, "{setting}");
+            assert!(dot_git.is_dir());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_path_is_hidden_too() {
+        use std::os::windows::fs::MetadataExt;
+        let p = place();
+        let at = p.folder.join("n".repeat(120)).join("n".repeat(120));
+        std::fs::create_dir_all(&at).unwrap();
+        set_hidden(&at).unwrap();
+        let found = std::fs::metadata(&at).unwrap();
+        assert_eq!(found.file_attributes() & 18, 18);
     }
 
     #[tokio::test]
@@ -2689,15 +3107,9 @@ mod tests {
         assert_eq!(first_branch("  feat/x ").await.unwrap(), "feat/x");
     }
 
-    /// A template holding a config Git can't read stops `git init` with the `.git` made.
-    #[tokio::test]
-    async fn an_init_that_fails_names_the_git_folder_it_left() {
-        let p = place();
-        write(p.root.join("template/config"), "rubbish [[[\n");
-        let template = s(&p.root.join("template")).replace('\\', "/");
-        let config = format!("[init]\n\ttemplateDir = {template}\n");
-        let made = with_global(&p, &config, p.init(p.options())).await;
-        assert!(p.folder.join(".git").is_dir());
+    /// `made` is the error for an init that left something in the `.git` of `folder`, with git's own
+    /// starting with `reason`.
+    fn assert_unfinished<T: std::fmt::Debug>(made: AppResult<T>, folder: &Path, reason: &str) {
         let Err(AppError::Command(message)) = made else {
             panic!("expected a failed init, got {made:?}");
         };
@@ -2705,27 +3117,51 @@ mod tests {
         assert_eq!(
             first,
             format!(
-                "Git couldn't finish making the repository, and {} holds a .git folder now. If no \
-                 other program made it, delete that .git folder before you try again.",
-                s(&p.folder)
+                "Git couldn't finish making the repository and left an incomplete .git folder in {}. \
+                 Delete that .git folder before you try again.",
+                s(folder)
             )
         );
-        assert!(rest.starts_with("fatal: bad config line 1"), "{rest}");
-        // One that leaves nothing stays git's own error.
-        let gone = init_repository(&s(&p.root.join("gone")), "main").await;
-        assert!(
-            !matches!(gone, Err(AppError::Command(_)) | Ok(_)),
-            "{gone:?}"
-        );
+        assert!(rest.starts_with(reason), "{rest}");
     }
 
-    /// Whose it is can't be told then, so the way on depends on that.
+    /// Git ends at a config it can't read, the user's or the template's, before it writes anything.
     #[tokio::test]
-    async fn an_init_that_fails_over_another_programs_repository_does_not_claim_it() {
+    async fn an_init_that_wrote_nothing_leaves_no_git_folder() {
         let p = place();
         write(p.root.join("template/config"), "rubbish [[[\n");
-        let template = s(&p.root.join("template")).replace('\\', "/");
-        let config = format!("[init]\n\ttemplateDir = {template}\n");
+        for config in ["rubbish [[[\n", &template_config(&p)] {
+            let at = s(&p.folder);
+            let made = with_global(&p, config, init_repository(&at, "main")).await;
+            assert!(
+                matches!(&made, Err(AppError::Git { stderr, .. })
+                    if stderr.starts_with("fatal: bad config line 1")),
+                "{made:?}"
+            );
+            assert_eq!(names_in(&p.folder), [""; 0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_init_whose_git_folder_is_gone_by_then_says_what_git_said() {
+        let p = place();
+        let dot_git = p.folder.join(".git");
+        let before = move |args: &[&str]| {
+            if args.starts_with(&["init", "-b"]) {
+                std::fs::remove_dir(&dot_git).unwrap();
+            }
+        };
+        let at = s(&p.folder);
+        let init = with_global(&p, "rubbish [[[\n", init_repository(&at, "main"));
+        let (made, _) = logged(before, init).await;
+        assert!(matches!(&made, Err(AppError::Git { .. })), "{made:?}");
+        assert_eq!(names_in(&p.folder), [""; 0]);
+    }
+
+    /// One that started its own `git init` in our `.git` meanwhile.
+    #[tokio::test]
+    async fn an_init_that_fails_deletes_nothing_that_another_program_wrote() {
+        let p = place();
         let head = p.folder.join(".git/HEAD");
         let theirs = head.clone();
         let before = move |args: &[&str]| {
@@ -2733,33 +3169,25 @@ mod tests {
                 write(theirs.clone(), "ref: refs/heads/theirs\n");
             }
         };
-        let init = p.init(InitFolderOptions {
-            readme: true,
-            ..p.options()
-        });
-        let (made, _) = logged(before, with_global(&p, &config, init)).await;
-        let message = made.unwrap_err().to_string();
-        let condition = "If no other program made it, delete that .git folder";
-        assert!(message.contains(condition), "{message}");
-        assert!(message.contains("fatal: bad config line 1"), "{message}");
+        let at = s(&p.folder);
+        let init = with_global(&p, "rubbish [[[\n", init_repository(&at, "main"));
+        let (made, _) = logged(before, init).await;
+        assert_unfinished(made, &p.folder, "fatal: bad config line 1");
         let kept = std::fs::read_to_string(head).unwrap();
         assert_eq!(kept, "ref: refs/heads/theirs\n");
-        assert_eq!(names_in(&p.folder), [".git"]);
+        assert_eq!(names_in(&p.folder.join(".git")), ["HEAD"]);
     }
 
-    /// Windows refuses to look at a name with `<` in it, and says so in other words than for a
-    /// program that is to start there.
-    #[cfg(windows)]
     #[tokio::test]
-    async fn an_init_that_fails_keeps_gits_reason_when_the_look_fails_too() {
+    async fn a_git_folder_that_cannot_be_made_is_an_error() {
         let p = place();
-        let at = s(&p.root.join("a<b"));
-        let look = is_there(&Path::new(&at).join(".git")).unwrap_err();
-        let init = run_git(Some(&at), &["init"], TEST_GIT_HANG_GUARD).await;
-        let git_s_own = init.err().unwrap().to_string();
-        assert_ne!(git_s_own, AppError::Io(look).to_string());
-        let made = init_repository(&at, "main").await;
-        assert_eq!(made.unwrap_err().to_string(), git_s_own);
+        let gone = s(&p.root.join("gone"));
+        let reason = std::fs::create_dir(Path::new(&gone).join(".git")).unwrap_err();
+        let (made, runs) = logged(|_| (), init_repository(&gone, "main")).await;
+        let message = format!("GitDesktop couldn't make a .git folder in {gone}.\n{reason}");
+        let expected = AppError::Command(message).to_string();
+        assert_eq!(made.unwrap_err().to_string(), expected);
+        assert!(runs.is_empty(), "{runs:?}");
     }
 
     #[test]
@@ -2789,6 +3217,12 @@ mod tests {
         let file = p.root.join("global.config");
         std::fs::write(&file, text).unwrap();
         TEST_GLOBAL_CONFIG.scope(file, work).await
+    }
+
+    /// A global Git config that names the template folder in `p`.
+    fn template_config(p: &Place) -> String {
+        let template = slashed(&p.root.join("template"));
+        format!("[init]\n\ttemplateDir = {template}\n")
     }
 
     /// Without it git makes up `user@host` on a machine whose name has a dot.

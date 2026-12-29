@@ -37,8 +37,8 @@ use std::time::Instant;
 
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
-    blocking, broken_off, in_a_circle, is_absent, is_bare_repository, is_there, linked_rules,
-    nearness,
+    blocking, broken_off, closed, in_a_circle, is_absent, is_bare_repository, is_link, is_there,
+    linked_rules, nearness, settled,
 };
 use crate::git::runner::run_git_raw_input_bytes;
 use crate::git::submodule::{head_kind, Head};
@@ -78,12 +78,15 @@ struct Level {
     junctions: Vec<PathBuf>,
     /// What lies in the folders gone into. Git hasn't been asked about it.
     inside: Vec<Noted>,
+    /// The folders that couldn't be opened, each with the error for it.
+    unopened: Vec<(PathBuf, AppError)>,
 }
 
 /// The repositories below the resolved `folder` that git doesn't ignore, in no particular order:
 /// every folder that holds a `.git`, whatever that is, and every bare one. None is entered. A
 /// junction that can't be told to stay on this computer counts as one. `git_dir` is the listing's,
-/// and no repository of the user's. An [`AppError::Timeout`] from `until` on.
+/// and no repository of the user's. An [`AppError::Timeout`] from `until` on. When there are none but a
+/// folder couldn't be opened, the answer is an error that names the nearest such one.
 pub(super) async fn repositories_below(
     folder: &Path,
     git_dir: &str,
@@ -93,13 +96,14 @@ pub(super) async fn repositories_below(
         path,
         is_junction: false,
     };
-    let (mut found, mut junctions) = (Vec::new(), Vec::new());
+    let (mut found, mut junctions, mut unopened) = (Vec::new(), Vec::new(), Vec::new());
     let mut level = vec![as_folder(folder.to_path_buf())];
     loop {
         let (root, own) = (folder.to_path_buf(), PathBuf::from(git_dir));
         let mut read = blocking(move || read_level(&root, &own, &level, until)).await?;
         found.append(&mut read.found);
         junctions.append(&mut read.junctions);
+        unopened.append(&mut read.unopened);
         level = read.inside;
         refuse_linked_rules(folder, &level)?;
         let ignored = ignored(folder, git_dir, &level, until).await?;
@@ -107,8 +111,13 @@ pub(super) async fn repositories_below(
         if !level.is_empty() {
             continue;
         }
-        if !found.is_empty() || junctions.is_empty() {
+        if !found.is_empty() {
             return Ok(found);
+        }
+        if junctions.is_empty() {
+            let nearest = unopened.into_iter();
+            let nearest = nearest.min_by_key(|(at, _)| nearness(&below(folder, at)));
+            return nearest.map_or(Ok(found), |(_, error)| Err(error));
         }
         let (root, next) = (folder.to_path_buf(), std::mem::take(&mut junctions));
         let next = blocking(move || refuse_a_circle(&root, &next, until).map(|()| next));
@@ -148,13 +157,14 @@ fn read_level(root: &Path, own: &Path, level: &[Noted], until: Instant) -> AppRe
             read.found.append(&mut other.found);
             read.junctions.append(&mut other.junctions);
             read.inside.append(&mut other.inside);
+            read.unopened.append(&mut other.unopened);
         }
         Ok(read)
     })
 }
 
-/// Adds `one` to the repositories or the junctions of `read`, or what lies in it to `inside`. What
-/// can't be opened is passed over: git says itself that it can't open such a folder.
+/// Adds `one` to the repositories, the junctions or the unopened of `read`, or what lies in it to
+/// `inside`.
 fn go_into(
     root: &Path,
     own: &Path,
@@ -181,21 +191,53 @@ fn go_into(
         path.file_name() == own.file_name()
             && std::fs::canonicalize(path).is_ok_and(|real| real == own)
     };
+    // Ahead of the look at its `.git`, which can't be told either while the folder is being deleted.
+    let is_denied = |opened: &io::Result<_>| {
+        let denied = opened.as_ref().err().map(io::Error::kind);
+        denied == Some(io::ErrorKind::PermissionDenied) && !is_link(path)
+    };
+    let entries = settled(until, || std::fs::read_dir(path), is_denied);
     if path != root {
         match is_repository(path) {
             Ok(false) => {}
             Ok(true) if is_own() => return Ok(()),
             // On Windows git could still go through a link there that we may not read.
-            Err(_) if cfg!(not(windows)) && std::fs::read_dir(path).is_err() => return Ok(()),
+            Err(_) if cfg!(not(windows)) && entries.is_err() => {}
             Ok(true) | Err(_) => {
                 read.found.push(found(is_whole(path).unwrap_or(false)));
                 return Ok(());
             }
         }
     }
-    let entries = std::fs::read_dir(path).into_iter().flatten();
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(e) => {
+            let error = unopened(root, path, &e);
+            read.unopened
+                .extend(error.map(|error| (path.clone(), error)));
+            return Ok(());
+        }
+    };
     let entries = entries.map(|entry| entry.map(|entry| (entry.path(), entry.file_type())));
     note(path, path == root, entries, until, &mut read.inside)
+}
+
+/// The error for the folder at `path`, which can't be opened. Git could open it when it comes by, and
+/// would list a bare repository in it as files.
+///
+/// `None` for one that is gone, and for a link, since Windows keeps some that nobody may list. `None`
+/// too for one that git couldn't be asked about: it may leave the folder out, and warns when it
+/// doesn't.
+fn unopened(root: &Path, path: &Path, error: &io::Error) -> Option<AppError> {
+    let itself = [b"./", below(root, path).as_slice()].concat();
+    let is_asked_about = path == root || asked(root, path) == Some(itself);
+    if is_absent(error) || is_link(path) || !is_asked_about {
+        return None;
+    }
+    Some(match error.kind() {
+        io::ErrorKind::PermissionDenied => closed(path),
+        _ => broken_off(path, path == root, error),
+    })
 }
 
 /// Adds the folders and junctions of `entries`, the listing of `folder`, to `inside`. One that breaks
@@ -209,15 +251,15 @@ fn note(
 ) -> AppResult<()> {
     for entry in entries {
         in_time(until)?;
-        let (path, kind) = entry.map_err(|e| broken_off(folder, &e))?;
-        // One that the root itself got meanwhile is looked for before the `git init`.
+        let (path, kind) = entry.map_err(|e| broken_off(folder, is_root, &e))?;
+        // One that the root itself got meanwhile is found when we make ours.
         if is_root && path.ends_with(".git") {
             continue;
         }
         let kind = match kind {
             Ok(kind) => kind,
             Err(e) if is_absent(&e) => continue,
-            Err(e) => return Err(broken_off(folder, &e)),
+            Err(e) => return Err(broken_off(folder, is_root, &e)),
         };
         let is_junction = junctions::is_asked_about_first(&path, kind);
         if is_junction || kind.is_dir() {
@@ -483,6 +525,8 @@ mod junctions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::git::init_folder::test_support::deleting;
     use crate::git::repo::validate_repo_tests::outside_any_repo;
     use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
 
@@ -737,28 +781,83 @@ mod tests {
         let (_dir, root) = outside_any_repo();
         std::fs::create_dir(root.join("a")).unwrap();
         let kind = std::fs::metadata(&root).unwrap().file_type();
-        let looked = |entries: Vec<io::Result<(&str, io::Result<FileType>)>>| {
+        let looked = |is_root, entries: Vec<io::Result<(&str, io::Result<FileType>)>>| {
             let entries = entries.into_iter();
             let entries = entries.map(|one| one.map(|(name, kind)| (root.join(name), kind)));
             let mut inside = Vec::new();
-            let looked = note(&root, true, entries, in_good_time(), &mut inside);
+            let looked = note(&root, is_root, entries, in_good_time(), &mut inside);
             looked.map(|()| inside.len()).map_err(|e| e.to_string())
         };
         let lost = || io::Error::other("the drive is gone");
-        let expected = AppError::Command(format!(
-            "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in it. \
-             Try again.\nthe drive is gone",
-            root.display()
-        ));
-        let expected = Err(expected.to_string());
-        assert_eq!(looked(vec![Ok(("a", Ok(kind))), Err(lost())]), expected);
-        assert_eq!(looked(vec![Ok(("a", Err(lost())))]), expected);
+        for (is_root, way_out) in [
+            (true, "Try again."),
+            (
+                false,
+                "Try again, or leave that folder out with a .gitignore file.",
+            ),
+        ] {
+            let expected = AppError::Command(format!(
+                "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in \
+                 it. {way_out}\nthe drive is gone",
+                root.display()
+            ));
+            let expected = Err(expected.to_string());
+            let breaks_off = vec![Ok(("a", Ok(kind))), Err(lost())];
+            assert_eq!(looked(is_root, breaks_off), expected);
+            assert_eq!(looked(is_root, vec![Ok(("a", Err(lost())))]), expected);
+        }
         // One that is gone by now holds nothing.
         let gone = || io::Error::from(io::ErrorKind::NotFound);
-        assert_eq!(
-            looked(vec![Ok(("b", Err(gone()))), Ok(("a", Ok(kind)))]),
-            Ok(1)
-        );
+        let entries = vec![Ok(("b", Err(gone()))), Ok(("a", Ok(kind)))];
+        assert_eq!(looked(true, entries), Ok(1));
+    }
+
+    /// Whatever the reason: git could open the folder a moment later.
+    #[test]
+    fn a_folder_that_cannot_be_opened_is_told_by_the_reason() {
+        let (_dir, root) = outside_any_repo();
+        let at = root.join("a");
+        std::fs::create_dir(&at).unwrap();
+        let told = |error| unopened(&root, &at, &error).map(|e| e.to_string());
+        let lost = || io::Error::other("the drive is gone");
+        let as_text = |error: AppError| Some(error.to_string());
+        assert_eq!(told(lost()), as_text(broken_off(&at, false, &lost())));
+        let itself = unopened(&root, &root, &lost()).map(|e| e.to_string());
+        assert_eq!(itself, as_text(broken_off(&root, true, &lost())));
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert_eq!(told(denied), as_text(closed(&at)));
+        let gone = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(told(gone), None);
+    }
+
+    /// Nothing can be looked up in it either, so one whose deletion doesn't end counts, as any such
+    /// folder does. That is said only after the wait for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_in_the_middle_of_its_deletion_is_given_time_to_go() {
+        let (_dir, root) = outside_any_repo();
+        let at = root.join("a");
+        std::fs::create_dir(&at).unwrap();
+        let held = deleting(&at);
+        let one = Noted {
+            path: at.clone(),
+            is_junction: false,
+        };
+        let look = || {
+            let mut read = Level::default();
+            go_into(&root, &root, &one, in_good_time(), &mut read).unwrap();
+            assert!(read.unopened.is_empty());
+            read.found
+        };
+        let began = Instant::now();
+        let itself = Found {
+            at: b"a".to_vec(),
+            is_whole: false,
+        };
+        assert_eq!(look(), [itself]);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(100));
+        drop(held);
+        assert_eq!(look(), []);
     }
 
     /// Git reads no rules from it, and nothing leads away.
