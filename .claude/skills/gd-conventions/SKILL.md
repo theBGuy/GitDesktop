@@ -344,6 +344,15 @@ see a destructured or bracket read). The binding an action answers to
 comes from `effectiveBindings` / `useEffectiveBindings`, never a local
 override-else-default: a user's override beats another action's default on the
 same chord, and that action then reads as Unbound, a reset included.
+An action that only some systems have goes through `isActionHere`
+(registry.ts): every list of actions for the user leaves out what this system
+lacks, a registration takes its `enabled` from it, and `effectiveBindings`
+gives such an action no key.
+A settings row that a palette action or a link lands on takes
+`useAnchorLanding` (`src/features/settings/use-anchor-landing.ts`: the scroll,
+the focus, the ring, and staying in view as rows grow), never a copy of it. The
+landings that are older than the hook (`TerminalCommandRow.tsx` has one) still
+have code of their own.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
@@ -1388,8 +1397,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   older one's shortcuts stay inert until the newer unmounts, and a tab-panel
   dialog opening by itself after a still-open app-level modal answers though
   that modal paints above it. A route carrying no action id (the native menu's
-  File > Open Recent, and a terminal's request or a GitHub link in
-  `useLaunchRequests`) gates on `anyOpenModal()` itself. A
+  File > Open Recent, and a terminal's request, a folder menu's or a GitHub
+  link in `useLaunchRequests`) gates on `anyOpenModal()` itself. A
   dialog-local chord handler on a container ignores
   events from a nested modal through `fromOtherModal`
   (`src/lib/hotkeys/open-modal.ts`), because React bubbles synthetic events
@@ -1687,14 +1696,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
-  Requests from outside (an OS click, a terminal command, a GitHub link) are
-  ordered by the moment the user made them, not by which take answers first:
+  Requests from outside (an OS click, a terminal command, a folder menu's
+  choice, a GitHub link) are ordered by the moment the user made them, not by
+  which take answers first:
   `src/lib/outside-order.ts` keeps the newest one noted, only a request that
   can open a repository or the Clone dialog is noted, each hook waits for the
   other's takes before it lands, and an overtaken request lands nothing and
-  says nothing, except a terminal command or a link whose click then opened
-  nothing: it lands on that click's moment and place, up to 15 s after it was
-  asked for. The one exception is a link whose view is already opening, or that
+  says nothing, except a terminal command, a folder menu's choice or a link
+  whose click then opened nothing: it lands on that click's moment and place,
+  up to 15 s after it was asked for. The one exception is a link whose view is already opening, or that
   landed with a question or a file still to come: an overtaking click ends it
   for good. So an exit of `openNotification` that says why it opens nothing
   goes through its `ended`; a dialog's refusal doesn't. `take_launch_request`
@@ -1702,6 +1712,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
   notification plugin reports has only its callback's `Date.now()`. A new kind
   of request from outside notes itself there with its backend's moment.
+  A folder chosen in the system's own menu arrives as `--from-folder-menu` and
+  the folder: Explorer, Dolphin and Thunar start the app with it, and on a Mac
+  `finder_service.rs` hands the same arguments to `launch::hand_off` in the
+  process. The page gets `origin: "folderMenu"`, and what it says and records by
+  origin is one table (`ORIGINS` in `useLaunchRequests.ts`). A new way to hand
+  over a folder takes that road. On Windows and Linux the menu entry itself is
+  the truth about the setting (`folder_menu.rs`): there is no record file.
   Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
@@ -1714,8 +1731,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A submodule opens as a repository only through `useOpenSubmoduleAsRepo`
   (`src/features/repository/`), which claims before its probe, drops
   a press retired while the probe ran, and reports a bad folder by its
-  submodule-relative path. A terminal's request lands only through
-  `useLaunchRequests` (`src/features/launch/`), which opens through
+  submodule-relative path. A terminal's or a folder menu's request lands only
+  through `useLaunchRequests` (`src/features/launch/`), which opens through
   `useOpenRepoByPath` and claims before it shows the Clone dialog. A GitHub
   link lands there too, through `landLink` (see "GitHub links"). A dialog
   that opens its own result (Clone, Create, Explore's Clone) ends through
@@ -1726,9 +1743,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   included, keeps the screen and the result is recorded with a toast that
   offers Open. A clone a link asked for is checked again as its switch applies
   (`useLinkedCloneOpener`) and ends in that same toast (`offerFinishedRepo`).
-  A terminal's request, a link, a finished dialog, a notification
-  click (bell row or OS) and a task row all claim the place they reserved at the
-  request, never a fresh one, which would outrank every open requested
+  A terminal's request, a folder menu's, a link, a finished dialog, a
+  notification click (bell row or OS) and a task row all claim the place they
+  reserved at the request, never a fresh one, which would outrank every open requested
   meanwhile.
 - **GitHub links** — an `x-github-client:` address is a stranger's text. The
   backend looks for one before any other argument (`launch_args.rs`), reads it
@@ -1755,8 +1772,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   could make a missing one from another remote. The setting claims the link type
   only on the user's press, never at a start, and turning it off removes only
   what is ours (`github_links.rs`). The Windows uninstallers run the app with
-  `--give-back-links` for the same (`src-tauri/windows/`), but never during an
-  update, which would leave the setting on with nothing registered.
+  `--give-back-links` for the same (`src-tauri/windows/`), and that start takes
+  the folder menu entry out as well. They never do it during an update, which
+  would leave the links' setting on with nothing registered and turn the folder
+  menus' off.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout or, where none is known (a bare repository, or

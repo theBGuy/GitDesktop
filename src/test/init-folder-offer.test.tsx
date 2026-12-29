@@ -95,8 +95,8 @@ vi.mock(
 );
 
 type Ready = Extract<FolderCheck, { kind: "ready" }>;
-type Source = "picker" | "terminal";
-const SOURCES: Source[] = ["picker", "terminal"];
+type Source = "picker" | "terminal" | "folder_menu";
+const SOURCES: Source[] = ["picker", "terminal", "folder_menu"];
 
 const FOLDER = "C:\\my files\\café notes";
 const MADE: RepoInfo = { root: "C:/my files/café notes", name: "café notes" };
@@ -167,8 +167,8 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 const mount = () =>
   renderHook(() => useOpenRepoByPath(), { wrapper }).result.current;
 
-/** A terminal's claim, as `openFromTerminal` makes it: any open dialog refuses it, and it
- *  remembers that. */
+/** A terminal's or a folder menu's claim, as `openNamedFolder` makes it: any open dialog
+ *  refuses it, and it remembers that. */
 function terminalClaim() {
   const seen = { asked: 0, refused: false };
   const claim = reserveRepoOpenOrder().claim(() => {
@@ -273,7 +273,7 @@ describe.each(SOURCES)("a folder named by the %s", (source) => {
   function request(beforeSwitch?: () => Promise<void>) {
     const open = mount();
     const onApplied = vi.fn();
-    const terminal = source === "terminal" ? terminalClaim() : null;
+    const terminal = source === "picker" ? null : terminalClaim();
     const seen = watch(
       open(FOLDER, source, terminal?.claim ?? claimRepoOpen(), {
         onApplied,
@@ -733,7 +733,7 @@ describe("a request that something else overtakes", () => {
     async (source) => {
       const writing = deferred<void>();
       h.addRecent.mockImplementationOnce(() => writing.promise);
-      const terminal = source === "terminal" ? terminalClaim() : null;
+      const terminal = source === "picker" ? null : terminalClaim();
       const claim = terminal?.claim ?? claimRepoOpen();
       const seen = watch(mount()(FOLDER, source, claim));
       await dialog();

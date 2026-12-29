@@ -31,6 +31,7 @@ import {
   type ActionDef,
   type ActionId,
   CATEGORY_ORDER,
+  isActionHere,
 } from "@/lib/hotkeys/registry";
 import { matchesActionText, queryTokens } from "@/lib/hotkeys/search";
 import { cn } from "@/lib/utils";
@@ -98,14 +99,9 @@ function yieldedNote(
   overrides: Record<string, string | null>,
 ): string | null {
   const def = defaultBindingOf(action);
-  if (
-    def === null ||
-    effectiveBindings(overrides).get(action.id as ActionId) !== null
-  )
-    return null;
-  const holder = ACTIONS.find(
-    (a) => a.id !== action.id && overrides[a.id] === def,
-  );
+  const bindings = effectiveBindings(overrides);
+  if (def === null || bindings.get(action.id as ActionId) !== null) return null;
+  const holder = ACTIONS.find((a) => bindings.get(a.id) === def);
   if (!holder) return null;
   return `"${action.label}" stays unbound: ${formatBinding(def)} is bound to "${holder.label}".`;
 }
@@ -259,7 +255,7 @@ export const KeyboardSection = withForm({
     const groups = CATEGORY_ORDER.map((category) => ({
       category,
       actions: ACTIONS.filter(
-        (a) => a.category === category && matchesQuery(a),
+        (a) => a.category === category && isActionHere(a.id) && matchesQuery(a),
       ),
     })).filter((group) => group.actions.length > 0);
     const shownCount = groups.reduce((n, group) => n + group.actions.length, 0);

@@ -14,7 +14,8 @@ import { unmockedCommands } from "./setup";
 // the rail. The Keyboard section's own landing has to claim focus first.
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
-  // General, the panel Settings opens on, reads it.
+  // General, the panel Settings opens on, reads both.
+  folderMenuStatus: vi.fn(async () => ({ state: "off", warning: null })),
   githubLinksStatus: vi.fn(async () => ({
     state: "off",
     handler: null,

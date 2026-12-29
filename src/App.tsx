@@ -26,6 +26,7 @@ import { InitFolderDialog } from "@/features/repository/InitFolderDialog";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
+import { FOLDER_MENU_STATUS_KEY } from "@/features/settings/FolderMenuRow";
 import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
 import { SettingsResetNotice } from "@/features/settings/SettingsResetNotice";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
@@ -56,6 +57,7 @@ import {
 } from "@/lib/git/queries";
 import { useHotkeyAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
 import { useNavHistoryActions } from "@/lib/hotkeys/nav-history-actions";
+import { isActionHere } from "@/lib/hotkeys/registry";
 import { useSideButtonNavigation } from "@/lib/hotkeys/side-buttons";
 import "@/lib/last-checkout/subscribe";
 import "@/lib/repo-tabs/subscribe";
@@ -303,6 +305,11 @@ function App() {
     gitInstalled.isSuccess,
   );
   useHotkeyAction(
+    "set-up-folder-menus",
+    () => openSettings("general", "folder-menus"),
+    isActionHere("set-up-folder-menus") && gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
     "set-up-github-links",
     () => openSettings("general", "github-links"),
     gitInstalled.isSuccess,
@@ -390,10 +397,14 @@ function App() {
                 // Best-effort: a failed reload just leaves the last known state.
               });
           }
-          // Another app, or a choice in Windows Settings, can move the links while
-          // the user is away. With the row closed this only marks the answer stale.
+          // While the user is away, another app or Windows Settings can move the links,
+          // and another program can remove the folder menus' entry. With the rows closed
+          // this only marks their answers stale.
           void queryClient.invalidateQueries({
             queryKey: GITHUB_LINKS_STATUS_KEY,
+          });
+          void queryClient.invalidateQueries({
+            queryKey: FOLDER_MENU_STATUS_KEY,
           });
         }
       },

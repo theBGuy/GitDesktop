@@ -11,12 +11,15 @@ import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { FolderMenuRow } from "@/features/settings/FolderMenuRow";
 import {
   GITHUB_LINKS_STATUS_KEY,
   GitHubLinksRow,
 } from "@/features/settings/GitHubLinksRow";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import {
+  type FolderMenuStatus,
+  folderMenuStatus,
   type GithubLinksStatus,
   githubLinksOpenWindowsSettings,
   githubLinksStatus,
@@ -42,6 +45,7 @@ vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  folderMenuStatus: vi.fn(),
   githubLinksStatus: vi.fn(),
   githubLinksTurnOn: vi.fn(),
   githubLinksTurnOff: vi.fn(),
@@ -1104,6 +1108,43 @@ describe("the deep link", () => {
     await screen.findByRole("button", { name: "Turn off" });
     expect(scrollIntoView).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["answers", "fails"])(
+    "stays in view when the read of the row above %s after the landing",
+    async (how) => {
+      host.platform = "linux";
+      const above = held<FolderMenuStatus>();
+      vi.mocked(folderMenuStatus).mockReturnValueOnce(above.promise);
+      render(
+        <QueryClientProvider client={client}>
+          <FolderMenuRow />
+          <GitHubLinksRow />
+        </QueryClientProvider>,
+      );
+      await screen.findByText(ABOUT_ON_LINUX);
+      runFrames();
+      expect(group()).toHaveFocus();
+      const seen: number[] = [];
+      scrollIntoView.mockClear().mockImplementation(() => {
+        seen.push(screen.queryAllByRole("button").length);
+      });
+      await act(async () => {
+        if (how === "answers") above.land({ state: "off", warning: null });
+        else above.fail(new Error("no access"));
+      });
+      await settle();
+      expect(scrollIntoView.mock.contexts).toEqual([group()]);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "start",
+        behavior: "instant",
+      });
+      expect(seen, "once the row above has grown").toEqual([
+        how === "answers" ? 2 : 3,
+      ]);
+      expect(group()).toHaveAttribute("data-anchor-landed");
+      scrollIntoView.mockReset();
+    },
+  );
 
   it("a later visit without the link neither scrolls nor focuses", async () => {
     const view = await mountWith(OFF);

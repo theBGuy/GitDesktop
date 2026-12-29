@@ -34,13 +34,20 @@ fn main() {
     // An uninstaller's start: it must show nothing, and the app may still run beside it.
     #[cfg(windows)]
     if gitdesktop_lib::launch_args::is_give_back(&args) {
+        gitdesktop_lib::take_out_of_folder_menus();
         gitdesktop_lib::give_links_back();
         return;
+    }
+    // The installer's start: it shows nothing either, and the exit code is its whole answer.
+    #[cfg(windows)]
+    if gitdesktop_lib::launch_args::is_add_folder_menu(&args) {
+        std::process::exit(i32::from(!gitdesktop_lib::add_to_folder_menus()));
     }
     if let Some(code) = gitdesktop_lib::answer_terminal(&parsed) {
         std::process::exit(code);
     }
     // Only here: an MCP server keeps the environment its caller gave it.
     gitdesktop_lib::forget_the_callers_repository();
+    gitdesktop_lib::leave_the_chosen_folder(&parsed);
     gitdesktop_lib::run()
 }

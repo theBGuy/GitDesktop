@@ -8,6 +8,8 @@
  * `defaultBinding: null` means palette-only until the user binds a key.
  */
 
+import { platform } from "./binding";
+
 export type ActionCategory =
   | "Application"
   | "Navigation"
@@ -130,6 +132,12 @@ export const ACTIONS = [
   {
     id: "customize-sidebar-tabs",
     label: "Customize sidebar tabs",
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
+    id: "set-up-folder-menus",
+    label: 'Set up "Open in GitDesktop" in folder menus',
     category: "Application",
     defaultBinding: null,
   },
@@ -1821,6 +1829,17 @@ export const ACTIONS = [
 ] as const satisfies readonly ActionDef[];
 
 export type ActionId = (typeof ACTIONS)[number]["id"];
+
+/** Actions that a Mac doesn't have, since what they lead to isn't there. */
+const NOT_ON_MAC: ReadonlySet<string> = new Set<ActionId>([
+  "set-up-folder-menus",
+]);
+
+/** Whether `id` is an action on this system. A list of actions for the user leaves
+ *  out the rest, and whatever registers one takes its `enabled` from this. */
+export function isActionHere(id: ActionId): boolean {
+  return platform !== "mac" || !NOT_ON_MAC.has(id);
+}
 
 /** Actions whose default differs on macOS. Read only through `defaultBindingOf`
  *  (default-binding.ts); `scripts/zoom-steps.test.mjs` reads this literal, so

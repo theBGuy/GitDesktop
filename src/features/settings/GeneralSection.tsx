@@ -9,6 +9,7 @@ import { withForm } from "@/lib/form";
 import { openExternalUrl } from "@/lib/open-external-url";
 import type { AUTO_FETCH_INTERVALS } from "@/lib/settings/api";
 import { toastError } from "@/lib/toast";
+import { FolderMenuRow } from "./FolderMenuRow";
 import { GitHubLinksRow } from "./GitHubLinksRow";
 import { settingsFormOpts } from "./settings-form";
 
@@ -252,6 +253,7 @@ export const GeneralSection = withForm({
             Reset analytics identity
           </Button>
         </div>
+        <FolderMenuRow />
         <GitHubLinksRow />
       </section>
     );

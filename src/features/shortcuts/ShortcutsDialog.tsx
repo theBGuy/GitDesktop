@@ -8,7 +8,12 @@ import {
 } from "@/components/ui/dialog";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
-import { ACTIONS, BUILT_IN_KEYS, CATEGORY_ORDER } from "@/lib/hotkeys/registry";
+import {
+  ACTIONS,
+  BUILT_IN_KEYS,
+  CATEGORY_ORDER,
+  isActionHere,
+} from "@/lib/hotkeys/registry";
 import { cn } from "@/lib/utils";
 
 function Kbd({ children }: { children: React.ReactNode }) {
@@ -31,6 +36,7 @@ export function ShortcutsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const bindings = useEffectiveBindings();
+  const actions = ACTIONS.filter((a) => isActionHere(a.id));
   const paletteBinding = bindings.get("command-palette");
 
   return (
@@ -56,8 +62,9 @@ export function ShortcutsDialog({
             <section key={category} className="mb-5">
               <h3 className="mb-1.5 text-xs font-semibold">{category}</h3>
               <ul className="space-y-1">
-                {ACTIONS.filter((a) => a.category === category).map(
-                  (action) => {
+                {actions
+                  .filter((a) => a.category === category)
+                  .map((action) => {
                     const binding = bindings.get(action.id);
                     return (
                       <li
@@ -72,8 +79,7 @@ export function ShortcutsDialog({
                         )}
                       </li>
                     );
-                  },
-                )}
+                  })}
               </ul>
             </section>
           ))}

@@ -252,7 +252,7 @@ pub fn give_links_back() {
 /// Does `work`, and goes on without it once `limit` is over: a drive that is away or a window
 /// that hangs can hold it for much longer.
 #[cfg(windows)]
-fn at_most(limit: Duration, work: impl FnOnce() + Send + 'static) {
+pub(crate) fn at_most(limit: Duration, work: impl FnOnce() + Send + 'static) {
     let (done, finished) = std::sync::mpsc::channel();
     // Without a thread the sender is gone at once, and so is the wait.
     let _ = std::thread::Builder::new().spawn(move || {
@@ -270,12 +270,12 @@ fn usable(setup: Option<Setup>) -> AppResult<Setup> {
     setup.ok_or_else(|| refused(DEVELOPMENT_BUILD))
 }
 
-fn refused(reason: &str) -> AppError {
+pub(crate) fn refused(reason: &str) -> AppError {
     AppError::Command(reason.to_owned())
 }
 
 /// Why a change to the system's settings didn't happen.
-fn change_failed(e: &std::io::Error) -> AppError {
+pub(crate) fn change_failed(e: &std::io::Error) -> AppError {
     let what = match e.kind() {
         std::io::ErrorKind::PermissionDenied => "refused the change.",
         _ => "couldn't make the change.",
@@ -286,7 +286,7 @@ fn change_failed(e: &std::io::Error) -> AppError {
 /// Why a question to the system has no answer; `denied` when it wouldn't say.
 // Asking on macOS never fails.
 #[cfg(not(target_os = "macos"))]
-fn unanswered(denied: bool) -> AppError {
+pub(crate) fn unanswered(denied: bool) -> AppError {
     let what = if denied {
         "refused the request."
     } else {
@@ -521,7 +521,7 @@ fn shown_name(raw: &str) -> Option<String> {
 }
 
 /// `text` without control characters and those that don't show or reorder the rest.
-fn without_hidden(text: &str) -> String {
+pub(crate) fn without_hidden(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() && !draws_nothing(c))
         .collect()
@@ -530,7 +530,7 @@ fn without_hidden(text: &str) -> String {
 /// Whether nothing is at `program` any more. Windows says "not found" for a drive or share
 /// that is away too, but then the root of the path doesn't answer either.
 #[cfg(not(target_os = "macos"))]
-fn is_gone(program: &Path) -> bool {
+pub(crate) fn is_gone(program: &Path) -> bool {
     matches!(program.try_exists(), Ok(false))
         && program.ancestors().last().is_some_and(Path::exists)
 }
@@ -2875,24 +2875,21 @@ mod tests {
         assert_eq!(without_hidden("Git & D\u{e9}sk 'x'"), "Git & D\u{e9}sk 'x'");
     }
 
-    /// Every other key would replace one the bundler writes. Ranked None, it gets us no link
-    /// before the user turns them on.
+    /// Beside Finder's entry, every other key would replace one the bundler writes. Ranked
+    /// None, it gets us no link before the user turns them on.
     #[test]
     fn the_app_bundle_declares_the_links_without_asking_for_them() {
-        let plist: String = include_str!("../Info.plist")
-            .lines()
-            .map(str::trim)
-            .collect();
-        let (_, dict) = plist.split_once("<plist version=\"1.0\">").unwrap();
+        use crate::finder_service::tests::{declared, plist};
         assert_eq!(
-            dict,
+            plist(),
             format!(
-                "<dict><key>CFBundleURLTypes</key><array><dict>\
+                "<key>CFBundleURLTypes</key><array><dict>\
                  <key>CFBundleURLName</key><string>com.thebguy.gitdesktop.github-links</string>\
                  <key>CFBundleURLSchemes</key><array><string>{}</string></array>\
                  <key>LSHandlerRank</key><string>None</string>\
-                 </dict></array></dict></plist>",
-                crate::launch_args::LINK_SCHEME
+                 </dict></array>{}</dict></plist>",
+                crate::launch_args::LINK_SCHEME,
+                declared()
             )
         );
     }
@@ -3053,7 +3050,7 @@ mod tests {
             at..at + text.len()
         };
         let end = body.rfind("gitdesktop_lib::run()").unwrap();
-        let whole = "#[cfg(windows)]\n    if gitdesktop_lib::launch_args::is_give_back(&args) {\n        gitdesktop_lib::give_links_back();\n        return;\n    }\n";
+        let whole = "#[cfg(windows)]\n    if gitdesktop_lib::launch_args::is_give_back(&args) {\n        gitdesktop_lib::take_out_of_folder_menus();\n        gitdesktop_lib::give_links_back();\n        return;\n    }\n";
         let mut late = body.clone();
         late.insert_str(end, whole);
         late.replace_range(at(whole), "");
@@ -3440,30 +3437,34 @@ mod tests {
     /// The caller needs a live app, so its source is what is pinned.
     #[test]
     fn a_start_refreshes_the_entry_once_and_off_the_ui_thread() {
-        use crate::source_scan::{prepended, respell_first_callee};
+        use crate::source_scan::prepended;
         let run = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
-        let check = |scan: &Scan| {
-            let refresh = scan.calls("github_links::refresh_if_on");
-            let mut blocking = Vec::new();
-            blocking.extend(scan.calls("spawn_blocking").iter());
-            let inside = blocking.iter().any(|call| !refresh.within(call).is_empty());
-            first_failing(&[
-                (refresh.len() == 1, "refreshes once"),
-                (inside, "off the UI thread"),
-            ])
-        };
-        assert_eq!(check(&run), Ok(()));
         let body = open_text(&run);
-        let without = respell_first_callee("run", &body, "refresh_if_on", "other");
-        flips(&check, &run, &without, "without it", "refreshes once");
-        let moved = prepended("run", &without, "github_links::refresh_if_on(app);");
-        flips(
-            &check,
-            &run,
-            &moved,
-            "on the UI thread",
-            "off the UI thread",
-        );
+        // The folder menus' entry is held to the same rule.
+        for name in ["github_links::refresh_if_on", "folder_menu::refresh_if_on"] {
+            let check = |scan: &Scan| {
+                let refresh = scan.calls(name);
+                let mut blocking = Vec::new();
+                blocking.extend(scan.calls("spawn_blocking").iter());
+                let inside = blocking.iter().any(|call| !refresh.within(call).is_empty());
+                first_failing(&[
+                    (refresh.len() == 1, "refreshes once"),
+                    (inside, "off the UI thread"),
+                ])
+            };
+            assert_eq!(check(&run), Ok(()), "{name}");
+            let call = run.calls(name).expect_one().at();
+            let without = spliced(&body, call, "other(&app)");
+            flips(&check, &run, &without, "without it", "refreshes once");
+            let moved = prepended("run", &without, &format!("{name}(app);"));
+            flips(
+                &check,
+                &run,
+                &moved,
+                "on the UI thread",
+                "off the UI thread",
+            );
+        }
     }
 }
 
@@ -5146,24 +5147,26 @@ mod windows_tests {
         let check = |text: &str| {
             let word = crate::launch_args::GIVE_BACK_LINKS;
             let read = format!("ReadRegStr $0 HKCU \"{key}\" \"\"");
+            // folder_menu.rs holds this name to the entry's own.
+            let menu = r#"ReadRegStr $1 HKCU "Software\Classes\Directory\shell\GitDesktop.FolderMenu\command" """#;
             let app = r"$PLUGINSDIR\${MAINBINARYNAME}.exe";
             let unpack = format!("File \"/oname={app}\" \"${{MAINBINARYSRCPATH}}\"");
             let start = format!("ExecWait '\"{app}\" {word}'");
             let missing = r#"${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe""#;
-            let lines = hook_lines(text, "NSIS_HOOK_PREFINISHPAGE");
+            let hook = hook_lines(text, "NSIS_HOOK_PREFINISHPAGE");
+            let head = "Function .onGUIEnd";
+            let lines: Vec<&str> = hook.into_iter().skip_while(|line| *line != head).collect();
             let at = |at: usize, line: &str| lines.get(at) == Some(&line);
+            let ends = lines.iter().position(|line| *line == "FunctionEnd");
             first_failing(&[
+                (at(0, head) && ends == Some(9), "when its window closes"),
                 (
-                    at(0, "Function .onGUIEnd") && at(8, "FunctionEnd") && lines.len() == 9,
-                    "when its window closes",
-                ),
-                (
-                    at(1, &read) && at(2, r#"${If} $0 != """#),
+                    at(1, &read) && at(2, menu) && at(3, r#"${If} "$0$1" != """#),
                     "only with an entry of ours",
                 ),
-                (at(3, missing) && at(7, "${EndIf}"), "only without an app"),
+                (at(4, missing) && at(8, "${EndIf}"), "only without an app"),
                 (
-                    at(4, "InitPluginsDir") && at(5, &unpack) && at(6, &start),
+                    at(5, "InitPluginsDir") && at(6, &unpack) && at(7, &start),
                     "with the program it carries",
                 ),
             ])
@@ -5172,7 +5175,14 @@ mod windows_tests {
         for (from, to, clause) in [
             (".onGUIEnd\n", ".onUserAbort\n", "when its window closes"),
             (CLASS, "GitDesktop", "only with an entry of ours"),
-            ("$0 != ", "$0 == ", "only with an entry of ours"),
+            ("$1 HKCU", "$0 HKCU", "only with an entry of ours"),
+            (
+                r#""$0$1" != "#,
+                r#""$0$1" == "#,
+                "only with an entry of ours",
+            ),
+            (r#""$0$1" != "#, "$0 != ", "only with an entry of ours"),
+            (r#""$0$1" != "#, "$1 != ", "only with an entry of ours"),
             ("AndIfNot", "AndIf", "only without an app"),
             ("AndIfNot", "OrIfNot", "only without an app"),
             (
@@ -5652,7 +5662,7 @@ mod windows_tests {
 
 /// What the tests of Linux and macOS share: a list of every change, and where one may go.
 #[cfg(all(test, not(windows)))]
-mod unix_tests {
+pub(crate) mod unix_tests {
     use super::tests::module;
     use super::*;
     use crate::source_scan::Scan;
@@ -5661,7 +5671,7 @@ mod unix_tests {
 
     /// What becomes of a change.
     #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum Fate {
+    pub(crate) enum Fate {
         Done,
         Refused,
         Broken,
@@ -5671,7 +5681,7 @@ mod unix_tests {
     type Decide = Box<dyn Fn(usize, &str) -> Fate + Send>;
 
     /// Lists every change in order and settles its fate.
-    pub(super) struct Watch {
+    pub(crate) struct Watch {
         seen: RefCell<Vec<String>>,
         fate: Decide,
     }
@@ -5687,7 +5697,7 @@ mod unix_tests {
 
     impl Watch {
         /// The answer in place of the change, if it doesn't happen.
-        pub(super) fn before(&self, text: &str) -> Option<AppResult<()>> {
+        pub(crate) fn before(&self, text: &str) -> Option<AppResult<()>> {
             let at = self.seen.borrow().len();
             let fate = (self.fate)(at, text);
             self.seen.borrow_mut().push(text.to_owned());
@@ -5700,18 +5710,18 @@ mod unix_tests {
         }
 
         /// The list so far, which starts again.
-        pub(super) fn seen(&self) -> Vec<String> {
+        pub(crate) fn seen(&self) -> Vec<String> {
             self.seen.take()
         }
 
-        pub(super) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + Send + 'static) {
+        pub(crate) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + Send + 'static) {
             self.seen.take();
             self.fate = Box::new(fate);
         }
     }
 
     /// Whether a test may write at `place`: only below the temp folder.
-    pub(super) fn may_write(temp: &Path, place: &Path) -> bool {
+    pub(crate) fn may_write(temp: &Path, place: &Path) -> bool {
         temp.is_absolute()
             && temp.parent().is_some()
             && place.strip_prefix(temp).is_ok_and(|rest| {
@@ -5746,7 +5756,7 @@ mod unix_tests {
         }
     }
 
-    pub(super) fn message(error: AppError) -> String {
+    pub(crate) fn message(error: AppError) -> String {
         match error {
             AppError::Command(message) => message,
             other => panic!("shown as it is only as a command error: {other:?}"),

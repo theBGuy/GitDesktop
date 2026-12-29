@@ -196,6 +196,11 @@ mod tests {
             "an owner-only directory, and a test fixture making one",
         ),
         (
+            "folder_menu.rs",
+            1,
+            "the production writer of Dolphin's menu file, which starts nothing without it",
+        ),
+        (
             "forge/pr_content.rs",
             2,
             "an owner-only folder and its per-run temp dir",

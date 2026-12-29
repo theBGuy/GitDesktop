@@ -2,7 +2,6 @@ import { CheckIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactNode,
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -22,9 +21,9 @@ import {
   githubLinksTurnOn,
 } from "@/lib/git/api";
 import { isWindows, platform } from "@/lib/hotkeys/binding";
-import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
+import { useAnchorLanding } from "./use-anchor-landing";
 
 export const GITHUB_LINKS_STATUS_KEY = ["github-links-status"] as const;
 
@@ -258,51 +257,7 @@ export function GitHubLinksRow() {
 
   const labelId = useId();
   const groupRef = useRef<HTMLDivElement | null>(null);
-  const landingFrame = useRef<number | null>(null);
-  const settingsAnchor = useUiStore((s) => s.settingsAnchor);
-  const clearSettingsAnchor = useUiStore((s) => s.clearSettingsAnchor);
-
-  // A deep link lands here once: a frame after the scroll (a closing palette's
-  // focus return would steal an earlier focus) the group takes focus, never a
-  // button, so a held Enter presses nothing. No cleanup is returned here: clearing
-  // the anchor re-runs this effect, which would cancel the frame.
-  useLayoutEffect(() => {
-    if (settingsAnchor !== "github-links") return;
-    groupRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
-    clearSettingsAnchor();
-    if (landingFrame.current !== null)
-      cancelAnimationFrame(landingFrame.current);
-    landingFrame.current = requestAnimationFrame(() => {
-      landingFrame.current = null;
-      const group = groupRef.current;
-      if (!group) return;
-      // The saved settings fill in after the first paint and resize what is above.
-      group.scrollIntoView({ block: "start", behavior: "instant" });
-      group.focus({ preventScroll: true });
-      // Leaving a notice's button, sonner's toaster puts focus back on what had it before
-      // the notice, inside the call above. It does that once, so a second call stands.
-      if (document.activeElement !== group)
-        group.focus({ preventScroll: true });
-      // A script focus after a mouse click wouldn't match :focus-visible, so
-      // the landing draws its own ring until focus moves off the group.
-      if (document.activeElement === group)
-        group.setAttribute("data-anchor-landed", "");
-    });
-  }, [settingsAnchor, clearSettingsAnchor]);
-  useEffect(
-    () => () => {
-      if (landingFrame.current !== null)
-        cancelAnimationFrame(landingFrame.current);
-    },
-    [],
-  );
-  // The panel ends with this row, so the lines the first answer adds would sit
-  // below the edge. Once focus moved off, the view is the user's.
-  useLayoutEffect(() => {
-    const group = groupRef.current;
-    if (isFetched && group?.hasAttribute("data-anchor-landed"))
-      group.scrollIntoView({ block: "start", behavior: "instant" });
-  }, [isFetched]);
+  const landingProps = useAnchorLanding("github-links", groupRef, isFetched);
 
   // A press can add a line, which in the panel's last row would sit below the edge. State,
   // so the scroll waits for the commit that draws what the press came to.
@@ -444,16 +399,7 @@ export function GitHubLinksRow() {
         }}
         role="group"
         aria-labelledby={labelId}
-        tabIndex={-1}
-        onBlur={(e) => {
-          // A window deactivation blurs the group but leaves it the active element.
-          if (
-            e.target === e.currentTarget &&
-            document.activeElement !== e.currentTarget
-          )
-            e.currentTarget.removeAttribute("data-anchor-landed");
-        }}
-        className="scroll-my-6 space-y-1.5 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background data-anchor-landed:ring-2 data-anchor-landed:ring-ring data-anchor-landed:ring-offset-4 data-anchor-landed:ring-offset-background"
+        {...landingProps}
       >
         <div
           className={cn(

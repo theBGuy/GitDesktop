@@ -11,6 +11,7 @@ export * from "./compare";
 export * from "./config";
 export * from "./desktop";
 export * from "./discussions";
+export * from "./folder-menu";
 export * from "./forge-repos";
 export * from "./git-hooks";
 export * from "./gl-time-tracking";
