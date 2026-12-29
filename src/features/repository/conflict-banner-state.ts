@@ -153,6 +153,8 @@ export function bannerStatus(a: BannerArgs): BannerStatus {
 
 const RESOLVED_TAIL =
   "Drop the backup stash if your changes look right, or keep it in View stashes.";
+const RESOLVED_STAGED_TAIL =
+  "The backup stash still holds what you had staged. Drop it if your changes look right, or keep it in View stashes.";
 
 const NONE = { state: { kind: "none" }, clearMarker: false } as const;
 
@@ -195,12 +197,13 @@ export function deriveStashBannerState(args: {
   if (!countFresh || args.stashCount === undefined || args.stashCount <= 0) {
     return NONE;
   }
+  const tail = marker.holdsStaged ? RESOLVED_STAGED_TAIL : RESOLVED_TAIL;
   return {
     state: {
       kind: "resolved",
       lead: "Reapplying your stashed changes · all conflicts resolved",
-      tail: RESOLVED_TAIL,
-      announcement: `All conflicts resolved. ${RESOLVED_TAIL}`,
+      tail,
+      announcement: `All conflicts resolved. ${tail}`,
     },
     clearMarker: false,
   };

@@ -12,14 +12,17 @@ import {
 } from "@/components/ui/dialog";
 import { COPY_FAILED, writeClipboard } from "@/lib/clipboard";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { openSettingsAt } from "@/lib/settings-opener";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
 import { useRetained } from "@/lib/use-retained";
+import { cn } from "@/lib/utils";
 
 /**
  * The full-text viewer for a long error. Opened from an error toast's "Details"
  * action; mounted once at the app root. The toast shows a calm one-line summary;
  * this dialog carries the raw, selectable text (git/forge stderr, long paths and
- * hashes) with a Copy action.
+ * hashes) with a Copy action, and Open Settings when the error names a `fix` there:
+ * the toast that offered it is gone once this opens.
  */
 export function ErrorDialog() {
   const presentation = useErrorDialog((s) => s.presentation);
@@ -51,6 +54,7 @@ export function ErrorDialog() {
   // Copy must hand over exactly what the pane shows, so both read the snapshot.
   const fullText = shownPresentation?.fullText ?? "";
   const link = shownPresentation?.link;
+  const fix = shownPresentation?.fix;
 
   // Controlled Base UI dialogs don't fire onOpenChange when `open` flips via the
   // prop, so the Close button clears `copied` itself — otherwise a Copy → Close
@@ -62,6 +66,13 @@ export function ErrorDialog() {
     }
     close();
     setCopied(false);
+  }
+
+  // Closed first: Settings waits a frame before it takes focus, to come after a
+  // closing dialog's focus return.
+  function openFix() {
+    handleClose();
+    openSettingsAt("git", "git-identity");
   }
 
   async function copy() {
@@ -89,8 +100,8 @@ export function ErrorDialog() {
     >
       <DialogContent
         className="flex max-h-[85vh] flex-col sm:max-w-2xl"
-        // Close, not the first tabbable: the link-out leads the footer in DOM
-        // order too, and opening a dialog must never arm an external navigation.
+        // Close, not the first tabbable: the link-out or Open Settings leads the
+        // footer in DOM order too, and opening a dialog must never arm a navigation.
         initialFocus={() => closeRef.current}
       >
         <DialogHeader>
@@ -113,11 +124,24 @@ export function ErrorDialog() {
             <Button
               variant="ghost"
               size="sm"
-              className="cursor-pointer text-muted-foreground sm:mr-auto"
+              className={cn(
+                "cursor-pointer text-muted-foreground",
+                !fix && "sm:mr-auto",
+              )}
               onClick={() => openExternalUrl(link.url)}
             >
               <ArrowSquareOutIcon data-icon="inline-start" />
               {link.label}
+            </Button>
+          )}
+          {fix && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cursor-pointer text-muted-foreground sm:mr-auto"
+              onClick={openFix}
+            >
+              Open Settings
             </Button>
           )}
           <Button ref={closeRef} variant="outline" onClick={handleClose}>

@@ -337,7 +337,7 @@ describe("Edit dates dialog", () => {
     expect(onDatesChanged).toHaveBeenCalledWith(HASH, NEW_HASH, true);
   });
 
-  // Control: land through selectCommit; the landing advances the epoch.
+  // Control: land through pickCommits; the landing advances the epoch.
   it("lands the rewrite without advancing the interaction epoch", async () => {
     let settle: (v: string) => void = () => undefined;
     vi.mocked(gitAmendCommitDates).mockImplementation(

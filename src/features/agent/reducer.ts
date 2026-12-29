@@ -31,6 +31,8 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
       const { capabilities, heldElsewhere } = event;
       return { ...state, capabilities, heldElsewhere };
     }
+    case "nextTurnChanged":
+      return { ...state, nextTurn: event.nextTurn };
     case "turnStarted":
       return { ...state, turns: upserted(state.turns, event.turn) };
     case "turnPatched": {

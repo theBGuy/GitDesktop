@@ -22,6 +22,7 @@ import { useNotificationClicks } from "@/features/notifications/useNotificationC
 import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
+import { InitFolderDialog } from "@/features/repository/InitFolderDialog";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
@@ -464,6 +465,7 @@ function App() {
       <CreateRepoDialog open={createOpen} onOpenChange={setCreateOpen} />
       <ConfirmDialogHost />
       <AppAnnouncer />
+      <InitFolderDialog />
       <OpenRepoLensKeeper />
       <RepoTabActions />
       <HiddenTabWatchers />

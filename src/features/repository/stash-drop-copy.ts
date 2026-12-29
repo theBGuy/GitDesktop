@@ -1,5 +1,6 @@
 // Outcome copy for the SHA-verified stash drop, shared by the conflict banner's
-// backup drop and View stashes' Drop. Import-free: scripts/stash-drop-copy.test.mjs
+// backup drop and View stashes' Drop, and for an entry that a stash and reapply
+// couldn't keep in the list. Import-free: scripts/stash-drop-copy.test.mjs
 // imports it straight from src/ under Node's type stripping.
 
 /** Where a drop ran: the conflict banner's backup offer, or View stashes. */
@@ -18,3 +19,8 @@ export const STASH_DROP_GONE: Record<StashDropSurface, string> = {
 /** A raced drop took a different entry and storing it back failed. */
 export const stashDropRestoreFailed = (droppedSha: string) =>
   `The stash list changed — a different stash (${droppedSha.slice(0, 7)}) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.`;
+
+/** An entry left the list during a stash and reapply and storing it back failed.
+ *  It can be the user's own or another worktree's, so the text claims neither. */
+export const stashLost = (lostSha: string) =>
+  `A stash (${lostSha.slice(0, 7)}) is no longer in the stash list and couldn't be put back there. Recover it under View stashes → Recoverable.`;

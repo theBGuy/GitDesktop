@@ -260,12 +260,13 @@ async fn remote_side(repo_path: &str, default_branch: &str) -> AppResult<Option<
 }
 
 /// Config keys that can put a merge other than git's text merge in play: any
-/// `merge.<name>.driver`, `merge.default`, or `merge.renormalize`, each with any value
-/// (parsing git's boolean spellings risks a missed one). Renormalize re-runs all three
+/// `merge.<name>.driver`, an empty name included, `merge.default`, or
+/// `merge.renormalize`, each with any value (parsing git's boolean spellings risks a
+/// missed one). Renormalize re-runs all three
 /// stages through a virtual check-out and check-in, so a filter that drops a branch's
 /// line writes the base tree. Stricter on purpose than [`merge_attr_has_union`], which
 /// demotes only the built-in `union`.
-const MERGE_DRIVER_KEYS: &str = r"^merge\.(.+\.driver|default|renormalize)$";
+const MERGE_DRIVER_KEYS: &str = r"^merge\.(.*\.driver|default|renormalize)$";
 
 /// The key class a `--get-regexp --name-only` [`MERGE_DRIVER_KEYS`] listing names, by
 /// priority: any driver, then `merge.default`, then `merge.renormalize`. A listing with
@@ -389,10 +390,17 @@ fn display_remote(full_ref: &str) -> String {
         .to_string()
 }
 
-/// The paths merge-tree content-merged, from its `--name-only --messages -z` output:
-/// the tree, NUL-terminated conflicted names, an empty token, then records of
+/// One message record of merge-tree's `--name-only --messages -z` output.
+struct MergeMessage<'a> {
+    paths: Vec<&'a [u8]>,
+    kind: &'a [u8],
+    text: &'a [u8],
+}
+
+/// The message records of merge-tree's `--name-only --messages -z` output: the tree,
+/// NUL-terminated conflicted names, an empty token, then records of
 /// `<N> NUL <path>xN NUL <type> NUL <message> NUL`. None on a shape this can't read.
-fn auto_merged_paths(stdout: &[u8]) -> Option<Vec<&[u8]>> {
+fn merge_messages(stdout: &[u8]) -> Option<Vec<MergeMessage<'_>>> {
     let mut tokens: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
     // `-z` terminates every token, so the split's last element must be empty.
     if tokens.pop() != Some(&[][..]) {
@@ -400,18 +408,38 @@ fn auto_merged_paths(stdout: &[u8]) -> Option<Vec<&[u8]>> {
     }
     let names_end = 1 + tokens.get(1..)?.iter().position(|t| t.is_empty())?;
     let mut records = &tokens[names_end + 1..];
-    let mut paths = Vec::new();
+    let mut messages = Vec::new();
     while let Some((count, rest)) = records.split_first() {
         let n: usize = std::str::from_utf8(count).ok()?.parse().ok()?;
         if n == 0 || rest.len() < n + 2 {
             return None;
         }
-        if rest[n] == b"Auto-merging" {
-            paths.extend_from_slice(&rest[..n]);
-        }
+        messages.push(MergeMessage {
+            paths: rest[..n].to_vec(),
+            kind: rest[n],
+            text: rest[n + 1],
+        });
         records = &rest[n + 2..];
     }
-    Some(paths)
+    Some(messages)
+}
+
+/// The paths merge-tree content-merged. None on output [`merge_messages`] can't read.
+fn auto_merged_paths(stdout: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut messages = merge_messages(stdout)?;
+    messages.retain(|message| message.kind == b"Auto-merging");
+    Some(messages.into_iter().flat_map(|m| m.paths).collect())
+}
+
+/// What merge-tree said about its conflicts, one message per line; empty when it reported
+/// none or the output can't be read.
+pub(crate) fn conflict_messages(stdout: &[u8]) -> String {
+    let messages = merge_messages(stdout).unwrap_or_default();
+    let texts = messages
+        .iter()
+        .filter(|message| message.kind.starts_with(b"CONFLICT"))
+        .map(|message| String::from_utf8_lossy(message.text).trim().to_string());
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 /// Reads `check-attr -z` triples (`path NUL attr NUL value NUL`) for `merge`: true
@@ -1385,6 +1413,17 @@ mod tests {
         expect_gated(&repo, &a, ContentCheckOff::MergeDriver).await;
     }
 
+    /// git runs the driver of `[merge ""]` for a file under `merge=`.
+    #[tokio::test]
+    async fn base_is_none_when_a_driver_without_a_name_is_configured() {
+        let (_dir, repo) = setup_repo("base-nameless-driver").await;
+        let a = rev(&repo, "HEAD").await;
+        expect_command_base_unless_inherited(&repo, &a).await;
+
+        git(&repo, &["config", "merge..driver", "true"]).await;
+        expect_gated(&repo, &a, ContentCheckOff::MergeDriver).await;
+    }
+
     #[tokio::test]
     async fn base_is_none_when_merge_default_is_configured() {
         let (_dir, repo) = setup_repo("base-merge-default").await;
@@ -1795,6 +1834,18 @@ mod tests {
             check(&repo, "cm-union-add").await.verdict,
             ContentVerdict::Changes
         );
+    }
+
+    #[test]
+    fn conflict_messages_reads_only_the_conflicts() {
+        let tree = "d".repeat(40);
+        let read = |tail: &str| conflict_messages(format!("{tree}\0{tail}").as_bytes());
+        assert_eq!(
+            read("\x001\0f\0Auto-merging\0Auto-merging f\n\x002\0a\0b\0CONFLICT (x)\0one\n\x001\0c\0CONFLICT(y)\0two\n\0"),
+            "one\ntwo"
+        );
+        assert_eq!(read("\0"), "");
+        assert_eq!(read("\x001\0f\0CONFLICT(y)\0two"), "", "unreadable");
     }
 
     #[test]

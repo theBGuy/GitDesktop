@@ -1,13 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
+use crate::git::init_folder::{
+    first_branch, gitignore_template, identity_git_dir, identity_refusal, init_repository,
+    Initialized,
+};
 use crate::git::runner::{
     run_git, run_git_raw, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
-use crate::git::types::{GitInfo, RepoInfo};
+use crate::git::types::{CommitAuthor, GitInfo, RepoInfo};
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -589,7 +593,7 @@ fn default_clone_dir_name(url: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-const GITIGNORE_TEMPLATES: &[(&str, &str)] = &[
+pub(super) const GITIGNORE_TEMPLATES: &[(&str, &str)] = &[
     (
         "Node",
         "node_modules/\ndist/\nbuild/\ncoverage/\n.env\n.env.local\nnpm-debug.log*\nyarn-error.log*\n.DS_Store\n",
@@ -648,52 +652,144 @@ pub struct CreateRepoOptions {
     pub gitignore: Option<String>,
     pub license: Option<String>,
     pub default_branch: String,
+    /// Written into the new repository's own config, right after `git init`.
+    pub identity: Option<CommitAuthor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedRepo {
+    pub root: String,
+    /// What stopped a step after `git init`. The repository exists all the same, with what
+    /// was done before that step.
+    pub setup_error: Option<AppError>,
 }
 
 #[tauri::command]
 pub async fn create_repo(
     state: tauri::State<'_, crate::state::AppState>,
     options: CreateRepoOptions,
-) -> AppResult<String> {
+) -> AppResult<CreatedRepo> {
+    create_repo_core(&state, options).await
+}
+
+/// Refuses what [`create_repo`] would refuse before it makes anything, with the same errors, and
+/// writes nothing.
+#[tauri::command]
+pub async fn check_new_repository(options: CreateRepoOptions) -> AppResult<()> {
+    prepare_repo(&options).await.map(|_| ())
+}
+
+/// An `Err` means nothing was made, but for the new, empty folder, which a retry takes as
+/// it is, and what a failed `git init` leaves, which its error names. A `.git` that came to be there
+/// first is an `Err` too, and stays as it is. Once our own repository exists, a failure is its
+/// `setup_error`.
+async fn create_repo_core(state: &AppState, options: CreateRepoOptions) -> AppResult<CreatedRepo> {
+    let (root, branch) = prepare_repo(&options).await?;
+    make_repo(state, &root, &branch, &options).await
+}
+
+/// Where the repository goes and its first branch, once everything that can be refused
+/// before anything exists has been asked.
+async fn prepare_repo(options: &CreateRepoOptions) -> AppResult<(PathBuf, String)> {
     let name = options.name.trim();
     if name.is_empty() || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']) {
         return Err(AppError::InvalidArgument(format!(
             "invalid repository name: {name}"
         )));
     }
-    let branch = {
-        let b = options.default_branch.trim();
-        if b.is_empty() {
-            "main"
-        } else {
-            b
-        }
-    };
-    if branch.starts_with('-') || branch.contains(' ') {
-        return Err(AppError::InvalidArgument(format!(
-            "invalid branch name: {branch}"
-        )));
-    }
-    crate::git::branches::refuse_session_branch_name(branch)?;
+    let branch = first_branch(&options.default_branch).await?;
 
     let root = Path::new(&options.parent_dir).join(name);
-    let occupied = root.exists()
-        && std::fs::read_dir(&root)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(true);
-    if occupied {
-        return Err(AppError::InvalidArgument(format!(
-            "{} already exists and is not empty",
-            root.display()
-        )));
-    }
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(AppError::Io)?;
+    refuse_occupied(&root)?;
     let root_str = root.to_string_lossy().into_owned();
 
-    run_git(Some(&root_str), &["init", "-b", branch], DEFAULT_TIMEOUT).await?;
+    // The first commit would fail without an author, so that is asked before anything exists.
+    let identity = options.identity.as_ref();
+    let identity = identity.map(|author| (author.name.trim(), author.email.trim()));
+    if let Some((name, email)) = identity {
+        crate::git::commit::refuse_blank_or_dashed(name, email)?;
+    }
+    let commits = options.init_readme
+        || options
+            .gitignore
+            .as_deref()
+            .and_then(gitignore_template)
+            .is_some()
+        || matches!(options.license.as_deref(), Some("MIT" | "Unlicense"));
+    if commits || identity.is_some() {
+        let git_dir = identity_git_dir(Some(&root_str)).await?;
+        if let Some(refusal) = identity_refusal(&git_dir, identity).await? {
+            return Err(refusal);
+        }
+    }
+    Ok((root, branch))
+}
 
+/// Makes what [`prepare_repo`] allowed. The folder is looked at again, since the author was
+/// asked in between and the chosen files are written over whatever is there.
+async fn make_repo(
+    state: &AppState,
+    root: &Path,
+    branch: &str,
+    options: &CreateRepoOptions,
+) -> AppResult<CreatedRepo> {
+    refuse_occupied(root)?;
+    tokio::fs::create_dir_all(root)
+        .await
+        .map_err(AppError::Io)?;
+    start_repo(state, root, branch, options).await
+}
+
+/// Makes the repository in `root`, which is there and was empty at the last look.
+async fn start_repo(
+    state: &AppState,
+    root: &Path,
+    branch: &str,
+    options: &CreateRepoOptions,
+) -> AppResult<CreatedRepo> {
+    let root_str = root.to_string_lossy().into_owned();
+    if init_repository(&root_str, branch).await? == Initialized::Existing {
+        return Err(occupied(root));
+    }
+    let setup = set_up_repo(state, root, options.name.trim(), options).await;
+    Ok(CreatedRepo {
+        root: root_str,
+        setup_error: setup.err(),
+    })
+}
+
+fn refuse_occupied(root: &Path) -> AppResult<()> {
+    let is_occupied = root.exists()
+        && std::fs::read_dir(root)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+    if is_occupied {
+        return Err(occupied(root));
+    }
+    Ok(())
+}
+
+fn occupied(root: &Path) -> AppError {
+    AppError::InvalidArgument(format!(
+        "{} already exists and is not empty",
+        root.display()
+    ))
+}
+
+/// Everything after `git init`: the author, the description, the chosen files and the first
+/// commit of them.
+async fn set_up_repo(
+    state: &AppState,
+    root: &Path,
+    name: &str,
+    options: &CreateRepoOptions,
+) -> AppResult<()> {
+    let root_str = root.to_string_lossy().into_owned();
+    // Ahead of the license, which reads `user.name`.
+    if let Some(CommitAuthor { name, email }) = options.identity.clone() {
+        crate::git::commit::git_set_local_identity(root_str.clone(), name, email).await?;
+    }
     let description = options.description.trim();
     if !description.is_empty() {
         let desc_path = root.join(".git").join("description");
@@ -713,13 +809,11 @@ pub async fn create_repo(
             .map_err(AppError::Io)?;
         wrote_files = true;
     }
-    if let Some(template) = options.gitignore.as_deref() {
-        if let Some((_, content)) = GITIGNORE_TEMPLATES.iter().find(|(n, _)| *n == template) {
-            tokio::fs::write(root.join(".gitignore"), content)
-                .await
-                .map_err(AppError::Io)?;
-            wrote_files = true;
-        }
+    if let Some(content) = options.gitignore.as_deref().and_then(gitignore_template) {
+        tokio::fs::write(root.join(".gitignore"), content)
+            .await
+            .map_err(AppError::Io)?;
+        wrote_files = true;
     }
     if let Some(license) = options.license.as_deref() {
         let text = match license {
@@ -748,10 +842,10 @@ pub async fn create_repo(
     }
 
     if wrote_files {
-        crate::git::runner::run_git_mutating(&state, &root_str, &["add", "-A"], DEFAULT_TIMEOUT)
+        crate::git::runner::run_git_mutating(state, &root_str, &["add", "-A"], DEFAULT_TIMEOUT)
             .await?;
         crate::git::runner::run_git_mutating(
-            &state,
+            state,
             &root_str,
             &["commit", "-m", "Initial commit"],
             WORKTREE_OP_TIMEOUT,
@@ -759,7 +853,7 @@ pub async fn create_repo(
         .await?;
     }
 
-    Ok(root_str)
+    Ok(())
 }
 
 fn time_year() -> String {
@@ -957,7 +1051,7 @@ mod path_is_dir_tests {
 }
 
 #[cfg(test)]
-mod validate_repo_tests {
+pub(super) mod validate_repo_tests {
     use super::{git_says_not_a_repository, validate_repo};
     use crate::error::AppError;
     use crate::git::runner::{run_git, run_git_raw, TEST_GIT_HANG_GUARD};
@@ -986,7 +1080,7 @@ mod validate_repo_tests {
     /// A temp root with no repository above it. `validate_repo` runs without
     /// GIT_CEILING_DIRECTORIES, so an enclosing repo would answer for every
     /// fixture under it.
-    fn outside_any_repo() -> (tempfile::TempDir, PathBuf) {
+    pub(in crate::git) fn outside_any_repo() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()
             .prefix("gd-validate-")
             .tempdir()
@@ -1235,6 +1329,409 @@ mod validate_repo_tests {
                 other => panic!("expected a git error, got {:?}", other.map(|i| i.root)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod create_repo_tests {
+    use super::validate_repo_tests::outside_any_repo;
+    use super::*;
+    use crate::git::init_folder::test_support::{put_at_git, snapshot, THINGS};
+    use crate::git::runner::{GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
+
+    /// `useConfigOnly`: without it git makes up `user@host` on a machine whose name has a dot.
+    const NOBODY: &str = "[user]\n\tuseConfigOnly = true\n";
+    const SAM: &str = "[user]\n\tname = Sam\n\temail = sam@example.invalid\n";
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        parent: PathBuf,
+        global: PathBuf,
+        root: PathBuf,
+        config: String,
+    }
+
+    /// Where a repository named `new` is to be made, with `config` as the global Git config.
+    fn fx(config: &str) -> Fx {
+        let (dir, parent) = outside_any_repo();
+        let global = parent.join("global.config");
+        std::fs::write(&global, config).unwrap();
+        Fx {
+            _dir: dir,
+            root: parent.join("new"),
+            parent,
+            global,
+            config: config.into(),
+        }
+    }
+
+    impl Fx {
+        /// Has the global config name a template folder that holds `head`.
+        fn name_template(&mut self, head: &str, is_relative: bool) {
+            let template = self.parent.join("template");
+            std::fs::create_dir(&template).unwrap();
+            std::fs::write(template.join("HEAD"), head).unwrap();
+            let template = match is_relative {
+                true => "../template".into(),
+                false => template.to_string_lossy().replace('\\', "/"),
+            };
+            let line = format!("[init]\n\ttemplateDir = {template}\n");
+            self.config.push_str(&line);
+            std::fs::write(&self.global, &self.config).unwrap();
+        }
+
+        fn options(&self) -> CreateRepoOptions {
+            CreateRepoOptions {
+                name: "new".into(),
+                description: String::new(),
+                parent_dir: self.parent.to_string_lossy().into_owned(),
+                init_readme: true,
+                gitignore: None,
+                license: None,
+                default_branch: "trunk".into(),
+                identity: None,
+            }
+        }
+
+        /// Runs the create, which never writes the global config.
+        async fn create(&self, options: CreateRepoOptions) -> AppResult<CreatedRepo> {
+            let state = AppState::default();
+            let made = TEST_GLOBAL_CONFIG
+                .scope(self.global.clone(), create_repo_core(&state, options))
+                .await;
+            assert_eq!(std::fs::read_to_string(&self.global).unwrap(), self.config);
+            made
+        }
+
+        /// Runs the check that comes before a create, as the page does.
+        async fn check(&self, options: CreateRepoOptions) -> AppResult<()> {
+            let asked = check_new_repository(options);
+            TEST_GLOBAL_CONFIG.scope(self.global.clone(), asked).await
+        }
+
+        async fn git(&self, args: &[&str]) -> String {
+            let out = run_git_raw(self.root.to_str(), args, TEST_GIT_HANG_GUARD).await;
+            out.unwrap().stdout_lossy().trim().to_string()
+        }
+    }
+
+    fn author(name: &str, email: &str) -> Option<CommitAuthor> {
+        Some(CommitAuthor {
+            name: name.into(),
+            email: email.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_first_commit_without_an_author_makes_nothing_and_can_be_tried_again() {
+        let fx = fx(NOBODY);
+        for options in [
+            fx.options(),
+            CreateRepoOptions {
+                init_readme: false,
+                gitignore: Some("Go".into()),
+                ..fx.options()
+            },
+            CreateRepoOptions {
+                init_readme: false,
+                license: Some("Unlicense".into()),
+                ..fx.options()
+            },
+        ] {
+            let made = fx.create(options).await;
+            assert!(!fx.root.exists(), "{made:?}");
+            assert!(
+                matches!(&made, Err(AppError::Git { code: 128, stderr })
+                    if stderr.contains("\n*** Please tell me who you are.\n")),
+                "{made:?}"
+            );
+        }
+        let again = CreateRepoOptions {
+            license: Some("MIT".into()),
+            identity: author(" Ann ", "ann@example.invalid"),
+            ..fx.options()
+        };
+        let made = fx.create(again).await.unwrap();
+        assert_eq!(made.root, fx.root.to_string_lossy());
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        // The commit carries it, the repository's own config holds it, the license names it.
+        assert_eq!(
+            fx.git(&["log", "--format=%an <%ae> %cn <%ce> %s"]).await,
+            "Ann <ann@example.invalid> Ann <ann@example.invalid> Initial commit"
+        );
+        let own = ["config", "--local", "--get-regexp", "^user[.]"];
+        assert_eq!(
+            fx.git(&own).await,
+            "user.name Ann\nuser.email ann@example.invalid"
+        );
+        let license = std::fs::read_to_string(fx.root.join("LICENSE")).unwrap();
+        assert!(license.contains(" Ann\n"), "{license}");
+        assert_eq!(fx.git(&["symbolic-ref", "HEAD"]).await, "refs/heads/trunk");
+        assert_eq!(fx.git(&["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn nothing_to_commit_needs_no_author() {
+        let fx = fx(NOBODY);
+        let bare = || CreateRepoOptions {
+            init_readme: false,
+            gitignore: Some("Cobol".into()),
+            license: Some("None".into()),
+            ..fx.options()
+        };
+        let made = fx.create(bare()).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        assert!(fx.root.join(".git/HEAD").is_file());
+        // A name given all the same is saved.
+        let named = CreateRepoOptions {
+            name: "named".into(),
+            identity: author("Ann", "ann@example.invalid"),
+            ..bare()
+        };
+        let made = fx.create(named).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        let config = std::fs::read_to_string(fx.parent.join("named/.git/config")).unwrap();
+        assert!(config.contains("name = Ann"), "{config}");
+    }
+
+    #[tokio::test]
+    async fn an_unusable_author_or_branch_makes_nothing() {
+        let fx = fx(SAM);
+        for (name, email) in [
+            ("", "a@example.invalid"),
+            ("Ann", " "),
+            ("-Ann", "a@example.invalid"),
+            ("Ann", "-a"),
+        ] {
+            let made = fx
+                .create(CreateRepoOptions {
+                    init_readme: false,
+                    identity: author(name, email),
+                    ..fx.options()
+                })
+                .await;
+            assert!(!fx.root.exists(), "{name} {email}: {made:?}");
+            assert!(
+                matches!(&made, Err(AppError::InvalidArgument(_))),
+                "{name} {email}: {made:?}"
+            );
+        }
+        // A name git itself refuses.
+        let made = fx
+            .create(CreateRepoOptions {
+                identity: author("<>", "a@example.invalid"),
+                ..fx.options()
+            })
+            .await;
+        assert!(!fx.root.exists(), "{made:?}");
+        assert!(matches!(&made, Err(AppError::Git { .. })), "{made:?}");
+        for branch in ["a..b", "end.lock", "@", "a~1", "-x", "a b", "gd/session/x"] {
+            let made = fx
+                .create(CreateRepoOptions {
+                    default_branch: branch.into(),
+                    ..fx.options()
+                })
+                .await;
+            assert!(!fx.root.exists(), "{branch}: {made:?}");
+            assert!(
+                matches!(&made, Err(AppError::InvalidArgument(_))),
+                "{branch}: {made:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_check_gives_the_errors_of_the_create_and_makes_nothing() {
+        let fx = fx(NOBODY);
+        let good = || CreateRepoOptions {
+            identity: author("Ann", "ann@example.invalid"),
+            ..fx.options()
+        };
+        let taken = fx.parent.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("a.txt"), "x").unwrap();
+        type Change = fn(&mut CreateRepoOptions);
+        let changes: [(&str, Change); 5] = [
+            ("is not empty", |o| o.name = "taken".into()),
+            ("invalid repository name", |o| o.name = "a/b".into()),
+            ("invalid branch name", |o| o.default_branch = "@".into()),
+            ("tell me who you are", |o| o.identity = None),
+            ("disallowed characters", |o| {
+                o.identity = author(",", "a@example.invalid");
+            }),
+        ];
+        for (words, change) in changes {
+            let bad = || {
+                let mut options = good();
+                change(&mut options);
+                options
+            };
+            let checked = fx.check(bad()).await.unwrap_err().to_string();
+            assert!(checked.contains(words), "{words}: {checked}");
+            let made = fx.create(bad()).await.unwrap_err().to_string();
+            assert_eq!(checked, made, "{words}");
+        }
+        fx.check(good()).await.unwrap();
+        assert!(!fx.root.exists());
+        assert!(fx.create(good()).await.unwrap().setup_error.is_none());
+    }
+
+    fn is_occupied<T>(made: &AppResult<T>) -> bool {
+        matches!(made, Err(AppError::InvalidArgument(m))
+            if m.ends_with("new already exists and is not empty"))
+    }
+
+    #[tokio::test]
+    async fn an_occupied_folder_is_refused_before_the_author_is_asked() {
+        let fx = fx(NOBODY);
+        std::fs::create_dir(&fx.root).unwrap();
+        // An empty one is taken as it is, so the author is what is missing.
+        let made = fx.create(fx.options()).await;
+        assert!(matches!(&made, Err(AppError::Git { .. })), "{made:?}");
+        std::fs::write(fx.root.join("README.md"), "mine").unwrap();
+        let made = fx.create(fx.options()).await;
+        assert!(is_occupied(&made), "{made:?}");
+    }
+
+    /// The file arrives after the first look at the folder, which comes before the question.
+    #[tokio::test]
+    async fn a_file_that_appears_while_the_author_is_asked_is_kept() {
+        let fx = fx(SAM);
+        let (state, options) = (AppState::default(), fx.options());
+        let made = TEST_GLOBAL_CONFIG
+            .scope(fx.global.clone(), async {
+                let (root, branch) = prepare_repo(&options).await.unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("README.md"), "mine").unwrap();
+                make_repo(&state, &root, &branch, &options).await
+            })
+            .await;
+        assert!(is_occupied(&made), "{made:?}");
+        let kept = std::fs::read_to_string(fx.root.join("README.md")).unwrap();
+        assert_eq!(kept, "mine");
+        assert!(!fx.root.join(".git").exists());
+    }
+
+    /// Git keeps that `HEAD` and ignores the branch it is given.
+    #[tokio::test]
+    async fn the_first_commit_is_on_the_chosen_branch_whatever_the_users_template_names() {
+        for (head, is_relative) in [
+            ("refs/heads/main", false),
+            ("refs/heads/main", true),
+            ("refs/heads/gd/session/x", false),
+        ] {
+            let mut fx = fx(SAM);
+            fx.name_template(&format!("ref: {head}\n"), is_relative);
+            let options = CreateRepoOptions {
+                gitignore: Some("Go".into()),
+                ..fx.options()
+            };
+            let made = fx.create(options).await;
+            let made = made.unwrap_or_else(|e| panic!("{}: {e}", fx.config));
+            assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+            let files = fx.git(&["ls-tree", "--name-only", "HEAD"]).await;
+            assert_eq!(files, ".gitignore\nREADME.md");
+            let refs = ["for-each-ref", "--format=%(HEAD) %(refname) %(subject)"];
+            assert_eq!(
+                fx.git(&refs).await,
+                "* refs/heads/trunk Initial commit",
+                "{}",
+                fx.config
+            );
+        }
+    }
+
+    /// It came after the last look at the folder.
+    #[tokio::test]
+    async fn what_is_at_git_already_is_left_alone() {
+        for (thing, has_template) in THINGS.iter().flat_map(|one| [(one, false), (one, true)]) {
+            let mut fx = fx(SAM);
+            if has_template {
+                fx.name_template("ref: refs/heads/main\n", false);
+            }
+            std::fs::create_dir(&fx.root).unwrap();
+            put_at_git(&fx.root, thing).await;
+            let before = snapshot(&fx.root);
+            let options = CreateRepoOptions {
+                description: "ours".into(),
+                gitignore: Some("Go".into()),
+                license: Some("MIT".into()),
+                identity: author("Ann", "ann@example.invalid"),
+                ..fx.options()
+            };
+            let state = AppState::default();
+            let hook = |args: &[&str]| assert!(!args.contains(&"init"), "{args:?}");
+            let start = start_repo(&state, &fx.root, "trunk", &options);
+            let start = GIT_SPAWN_LOG.scope(std::sync::Arc::new(hook), start);
+            let made = TEST_GLOBAL_CONFIG.scope(fx.global.clone(), start).await;
+            assert!(is_occupied(&made), "{thing}: {made:?}");
+            assert_eq!(snapshot(&fx.root), before, "{thing}");
+        }
+    }
+
+    /// The name given is fine, but the commit would take the config's committer.
+    #[tokio::test]
+    async fn a_committer_git_cannot_use_makes_nothing_whatever_name_is_given() {
+        let fx = fx("[user]\n\tuseConfigOnly = true\n[committer]\n\tname = ,\n");
+        let made = fx
+            .create(CreateRepoOptions {
+                identity: author("Sam", "sam@example.invalid"),
+                ..fx.options()
+            })
+            .await;
+        assert!(!fx.root.exists(), "{made:?}");
+        assert!(
+            matches!(&made, Err(AppError::Git { stderr, .. })
+                if stderr.starts_with("fatal: name consists only of disallowed characters")),
+            "{made:?}"
+        );
+    }
+
+    /// The files are staged and the author saved, so only the commit is left to do.
+    #[tokio::test]
+    async fn a_commit_that_fails_is_reported_beside_the_repository() {
+        let fx = fx("[user]\n\tuseConfigOnly = true\n[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = gd-no-such-program\n");
+        let made = fx
+            .create(CreateRepoOptions {
+                identity: author("Ann", "ann@example.invalid"),
+                ..fx.options()
+            })
+            .await
+            .unwrap();
+        assert_eq!(made.root, fx.root.to_string_lossy());
+        match &made.setup_error {
+            Some(AppError::Git { code: 128, stderr }) => {
+                assert!(stderr.contains("gd-no-such-program"), "{stderr}");
+            }
+            other => panic!("expected git's commit error, got {other:?}"),
+        }
+        assert_eq!(fx.git(&["status", "--porcelain"]).await, "A  README.md");
+        assert_eq!(fx.git(&["config", "--local", "user.name"]).await, "Ann");
+    }
+
+    #[test]
+    fn the_answer_serializes_to_the_shape_the_page_reads() {
+        let made = |setup_error| {
+            serde_json::to_value(CreatedRepo {
+                root: "r".into(),
+                setup_error,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            made(None),
+            serde_json::json!({"root": "r", "setupError": null})
+        );
+        let failed = made(Some(AppError::Command("no".into())));
+        assert_eq!(failed["setupError"]["message"], "no");
+        let options: CreateRepoOptions = serde_json::from_value(serde_json::json!({
+            "name": "n", "description": "", "parentDir": "p", "initReadme": false,
+            "gitignore": "Rust", "license": null, "defaultBranch": "main",
+            "identity": {"name": "Ann", "email": "a@example.invalid"}
+        }))
+        .unwrap();
+        assert_eq!(options.gitignore.as_deref(), Some("Rust"));
+        assert_eq!(options.identity.unwrap().name, "Ann");
     }
 }
 

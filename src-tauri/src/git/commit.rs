@@ -4,8 +4,9 @@ use crate::error::{AppError, AppResult};
 use crate::git::history::{parse_commit_log, LOG_FORMAT};
 use crate::git::runner::{
     acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_config_write_held,
-    run_git_raw, run_git_raw_index_retry, run_git_raw_input, with_config_write_lock, GitOutput,
-    DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input,
+    with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT,
+    WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{AmendRace, CommitAuthor, CommitResult, CommitSummary};
 use crate::state::AppState;
@@ -51,6 +52,19 @@ pub async fn git_local_identity(repo_path: String) -> AppResult<CommitAuthor> {
     })
 }
 
+/// Refuses a blank part of an identity, and a dash-led one, which `git config` would read
+/// as an option. Both parts come trimmed.
+pub(super) fn refuse_blank_or_dashed(name: &str, email: &str) -> AppResult<()> {
+    for (value, what) in [(name, "name"), (email, "email")] {
+        if value.is_empty() || value.starts_with('-') {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid {what}: {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Sets or clears the repo-local identity override. A blank name and email
 /// clears it (the repo falls back to the global identity); otherwise both are
 /// required, so commits never get a half-set author.
@@ -90,13 +104,7 @@ pub async fn git_set_local_identity(
         })
         .await;
     }
-    for (value, what) in [(name, "name"), (email, "email")] {
-        if value.is_empty() || value.starts_with('-') {
-            return Err(crate::error::AppError::InvalidArgument(format!(
-                "invalid {what}: {value}"
-            )));
-        }
-    }
+    refuse_blank_or_dashed(name, email)?;
     with_config_write_lock(repo, |held| async move {
         for (key, value) in [("user.name", name), ("user.email", email)] {
             let args = ["config", "--local", "--replace-all", key, value];
@@ -133,13 +141,7 @@ pub async fn git_global_identity() -> AppResult<CommitAuthor> {
 pub async fn git_set_global_identity(name: String, email: String) -> AppResult<()> {
     let name = name.trim();
     let email = email.trim();
-    for (value, what) in [(name, "name"), (email, "email")] {
-        if value.is_empty() || value.starts_with('-') {
-            return Err(crate::error::AppError::InvalidArgument(format!(
-                "invalid {what}: {value}"
-            )));
-        }
-    }
+    refuse_blank_or_dashed(name, email)?;
     run_git(
         None,
         &["config", "--global", "--replace-all", "user.name", name],
@@ -176,15 +178,17 @@ pub async fn git_global_default_branch() -> AppResult<String> {
 /// repositories, so GitDesktop and a command-line `git init` agree.
 #[tauri::command]
 pub async fn git_set_global_default_branch(branch: String) -> AppResult<()> {
-    let branch = branch.trim();
-    crate::git::branches::validate_ref_name(branch)?;
-    run_git(
-        None,
-        &["config", "--global", "init.defaultBranch", branch],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    Ok(())
+    set_global_default_branch(&branch, &[]).await
+}
+
+/// Refuses what a create would refuse for its first branch. `envs`: a test's own global config.
+async fn set_global_default_branch(branch: &str, envs: &[(&str, &str)]) -> AppResult<()> {
+    // A blank name first: `first_branch` takes `main` for it.
+    crate::git::branches::validate_branch_name(branch.trim())?;
+    let branch = crate::git::init_folder::first_branch(branch).await?;
+    let args = ["config", "--global", "init.defaultBranch", &branch];
+    let set = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await?;
+    set.exit_verdict().map(|_| ())
 }
 
 /// Distinct commit authors across all refs, most recent first — co-author
@@ -2037,6 +2041,40 @@ mod tests {
             .await
             .unwrap()
             .stdout_lossy()
+    }
+
+    #[tokio::test]
+    async fn a_default_branch_is_refused_as_a_first_branch_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("global.config");
+        let before = "[user]\n\tname = Sam\n";
+        std::fs::write(&file, before).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let own = [("GIT_CONFIG_GLOBAL", path.as_str())];
+        for bad in ["end.lock", "a//b", "gd/session/x", "GD/Session/x", "", "  "] {
+            let set = set_global_default_branch(bad, &own).await;
+            assert!(
+                matches!(&set, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {set:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{bad:?}");
+        }
+        set_global_default_branch(" feat/x ", &own).await.unwrap();
+        let read = ["config", "--global", "--get", "init.defaultBranch"];
+        let saved = run_git_raw_env(None, &read, &own, TEST_GIT_HANG_GUARD).await;
+        assert_eq!(saved.unwrap().stdout_lossy(), "feat/x\n");
+    }
+
+    /// The next `git init` anywhere takes this name, and git makes a branch `@` without a word.
+    #[tokio::test]
+    async fn a_default_branch_that_reads_as_a_revision_is_refused() {
+        for bad in ["@", " @ ", "a~1", "a^", "a..b", "a@{1}", "a b", "-x", ""] {
+            let set = git_set_global_default_branch(bad.into()).await;
+            assert!(
+                matches!(&set, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {set:?}"
+            );
+        }
     }
 
     /// The author of an agent session's snapshot is GitDesktop, nobody's co-author.

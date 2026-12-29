@@ -83,6 +83,9 @@ pub(super) enum CallError {
     Contradicted(Contradiction),
 }
 
+/// Completes "Codex couldn't …" for a turn's start.
+pub(super) const START: &str = "start the turn";
+
 impl CallError {
     /// `doing` completes "Codex couldn't …".
     pub fn into_app_error(self, doing: &str) -> AppError {
@@ -107,9 +110,20 @@ pub(super) enum Means {
     Limits,
 }
 
+/// Whoever waits for a reply.
+type Waiting = oneshot::Sender<Result<Value, CallError>>;
+
 struct Pending {
     means: Means,
-    reply: Option<oneshot::Sender<Result<Value, CallError>>>,
+    reply: Option<Waiting>,
+}
+
+/// What a line led to: its events, then the answer for whoever waits for it. The engine takes what
+/// it has when a call returns for what came before the answer.
+#[derive(Default)]
+struct Taken {
+    events: Vec<DriverEvent>,
+    answer: Option<(Waiting, Result<Value, CallError>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -128,6 +142,9 @@ struct State {
     last_id: u64,
     stage: Stage,
     ended: bool,
+    /// What a turn's start that is still unanswered fails with once the process is gone. When it
+    /// timed out, the process is ended for that.
+    start_fails: Option<CallError>,
 }
 
 pub(super) struct Client {
@@ -149,6 +166,7 @@ impl Client {
                 last_id: 0,
                 stage: Stage::Checking,
                 ended: false,
+                start_fails: None,
             }),
             reporting: tokio::sync::Mutex::new(()),
             out,
@@ -170,7 +188,7 @@ impl Client {
     }
 
     /// Sends a request and waits for its result, at most `limit`. A turn's start can take
-    /// longer: it waits its turn to report, and for a process that broke its policy to end.
+    /// longer: it waits its turn to report, and for a process that is being ended to be gone.
     pub async fn call(
         &self,
         method: &str,
@@ -204,8 +222,9 @@ impl Client {
     }
 
     /// What an unanswered `turn/start` comes to. The engine takes the turn for over once this
-    /// returns, so after a contradiction it waits until the process is gone: `end` then drops
-    /// the request, which stays in `pending` for that.
+    /// returns, so it waits until the process is gone: `end` then drops the request, which stays in
+    /// `pending` for that. Only an end that hangs past `ENDING_LIMIT` isn't waited for. Codex answers
+    /// right after it has made the turn, so one that runs beside this silence isn't taken for ours.
     async fn start_at_its_limit(
         &self,
         id: u64,
@@ -222,46 +241,21 @@ impl Client {
                 }
                 tokio::select! {
                     biased;
-                    // Dropped when the process ends by itself, and a turn that began still counts.
-                    answer = &mut reply, if !reply.is_terminated() => {
-                        if let Ok(answer) = answer {
-                            return answer;
-                        }
-                    }
+                    // Dropped once a process that ended by itself is gone.
+                    answer = &mut reply => return answer.unwrap_or(Err(CallError::Ended)),
                     reporting = &mut lock => break Some(reporting),
                     // Whoever holds it may be ending the process by now.
                     () = tokio::time::sleep(ENDING_LIMIT) => {}
                 }
             }
         };
-        if let Some(_reporting) = reporting {
-            if let Ok(answer) = reply.try_recv() {
-                return answer;
-            }
-            // A contradiction is recorded only under this lock, so none comes in between.
-            let was_open = {
-                let mut state = self.state();
-                let is_right = state.mapper.contradiction().is_none();
-                is_right.then(|| state.pending.remove(&id).is_some())
-            };
-            if let Some(was_open) = was_open {
-                let (began, events) = self.apply(Mapper::unanswered);
-                self.deliver(events).await;
-                return match began {
-                    Some(turn) => Ok(json!({ "turn": { "id": turn } })),
-                    None if was_open => {
-                        // It may still start, and nothing would say that it is ours.
-                        self.give_up();
-                        Err(CallError::TimedOut)
-                    }
-                    None => Err(CallError::Ended),
-                };
-            }
-        }
-        if reply.is_terminated() {
-            return Err(CallError::Ended);
-        }
+        // A contradiction is recorded only under this lock, so none comes in between.
+        let gave_up =
+            reporting.is_some_and(|_held| self.contradiction().is_none() && self.give_up(id));
         let answer = tokio::time::timeout(ENDING_LIMIT, reply).await;
+        if gave_up {
+            return Err(CallError::TimedOut);
+        }
         answer.map_or(Err(CallError::Ended), |answer| {
             answer.unwrap_or(Err(CallError::Ended))
         })
@@ -277,7 +271,7 @@ impl Client {
         method: &str,
         params: Value,
         means: Means,
-        reply: Option<oneshot::Sender<Result<Value, CallError>>>,
+        reply: Option<Waiting>,
     ) -> Option<u64> {
         let mut state = self.state();
         // The reader records a contradiction a moment before it refuses calls.
@@ -357,10 +351,9 @@ impl Client {
         self.state().stage = Stage::Closing;
     }
 
-    /// Takes one line in and returns the events it led to.
-    fn take_in(&self, line: &str) -> Vec<DriverEvent> {
+    fn take_in(&self, line: &str) -> Taken {
         let Ok(message) = serde_json::from_str::<Value>(line) else {
-            return Vec::new();
+            return Taken::default();
         };
         if message.get("method").is_some() {
             let ((), events) = self.apply(|mapper| mapper.handle(message));
@@ -368,13 +361,16 @@ impl Client {
                 // Ahead of its events: whoever hears that the turn is over can start no other here.
                 self.refuse_calls();
             }
-            return events;
+            return Taken {
+                events,
+                answer: None,
+            };
         }
         let pending = message["id"]
             .as_u64()
             .and_then(|id| self.state().pending.remove(&id));
         let Some(pending) = pending else {
-            return Vec::new();
+            return Taken::default();
         };
         let result = match message.get("error") {
             Some(error) => Err(CallError::Refused {
@@ -404,17 +400,43 @@ impl Client {
             }
             (Means::Thread | Means::Limits, Err(_)) => {}
         });
-        if let Some(waiting) = pending.reply {
-            let _ = waiting.send(result);
+        Taken {
+            events,
+            answer: pending.reply.map(|waiting| (waiting, result)),
         }
-        events
     }
 
-    /// Ends the connection from this side: every call fails from here on, and the reader ends
-    /// the process and reports its exit.
-    fn give_up(&self) {
-        self.end();
+    /// Ends the connection because the start `id` got no answer: every call fails from here on, and
+    /// the reader ends the process and reports its exit. False when its answer has come, or the
+    /// connection has ended already.
+    fn give_up(&self, id: u64) -> bool {
+        let mut state = self.state();
+        if state.ended || !state.pending.contains_key(&id) {
+            return false;
+        }
+        (state.ended, state.start_fails) = (true, Some(CallError::TimedOut));
+        drop(state);
         self.given_up.notify_one();
+        true
+    }
+
+    /// Whether the process gets no time to finish what it does: it goes by another policy, or
+    /// works in a turn that the engine is about to take for over.
+    pub fn ends_at_once(&self) -> bool {
+        self.contradiction().is_some() || self.state().start_fails == Some(CallError::TimedOut)
+    }
+
+    /// The lines have ended. A turn's start goes on waiting until `end`: Codex can still work in
+    /// that turn.
+    fn stop_reading(&self) {
+        let mut state = self.state();
+        state.ended = true;
+        state
+            .pending
+            .retain(|_, pending| pending.means == Means::Turn);
+        if !state.pending.is_empty() {
+            state.start_fails.get_or_insert(CallError::Ended);
+        }
     }
 
     /// Every new call fails. Those that wait for a reply go on waiting until `end`.
@@ -449,40 +471,50 @@ pub(super) async fn read(mut incoming: impl Incoming, client: Arc<Client>) {
             client.state().mapper.found(request, holds);
         }
         let reporting = client.reporting.lock().await;
-        let events = client.take_in(&line);
-        if client.contradiction().is_some() {
-            // The sink may be full, and Codex mustn't run on by another policy until it isn't.
-            last = Some((reporting, events));
+        if client.is_ended() {
+            // A start gave up while this line waited, so it doesn't count.
             break;
         }
-        client.deliver(events).await;
-        if client.is_ended() {
+        let taken = client.take_in(&line);
+        if client.contradiction().is_some() {
+            // The sink may be full, and Codex mustn't run on by another policy until it isn't.
+            last = Some((reporting, taken));
             break;
+        }
+        client.deliver(taken.events).await;
+        if let Some((waiting, answer)) = taken.answer {
+            let _ = waiting.send(answer);
         }
     }
     match last {
         // The engine takes a turn for over once its start has failed, and until its process has
         // ended Codex can still work in this one.
         Some(_) => client.refuse_calls(),
-        None => client.end(),
+        None => client.stop_reading(),
     }
-    // What Codex lets through by another policy mustn't run on.
-    let contradiction = client.contradiction();
-    let exit = incoming.exit(contradiction.is_some()).await;
+    let exit = incoming.exit(client.ends_at_once()).await;
     client.end();
-    if let Some((_reporting, events)) = last {
-        client.deliver(events).await;
+    if let Some((_reporting, taken)) = last {
+        client.deliver(taken.events).await;
     }
     let reports = client.state().stage == Stage::Open;
     if reports {
+        let start_fails = {
+            let state = client.state();
+            let fails = state.start_fails.clone();
+            // A turn of Codex's own that still runs could end with these words.
+            fails.filter(|_| state.mapper.running_turn().is_none())
+        };
         client
             .sink
             .send(DriverEvent::Exited {
                 code: exit.code,
                 // A turn that is still open for the engine ends with this text.
-                stderr_tail: match contradiction {
-                    Some(contradiction) => contradiction.sentence().into(),
-                    None => {
+                stderr_tail: match (client.contradiction(), start_fails) {
+                    (Some(contradiction), _) => contradiction.sentence().into(),
+                    // The engine may hear of this before the start's own error.
+                    (None, Some(error)) => error.into_app_error(START).to_string(),
+                    (None, None) => {
                         client.read(|mapper| redact(&mapper.secrets, &exit.stderr_tail, Part::Tail))
                     }
                 },

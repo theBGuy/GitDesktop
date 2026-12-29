@@ -334,7 +334,7 @@ pub struct AmendRace {
     pub detached: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitAuthor {
     pub name: String,

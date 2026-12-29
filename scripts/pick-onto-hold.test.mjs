@@ -1,7 +1,8 @@
 // Pins History's "Cherry-pick to branch" hold
 // (src/features/history/pick-onto-hold.ts): an operation in progress outranks
-// everything, a branch list with nothing loaded says it is loading or couldn't
-// be read, and only a list that answered may say there are no other branches.
+// everything, then a picked commit outside the loaded log; a branch list with
+// nothing loaded says it is loading or couldn't be read, and only a list that
+// answered may say there are no other branches.
 // The menu copy for each hold lives in HistoryPanel.tsx and isn't read here.
 //
 // The import reaches straight into `src/` under Node's type stripping, so the
@@ -12,6 +13,7 @@ import { pickOntoHold } from "../src/features/history/pick-onto-hold.ts";
 
 const LOADED = {
   opInProgress: false,
+  notLoaded: false,
   hasData: true,
   isPending: false,
   isError: false,
@@ -35,6 +37,19 @@ test("pickOntoHold: an operation in progress outranks every arm", () => {
   ]) {
     assert.equal(hold({ ...over, opInProgress: true }), "op", label);
   }
+});
+
+test("pickOntoHold: a pick outside the loaded log outranks the branch list", () => {
+  assert.equal(hold({ notLoaded: true }), "not-loaded");
+  assert.equal(
+    hold({ ...NO_DATA, notLoaded: true, isPending: true }),
+    "not-loaded",
+  );
+  assert.equal(
+    hold({ notLoaded: true, targetCount: 0, candidateCount: 0 }),
+    "not-loaded",
+  );
+  assert.equal(hold({ notLoaded: true, opInProgress: true }), "op");
 });
 
 test("pickOntoHold: a list with nothing loaded never claims no branches", () => {

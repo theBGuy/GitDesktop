@@ -3,9 +3,11 @@
 // strings the host builds. React-free so scripts/entity-hold.test.mjs loads it
 // under Node's type stripping.
 
-/** How long the old item may stay painted after the selection leaves it,
- *  measured from the hold's start: a fast run through a list holds the item it
- *  left for this long in total, never per step. Equal to the diff pane's
+/** How long the old item may stay painted after the selection leaves it.
+ *  `useEntityHold` measures it from the hold's start: a fast run through a list
+ *  holds the item it left for this long in total, never per step. History's
+ *  detail pane counts from the moment the user stops picking, or from the first
+ *  commit asked for, if that was earlier. Equal to the diff pane's
  *  `HOLD_BOUND_MS` (pinned by the test). */
 export const ENTITY_HOLD_BOUND_MS = 400;
 

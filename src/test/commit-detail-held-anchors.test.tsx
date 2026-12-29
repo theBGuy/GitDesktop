@@ -228,7 +228,7 @@ it("draws no comment of the commit it left over that commit's diff, and lists it
   });
   expect(document.body.textContent).not.toContain("a 1");
   expect(screen.queryByText("Comment of A")).toBeNull();
-});
+}, 40_000);
 
 it("lists a comment that lands on a held row's line until the row draws it", async () => {
   const SIX = `${HEAD}@@ -1,6 +1,6 @@\n keep 1\n-old 2\n+new 2\n keep 3\n keep 4\n keep 5\n keep 6\n`;

@@ -526,6 +526,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "list-diff-commits",
+    label: "Show the commits in this diff",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "compare-on-forge",
     label: "Compare on GitHub/GitLab/Bitbucket",
     category: "Repository",
@@ -1867,10 +1873,13 @@ export const BUILT_IN_KEYS: {
     keys: "Shift+↑ / Shift+↓",
     what: "Extend the selection in History and Edit history",
   },
-  { keys: "Shift+click", what: "Select a range of commits in Edit history" },
+  {
+    keys: "Shift+click",
+    what: "Select a range of commits in History and Edit history",
+  },
   {
     keys: "Ctrl+click",
-    what: "Add or remove a commit from the selection in Edit history",
+    what: "Add or remove a commit from the selection in History and Edit history",
     binding: "mod+click",
   },
   { keys: "D", what: "Open the focused commit's date editor in Edit history" },

@@ -103,6 +103,7 @@ vi.mock("@/features/discussions/DiscussionView", stub);
 vi.mock("@/features/history/BlameDialog", stub);
 vi.mock("@/features/history/BlameFilePickerDialog", stub);
 vi.mock("@/features/history/CommitDetailView", stub);
+vi.mock("@/features/history/HistoryDetailPane", stub);
 vi.mock("@/features/history/HistoryPanel", stub);
 vi.mock("@/features/issues/IssuesPanel", stub);
 vi.mock("@/features/issues/JiraIssueView", stub);

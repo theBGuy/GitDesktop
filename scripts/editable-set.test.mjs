@@ -780,6 +780,7 @@ const ALL_UNPUSHED = new Set(hashes(GATE_LOG));
 const gate = (over) =>
   squashGate({
     selectedIndices: [0, 1],
+    notLoaded: false,
     commits: GATE_LOG,
     unpushed: ALL_UNPUSHED,
     filterActive: false,
@@ -804,6 +805,29 @@ test("squashGate: an operation in progress holds first", () => {
     gate({ opInProgress: true, agreed: false }),
     holds("op"),
     "ahead of the refreshing hold",
+  );
+});
+
+test("squashGate: a pick outside the loaded log holds next", () => {
+  assert.deepEqual(
+    gate({ notLoaded: true }),
+    holds("not-loaded"),
+    "over loaded picks that could be squashed by themselves",
+  );
+  assert.deepEqual(
+    gate({ notLoaded: true, filterActive: true, selectedIndices: [0, 2] }),
+    holds("not-loaded"),
+    "ahead of the filter and adjacency holds",
+  );
+  assert.deepEqual(
+    gate({ notLoaded: true, agreed: false }),
+    holds("not-loaded"),
+    "ahead of the refreshing hold",
+  );
+  assert.deepEqual(
+    gate({ notLoaded: true, opInProgress: true }),
+    holds("op"),
+    "after an operation in progress",
   );
 });
 

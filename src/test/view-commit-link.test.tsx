@@ -614,10 +614,14 @@ describe("the commit view", () => {
     const live = useAvailableActions().has("view-commit-on-forge");
     return <output data-testid="palette">{String(live)}</output>;
   }
-  const view = (hash: string) =>
+  const view = (hash: string, interactive?: boolean) =>
     wrap(
       <>
-        <CommitDetailView repoPath={REPO} hash={hash} />
+        <CommitDetailView
+          repoPath={REPO}
+          hash={hash}
+          interactive={interactive}
+        />
         <Palette />
       </>,
     );
@@ -647,8 +651,7 @@ describe("the commit view", () => {
     expect(forgeWebLink).not.toHaveBeenCalled();
   });
 
-  // Controls: keying the read on the painted commit, or keeping the previous
-  // answer as placeholder data, leaves the item live.
+  // Control: keying the read on the painted commit leaves the item live.
   it("waits for the commit it names while the header still shows the last one", async () => {
     const second = deferred<string[]>();
     vi.mocked(commitRemotes).mockImplementation(async (_repo, sha) =>
@@ -662,6 +665,9 @@ describe("the commit view", () => {
     const details = deferred<never>();
     vi.mocked(gitCommitDetails).mockReturnValue(details.promise);
     rerender(view(SECOND));
+    // Another commit closes the menu, so it is opened again on this one.
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await openActions();
     await labelled("View on GitHub (checking…)");
     expect(
       screen.getByText(`subject ${FIRST.slice(0, 7)}`),
@@ -688,6 +694,17 @@ describe("the commit view", () => {
     ]);
     expect(commitRemotes).toHaveBeenCalledTimes(1);
     expect(toast.info).not.toHaveBeenCalled();
+  });
+
+  it("a view its host holds withdraws the palette entry until it is shown again", async () => {
+    const { rerender } = render(view(FIRST));
+    await listed();
+    rerender(view(FIRST, false));
+    await waitFor(() =>
+      expect(screen.getByTestId("palette")).toHaveTextContent("false"),
+    );
+    rerender(view(FIRST));
+    await listed();
   });
 
   it("the palette entry stays on the pressed commit through a switch", async () => {

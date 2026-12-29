@@ -136,6 +136,13 @@
     "heldElsewhere": false
   },
   {
+    "kind": "nextTurnChanged",
+    "nextTurn": [
+      "model",
+      "mcpServers"
+    ]
+  },
+  {
     "kind": "turnStarted",
     "turn": {
       "id": "t1",

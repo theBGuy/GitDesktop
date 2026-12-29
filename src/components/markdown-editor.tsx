@@ -67,6 +67,7 @@ import {
   uploadActFor,
 } from "@/lib/attachments/use-draft-attachments";
 import { clipTitle } from "@/lib/clip-title";
+import { focusIsFreeFor } from "@/lib/focus-lost";
 import { formatBytes } from "@/lib/format-bytes";
 import {
   formatBinding,
@@ -1104,13 +1105,17 @@ export function MarkdownEditor({
   // container, below the clicked line — yanks the diff by a couple of rows (the
   // "flash"). focusIntoView() instead focuses with preventScroll then
   // scrollIntoView({ block: "nearest" }), so a fully-visible composer doesn't move
-  // at all while a genuinely below-the-fold one still comes into view. Mount-only:
-  // this replaces a one-shot attribute, and a StrictMode double-invoke is a no-op
-  // (re-focusing an already-focused element + nearest on an in-view element does
-  // nothing). Matches the app's focus/scroll idiom (list-keyboard-nav).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only autofocus — `autoFocus`/`mode` are read once at mount, deliberately not re-run on change.
+  // at all while a genuinely below-the-fold one still comes into view. Matches
+  // the app's focus/scroll idiom (list-keyboard-nav). An `<Activity>` show runs
+  // this again: only the first run takes focus from where the user has it.
+  const autofocusRan = useRef(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs at the mount and at each show — `autoFocus`/`mode` are read then, deliberately not re-run on change.
   useEffect(() => {
-    if (autoFocus && mode === "write") focusIntoView();
+    const first = !autofocusRan.current;
+    autofocusRan.current = true;
+    const ta = textareaRef.current;
+    if (!autoFocus || mode !== "write" || ta === null) return;
+    if (first || focusIsFreeFor(ta)) focusIntoView();
   }, [focusIntoView]);
 
   const chipImages = attachments

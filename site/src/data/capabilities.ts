@@ -229,6 +229,11 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
+      "Read several commits as one diff — select a run in History, with a line that points out any commits a merge brings in",
+  },
+  {
+    group: "Branches & history",
+    label:
       "Search all history by message or SHA — paste a full or short hash to find its commit",
   },
   { group: "Branches & history", label: "File history & line blame" },
@@ -644,6 +649,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label: "Clone, add local, create (README/.gitignore/license) or fork",
+  },
+  {
+    group: "Repository & workspace",
+    label:
+      "Make a folder a repository — open, drop or name a folder that isn't one yet and start there, with nothing committed yet and a README or .gitignore if you want one",
+    ai: false,
   },
   {
     group: "Repository & workspace",

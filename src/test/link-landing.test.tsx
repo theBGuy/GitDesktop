@@ -431,7 +431,8 @@ describe("a repository found here", () => {
     show(onScreen);
     act(() => {
       st().setRepoTab("history");
-      st().selectCommit("a".repeat(40));
+      const hash = "a".repeat(40);
+      st().pickCommits(hash, { hashes: [hash], anchor: hash, unbroken: true });
     });
     await mount();
     await pressed();
