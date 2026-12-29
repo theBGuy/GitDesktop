@@ -22,6 +22,7 @@ import {
   heldFromSaveToRollback,
   isRollingBack,
   putFile,
+  putSettings,
   resetDisk,
   step as setAside,
 } from "./fixtures/settings-disk";
@@ -43,6 +44,8 @@ const h = vi.hoisted(() => ({
   nextAtOld: [] as (Place | Promise<Place>)[],
   /** Every question to git. */
   asked: [] as string[],
+  /** The identity of a path, where it isn't the usual one. */
+  identities: new Map<string, string>(),
 }));
 type Place = "nothing" | "repository" | "unknown";
 
@@ -79,8 +82,10 @@ vi.mock("@/lib/tauri/invoke", async (original) => {
     ) => {
       h.asked.push(command);
       if (command === "git_repo_identity") await h.gitWait;
-      if (command === "git_repo_identity")
-        return args.repoPath === WORKTREE ? ID : `${args.repoPath}/.git`;
+      if (command === "git_repo_identity") {
+        const usual = args.repoPath === WORKTREE ? ID : `${args.repoPath}/.git`;
+        return h.identities.get(args.repoPath ?? "") ?? usual;
+      }
       if (command === "review_notes_relocate") return undefined;
       if (command === "validate_repo") {
         const path = args.path ?? "";
@@ -91,6 +96,8 @@ vi.mock("@/lib/tauri/invoke", async (original) => {
           ? { kind: "notARepo", message: path }
           : { kind: "git", message: "git timed out" };
       }
+      if (command === "git_fast_forward_behind")
+        return { moved: 0, approvalsCleared: false };
       throw new Error(`unexpected ${command}`);
     }) as typeof real.invoke,
   });
@@ -244,6 +251,7 @@ beforeEach(() => {
   h.at.set(OLD, "nothing");
   h.nextAtOld.length = 0;
   h.asked.length = 0;
+  h.identities.clear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -1261,6 +1269,110 @@ describe.each(["local-prs.json", "local-issues.json"])(
       expect(parsed(file.text)).toEqual(RECORDS);
       await vi.advanceTimersByTimeAsync(2000);
       expect(parsed(file.text)).toEqual({ [ID]: ours, [OTHER]: theirs });
+    });
+
+    describe("meanwhile, the automatic fast-forward", () => {
+      const UNRELATED = "C:/repos/unrelated";
+      const EVERYWHERE = [REPO, WORKTREE, UNRELATED];
+
+      const learn = async (...paths: string[]) => {
+        const { repoIdentity } = await import("@/lib/git/repo-identity");
+        for (const path of paths) await repoIdentity(path);
+      };
+
+      /** Which of `repos` a fast-forward goes ahead in, with the setting on. */
+      async function forwarded(repos = EVERYWHERE) {
+        putSettings({ fastForwardBehind: true });
+        const { gitFastForwardBehind } = await import("@/lib/git/api");
+        const went: string[] = [];
+        for (const repo of repos) {
+          h.asked.length = 0;
+          const over = gitFastForwardBehind(repo);
+          await vi.advanceTimersByTimeAsync(0);
+          await over;
+          if (h.asked.includes("git_fast_forward_behind")) went.push(repo);
+        }
+        return went;
+      }
+
+      it("skips the repository and its worktree until a later try works", async () => {
+        const { file } = await refused();
+        await learn(WORKTREE, UNRELATED);
+        expect(await forwarded()).toEqual([UNRELATED]);
+        file.isLocked = false;
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(parsed(file.text)).toEqual({ [ID]: ours, [OTHER]: theirs });
+        expect(await forwarded()).toEqual(EVERYWHERE);
+      });
+
+      it("goes on once the last later try is over, with the file still held", async () => {
+        await refused();
+        await learn(WORKTREE, UNRELATED);
+        await vi.advanceTimersByTimeAsync(71_000);
+        expect(await forwarded()).toEqual([UNRELATED]);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await forwarded()).toEqual(EVERYWHERE);
+      });
+
+      it.each([
+        ["whose identity isn't known", WORKTREE, null],
+        ["that was known at the old place", WORKTREE, OLD_ID],
+        ["whose identity is its raw path", WORKTREE, WORKTREE],
+        [
+          "that is the new one, known as what was there before",
+          `${REPO}/`,
+          "C:/repos/before/.git",
+        ],
+      ])("skips a place %s", async (_which, place, identity) => {
+        if (identity !== null) {
+          h.identities.set(place, identity);
+          await learn(place);
+        }
+        const { file } = await refused();
+        await learn(UNRELATED);
+        const { peekRepoIdentity } = await import("@/lib/git/repo-identity");
+        expect(peekRepoIdentity(place) ?? null).toBe(identity);
+        const both = [place, UNRELATED];
+        expect(await forwarded(both)).toEqual([UNRELATED]);
+        file.isLocked = false;
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(await forwarded(both)).toEqual(both);
+      });
+
+      it("skips a bare repository, which is its own identity, and its worktree", async () => {
+        h.identities.set(REPO, REPO);
+        h.identities.set(WORKTREE, REPO);
+        const { file } = await refused();
+        await learn(WORKTREE, UNRELATED);
+        expect(await forwarded()).toEqual([UNRELATED]);
+        file.isLocked = false;
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(parsed(file.text)).toEqual({ [REPO]: ours, [OTHER]: theirs });
+        expect(await forwarded()).toEqual(EVERYWHERE);
+      });
+
+      it("skips a worktree known by the new place's Git folder while that place is known by its raw path", async () => {
+        h.identities.set(REPO, REPO);
+        const { file } = await refused();
+        await learn(WORKTREE, UNRELATED);
+        const { peekRepoIdentity } = await import("@/lib/git/repo-identity");
+        expect([REPO, WORKTREE].map(peekRepoIdentity)).toEqual([REPO, ID]);
+        expect(await forwarded()).toEqual([UNRELATED]);
+        file.isLocked = false;
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(await forwarded()).toEqual(EVERYWHERE);
+      });
+
+      it("skips the third place and not the second once the repository is relocated on", async () => {
+        const { file } = await refused();
+        const { migrateRepoData } = await import("@/lib/repo-data-migration");
+        file.isLocked = false;
+        await migrateRepoData(REPO, THIRD);
+        expect(parsed(file.text)).toEqual(RECORDS);
+        expect(await forwarded([REPO, THIRD])).toEqual([REPO]);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(await forwarded([REPO, THIRD])).toEqual([REPO, THIRD]);
+      });
     });
 
     it("leaves the other store's still following its repository when it is made first", async () => {

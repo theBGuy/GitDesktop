@@ -820,6 +820,51 @@ describe("abandoned updates", () => {
     expect(updateLocalPr).not.toHaveBeenCalled();
   });
 
+  /** The hook past its sweep, over two open PRs with an update each, and the list as it is
+   *  without them. */
+  async function twoOpen() {
+    const both = [3, 4].map((n) =>
+      pr(`gone-${n}`, { pendingUpdate: update(n) }),
+    );
+    setList(REPO, both);
+    mount(REPO);
+    await waitFor(() =>
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalled(),
+    );
+    vi.mocked(listEveryLocalPr).mockClear();
+    const list = async (prs: LocalPr[]) => {
+      setList(REPO, prs);
+      await relist();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+    };
+    return { both, list };
+  }
+  const discarded = () =>
+    vi.mocked(gitDiscardLocalPrUpdate).mock.calls.map((call) => call[3]);
+
+  it("reads every record once for all the updates whose PRs left the list together", async () => {
+    const { list } = await twoOpen();
+    await list([]);
+    expect(discarded()).toEqual([update(3).worktreeId, update(4).worktreeId]);
+    expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards none of them when that read fails, and each once they are back and gone again", async () => {
+    const { both, list } = await twoOpen();
+    vi.mocked(listEveryLocalPr).mockRejectedValueOnce(
+      new Error("store unreadable"),
+    );
+    await list([]);
+    expect(discarded()).toEqual([]);
+    expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
+    await list(both);
+    await list([]);
+    expect(discarded()).toEqual([update(3).worktreeId, update(4).worktreeId]);
+    expect(listEveryLocalPr).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves an open PR whose field cleared alone", async () => {
     setList(REPO, [pr("done", { pendingUpdate: update(4) })]);
     mount(REPO);

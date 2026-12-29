@@ -281,10 +281,16 @@ export function useCleanupResolveWorktrees(repoPath: string) {
   useEffect(() => {
     openRepo.current = repoPath;
     if (!repoPath || !isSuccess || data === undefined) return;
+    // One read for the whole pass: the file can hold every repository's records.
+    let read: Promise<LocalPr[]> | undefined;
+    const everyRecord = () => {
+      read ??= listEveryLocalPr();
+      return read;
+    };
     /** Whether the update of a PR that left the list is nobody's. The discard goes to the
      *  repository that is open when it starts, so a switch meanwhile is a no. */
     const isNobodys = async (vars: LocalPrUpdateDiscardVars) => {
-      const every = await listEveryLocalPr();
+      const every = await everyRecord();
       const isNamed = ({ pendingUpdate }: LocalPr) =>
         namedIn(pendingUpdate, "opId").includes(vars.opId) ||
         namedIn(pendingUpdate, "worktreePath").includes(vars.worktreePath);

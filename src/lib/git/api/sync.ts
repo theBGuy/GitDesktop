@@ -1,3 +1,4 @@
+import { isMoveOpenTo } from "@/lib/open-moves";
 import { reloadLocalPrs } from "@/lib/pulls/local";
 import { queryClient } from "@/lib/query-client";
 import { loadSettings } from "@/lib/settings/api";
@@ -5,15 +6,16 @@ import { invoke } from "@/lib/tauri/invoke";
 import type { RebasePin } from "../types";
 
 /** With `fastForwardBehind` on, moves each local branch that is only behind the
- *  remote branch of its own name that it tracks up to it. A move clears the
- *  approval of the local pull requests on the branch, which are then read again:
- *  an open page shows the cached one until then. Always resolves: it follows a
- *  fetch or pull that already succeeded, and a failure here must not make that
- *  one read as failed. */
+ *  remote branch of its own name that it tracks up to it, unless a relocate may
+ *  still have records to bring there: an approval that holds a branch back can
+ *  be among them. A move clears the approval of the local pull requests on the
+ *  branch, which are then read again: an open page shows the cached one until
+ *  then. Always resolves: it follows a fetch or pull that already succeeded, and
+ *  a failure here must not make that one read as failed. */
 export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
   try {
     const { fastForwardBehind } = await loadSettings();
-    if (fastForwardBehind !== true) return;
+    if (fastForwardBehind !== true || isMoveOpenTo(repoPath)) return;
     const { approvalsCleared } = await invoke<{
       moved: number;
       approvalsCleared: boolean;

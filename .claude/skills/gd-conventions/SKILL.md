@@ -2807,10 +2807,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one that worked re-reads only the lists under the new key (`readsUnder` in
   `src/lib/git/repo-identity.ts`). The app can still be on the old location then,
   and whatever acts on its list would take the moved records as deleted.
-  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps what a
-  record under any key names (`listEveryLocalPr`), since a refused move leaves
-  the open repository's records under its old key. Before the hook discards the
-  update of a record that left the open list, it looks there too.
+  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
+  merge of any record and the unfinished update of an open one, under whatever
+  key (`listEveryLocalPr`), since a refused move leaves the open repository's
+  records under its old key. Before the hook discards the update of a record that
+  left the open list, it looks there too. The automatic fast-forward and the
+  rename dialog ask first whether a move to the repository is still open
+  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
+  local pull request does the same.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.

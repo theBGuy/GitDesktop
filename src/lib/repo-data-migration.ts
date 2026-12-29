@@ -3,6 +3,7 @@ import { withAppStoreLock } from "@/lib/app-store-lock";
 import { validateRepo } from "@/lib/git/api";
 import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
 import { queueLocalIssueMove } from "@/lib/issues/local";
+import { followRelocate, type OpenMove, openMoves } from "@/lib/open-moves";
 import {
   isDamagedStore,
   isSavedWhole,
@@ -95,6 +96,10 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // by then. Nothing else retries: the recents row names the new place by then, so the relocate
 // isn't offered again, and the stores' own later folds and moves only re-home the CURRENT
 // checkout's raw-path key, never the departed `<oldPath>/.git` key.
+// While a move is open (`isMoveOpenTo`), the automatic fast-forward is skipped and a branch
+// rename is refused. Once it no longer is, whatever ended it, and in another process at any time,
+// both go by the missing record. A rename in another process while a move is open leaves the old
+// name in what arrives, and that is then closed (`useReconcileLocalPrs`).
 
 /** Load through `storeLoadOptions`: the plugin keeps one instance per file and the
  *  first opener fixes its options, so this load must not arm autosave on a
@@ -331,29 +336,9 @@ async function attempt(
   }
 }
 
-interface OpenMove {
-  from: string;
-  to: string;
-}
-
-/** The relocates that aren't over, each in here from its start to its last later try. Such a try
- *  acts only while its move is in here and leads where the try was going: it asks before every
- *  question to git and again right ahead of its first change to the store. A repository at the old
- *  place, and another relocate from there or to there, end a move for all its stores: what is
- *  under the old key can be another repository's by then. */
-const openMoves = new Set<OpenMove>();
-
-/** Has the open moves follow a relocate, or end. One from the same old place takes along
- *  everything that is under its key. */
-function followRelocate(oldPath: string, newPath: string): void {
-  for (const move of openMoves) {
-    const isFrom = (path: string) => norm(move.from) === norm(path);
-    if (isFrom(oldPath) || isFrom(newPath)) openMoves.delete(move);
-    else if (norm(move.to) === norm(oldPath)) move.to = newPath;
-  }
-}
-
-/** Whether there is a repository at `path`, or around it. Rejects when nobody can tell. */
+/** Whether there is a repository at `path`, or around it. Rejects when nobody can tell. A folder
+ *  that can't be looked at counts as none: when a whole folder of repositories was moved, the
+ *  parent is gone too, and with a rejection there no later try would ever move anything. */
 async function isRepoAt(path: string): Promise<boolean> {
   try {
     await validateRepo(path);
