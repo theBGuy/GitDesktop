@@ -109,7 +109,18 @@ unexpectedly.
 
 ## Filing the report
 
-Open a [bug report](https://github.com/theBGuy/GitDesktop/issues/new?template=bug_report.yml)
-with the version from Settings → About, your operating system, the steps that trigger
-it, and whichever diagnostic above applied. Security vulnerabilities go through
-[SECURITY.md](SECURITY.md) instead.
+To report a security vulnerability privately, follow the instructions in
+[SECURITY.md](SECURITY.md).
+
+For other bugs, search existing issues for duplicates and try the latest
+GitDesktop release. Use the [bug report](https://github.com/theBGuy/GitDesktop/issues/new?template=bug_report.yml)
+form to share these details.
+
+- A brief description of the issue
+- Steps to reproduce it
+- What you expected to happen
+- What actually happened
+- Your GitDesktop version (Settings → About) and operating system
+
+Diagnostics such as logs and screenshots are optional. Redact tokens, secrets,
+and private paths before sharing them.
