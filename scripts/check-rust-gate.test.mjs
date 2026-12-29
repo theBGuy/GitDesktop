@@ -3220,10 +3220,10 @@ const MATRIX_ROWS = [
   "windows-2025: shard=4 shards=4",
   "windows-2025: launcher clippy cache",
   "macos-26: shard=1 shards=2 cache",
-  "macos-26: shard=2 shards=2",
+  "macos-15-intel: shard=2 shards=2 cache",
   "ubuntu-24.04: unsharded clippy cache",
   "ubuntu-26.04: unsharded clippy cache fmt",
-  "ubuntu-26.04 aarch64-apple-darwin: clippy cache",
+  "ubuntu-26.04 aarch64-apple-darwin: clippy",
 ];
 // Each step that tests or lints, with the matrix key that turns it on.
 const MATRIX_STEPS = [
@@ -3278,15 +3278,17 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     expected,
     "matrix rows",
   );
-  // An edit to both the rows and the list could still miscount.
-  for (const platform of new Set(rows.map((row) => row.get("platform")))) {
+  // An edit to both the rows and the list could still miscount. By system,
+  // since the macOS shards run on two images.
+  const systemOf = (row) => row.get("platform").split("-")[0];
+  for (const system of new Set(rows.map(systemOf))) {
     const own = rows.filter(
-      (row) => row.get("platform") === platform && row.has("shard"),
+      (row) => systemOf(row) === system && row.has("shard"),
     );
     assert.deepEqual(
       own.map((row) => `${row.get("shard")}/${row.get("shards")}`),
       own.map((_, i) => `${i + 1}/${own.length}`),
-      `shards of ${platform}`,
+      `shards of ${system}`,
     );
   }
   const job = jobOf(text, "test");
@@ -3305,7 +3307,17 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     "Cache Rust build",
     where,
   );
-  assert.deepEqual([...cache.keys()].sort(), ["name", "uses", "with"], "cache");
+  assert.deepEqual(
+    [...cache.keys()].sort(),
+    ["if", "name", "uses", "with"],
+    "cache",
+  );
+  // The macOS lint shares its runner image, and so its key, with a Linux row.
+  assert.equal(
+    get(cache, "if", where).value,
+    "${{ !matrix.target }}",
+    "cache if",
+  );
   const inputs = entries(get(cache, "with", where).children, "cache with");
   assert.deepEqual(
     [...inputs.keys()].sort(),
@@ -3314,7 +3326,7 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
   );
   assert.equal(
     get(inputs, "key", "cache with").value,
-    "${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}",
+    "${{ matrix.platform }}",
     "cache key",
   );
   // rust-cache reads an empty `save-if`, an unset matrix key, as true.
@@ -3377,7 +3389,8 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       "platform: windows-2025",
       "name: lint (windows-2025, and git's launcher)",
     ),
-    ...[1, 2].map((n) => shard("macos-26", n)),
+    shard("macos-26", 1),
+    shard("macos-15-intel", 2),
     row("platform: ubuntu-24.04"),
     row("platform: ubuntu-26.04", "unsharded: true"),
     row("platform: ubuntu-26.04", "name: lint (macOS code, on ubuntu-26.04)"),
@@ -3428,12 +3441,10 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       /tests start: run/,
     ],
     [
-      edit(
-        "      - name: Cache Rust build\n",
-        "      - name: Cache Rust build\n        if: false\n",
-      ),
-      /^cache/,
+      edit("        if: ${{ !matrix.target }}\n", "        if: false\n"),
+      /^cache if/,
     ],
+    [edit("        if: ${{ !matrix.target }}\n", ""), /^cache\b/],
     [
       edit(
         "          save-if: ${{ matrix.cache == true }}\n",
@@ -3464,7 +3475,7 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       /^cache save-if/,
     ],
     [
-      edit("${{ matrix.target && format('-{0}', matrix.target) || '' }}", ""),
+      edit("          key: ${{ matrix.platform }}\n", "          key: rust\n"),
       /^cache key/,
     ],
     [edit(step, ""), /0 steps with name: Choose the git/],
@@ -3518,6 +3529,6 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
   const list = MATRIX_ROWS.map((text) => text.replace("shards=4", "shards=5"));
   assert.throws(
     () => pinMatrixRows(miscounted, list),
-    (err) => /^shards of windows-2025/.test(err.message),
+    (err) => /^shards of windows/.test(err.message),
   );
 });

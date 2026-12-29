@@ -161,10 +161,13 @@ jobs:
       # Each platform is independent signal — one leg failing shouldn't cancel
       # the others; that cross-platform coverage is the whole point.
       fail-fast: false
-      # `shards` is the platform's total, on each of its shard rows: a total
+      # `shards` is the system's total, on each of its shard rows: a total
       # above the rows present would drop tests without a red. The unsharded
       # Linux rows run plain `cargo test`, the only run of the doctests.
-      # `cache` marks the one row per cache key that saves it.
+      # One macOS shard runs on Intel, which the release ships too: that runner
+      # has 14 GB of memory and the Apple silicon one 7, while compiling the
+      # library's tests takes 12.5 (measured on Linux with 3 cores).
+      # `cache` marks the one row per platform that saves its build cache.
       matrix:
         include:
           - platform: windows-2025
@@ -188,9 +191,10 @@ jobs:
             shard: 1
             shards: 2
             cache: true
-          - platform: macos-26
+          - platform: macos-15-intel
             shard: 2
             shards: 2
+            cache: true
           - platform: ubuntu-24.04
             unsharded: true
             clippy: true
@@ -204,10 +208,9 @@ jobs:
             name: lint (macOS code, on ubuntu-26.04)
             target: aarch64-apple-darwin
             clippy: true
-            cache: true
     runs-on: ${{ matrix.platform }}
-    # Room for a macOS shard on a slow runner: up to 33 minutes of building and
-    # 15 of tests (runs of 2026-12-29).
+    # Room for a macOS shard on a slow runner: up to 47 minutes of building and
+    # 17 of tests (runs of 2026-12-26 to 29).
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -241,18 +244,21 @@ jobs:
           echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
 
+      # The macOS lint runs without a cache: it took 5.5 minutes that way (run
+      # 52475706356), and its 895 MB would push the test builds out of the 10 GB
+      # GitHub keeps.
       - name: Cache Rust build
+        if: ${{ !matrix.target }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
           # rust-cache keys on the OS family, not the runner image: without the
           # image in the key, Linux legs share one cache and an image bump
-          # restores the previous image's build. Rows with the same platform and
-          # target share a key, so one row saves: an exact-key hit never re-saves.
-          # On Windows that is the lint row, the only one building what tests and
-          # clippy both need.
+          # restores the previous image's build. A platform's rows share its key,
+          # so one row saves: an exact-key hit never re-saves. On Windows that is
+          # the lint row, the only one building what tests and clippy both need.
           # `== true` because rust-cache reads an empty save-if as true.
-          key: ${{ matrix.platform }}${{ matrix.target && format('-{0}', matrix.target) || '' }}
+          key: ${{ matrix.platform }}
           save-if: ${{ matrix.cache == true }}
 
       # Linting for macOS builds nothing that needs them.
