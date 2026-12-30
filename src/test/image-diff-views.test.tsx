@@ -2335,7 +2335,7 @@ describe("the app's shortcuts over the views' controls", () => {
     async (type) => {
       const run = vi.fn();
       await onScreen({
-        settings: { hotkeys: { "go-back": "f5" } },
+        settings: { hotkeys: { "go-back": "b" } },
         beside: (
           <>
             <GoBack run={run} />
@@ -2345,7 +2345,7 @@ describe("the app's shortcuts over the views' controls", () => {
       });
       const field = screen.getByLabelText("Field");
       act(() => field.focus());
-      fireEvent.keyDown(field, { key: "F5" });
+      fireEvent.keyDown(field, { key: "b" });
       expect(run).not.toHaveBeenCalled();
     },
   );

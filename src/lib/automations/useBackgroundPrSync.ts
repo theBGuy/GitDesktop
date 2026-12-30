@@ -16,7 +16,7 @@ import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
  * currently open.
  *
  * Why it exists: the head-OID poll that detects a remote PR's new commits used
- * to live only in `usePrNotifications`, mounted in RepositoryView for the active
+ * to live only in `usePrNotifications`, mounted by RepositoryWatchers for the active
  * repo — so switching repos stopped polling the repo you left, and a push there
  * went undetected until you switched back (a re-review could land 20 minutes
  * late). Everything downstream is already repo-agnostic: the runner resolves
@@ -35,7 +35,7 @@ import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
  * behind an explicit rule and an empty-recents early-exit.
  *
  * Active-repo exclusion: the repo open in the app is SKIPPED, because
- * RepositoryView's `usePrNotifications` poller already covers it (with the OS
+ * RepositoryWatchers' `usePrNotifications` poller already covers it (with the OS
  * notifications this hook deliberately omits).
  *
  * Hidden-tab hand-off: a repo whose hidden-tab watcher's PR poll answered within

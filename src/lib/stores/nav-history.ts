@@ -592,7 +592,7 @@ function carriedHistory(
   const from = shown?.from ?? here;
   const switching = next.repoPath !== prev.repoPath;
   const stamp = from.lens ?? PROVISIONAL_NAV_LENS;
-  // Under an overlay the lens sync is unmounted, so a recorded stamp outranks the live
+  // Under an overlay the lens sync doesn't run, so a recorded stamp outranks the live
   // lens: the stored stops still stand under it. That holds on leaving the repository,
   // and on a same-repository hop that lands under the stamp after the live lens moved
   // off it, which rejoins the segment here so the departing entry is taken as stored,
@@ -670,7 +670,7 @@ export function recordNavigation(
   const history = next.navHistory;
   // N1: overlays neither push nor clear, and nothing written under one is recorded. The
   // change that leaves the repo view only stores the current tab's anchor first, since
-  // the panel that answers for it unmounts under the overlay.
+  // the panel that answers for it unmounts, or hides, under the overlay.
   if (next.view !== "repo" || next.repoPath === null) {
     return prev.view === "repo"
       ? anchorOnLeave(next, prev, anchorFor)

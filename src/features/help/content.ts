@@ -1213,8 +1213,9 @@ diff beside it. When the diff (a Markdown **Preview**, or comments drawn on a co
 lines) or the comments listed under a commit's diff have text to search, press
 {{kbd:focus-filter}} in that **Preview** or in the listed comments, or a second time in
 the box or the file filter, to open find. In either place, the shortcut works in a text
-box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To
-look past those commits, choose **Search all history for "…"** below the list: it
+box only if it is a function key or uses {{key:mod}} or {{key:alt}}, and isn't reserved
+for editing text. To look past those commits, choose
+**Search all history for "…"** below the list: it
 searches the message of every commit on the branch, and a query of 4 to 64 hex
 characters also finds the commit with that SHA, so a hash pasted from a terminal, a CI
 log or a review comment lands on its commit even when it isn't loaded yet. A short hash
@@ -5981,8 +5982,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   selects the current match in the text box, ready to type over (a **Preview** has
   nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
   bar and leaves you where you are. Wherever {{kbd:focus-filter}} opens find,
-  the shortcut works in a text box only if it uses {{key:mod}} or {{key:alt}}
-  and isn't reserved for editing text. To open find, press the shortcut in
+  the shortcut works in a text box only if it is a function key or uses {{key:mod}} or
+  {{key:alt}}, and isn't reserved for editing text. To open find, press the shortcut in
   the pane you're reading, including its comment box (a diff counts only while it shows
   a Markdown **Preview**), or a second time in the list or file filter. In this guide
   and **Explore**, {{kbd:focus-filter}} opens find from anywhere. On **Projects**, it

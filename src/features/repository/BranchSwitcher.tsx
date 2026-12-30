@@ -800,8 +800,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       deleteSessionRef.current = null;
     }
   }, [repoPath]);
-  // No <Activity> hides this switcher, so the cleanup runs only on a real
-  // unmount; the StrictMode mount replay finds no session to drop yet.
+  // A hide under the user guide runs this cleanup too, and the header mounts anew
+  // on the way back; the StrictMode mount replay finds no session to drop yet.
   useEffect(
     () => () => {
       deleteSessionRef.current = null;

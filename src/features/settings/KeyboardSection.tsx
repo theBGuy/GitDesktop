@@ -17,6 +17,7 @@ import {
   bindingKey,
   consumeRequiresDispatch,
   eventToBinding,
+  firesInEditable,
   formatBinding,
   hasModifier,
   isTypeaheadKey,
@@ -216,9 +217,9 @@ export const KeyboardSection = withForm({
       }
       // The assignment always stands; a modifier-less binding only earns a note
       // about where it stays quiet, and never over the steal message. (Chords
-      // are exempt: the quiet zones named by the note don't apply to them.)
+      // and function keys are exempt: they fire while typing too.)
       const { stole, sig } = setBinding(id, binding);
-      if (!stole && !hasModifier(binding)) {
+      if (!stole && !hasModifier(binding) && !firesInEditable(binding)) {
         setNote({ text: consequenceNote(binding), sig });
       }
       setRecordingId(null);

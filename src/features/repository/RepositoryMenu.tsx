@@ -206,10 +206,11 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   // routes land on the ONE dialog mounted at the app root (App.tsx's
   // RepoNotificationsDialogHost) rather than a second copy under this menu.
   // No draft guard here, unlike the palette's twin: that action fires from
-  // anywhere, while this menu lives under RepositoryView, which App renders only
-  // for `view === "repo"` — the notifications form belongs to SettingsScreen, on
-  // the mutually exclusive `view === "settings"` arm, so no live draft can exist
-  // while this item is on screen.
+  // anywhere, while this menu lives under RepositoryView, which App shows only
+  // for `view === "repo"` (and keeps, hidden, under the user guide). The
+  // notifications form belongs to SettingsScreen, on the mutually exclusive
+  // `view === "settings"` arm, so no live draft can exist while this item is on
+  // screen.
   const openRepoNotifications = useRepoNotificationsDialog((s) => s.open);
   const automationsConfig = useAutomations().data;
   const repoIdentity = useRepoIdentity(repoPath).data;
@@ -522,9 +523,10 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   };
 
   // Awaited, not per-call callbacks: leaving the repository view (closing the
-  // repo, or moving to Explore/Settings/Help) unmounts this menu while the fork
-  // still polls for readiness, and react-query then drops per-call callbacks —
-  // origin is rewired either way, so the outcome must not depend on the menu.
+  // repo, or moving to Explore/Settings/Help) unmounts or hides this menu while
+  // the fork still polls for readiness, and react-query then drops per-call
+  // callbacks. Origin is rewired either way, so the outcome must not depend on
+  // the menu.
   async function doFork() {
     if (refuseWhileOffline()) return;
     try {

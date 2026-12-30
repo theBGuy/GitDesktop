@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { KeptRepositoryView } from "@/features/repository/KeptRepositoryView";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { repoStatusOptions } from "@/lib/git/queries";
 import type { RepoStatus } from "@/lib/git/types";
@@ -10,7 +11,7 @@ import { useUiStore } from "@/lib/stores/ui";
  *  holds the setting the view reads. */
 const { stub, sidebar, mounts } = vi.hoisted(() => ({
   sidebar: { collapsed: true },
-  mounts: { count: 0, box: 0, dialog: 0 },
+  mounts: { count: 0, box: 0, dialog: 0, header: 0 },
   stub: () =>
     new Proxy(
       {},
@@ -130,7 +131,15 @@ vi.mock("@/features/repository/insights/InsightsPanel", stub);
 vi.mock("@/features/repository/OpRecoveryBanner", stub);
 vi.mock("@/features/repository/PrCreateBanner", stub);
 vi.mock("@/features/repository/PublishPendingBanner", stub);
-vi.mock("@/features/repository/RepoHeader", stub);
+vi.mock("@/features/repository/RepoHeader", async () => {
+  const { createElement, useState } = await import("react");
+  return {
+    RepoHeader: () => {
+      const [mount] = useState(() => ++mounts.header);
+      return createElement("div", { "data-testid": "header" }, String(mount));
+    },
+  };
+});
 vi.mock("@/features/repository/use-nav-lens-sync", stub);
 vi.mock("@/features/repository/usePrNotifications", stub);
 vi.mock("@/features/repository/useRepoVisibilityProbe", stub);
@@ -231,5 +240,32 @@ describe("RepositoryView: the commit surfaces per repository visit", () => {
     const after = screen.getByTestId(surface);
     expect(after).not.toBe(before);
     expect(Number(after.textContent)).toBe(Number(before.textContent) + 1);
+  });
+});
+
+describe("RepositoryView: under the user guide and back", () => {
+  it("starts the header over and keeps the open tab's panels", () => {
+    act(() => {
+      useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab: "actions",
+        selectedRunId: 7,
+      });
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <KeptRepositoryView />
+      </QueryClientProvider>,
+    );
+    const slots = screen.getByTestId("run-slots");
+    const header = Number(screen.getByTestId("header").textContent);
+    act(() => useUiStore.getState().openHelp());
+    expect(slots).not.toBeVisible();
+    act(() => useUiStore.getState().closeHelp());
+    expect(slots).toBeVisible();
+    expect(screen.getByTestId("run-slots")).toBe(slots);
+    expect(screen.getByTestId("header")).toHaveTextContent(String(header + 1));
   });
 });

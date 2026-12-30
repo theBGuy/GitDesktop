@@ -468,8 +468,8 @@ export function RunWorkflowDialog({
     );
 
   // Awaited, not per-call callbacks: leaving the repo view mid-dispatch unmounts
-  // this panel, and react-query drops per-call callbacks once the observer has no
-  // listeners.
+  // or hides this panel, and react-query drops per-call callbacks once the observer
+  // has no listeners.
   async function submit() {
     if ((!isPipelines && !workflow) || !gitRef.trim()) return;
     if (typedDispatch?.hold !== undefined) return;

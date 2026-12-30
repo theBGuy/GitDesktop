@@ -45,6 +45,23 @@ const NATIVE_FIND_KEYS: ReadonlySet<string> = new Set([
   "mod+shift+g",
 ]);
 
+/** Whether a press is one of WebView2's reload chords, which drop every unsaved
+ *  text: F5, Shift+F5, Ctrl+F5, Ctrl+R and Ctrl+Shift+R (measured with real key
+ *  presses, WebView2 159). By key code, as the webview reads them: on a Russian
+ *  layout Ctrl+R still reloads while `key` is a Cyrillic letter. Alt is out,
+ *  since AltGr reports Ctrl+Alt while it types a character. */
+function isNativeReload(e: KeyboardEvent): boolean {
+  if (e.altKey) return false;
+  return e.keyCode === 116 || (e.ctrlKey && e.keyCode === 82);
+}
+
+/** A reload chord pressed inside a composition still reloads. The surfaces that
+ *  keep an input method's keys stop them short of the window, so this one is
+ *  prevented on the way down; nothing there reads the mark. */
+function preventComposingReload(e: KeyboardEvent) {
+  if (isWindows && e.isComposing && isNativeReload(e)) e.preventDefault();
+}
+
 /**
  * Registers `run` as the live handler for an action while the component is
  * mounted. `enabled` mirrors the corresponding button's disabled state so a
@@ -141,6 +158,11 @@ export function useHotkeysListener() {
     ) {
       e.preventDefault();
     }
+    // A reload is never the user's intent here, whatever screen is up: F5 is
+    // Fetch only while a repository is open, and this holds everywhere else.
+    if (isWindows && isNativeReload(e)) {
+      e.preventDefault();
+    }
     if (consumed || e.repeat) return;
     const binding = eventToBinding(e);
     if (!binding) return;
@@ -157,18 +179,17 @@ export function useHotkeysListener() {
     const id = owners.get(binding);
     // Registered-vs-unregistered rule. A chord OWNED by an on-screen surface —
     // an action with at least one live handler, even a disabled one — must
-    // never leak to the webview's browser accelerators (Ctrl+P → print,
-    // F5/Ctrl+R → reload), so we preventDefault whenever the action is
-    // registered, dispatching only if an enabled handler exists (under an open
-    // modal, one inside it: a chord inert there is consumed the same way). The one
+    // never leak to the webview's browser accelerators (Ctrl+P → print), so we
+    // preventDefault whenever the action is registered, dispatching only if an
+    // enabled handler exists (under an open modal, one inside it: a chord inert
+    // there is consumed the same way). The one
     // carve-out is bare Space ({@link consumeRequiresDispatch}): it is consumed
     // only when a dispatch ran, so a disabled action leaves the press to the
     // focused button, checkbox or scroller. A chord that NOTHING on screen owns
     // (the action exists in the registry but no component registered it — e.g.
     // Ctrl+W on the repositories list, where RepositoryView is unmounted) keeps
-    // its native meaning, except the find keys the guard above consumes on
-    // Windows. (The editable-target guard above already exits for typing
-    // contexts.)
+    // its native meaning, except the find and reload keys the guards above
+    // consume on Windows.
     if (id && hasLiveHandler(id)) {
       const ran = dispatchShortcut(id);
       if (ran || !consumeRequiresDispatch(binding)) e.preventDefault();
@@ -176,7 +197,11 @@ export function useHotkeysListener() {
   });
 
   useEffect(() => {
+    window.addEventListener("keydown", preventComposingReload, true);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", preventComposingReload, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 }

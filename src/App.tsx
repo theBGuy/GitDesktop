@@ -23,8 +23,8 @@ import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import { InitFolderDialog } from "@/features/repository/InitFolderDialog";
+import { KeptRepositoryView } from "@/features/repository/KeptRepositoryView";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
-import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
 import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
 import { SettingsResetNotice } from "@/features/settings/SettingsResetNotice";
@@ -442,7 +442,7 @@ function App() {
       <div className="relative flex h-screen flex-col overflow-clip">
         <RepoTabStrip />
         {view === "welcome" && <WelcomeScreen />}
-        {view === "repo" && <RepositoryView />}
+        <KeptRepositoryView />
         {view === "settings" && <SettingsScreen />}
         {view === "help" && <HelpScreen />}
         {view === "explore" && <ExploreScreen />}

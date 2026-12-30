@@ -38,7 +38,6 @@ import { ActionsPanel } from "@/features/actions/ActionsPanel";
 import { RunDetailView } from "@/features/actions/RunDetailView";
 import { RunSlots } from "@/features/actions/run-slots";
 import { ciRunNoun, RUN_PANE_EMPTY } from "@/features/actions/status";
-import { useRunNotifications } from "@/features/actions/useRunNotifications";
 import {
   NeedsYouBadge,
   useNeedsYou,
@@ -70,8 +69,6 @@ import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
-import { useCleanupResolveWorktrees } from "@/features/pulls/useCleanupResolveWorktrees";
-import { useWatchPrHeads } from "@/features/pulls/useWatchPrHeads";
 import { dropHeldActivation } from "@/features/repo-tabs/strip-focus";
 import { RunTaskPicker } from "@/features/scripts/RunTaskPicker";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
@@ -140,8 +137,6 @@ import { SidebarTabBar } from "./SidebarTabBar";
 import { TabPanel } from "./TabPanel";
 import { useNavLensSync } from "./use-nav-lens-sync";
 import { useRepoDeferred } from "./use-repo-deferred";
-import { usePrNotifications } from "./usePrNotifications";
-import { useRepoVisibilityProbe } from "./useRepoVisibilityProbe";
 import { WorktreeRemovalBanner } from "./WorktreeRemovalBanner";
 
 // Base OS window title. In a `tauri dev` session (Vite serving) it gets a
@@ -293,7 +288,9 @@ function MoreMenuItems({
   );
 }
 
-export function RepositoryView() {
+/** `stay` moves on each return from under the user guide, which hides this screen
+ *  instead of unmounting it (KeptRepositoryView). */
+export function RepositoryView({ stay = 0 }: { stay?: number }) {
   const repoPath = useUiStore((s) => s.repoPath);
   const closeRepo = useUiStore((s) => s.closeRepo);
   const repoName = useUiStore((s) => s.repoName);
@@ -469,19 +466,6 @@ export function RepositoryView() {
   const toggleHandoff = useFocusHandoff<{ collapsed: boolean }>();
   // Set while a write that must claim nothing runs, so its `onApply` arms none.
   const noClaimRef = useRef(false);
-
-  // OS notifications for PR/check and workflow-run events while this repo is open.
-  usePrNotifications(repoPath ?? "");
-  useRunNotifications(repoPath ?? "");
-  // Auto re-review open LOCAL PRs whose head branch gets new commits — pr-sync,
-  // gated by the runner's opt-in + the heads that mode already covered. (Remote PR
-  // heads come from usePrNotifications above and the background sync poller.)
-  useWatchPrHeads(repoPath ?? "");
-  // Reclaim any local-PR resolve worktrees leaked by a crash mid-resolve (runs
-  // once per repo, after the local-PR list loads so active ones are spared).
-  useCleanupResolveWorktrees(repoPath ?? "");
-  // Refresh the repo's stored visibility badge on every open (fire-and-forget).
-  useRepoVisibilityProbe(repoPath);
 
   function changeTab(tab: RepoTab) {
     startTabTransition(() => setRepoTab(tab));
@@ -697,7 +681,8 @@ export function RepositoryView() {
     );
   }, [sidebarCollapsed, toggleHandoff]);
 
-  // Reset to the bare title only when the repo view unmounts (repo closed).
+  // Reset to the bare title only when the repo view unmounts or hides (the repo
+  // closed, or another screen covers it).
   useEffect(() => {
     return () => {
       getCurrentWindow()
@@ -776,7 +761,9 @@ export function RepositoryView() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <RepoHeader repoPath={repoPath} />
+      {/* Mounted anew on each stay, so a menu or list that was open, or still
+          fading out, when the guide came up is gone on the way back. */}
+      <RepoHeader key={stay} repoPath={repoPath} />
       <OpRecoveryBanner repoPath={repoPath} />
       <WorktreeRemovalBanner repoPath={repoPath} />
       <PublishPendingBanner repoPath={repoPath} />
