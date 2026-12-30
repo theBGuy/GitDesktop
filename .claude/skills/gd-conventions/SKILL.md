@@ -1715,7 +1715,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A folder chosen in the system's own menu arrives as `--from-folder-menu` and
   the folder: Explorer, Dolphin and Thunar start the app with it, and on a Mac
   `finder_service.rs` hands the same arguments to `launch::hand_off` in the
-  process. The page gets `origin: "folderMenu"`, and what it says and records by
+  process. The single-instance plugin hands arguments over as lossy text, so a
+  start that holds a folder's name in raw form never gets that far: it starts
+  the program over with `--from-folder-menu-not-unicode` and the name to show,
+  and the app says why. (Dolphin puts U+FFFD into the name itself, before the
+  start.) The page gets `origin: "folderMenu"`, and what it says and records by
   origin is one table (`ORIGINS` in `useLaunchRequests.ts`). A new way to hand
   over a folder takes that road. On Windows and Linux the menu entry itself is
   the truth about the setting (`folder_menu.rs`): there is no record file.

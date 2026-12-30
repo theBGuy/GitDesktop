@@ -95,7 +95,8 @@ enum Found {
     Whole {
         program: PathBuf,
     },
-    /// Every part as we write it, but nothing may start from this home folder.
+    /// Dolphin's entry has its mode, but nothing may start from this home folder. Comes ahead of
+    /// whatever is changed or missing.
     #[cfg(target_os = "linux")]
     Barred,
     Partial,
@@ -576,8 +577,8 @@ mod platform {
     use crate::launch::{app_program, AppImage};
     use crate::launch_args::FROM_FOLDER_MENU;
     use std::ffi::OsString;
-    use std::io::ErrorKind;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     /// A release that changes these bytes has to renew the files of everybody who has this on:
     /// theirs would read as not whole.
@@ -585,6 +586,9 @@ mod platform {
     /// As with the icon, this and the rest of both entries.
     const TEXT: &str = "Open in GitDesktop";
     const TRY_EXEC: &str = "TryExec=";
+    /// How much of a file is read. Every file of ours is far smaller, so one that is cut off here
+    /// can't equal ours and reads as changed.
+    const READS_AT_MOST: u64 = 1 << 20;
 
     pub(super) const CANT_HOLD: &str =
         "GitDesktop's folder has characters in its name that a menu entry can't hold.";
@@ -741,6 +745,7 @@ mod platform {
             };
             let turned_on = match self.write(&files).and_then(|()| self.found()) {
                 Ok(found) if found == whole => Ok(self.status_with(found)),
+                Ok(Found::Barred) => Err(refused(HOME_RUNS_NOTHING)),
                 Ok(_) => Err(refused(NOT_KEPT)),
                 Err(e) => Err(e),
             };
@@ -785,26 +790,29 @@ mod platform {
             if !programs.all(|program| is_ours(program) || is_gone(program)) {
                 return;
             }
-            if let Ok(mut files) = self.own_files() {
-                // One that names an old program goes last, or a repair cut off halfway would
-                // leave nothing for the next start to see.
-                if !thunar_is_old {
-                    files.swap(1, 2);
+            if let Ok(files) = self.own_files() {
+                let is_old = |file: &File| {
+                    dolphin_is_old && file.path == dolphins || thunar_is_old && file.path == thunars
+                };
+                let (old, others): (Vec<_>, Vec<_>) = files.into_iter().partition(is_old);
+                // Only an entry that names an old program brings the next start back here. So those
+                // wait until all else is written, and each goes by itself, whatever becomes of the
+                // other.
+                if self.write(&others).is_ok() {
+                    for file in &old {
+                        let _ = self.write(std::slice::from_ref(file));
+                    }
                 }
-                let _ = self.write(&files);
             }
         }
 
+        /// Stops at the first failure. That a home folder starts nothing is none: `found` tells.
         pub(super) fn write(&self, files: &[File]) -> AppResult<()> {
             files.iter().try_for_each(|file| {
                 let (path, bytes) = (&file.path, &file.bytes);
                 self.apply(Change::Save { path, bytes })?;
                 if file.executable {
                     self.apply(Change::MakeExecutable { path })?;
-                    // A home folder mounted `noexec` keeps the bit and says no all the same.
-                    if !(self.can_start)(path) {
-                        return Err(refused(HOME_RUNS_NOTHING));
-                    }
                 }
                 Ok(())
             })
@@ -829,8 +837,9 @@ mod platform {
             }
             let [_, dolphins, _] = &paths;
             let has_its_mode = std::fs::metadata(dolphins).is_ok_and(|it| has_its_mode(&it));
-            // Before anything else that is wrong: turning this off and on again would fail here,
-            // and Thunar's entry, which may well work, would be lost.
+            // A home folder mounted `noexec` keeps the bit and says no all the same. Before
+            // anything else that is wrong: turning this off and on again would fail here, and
+            // Thunar's entry, which may well work, would be lost.
             if has_its_mode && !(self.can_start)(dolphins) {
                 return Ok(Found::Barred);
             }
@@ -897,10 +906,17 @@ mod platform {
         matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
     }
 
-    /// Only "not there" is `None`.
-    fn read(path: &Path) -> AppResult<Option<Vec<u8>>> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
+    /// Only "not there" is `None`. Without `O_NONBLOCK` a pipe in the file's place would wait for a
+    /// writer; with it, one that has none reads as empty.
+    pub(super) fn read(path: &Path) -> AppResult<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        let read = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|file| file.take(READS_AT_MOST).read_to_end(&mut bytes));
+        match read {
+            Ok(_) => Ok(Some(bytes)),
             Err(e) if is_missing(&e) => Ok(None),
             Err(e) => Err(unanswered(e.kind() == ErrorKind::PermissionDenied)),
         }
@@ -2393,7 +2409,7 @@ mod windows_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::platform::{
-        data_in, own_program, Setup, CANT_HOLD, HAS_CODE, HOME_RUNS_NOTHING, NOT_KEPT,
+        data_in, own_program, read, Setup, CANT_HOLD, HAS_CODE, HOME_RUNS_NOTHING, NOT_KEPT,
         NO_IMAGE_FILE,
     };
     use super::*;
@@ -3097,6 +3113,13 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             }
             let before = std::fs::metadata(&folder).unwrap().permissions();
             std::fs::set_permissions(&folder, held).unwrap();
+            // Root writes into every folder, whatever its mode.
+            let probe = folder.join("probe");
+            if std::fs::write(&probe, "").is_ok() {
+                std::fs::remove_file(probe).unwrap();
+                std::fs::set_permissions(&folder, before).unwrap();
+                continue;
+            }
             let answer = place.setup.turn_on();
             std::fs::set_permissions(&folder, before).unwrap();
             assert_eq!(message(answer.unwrap_err()), REFUSED, "{name}");
@@ -3120,23 +3143,133 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
                 "Dolphin can't use this entry, because your home folder doesn't allow programs to run.",
                 "{before}"
             );
-            // Only then: before the mode is set, the answer says nothing about the folder.
+            // Asked once all is written, and then all of it goes again.
             let seen = place.setup.watch.seen();
-            assert_eq!(seen[2], format!("make executable {DOLPHIN}"), "{before}");
-            assert_eq!(seen.len(), 6, "{seen:?}");
+            assert_eq!(seen[3], format!("save {THUNAR}"), "{before}");
+            assert_eq!(seen.len(), 4 + 3, "{seen:?}");
             assert!(place.ours().is_empty(), "{before}");
             assert_eq!(place.others(), others, "{before}");
         }
         // The disk's own failure keeps its own words.
-        let mut place = place();
-        place.setup.can_start = |_| false;
-        place
-            .setup
-            .watch
-            .decide(|at, _| if at == 2 { Fate::Broken } else { Fate::Done });
-        let failed = message(place.setup.turn_on().unwrap_err());
-        assert_eq!(failed, BROKEN);
-        assert_ne!(failed, HOME_RUNS_NOTHING);
+        for wrong in 0..4 {
+            let mut place = place();
+            place.setup.can_start = |_| false;
+            place.setup.watch.decide(move |at, _| {
+                if at == wrong {
+                    Fate::Broken
+                } else {
+                    Fate::Done
+                }
+            });
+            let failed = message(place.setup.turn_on().unwrap_err());
+            assert_eq!(failed, BROKEN, "write {wrong}");
+            assert_ne!(failed, HOME_RUNS_NOTHING);
+            assert!(place.ours().is_empty(), "write {wrong}");
+        }
+    }
+
+    #[test]
+    fn a_repair_in_a_home_folder_that_starts_nothing_is_done_by_one_start() {
+        for missing in [None, Some(DOLPHIN), Some(THUNAR)] {
+            let mut place = place();
+            place.starts(&place.gone());
+            if let Some(name) = missing {
+                place.remove(name);
+            }
+            place.setup.watch.seen();
+            place.setup.can_start = |_| false;
+            place.setup.refresh();
+            assert_eq!(place.setup.watch.seen().len(), 4, "without {missing:?}");
+            for file in place.setup.files(&place.setup.program).unwrap() {
+                let there = std::fs::read(&file.path).unwrap();
+                assert!(there == file.bytes, "{:?}, without {missing:?}", file.path);
+            }
+            let barred = FolderMenuStatus::on(Some(HOME_RUNS_NOTHING.into()));
+            assert_eq!(place.status(), barred, "without {missing:?}");
+            place.setup.refresh();
+            assert!(place.setup.watch.seen().is_empty(), "without {missing:?}");
+        }
+    }
+
+    /// Runs `work` on a thread of its own, which is left behind when a read there never ends.
+    fn in_time(work: impl FnOnce() + Send + 'static) {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (done, wait) = channel();
+        let thread = std::thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        let limit = std::time::Duration::from_secs(20);
+        if wait.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            panic!("it still waits");
+        }
+        if let Err(failed) = thread.join() {
+            std::panic::resume_unwind(failed);
+        }
+    }
+
+    fn make_pipe(path: &Path) {
+        assert_may_write(path);
+        let made = std::process::Command::new("mkfifo").arg(path).status();
+        assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+    }
+
+    /// Something odd in a file's place: its name, and what puts it there.
+    type Odd = (&'static str, fn(&Place, &str));
+
+    const ODDS: [Odd; 4] = [
+        ("a pipe", |place, name| make_pipe(&place.at(name))),
+        ("a link to a pipe", |place, name| {
+            let pipe = place.folder.path().join("pipe");
+            if !pipe.exists() {
+                make_pipe(&pipe);
+            }
+            place.link(name, &pipe);
+        }),
+        ("a link to /dev/null", |place, name| {
+            place.link(name, Path::new("/dev/null"));
+        }),
+        ("ours with more behind it", |place, name| {
+            place.starts(&place.setup.program);
+            let mut bytes = std::fs::read(place.at(name)).unwrap();
+            bytes.resize((1 << 20) + 1, b' ');
+            // Written in place, so the mode stays.
+            place.put(name, bytes);
+        }),
+    ];
+
+    #[test]
+    fn a_file_is_read_up_to_a_limit() {
+        let place = fresh_place();
+        for (size, reads) in [(0, 0), (1 << 20, 1 << 20), ((1 << 20) + 1, 1 << 20)] {
+            place.put(ICON, vec![b'x'; size]);
+            let bytes = read(&place.at(ICON)).unwrap().unwrap();
+            assert_eq!(bytes.len(), reads, "of {size}");
+        }
+    }
+
+    #[test]
+    fn whatever_stands_in_a_files_place_reads_as_changed_and_never_holds_the_menus_up() {
+        in_time(|| {
+            for (what, put) in ODDS {
+                for name in OURS {
+                    let place = place().turned_on();
+                    place.remove(name);
+                    put(&place, name);
+                    assert_eq!(place.status(), not_whole(), "{what}, {name}");
+                    place.setup.refresh();
+                    assert!(place.setup.watch.seen().is_empty(), "{what}, {name}");
+                    let on = FolderMenuStatus::on(None);
+                    assert_eq!(place.setup.turn_on().unwrap(), on, "{what}, {name}");
+
+                    place.remove(name);
+                    put(&place, name);
+                    let off = FolderMenuStatus::off();
+                    assert_eq!(place.setup.turn_off().unwrap(), off, "{what}, {name}");
+                    assert!(place.ours().is_empty(), "{what}, {name}");
+                }
+            }
+        });
     }
 
     #[test]
@@ -3317,7 +3450,10 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
                 }
             });
             place.setup.refresh();
-            assert_eq!(place.setup.watch.seen().len(), wrong + 1);
+            // A failure at the icon stops all of it. One at Dolphin's entry leaves out its mode, and
+            // Thunar's has its turn all the same.
+            let tried = [1, 3, 4, 4][wrong];
+            assert_eq!(place.setup.watch.seen().len(), tried, "write {wrong}");
             assert_eq!(place.ours().len(), 3, "write {wrong}");
             place.setup.watch.decide(|_, _| Fate::Done);
             place.setup.refresh();
@@ -3325,8 +3461,38 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
         }
     }
 
+    #[test]
+    fn a_refusal_at_one_old_entry_doesnt_keep_the_other_from_being_repaired() {
+        for (refused, other) in [(DOLPHIN, THUNAR), (THUNAR, DOLPHIN)] {
+            let mut place = place();
+            place.starts(&place.gone());
+            place.take_the_mode_away();
+            let save = format!("save {refused}");
+            let is_it = save.clone();
+            place.setup.watch.decide(move |_, text| {
+                if text == is_it {
+                    Fate::Refused
+                } else {
+                    Fate::Done
+                }
+            });
+            for start in 0..2 {
+                place.setup.refresh();
+                assert!(place.setup.watch.seen().contains(&save), "{save}, {start}");
+                let names = |name| own_program(place.text(name).as_bytes());
+                assert_eq!(names(refused), Some(place.gone()), "{save}, {start}");
+                assert_eq!(names(other), Some(place.setup.program.clone()), "{save}");
+                let can_start = executable_by_us(&place.at(DOLPHIN));
+                assert_eq!(can_start, other == DOLPHIN, "{save}, {start}");
+            }
+            place.setup.watch.decide(|_, _| Fate::Done);
+            place.setup.refresh();
+            assert_eq!(place.status(), FolderMenuStatus::on(None), "{save}");
+        }
+    }
+
     /// Each entry is missing, this program's or an old one's, the icon there or not, and every
-    /// write fails once.
+    /// write fails once, alone or with all that follow, as when the start is cut off there.
     #[test]
     fn a_repair_cut_off_anywhere_is_finished_by_the_next_start() {
         let mut repairs = 0;
@@ -3335,7 +3501,7 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             if !states.contains(&2) {
                 continue;
             }
-            for wrong in 0..=4 {
+            for (wrong, is_cut_off) in (0..=4).flat_map(|at| [(at, false), (at, true)]) {
                 let mut place = place();
                 let ours = place.setup.files(&place.setup.program).unwrap();
                 let old = place.setup.files(&place.gone()).unwrap();
@@ -3350,22 +3516,23 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
                     place.setup.write(&ours[..1]).unwrap();
                 }
                 place.setup.watch.decide(move |at, _| {
-                    if at == wrong {
+                    if at == wrong || is_cut_off && at > wrong {
                         Fate::Refused
                     } else {
                         Fate::Done
                     }
                 });
                 place.setup.refresh();
-                let what = format!("{states:?}, icon {has_icon}, write {wrong}");
-                assert_eq!(place.setup.watch.seen().len(), 4.min(wrong + 1), "{what}");
+                let what = format!("{states:?}, icon {has_icon}, write {wrong}, {is_cut_off}");
+                let tried = place.setup.watch.seen().len();
+                assert!((4.min(wrong + 1)..=4).contains(&tried), "{what}: {tried}");
                 place.setup.watch.decide(|_, _| Fate::Done);
                 place.setup.refresh();
                 assert_eq!(place.status(), FolderMenuStatus::on(None), "{what}");
                 repairs += 1;
             }
         }
-        assert_eq!(repairs, 5 * 2 * 5);
+        assert_eq!(repairs, 5 * 2 * 5 * 2);
     }
 
     /// Turning it off and on again would only lose Thunar's entry, which works there.
@@ -3376,13 +3543,6 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             "Dolphin can't use this entry, because your home folder doesn't allow programs to run."
                 .into(),
         ));
-        // The write itself says no at Dolphin's file, so all of them go in by hand.
-        let put_all = |place: &Place, program: &Path| {
-            let files = place.setup.files(program).unwrap();
-            for (name, file) in OURS.iter().zip(&files) {
-                place.put(name, &file.bytes);
-            }
-        };
         type Edit = fn(&Place);
         let states: [(&str, Edit); 6] = [
             ("as written", |_| {}),
@@ -3396,7 +3556,7 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
         ];
         for program in [place.setup.program.clone(), place.another_copy()] {
             for (state, change) in states {
-                put_all(&place, &program);
+                place.starts(&program);
                 change(&place);
                 place.setup.can_start = |_| false;
                 assert_eq!(place.status(), barred, "{state}, {program:?}");
@@ -3414,7 +3574,7 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
 
         // Without the mode, nothing tells what the home folder allows.
         place.setup.can_start = |_| false;
-        put_all(&place, &place.setup.program);
+        place.starts(&place.setup.program);
         place.take_the_mode_away();
         assert_eq!(place.status(), not_whole(), "no mode");
         place.remove(DOLPHIN);

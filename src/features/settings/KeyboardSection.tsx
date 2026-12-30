@@ -270,7 +270,10 @@ export const KeyboardSection = withForm({
       if (recordingHidden) setRecordingId(null);
     }, [recordingHidden]);
 
-    const overrideCount = Object.keys(overrides).length;
+    // A key stored for an action this system doesn't have stays, since nothing here shows it.
+    const overrideCount = Object.keys(overrides).filter((id) =>
+      isActionHere(id as ActionId),
+    ).length;
 
     const sectionRef = useRef<HTMLElement>(null);
     const pendingResetLanding = useRef<string | null>(null);
@@ -365,7 +368,14 @@ export const KeyboardSection = withForm({
             reason="Every shortcut is at its default"
             onClick={() => {
               setRecordingId(null);
-              form.setFieldValue("hotkeys", {});
+              form.setFieldValue(
+                "hotkeys",
+                Object.fromEntries(
+                  Object.entries(overrides).filter(
+                    ([id]) => !isActionHere(id as ActionId),
+                  ),
+                ),
+              );
             }}
           >
             Reset all to defaults

@@ -106,6 +106,7 @@ fn request_from(
         Launch::Unusable(Unusable::Usage(message)) => Err(message.clone()),
         Launch::Link { address } => return Some((arrived, Pending::Link(address.clone()))),
         Launch::OpenChosen { folder } => return Some((arrived, Pending::Chosen(folder.clone()))),
+        Launch::ChosenNotUnicode { name } => Err(launch_args::not_unicode(name)),
         Launch::Unusable(Unusable::UnknownOption(_))
         | Launch::Mcp
         | Launch::Start
@@ -410,6 +411,9 @@ enum FirstStep {
     },
     /// Start the app apart from the terminal and return.
     Detach(Resolved),
+    /// Start this program over with these arguments and end. Going on would hand the running app
+    /// another folder's name.
+    StartOver(Vec<OsString>),
     /// Go on to the app's own start.
     Continue,
 }
@@ -424,6 +428,9 @@ fn first_step(
     on_desktop: bool,
     caller_dir: impl FnOnce() -> Option<PathBuf>,
 ) -> FirstStep {
+    if let Some(args) = launch_args::start_over_args(&parsed.launch, windows) {
+        return FirstStep::StartOver(args);
+    }
     match &parsed.launch {
         Launch::Help => return FirstStep::Print(launch_args::help_text(true)),
         Launch::Version => return FirstStep::Print(launch_args::version_line()),
@@ -450,7 +457,9 @@ fn first_step(
         Launch::Unusable(unusable) if on_terminal => mistake(unusable),
         // Nobody typed a link or a menu's folder, even where the system hands this terminal
         // on: the app answers it, a refused one too.
-        Launch::Link { .. } | Launch::OpenChosen { .. } => FirstStep::Continue,
+        Launch::Link { .. } | Launch::OpenChosen { .. } | Launch::ChosenNotUnicode { .. } => {
+            FirstStep::Continue
+        }
         // Finder, launchd or a desktop entry added the option: start normally.
         Launch::Unusable(_) | Launch::Mcp | Launch::Start | Launch::Help | Launch::Version => {
             FirstStep::Continue
@@ -484,26 +493,71 @@ pub fn answer_terminal(parsed: &Parsed) -> Option<i32> {
             Some(code)
         }
         #[cfg(unix)]
-        FirstStep::Detach(resolved) => Some(match start_detached(&resolved, asked_at) {
-            Ok(()) => 0,
-            Err(reason) => {
-                let _ = writeln!(std::io::stderr(), "Couldn't start GitDesktop: {reason}");
-                1
-            }
-        }),
+        FirstStep::Detach(resolved) => Some(exit_code(start_detached(&resolved, asked_at))),
         #[cfg(not(unix))]
         FirstStep::Detach(_) => None,
+        FirstStep::StartOver(args) => Some(exit_code(start_over(args).map_err(|e| e.to_string()))),
         FirstStep::Continue => {
             #[cfg(target_os = "macos")]
             if matches!(
                 parsed.launch,
-                Launch::Start | Launch::Link { .. } | Launch::OpenChosen { .. }
+                Launch::Start
+                    | Launch::Link { .. }
+                    | Launch::OpenChosen { .. }
+                    | Launch::ChosenNotUnicode { .. }
             ) {
                 run_the_real_binary();
             }
             None
         }
     }
+}
+
+/// This process's exit code once another one was to take over. The error is the reason to show.
+fn exit_code(started: Result<(), String>) -> i32 {
+    match started {
+        Ok(()) => 0,
+        Err(reason) => {
+            let _ = writeln!(std::io::stderr(), "Couldn't start GitDesktop: {reason}");
+            1
+        }
+    }
+}
+
+/// Starts this program over with `args`, never through a shell. On Unix it takes this process's
+/// place, which keeps the desktop's activation token, so there it returns only a failure.
+fn start_over(args: Vec<OsString>) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(own_program()?);
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec())
+    }
+    #[cfg(windows)]
+    {
+        let child = command.spawn()?;
+        // The click gave this process the right to come to the front, and it ends now.
+        // SAFETY: takes a process id by value; a failure only leaves the app behind.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
+        };
+        Ok(())
+    }
+}
+
+fn own_program() -> std::io::Result<PathBuf> {
+    // The test program itself stops at the first word, so it can't show the second.
+    #[cfg(test)]
+    if let Some(stand_in) = std::env::var_os(tests::STAND_IN) {
+        return Ok(stand_in.into());
+    }
+    let exe = std::env::current_exe()?;
+    // An update can have replaced the file since the start. No AppImage is passed: inside one, the
+    // mounted program is the right one.
+    #[cfg(unix)]
+    let exe = app_program(None, &exe);
+    Ok(exe)
 }
 
 /// Only Linux names its display in the environment, so everywhere else this is true.
@@ -760,7 +814,10 @@ pub fn leave_the_chosen_folder(parsed: &Parsed) {
 
 /// `None` leaves this process where it is.
 fn folder_to_move_to(parsed: &Parsed) -> Option<PathBuf> {
-    if !matches!(parsed.launch, Launch::OpenChosen { .. }) {
+    if !matches!(
+        parsed.launch,
+        Launch::OpenChosen { .. } | Launch::ChosenNotUnicode { .. }
+    ) {
         return None;
     }
     if cfg!(windows) {
@@ -918,6 +975,7 @@ fn run_the_real_binary() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch_args::tests::raw_name;
     use crate::source_scan::{
         first_failing, flips, fn_text, open_text, prepended, respell_first_callee, spliced, Kind,
         Scan,
@@ -1555,6 +1613,11 @@ mod tests {
             &["--from-folder-menu", "relative"],
             &["--from-folder-menu"],
             &["--from-folder-menu", &here, &here],
+            // A real name can hold this character.
+            &["--from-folder-menu", "/a/caf\u{fffd}"],
+            &["--from-folder-menu-not-unicode", "/a/caf\u{fffd}"],
+            &["--from-folder-menu-not-unicode", "--help"],
+            &["--from-folder-menu-not-unicode"],
         ] {
             for windows in [true, false] {
                 for on_terminal in [true, false] {
@@ -1577,6 +1640,193 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_name_that_is_not_unicode_starts_this_program_over_everywhere() {
+        let raw = temp().path().join(raw_name());
+        let shown = raw.to_string_lossy().into_owned();
+        let parsed = launch_args::parse(&["--from-folder-menu".into(), raw.into()]);
+        for all in 0..8 {
+            let [windows, on_terminal, on_desktop] = [1, 2, 4].map(|bit| all & bit != 0);
+            assert_eq!(
+                first_step(&parsed, windows, on_terminal, on_desktop, || {
+                    panic!("the terminal's folder was asked for")
+                }),
+                FirstStep::StartOver(args(&["--from-folder-menu-not-unicode", &shown])),
+                "{windows} {on_terminal} {on_desktop}"
+            );
+        }
+    }
+
+    /// As one dropped on the program or on a shortcut arrives.
+    #[test]
+    fn a_folder_without_the_menus_word_starts_over_only_on_windows() {
+        let raw = temp().path().join(raw_name());
+        let shown = raw.to_string_lossy().into_owned();
+        let again = args(&["--from-folder-menu-not-unicode", &shown]);
+        let refused = FirstStep::Refuse {
+            text: format!(
+                "The name of {shown} isn't valid Unicode, so GitDesktop can't open it from here."
+            ),
+            code: 1,
+        };
+        for words in [
+            vec![raw.clone().into()],
+            vec!["open".into(), raw.clone().into()],
+        ] {
+            let parsed = launch_args::parse(&words);
+            for on_terminal in [true, false] {
+                let step = |windows| first_step(&parsed, windows, on_terminal, true, || None);
+                assert_eq!(step(true), FirstStep::StartOver(again.clone()), "{words:?}");
+                assert_eq!(step(false), refused, "{words:?}");
+            }
+        }
+        let real = launch_args::parse(&args(&[&shown]));
+        let step = first_step(&real, true, false, true, || None);
+        assert_eq!(step, FirstStep::Continue);
+    }
+
+    /// No test replaces the file of the program it runs in, so the source is what is pinned.
+    #[test]
+    fn a_restart_finds_the_program_that_an_update_put_in_place() {
+        let scan = Scan::of_fn("launch.rs", include_str!("launch.rs"), "own_program");
+        let check = |scan: &Scan| {
+            let finds = scan.calls("app_program");
+            let is_last = scan.stmts().last().is_some_and(|last| last.is("Ok(exe)"));
+            first_failing(&[(
+                finds.len() == 1 && finds.expect_one().args_are(&["None", "&exe"]) && is_last,
+                "looks past the old file",
+            )])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let body = open_text(&scan);
+        let finds = scan.calls("app_program").expect_one();
+        for (at, with) in [
+            (finds.at(), "exe"),
+            (finds.arg(0).unwrap().at(), "AppImage::current().as_ref()"),
+        ] {
+            let mutant = spliced(&body, at, with);
+            flips(&check, &scan, &mutant, with, "looks past the old file");
+        }
+    }
+
+    /// The chosen folder goes away after the click, and the one that its text names is there.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_chosen_name_that_is_not_unicode_never_opens_the_folder_that_reads_like_it() {
+        let dir = temp();
+        let [raw, real] = [raw_name(), "caf\u{fffd}".into()].map(|name| dir.path().join(name));
+        for folder in [&raw, &real] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let shown = text(&real);
+        let parsed = launch_args::parse(&["--from-folder-menu".into(), raw.clone().into()]);
+        std::fs::remove_dir(&raw).unwrap();
+        let step = first_step(&parsed, cfg!(windows), false, true, || None);
+        let FirstStep::StartOver(again) = step else {
+            panic!("{step:?}");
+        };
+        let refused = TakenLaunch {
+            asked_at: 7,
+            request: LaunchRequest::Invalid {
+                message: format!(
+                    "The name of {shown} isn't valid Unicode, so GitDesktop can't open it from here."
+                ),
+            },
+        };
+        const MS: u64 = 1_000_000;
+        let cold = LaunchSlot::started_with(&again, None, 7 * MS, || 8 * MS);
+        assert_eq!(take(&cold).as_ref(), Some(&refused), "a cold start");
+
+        let running = LaunchSlot::default();
+        // The plugin hands the arguments over as text.
+        let hand_over = |args: &[OsString]| {
+            let argv = std::iter::once("gitdesktop".into())
+                .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+                .collect();
+            receive(&running, argv, "", 7 * MS, || 8 * MS)
+        };
+        assert!(hand_over(&again));
+        assert_eq!(take(&running), Some(refused), "a running app");
+        // The real one opens by the same name.
+        assert!(hand_over(&args(&["--from-folder-menu", &shown])));
+        assert_eq!(taken_from(&running), Some(chosen(&shown)));
+    }
+
+    /// Names the program that a restart runs instead, in a child of this test binary.
+    pub(super) const STAND_IN: &str = "GD_TEST_STAND_IN";
+    /// The chosen folder's name. Without it the child test does nothing.
+    const RESTARTING_CHILD: &str = "GD_TEST_RESTARTING_CHILD";
+    /// The name that the restart should show.
+    const SHOWN: &str = "GD_TEST_SHOWN";
+
+    /// The child half: on Unix its process becomes the restarted program.
+    #[test]
+    #[ignore = "run by a_start_with_a_name_that_is_not_unicode_really_starts_over"]
+    fn restarting_child() {
+        let Some(name) = std::env::var_os(RESTARTING_CHILD) else {
+            return;
+        };
+        let parsed = launch_args::parse(&["--from-folder-menu".into(), name]);
+        let answer = answer_terminal(&parsed);
+        println!("\nreturned {answer:?}");
+    }
+
+    #[test]
+    fn a_start_with_a_name_that_is_not_unicode_really_starts_over() {
+        let dir = temp();
+        // Reading to the end of its output also waits for the restarted program to end.
+        let printed_with = |stand_in: Option<&Path>| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "launch::tests::restarting_child",
+                    "--ignored",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(RESTARTING_CHILD, raw_name())
+                .env(SHOWN, "caf\u{fffd}")
+                .env_remove(STAND_IN);
+            if let Some(program) = stand_in {
+                child.env(STAND_IN, program);
+            }
+            let out = child.output().unwrap();
+            [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned())
+        };
+        let returned = |printed: &str| {
+            let line = printed
+                .lines()
+                .find_map(|line| line.strip_prefix("returned "));
+            line.map(str::to_owned)
+        };
+        // On Unix nothing is left that could return.
+        let ends = cfg!(windows).then(|| "Some(0)".to_owned());
+
+        let [printed, said] = printed_with(None);
+        let own_words = "Unrecognized option: 'from-folder-menu-not-unicode'";
+        assert!(said.contains(own_words), "this program: {printed}{said}");
+        assert_eq!(returned(&printed), ends);
+
+        let script = if cfg!(windows) {
+            "@if \"%~1\"==\"--from-folder-menu-not-unicode\" if \"%~2\"==\"%GD_TEST_SHOWN%\" \
+             if \"%~3\"==\"\" echo both words\r\n"
+        } else {
+            "#!/bin/sh\n\
+             [ \"$#\" = 2 ] && [ \"$1\" = --from-folder-menu-not-unicode ] && \
+             [ \"$2\" = \"$GD_TEST_SHOWN\" ] && echo both words\n"
+        };
+        let program = dir.path().join("app.cmd");
+        crate::test_exec::write_executable(&program, script);
+        let [printed, said] = printed_with(Some(&program));
+        assert!(printed.contains("both words"), "{printed}{said}");
+        assert_eq!(returned(&printed), ends);
+
+        let [printed, said] = printed_with(Some(&dir.path().join("none")));
+        assert_eq!(returned(&printed).as_deref(), Some("Some(1)"));
+        assert!(said.contains("Couldn't start GitDesktop: "), "{said}");
+    }
+
+    #[test]
     fn only_a_chosen_folders_start_moves_out_of_the_folder_it_started_in() {
         let moves_to = |words: &[&str]| folder_to_move_to(&launch_args::parse(&args(words)));
         let own = if cfg!(windows) {
@@ -1591,6 +1841,7 @@ mod tests {
             &["--from-folder-menu", &here][..],
             &["--from-folder-menu", "relative"],
             &["--from-folder-menu"],
+            &["--from-folder-menu-not-unicode", &here],
         ] {
             assert_eq!(moves_to(words), Some(own.clone()), "{words:?}");
         }
@@ -1656,19 +1907,19 @@ mod tests {
     #[test]
     fn a_mac_runs_the_real_program_for_each_start_nobody_typed() {
         const MAC: &str = "#[cfg(target_os = \"macos\")]";
-        const THREE: &str = "matches!(parsed.launch, Launch::Start | Launch::Link { .. } \
-                             | Launch::OpenChosen { .. })";
+        const FOUR: &str = "matches!(parsed.launch, Launch::Start | Launch::Link { .. } \
+                            | Launch::OpenChosen { .. } | Launch::ChosenNotUnicode { .. })";
         let body = fn_text("launch.rs", include_str!("launch.rs"), "answer_terminal");
         let answer = Scan::body("answer_terminal", &body);
         let check = |scan: &Scan| {
             let runs = scan.calls("run_the_real_binary");
             let gated = scan.nodes().kind(Kind::If).filter(|branch| {
-                branch.cond().is_some_and(|cond| cond.is(THREE)) && !runs.within(branch).is_empty()
+                branch.cond().is_some_and(|cond| cond.is(FOUR)) && !runs.within(branch).is_empty()
             });
             let before = |branch: &str| branch.trim_end().ends_with(MAC);
             first_failing(&[
                 (runs.len() == 1, "runs it"),
-                (gated.len() == 1, "for these three"),
+                (gated.len() == 1, "for these four"),
                 (
                     gated
                         .first()
@@ -1683,7 +1934,8 @@ mod tests {
         let gate = body[..gate].rfind(MAC).unwrap();
         for (from, clause) in [
             ("run_the_real_binary();", "runs it"),
-            (" | Launch::OpenChosen { .. }", "for these three"),
+            ("| Launch::OpenChosen { .. }", "for these four"),
+            ("| Launch::ChosenNotUnicode { .. }", "for these four"),
             (MAC, "on a Mac"),
         ] {
             let at = gate + body[gate..].find(from).unwrap();

@@ -47,6 +47,12 @@ const nameOf = (label: string, binding: string) =>
   `Shortcut for ${label}: ${binding}. Click to change.`;
 /** Every sentence about a key that another action holds. */
 const conflicts = () => screen.queryAllByText(/was taken from|stays unbound/);
+const resetAll = () =>
+  screen.getByRole("button", { name: "Reset all to defaults" });
+const reasonOf = (button: HTMLElement) => {
+  const ids = button.getAttribute("aria-describedby")?.split(" ") ?? [];
+  return ids.map((id) => document.getElementById(id)?.textContent).join(" ");
+};
 
 beforeEach(() => {
   host.platform = "windows";
@@ -182,6 +188,32 @@ describe("a key stored for the action a Mac doesn't have", () => {
         `"Show branches" stays unbound: ${MOD_B} is bound to "Go back".`,
       ),
     ).toHaveLength(2);
+  });
+
+  it("leaves Reset all held on a Mac when it is the only one", async () => {
+    host.platform = "mac";
+    render(<Section stored={STORED} />);
+    expect(resetAll()).toHaveAttribute("aria-disabled", "true");
+    expect(resetAll()).not.toBeDisabled();
+    expect(reasonOf(resetAll())).toBe("Every shortcut is at its default");
+    await userEvent.setup().click(resetAll());
+    expect(hotkeys()).toEqual(STORED);
+  });
+
+  it("stays through a Reset all on a Mac", async () => {
+    host.platform = "mac";
+    render(<Section stored={{ ...STORED, "go-back": "mod+k" }} />);
+    expect(resetAll()).not.toHaveAttribute("aria-disabled");
+    await userEvent.setup().click(resetAll());
+    expect(hotkeys()).toEqual(STORED);
+    expect(resetAll()).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("goes with a Reset all on Windows", async () => {
+    render(<Section stored={STORED} />);
+    expect(resetAll()).not.toHaveAttribute("aria-disabled");
+    await userEvent.setup().click(resetAll());
+    expect(hotkeys()).toEqual({});
   });
 
   it.each([
