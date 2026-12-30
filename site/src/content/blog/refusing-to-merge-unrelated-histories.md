@@ -81,12 +81,14 @@ git fetch --prune origin
 behind. If you also ran a plain `git fetch` or `git pull` against it, that
 brought its tags too; delete those with `git tag -d`.
 
-When the remote is the wrong repository, don't switch to a rebase to get past
-the refusal. `git pull --rebase` doesn't refuse when there is no shared commit.
-It replays your commits onto whatever it fetched, and when the two sides have
-no file in common it can finish without stopping. If it stopped on a conflict,
-`git rebase --abort` puts your branch and tracked files back as they were. If
-it finished, run `git reset --keep ORIG_HEAD` right afterward to do the same.
+When the remote is the wrong repository, don't switch to a rebase to get
+past the refusal. `git pull --rebase` doesn't refuse when there is no shared
+commit. It replays your commits onto whatever it fetched, and when the two
+sides have no file in common it can finish without stopping. Undoing that
+rebase can drop edits you haven't committed, so if you have any, copy the
+whole folder first. If the rebase stopped on a conflict, `git rebase --abort`
+puts your branch and tracked files back as they were. If it finished, run
+`git reset --keep ORIG_HEAD` right afterward to do the same.
 
 ## Joining two histories on purpose
 
@@ -169,9 +171,10 @@ copies, and `config/dev.env` comes back with its password. Because the result
 contains Kofi's rewritten commits, your next push is an ordinary fast-forward,
 so a rule against force pushes doesn't stop it.
 
-Before you run anything else, copy `config/dev.env` somewhere outside the
-repository. The new history doesn't track that file, so the commands below
-can overwrite or delete it.
+Before you run anything else, copy the whole project folder, `.git` included.
+The commands below delete `config/dev.env`, because the new history doesn't
+track it, and they can drop uncommitted edits and edits made only while
+resolving a merge. If you miss anything afterward, it's in the copy.
 
 If you already merged with `--allow-unrelated-histories` and haven't pushed,
 undo that now. With uncommitted edits of your own in the folder, or newer
@@ -223,7 +226,7 @@ commits that a merge can hide, and `:(top)` makes it look from the top of the
 repository, whichever folder you're in.) If either looks wrong, don't push,
 and take a [fresh clone][fresh] instead.
 
-Then put your copy of `config/dev.env` back, where the new rule keeps
+Then bring `config/dev.env` back from your copy. The new rule keeps
 it ignored. If the `config` folder held nothing else, the pull removed
 it too, so create it again first. If you pulled without making a copy,
 `git restore --source=ORIG_HEAD config/dev.env` right afterward brings back
@@ -273,8 +276,9 @@ to Kofi before you push it, because its copy there needs replacing as well.
 A pick brings over only what its commit holds. Edits you never committed,
 or made while resolving a merge, stay in the old folder, so redo those by
 hand. Then run the same two checks before you push from the new clone. Put
-`config/dev.env` in last, from the copy you saved, and keep the old folder
-until you're sure nothing else in it is needed.
+`config/dev.env` in last, from the copy you made (or the old folder, if you
+didn't make one), and keep the old folder until you're sure nothing else
+in it is needed.
 
 ## When a shallow clone hides the shared commit
 
@@ -321,8 +325,8 @@ and **Rebase current branch…** stop to ask first. The question says how many
 commits could be replayed, and a pull's question also gives the upstream's URL.
 
 After a rewrite like Kofi's, with no uncommitted edits and the old tip still
-in the reflog, copy `config/dev.env` out and use **Pull with rebase**. It
-replays the commits you hadn't pushed and doesn't ask, so run the same two
+in the reflog, copy the whole folder first, then use **Pull with rebase**.
+It replays the commits you hadn't pushed and doesn't ask, so run the same two
 checks before you push. If you press plain **Pull** first, its message doesn't
 mention a rewrite, so skip the `--allow-unrelated-histories` step it offers.
 
