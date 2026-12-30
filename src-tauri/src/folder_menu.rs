@@ -118,8 +118,8 @@ fn status_of(found: Found, refusal: Option<&str>, here: &Path) -> FolderMenuStat
                 Some(_) => "",
                 None => " Turn this off and on again to use this one.",
             };
-            let which = if is_gone(&program) {
-                "It names a copy of GitDesktop that is gone"
+            let which = if matches!(program.try_exists(), Ok(false)) {
+                "It names a copy of GitDesktop that isn't there now"
             } else {
                 "It opens another copy of GitDesktop"
             };
@@ -146,8 +146,8 @@ pub(crate) async fn folder_menu_turn_off(app: AppHandle) -> AppResult<FolderMenu
     in_background(app, platform::turn_off).await
 }
 
-/// Points our own entries at this program when the one they name is gone, as after a move.
-/// Errors wait for the next start.
+/// Points our own entries at this program when `is_gone` says so of the one they name, as after
+/// most moves. Errors wait for the next start.
 pub(crate) fn refresh_if_on(app: &AppHandle) {
     let _held = held();
     platform::refresh(app);
@@ -206,7 +206,8 @@ mod platform {
     pub(super) const ON_A_DRIVE: &str = r"Drive\shell\GitDesktop.FolderMenu";
     /// The entry on the empty space inside a folder.
     pub(super) const INSIDE_A_FOLDER: &str = r"Directory\Background\shell\GitDesktop.FolderMenu";
-    /// In the order a press writes them: the drive's stands before the one it has to replace.
+    /// In the order a press writes them, and a removal takes them out the other way round: one cut
+    /// off halfway keeps the drive's beside the one it has to replace.
     pub(super) const TREES: [&str; 3] = [ON_A_FOLDER, ON_A_DRIVE, INSIDE_A_FOLDER];
 
     /// The `&` marks the access key: no entry of Windows' own uses K in any of these menus.
@@ -370,12 +371,11 @@ mod platform {
             let any_goes = trees
                 .iter()
                 .any(|(_, named)| matches!(named, Ok(Some(program)) if goes(program)));
-            for (tree, named) in &trees {
-                let goes_too = |named: &Option<PathBuf>| named.as_ref().is_none_or(goes);
-                if any_goes && named.as_ref().is_ok_and(goes_too) {
-                    let _ = self.change(Change::Remove { tree });
-                }
-            }
+            let goes_too = |named: &Option<PathBuf>| named.as_ref().is_none_or(goes);
+            let _ = self.remove_those(|tree| {
+                let mut named = trees.iter().filter(|(of, _)| *of == tree);
+                any_goes && named.any(|(_, named)| named.as_ref().is_ok_and(goes_too))
+            });
         }
 
         fn is_ours_or_gone(&self, program: &Path) -> bool {
@@ -388,11 +388,21 @@ mod platform {
             })
         }
 
-        /// Tries all of them, whatever becomes of the others, and reports the first failure. The
-        /// keys above ours stay, also when empty: other apps' entries live there.
         fn remove(&self) -> AppResult<()> {
-            let removed = TREES.map(|tree| self.change(Change::Remove { tree }));
-            removed.into_iter().collect()
+            self.remove_those(|_| true)
+        }
+
+        /// Reports the first failure. The drive's isn't tried after a failure at the empty
+        /// space's, whose error it hides. The keys above ours stay, also when empty: other apps'
+        /// entries live there.
+        fn remove_those(&self, goes: impl Fn(&str) -> bool) -> AppResult<()> {
+            let remove = |tree| match goes(tree) {
+                true => self.change(Change::Remove { tree }),
+                false => Ok(()),
+            };
+            let on_drives = remove(INSIDE_A_FOLDER).and_then(|()| remove(ON_A_DRIVE));
+            let on_a_folder = remove(ON_A_FOLDER);
+            on_drives.and(on_a_folder)
         }
 
         fn found(&self) -> AppResult<Found> {
@@ -1883,11 +1893,11 @@ mod windows_tests {
     #[test]
     fn an_entry_that_starts_another_copy_says_which() {
         let place = place();
-        // Nothing says that one on a drive that is away is gone.
+        let isnt_there = "It names a copy of GitDesktop that isn't there now";
         for (program, what) in [
             (place.another_copy(), "It opens another copy of GitDesktop"),
-            (away(), "It opens another copy of GitDesktop"),
-            (place.gone(), "It names a copy of GitDesktop that is gone"),
+            (away(), isnt_there),
+            (place.gone(), isnt_there),
         ] {
             place.starts(&program);
             assert_eq!(
@@ -1983,29 +1993,80 @@ mod windows_tests {
         assert!(place.ours().is_empty());
     }
 
+    /// Each way to take the entries out, and whether it reports a failure.
+    const WAYS_OUT: [(WayOut, bool); 2] = [
+        (|place| place.setup.turn_off().map(drop), true),
+        (
+            |place| {
+                place.setup.take_out();
+                Ok(())
+            },
+            false,
+        ),
+    ];
+    type WayOut = fn(&Place) -> AppResult<()>;
+
+    /// Which of the three entries are there, in the order a removal takes them out.
+    fn there(place: &Place) -> Vec<&'static str> {
+        let ours = place.ours();
+        let is_there = |tree: &&str| ours.iter().any(|value| value.0.starts_with(tree));
+        REMOVALS.into_iter().filter(is_there).collect()
+    }
+
+    /// A drive in Explorer's tree shows an entry that gives an error otherwise.
+    fn assert_no_error_shows(there: &[&str], what: &str) {
+        let shows = there.contains(&INSIDE_A_FOLDER) && !there.contains(&ON_A_DRIVE);
+        assert!(!shows, "{what}: {there:?}");
+    }
+
     #[test]
-    fn a_press_to_turn_off_tries_all_and_reports_the_first_failure() {
-        for (at, stays) in TREES.into_iter().enumerate() {
-            let place = place().turned_on();
-            place.setup.watch.writes.replace(vec![(at, Fate::Refused)]);
-            assert_eq!(message(place.setup.turn_off()), REFUSED);
-            let ours = place.ours();
-            assert!(!ours.is_empty(), "{stays}");
-            assert!(ours.iter().all(|value| value.0.starts_with(stays)));
-        }
-        for (at, goes) in TREES.into_iter().enumerate() {
-            for (first, second, says) in [
-                (Fate::Refused, Fate::Broken, REFUSED),
-                (Fate::Broken, Fate::Refused, BROKEN),
-            ] {
+    fn a_removal_that_fails_leaves_no_error_on_drives_and_reports_the_first_failure() {
+        const FATES: [Option<Fate>; 3] = [None, Some(Fate::Refused), Some(Fate::Broken)];
+        for (way_out, reports) in WAYS_OUT {
+            for all in 0..27 {
+                let fates = [FATES[all % 3], FATES[all / 3 % 3], FATES[all / 9]];
+                let what = format!("{fates:?}");
+                let keeps_the_drives = fates[0].is_some();
+                let mut tried: Vec<_> = REMOVALS.into_iter().zip(fates).collect();
+                if keeps_the_drives {
+                    tried.remove(1);
+                }
                 let place = place().turned_on();
-                let stay = (0..TREES.len()).filter(|other| *other != at);
-                let fates = stay.zip([first, second]).collect();
-                place.setup.watch.writes.replace(fates);
-                assert_eq!(message(place.setup.turn_off()), says, "{goes}");
-                assert_eq!(place.seen(), TREES.map(|tree| format!("remove {tree}")));
-                let stays = |value: &Value| !value.0.starts_with(goes);
-                assert!(place.ours().iter().all(stays), "{goes}");
+                let wrong = tried.iter().enumerate();
+                let wrong = wrong.filter_map(|(at, (_, fate))| Some((at, (*fate)?)));
+                place.setup.watch.writes.replace(wrong.collect());
+                let answer = way_out(&place);
+
+                let seen: Vec<_> = tried.iter().map(|it| format!("remove {}", it.0)).collect();
+                assert_eq!(place.seen(), seen, "{what}");
+                let stays = |tree: &&str| {
+                    let failed = |it: &(&str, Option<Fate>)| it.0 == *tree && it.1.is_some();
+                    tried.iter().any(failed) || (*tree == ON_A_DRIVE && keeps_the_drives)
+                };
+                let stay: Vec<_> = REMOVALS.into_iter().filter(stays).collect();
+                assert_eq!(there(&place), stay, "{what}");
+                assert_no_error_shows(&stay, &what);
+                match tried.iter().find_map(|it| it.1).filter(|_| reports) {
+                    Some(Fate::Refused) => assert_eq!(message(answer), REFUSED, "{what}"),
+                    Some(_) => assert_eq!(message(answer), BROKEN, "{what}"),
+                    None => answer.unwrap(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_cut_off_anywhere_leaves_no_error_on_drives() {
+        for (way_out, _) in WAYS_OUT {
+            for at in 0..=REMOVALS.len() {
+                let place = place().turned_on();
+                // Nothing from here on happens.
+                let lost = (at..REMOVALS.len()).map(|at| (at, Fate::Lost)).collect();
+                place.setup.watch.writes.replace(lost);
+                way_out(&place).unwrap();
+                assert_eq!(place.seen(), REMOVALS.map(|tree| format!("remove {tree}")));
+                assert_eq!(there(&place), REMOVALS[at..]);
+                assert_no_error_shows(&there(&place), &format!("cut off at {at}"));
             }
         }
     }
@@ -2205,9 +2266,12 @@ mod windows_tests {
         }
     }
 
+    /// In the order a removal takes them out.
+    const REMOVALS: [&str; 3] = [INSIDE_A_FOLDER, ON_A_DRIVE, ON_A_FOLDER];
+
     /// The removal of every tree but `kept`, as [`Watch`] lists them.
     fn removals_but(kept: &str) -> Vec<String> {
-        let others = TREES.into_iter().filter(|tree| *tree != kept);
+        let others = REMOVALS.into_iter().filter(|tree| *tree != kept);
         others.map(|tree| format!("remove {tree}")).collect()
     }
 
@@ -2287,15 +2351,17 @@ mod windows_tests {
                 place.setup.status().unwrap(),
                 opens_another(&place.another_copy())
             );
-            place.starts(&place.gone());
-            let names_gone = format!(
-                "It names a copy of GitDesktop that is gone, at {}.",
-                place.gone().display()
-            );
-            assert_eq!(
-                place.setup.status().unwrap(),
-                FolderMenuStatus::on(Some(names_gone))
-            );
+            for program in [place.gone(), away()] {
+                place.starts(&program);
+                let isnt_there = format!(
+                    "It names a copy of GitDesktop that isn't there now, at {}.",
+                    program.display()
+                );
+                assert_eq!(
+                    place.setup.status().unwrap(),
+                    FolderMenuStatus::on(Some(isnt_there))
+                );
+            }
             place.remove_key(ON_A_DRIVE);
             assert_eq!(place.setup.status().unwrap(), cant_restore());
             assert_eq!(
@@ -2332,7 +2398,7 @@ mod linux_tests {
     };
     use super::*;
     use crate::agent::executable_by_us;
-    use crate::github_links::unix_tests::{may_write, message, Fate, Watch};
+    use crate::github_links::unix_tests::{each_absence, may_write, message, Fate, Watch};
     use crate::source_scan::{first_failing, flips, open_text, prepended, spliced, Kind, Scan};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
@@ -2622,8 +2688,12 @@ mod linux_tests {
             copy
         }
 
+        /// Something else is still in its folder, or its disk could be away.
         fn gone(&self) -> PathBuf {
-            self.folder.path().join("old").join("gitdesktop")
+            let old = self.folder.path().join("old");
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("other"), "").unwrap();
+            old.join("gitdesktop")
         }
     }
 
@@ -2948,9 +3018,11 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
     #[test]
     fn an_entry_that_starts_another_copy_says_which() {
         let place = place();
+        let isnt_there = "It names a copy of GitDesktop that isn't there now";
         for (program, what) in [
             (place.another_copy(), "It opens another copy of GitDesktop"),
-            (place.gone(), "It names a copy of GitDesktop that is gone"),
+            (place.gone(), isnt_there),
+            (place.folder.path().join("away").join("app"), isnt_there),
         ] {
             place.starts(&program);
             assert_eq!(
@@ -3217,6 +3289,22 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
     }
 
     #[test]
+    fn a_start_takes_over_only_from_a_program_whose_disk_is_there() {
+        let place = place();
+        each_absence(|how, program, gone| {
+            place.starts(program);
+            let before = place.dump();
+            place.setup.refresh();
+            if gone {
+                assert_eq!(place.status(), FolderMenuStatus::on(None), "{how}");
+            } else {
+                assert!(place.setup.watch.seen().is_empty(), "{how}");
+                assert_eq!(place.dump(), before, "{how}");
+            }
+        });
+    }
+
+    #[test]
     fn a_repair_that_fails_leaves_the_entry_for_the_next_start() {
         for wrong in 0..4 {
             let mut place = place();
@@ -3418,11 +3506,11 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
             );
             assert_eq!(place.status(), FolderMenuStatus::on(Some(opens_another)));
             place.starts(&place.gone());
-            let names_gone = format!(
-                "It names a copy of GitDesktop that is gone, at {}.",
+            let isnt_there = format!(
+                "It names a copy of GitDesktop that isn't there now, at {}.",
                 place.gone().display()
             );
-            assert_eq!(place.status(), FolderMenuStatus::on(Some(names_gone)));
+            assert_eq!(place.status(), FolderMenuStatus::on(Some(isnt_there)));
             place.remove(THUNAR);
             assert_eq!(
                 place.status().warning.as_deref(),

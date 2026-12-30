@@ -114,7 +114,7 @@ already include the command. *Set up the terminal command* in the command palett
 straight to the setting.
 
 Your file manager can open a folder here too, with **Open in GitDesktop** in its
-right-click menu:
+{{secondaryclick}} menu:
 
 - **Windows** — right-click a folder or drive in File Explorer, or the empty space
   inside one. On Windows 11, the entry is under **Show more options**.
@@ -174,10 +174,10 @@ message offers to open the new one.
 ## Make a folder a repository
 
 Open a folder that isn't a repository yet, drop it on the window, name it with
-\`gitdesktop open\`, or choose **Open in GitDesktop** in its right-click menu, and
-GitDesktop offers to make it one. Press **Create repository** and it opens with your files
-in **Changes**, uncommitted, except the ones Git ignores, so you choose what goes in the
-first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
+\`gitdesktop open\`, or choose **Open in GitDesktop** in its {{secondaryclick}} menu,
+and GitDesktop offers to make it one. Press **Create repository** and it opens with your
+files in **Changes**, uncommitted, except the ones Git ignores, so you choose what goes in
+the first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
 already has them.
 
 There's no offer for a folder that holds other repositories (ones Git ignores don't
@@ -1966,8 +1966,8 @@ highlighted row. If the worktree has been removed or can't be opened, the main
 workspace opens. The row of the repository you're already in still opens its
 main workspace, and opening a repository any other way (such as the folder
 picker, dropping a folder on the window, the terminal command, a folder's
-right-click menu, a submodule, cloning, My work, or picking a worktree) goes
-where you chose.
+{{secondaryclick}} menu, a submodule, cloning, My work, or picking a worktree)
+goes where you chose.
 
 A branch can only be checked out in one worktree at a time, so the list excludes branches
 already in use. The **branch switcher** knows this too, and every branch appears there

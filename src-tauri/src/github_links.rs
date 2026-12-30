@@ -225,8 +225,8 @@ pub(crate) async fn github_links_open_windows_settings() -> AppResult<()> {
     platform::open_settings()
 }
 
-/// Points our own entry at this program when the one it names is gone, as after a move.
-/// Errors wait for the next start.
+/// Points our own entry at this program when `is_gone` says so of the one it names, as after most
+/// moves. Errors wait for the next start.
 pub(crate) fn refresh_if_on(app: &AppHandle) {
     let _held = held();
     if let Ok(Some(setup)) = setup_here(app) {
@@ -531,12 +531,25 @@ pub(crate) fn without_hidden(text: &str) -> String {
         .collect()
 }
 
-/// Whether nothing is at `program` any more. Windows says "not found" for a drive or share
-/// that is away too, but then the root of the path doesn't answer either.
+/// Whether nothing is at `program` any more, and not only because its disk or share is away.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn is_gone(program: &Path) -> bool {
-    matches!(program.try_exists(), Ok(false))
-        && program.ancestors().last().is_some_and(Path::exists)
+    matches!(program.try_exists(), Ok(false)) && its_disk_answers(program)
+}
+
+/// Windows says "not found" for a drive or share that is away too, but then the root of the
+/// path doesn't answer either.
+#[cfg(windows)]
+fn its_disk_answers(program: &Path) -> bool {
+    program.ancestors().last().is_some_and(Path::exists)
+}
+
+/// The root always answers here, and a disk that isn't mounted leaves a missing or an empty
+/// folder. So only a folder that holds something shows that the disk is there.
+#[cfg(target_os = "linux")]
+fn its_disk_answers(program: &Path) -> bool {
+    let entries = program.parent().and_then(|at| std::fs::read_dir(at).ok());
+    entries.is_some_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
 }
 
 /// Windows picks between the apps registered for a kind of link. A registered app outranks
@@ -5757,6 +5770,46 @@ pub(crate) mod unix_tests {
             })
     }
 
+    /// Calls `check` with a missing program for every state its folder can be in, and with
+    /// whether the program counts as gone.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn each_absence(mut check: impl FnMut(&str, &Path, bool)) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::Builder::new()
+            .prefix("gd-gone-")
+            .tempdir()
+            .unwrap();
+        for (state, mode, gone) in [
+            ("missing", None, false),
+            ("empty", Some(0o700), false),
+            ("closed", Some(0o000), false),
+            ("unlisted", Some(0o300), false),
+            ("filled", Some(0o700), true),
+        ] {
+            let folder = base.path().join(state);
+            let set = |mode| {
+                std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+            };
+            if let Some(mode) = mode {
+                std::fs::create_dir(&folder).unwrap();
+                if state != "empty" {
+                    std::fs::write(folder.join("other"), "").unwrap();
+                }
+                set(mode);
+            }
+            // Root lists every folder, whatever its mode.
+            let root_reads_it =
+                mode.is_some_and(|mode| mode & 0o400 == 0) && std::fs::read_dir(&folder).is_ok();
+            if !root_reads_it {
+                check(state, &folder.join("gitdesktop"), gone);
+            }
+            if mode.is_some() {
+                // The clean-up couldn't empty a closed one.
+                set(0o700);
+            }
+        }
+    }
+
     #[test]
     fn a_test_may_write_only_below_the_temp_folder() {
         let temp = Path::new("/tmp");
@@ -5869,7 +5922,7 @@ mod linux_tests {
         with_default, CANT_HOLD, CHANGED_MEANWHILE, DEFAULTS_FILE, HAS_PERCENT, MAY_NOT_START,
         NOT_TEXT, NO_IMAGE_FILE, NO_XDG_UTILS, SPECIAL_FOLDER,
     };
-    use super::unix_tests::{door, may_write, message, record_text, Fate, Watch};
+    use super::unix_tests::{door, each_absence, may_write, message, record_text, Fate, Watch};
     use super::*;
     use crate::test_exec::write_executable;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -7212,6 +7265,8 @@ printf '%s\n' "${line%%;*}""#;
     fn a_refresh_repairs_only_our_own_command_whose_program_is_gone() {
         let mut place = place();
         let gone = place.at("gone/gitdesktop");
+        std::fs::create_dir(gone.parent().unwrap()).unwrap();
+        std::fs::write(gone.with_file_name("other"), "").unwrap();
         let gone = format!("{} --open-link %u", gone.display());
         let other = "[Desktop Action x]\nExec=/gone --open-link %u\n";
         let mine = format!("{} --open-link %u", place.setup.program.display());
@@ -7246,6 +7301,25 @@ printf '%s\n' "${line%%;*}""#;
         place.setup.short_lived = Some(NO_IMAGE_FILE);
         let text = ours(&gone);
         assert_eq!(refreshed(&place, Some(&text)), (Some(text), vec![]));
+    }
+
+    #[test]
+    fn a_start_takes_over_only_from_a_program_whose_disk_is_there() {
+        let place = place();
+        assert!(!is_gone(&place.setup.program));
+        let entry = |program: &Path| {
+            let exec = format!("{} --open-link %u", program.display());
+            entry_starting(&exec)
+        };
+        let mine = entry(&place.setup.program);
+        each_absence(|how, program, gone| {
+            assert_eq!(is_gone(program), gone, "{how}");
+            let theirs = entry(program);
+            place.write(&place.setup.entry_path(), &theirs);
+            place.setup.refresh();
+            let want = if gone { mine.clone() } else { theirs };
+            assert_eq!(place.entry(), Some(want), "{how}");
+        });
     }
 
     #[test]

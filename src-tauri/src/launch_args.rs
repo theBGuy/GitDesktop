@@ -43,6 +43,7 @@ const CHOSEN_LOSES_ITS_END: &str =
     "GitDesktop can't open a folder whose name ends in a space or a dot.";
 const CHOSEN_IS_BELOW_A_DOT: &str =
     "GitDesktop can't open this folder, because a folder above it has a name that ends in a dot.";
+const CHOSEN_HAS_A_TWIN: &str = "GitDesktop can't tell which folder you chose, because another one beside it may have nearly the same name.";
 const CHOSEN_IS_TOO_LONG: &str =
     "GitDesktop can't open this folder, because its path is too long for Git.";
 
@@ -381,6 +382,15 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
 /// The absolute path of the folder picked in a menu of the system, or the message to show.
 /// Nobody typed anything there, so no message speaks of a command.
 pub fn chosen_folder(folder: Option<&OsStr>) -> Result<String, String> {
+    chosen_folder_among(folder, names_in)
+}
+
+/// `names_in` lists a folder. It is asked only about a path that is Unicode and is there, for each
+/// name in it that holds U+FFFD.
+fn chosen_folder_among(
+    folder: Option<&OsStr>,
+    names_in: impl Fn(&Path) -> io::Result<Vec<OsString>>,
+) -> Result<String, String> {
     let folder = mended_folder(folder.ok_or(NO_CHOSEN_FOLDER)?);
     if !folder.is_absolute() {
         return Err(NO_CHOSEN_FOLDER.to_owned());
@@ -393,13 +403,48 @@ pub fn chosen_folder(folder: Option<&OsStr>) -> Result<String, String> {
     if is_too_long(&path) {
         return Err(CHOSEN_IS_TOO_LONG.to_owned());
     }
-    // The running app gets U+FFFD for whatever isn't Unicode. A folder that is there opens all
-    // the same: a badly unpacked archive can leave that character in a real name.
-    let may_be_mangled = path.to_string_lossy().contains(char::REPLACEMENT_CHARACTER);
-    if may_be_mangled && std::fs::metadata(&path).is_err_and(|e| names_nothing(&e)) {
-        return Err(not_unicode(&path));
+    // The running app gets U+FFFD for whatever isn't Unicode. A badly unpacked archive can leave
+    // that character in a real name too, so a folder that is there opens unless it has a twin.
+    let is_mangled = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+    if path.to_str().is_some_and(is_mangled) {
+        match std::fs::metadata(&path) {
+            Err(e) if names_nothing(&e) => return Err(not_unicode(&path)),
+            // A second look could find it and would skip its twin.
+            Err(e) => return Err(could_not_read(&path, &e)),
+            Ok(_) if may_be_its_twin(&path, names_in) => return Err(CHOSEN_HAS_A_TWIN.to_owned()),
+            Ok(_) => {}
+        }
     }
     existing_folder(&folder, NO_CHOSEN_FOLDER)
+}
+
+/// Whether `path` may stand for another one: beside one of its names is one that isn't Unicode and
+/// reads the same once U+FFFD replaces what isn't. A folder that can't be listed to its end may
+/// hold one.
+fn may_be_its_twin(path: &Path, names_in: impl Fn(&Path) -> io::Result<Vec<OsString>>) -> bool {
+    path.ancestors().any(|at| {
+        let name = at.file_name().and_then(OsStr::to_str);
+        let (Some(name), Some(folder)) = (name, at.parent()) else {
+            return false;
+        };
+        let is_twin = |other: &OsString| {
+            other.to_str().is_none() && is_same_name(&other.to_string_lossy(), name)
+        };
+        name.contains(char::REPLACEMENT_CHARACTER)
+            && names_in(folder).map_or(true, |names| names.iter().any(is_twin))
+    })
+}
+
+/// Windows finds a name in any letter case.
+fn is_same_name(one: &str, other: &str) -> bool {
+    one == other || cfg!(windows) && one.to_uppercase() == other.to_uppercase()
+}
+
+/// The names of everything in `folder`, or an error when any of them can't be read.
+fn names_in(folder: &Path) -> io::Result<Vec<OsString>> {
+    std::fs::read_dir(folder)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
 }
 
 /// Why `folder`, an absolute path, can't open. Windows' clean-up can drop dots at the end of any
@@ -1345,6 +1390,135 @@ mod tests {
                 text(dir.path().join("none\u{fffd}"))
             ))
         );
+    }
+
+    const TWIN: &str = "GitDesktop can't tell which folder you chose, because another one beside it may have nearly the same name.";
+
+    /// Beside each other: a name that isn't Unicode, and the one that a hand-off makes of it.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn twins(dir: &Path) -> [PathBuf; 2] {
+        #[cfg(windows)]
+        let name: OsString = {
+            use std::os::windows::ffi::OsStringExt;
+            let units: Vec<u16> = "caf".encode_utf16().chain([0xd800]).collect();
+            OsString::from_wide(&units)
+        };
+        #[cfg(target_os = "linux")]
+        let name: OsString = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"caf\xe9".to_vec())
+        };
+        let twins = [dir.join(name), dir.join("caf\u{fffd}")];
+        assert_eq!(twins[0].to_string_lossy(), text(&twins[1]));
+        assert_ne!(twins[0], twins[1]);
+        twins
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_chosen_folder_never_opens_its_twin() {
+        let chosen = |folder: &Path| chosen_folder(Some(folder.as_os_str()));
+        let refused = || Err(TWIN.to_owned());
+        for twin_is_a_file in [false, true] {
+            let dir = temp();
+            let [mangled, real] = twins(dir.path());
+            std::fs::create_dir_all(real.join("in")).unwrap();
+            if twin_is_a_file {
+                std::fs::write(&mangled, "").unwrap();
+            } else {
+                std::fs::create_dir_all(mangled.join("in")).unwrap();
+                std::fs::create_dir(mangled.join("only here")).unwrap();
+            }
+            // The running app gets the first one under the second one's exact name.
+            for folder in [&real, &real.join("in")] {
+                assert_eq!(chosen(folder), refused(), "{folder:?}");
+            }
+            // A start that got the first one's own name knows which it is.
+            let unlisted = |folder: &Path| {
+                let fails = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+                chosen_folder_among(Some(folder.as_os_str()), fails)
+            };
+            assert_eq!(chosen(&mangled), Err(not_unicode(&mangled)));
+            assert_eq!(unlisted(&mangled), Err(not_unicode(&mangled)));
+            assert_eq!(unlisted(&real), refused());
+            if twin_is_a_file {
+                std::fs::remove_file(&mangled).unwrap();
+            } else {
+                for folder in [mangled.join("in"), real.join("only here")] {
+                    assert_eq!(chosen(&folder), Err(not_unicode(&folder)));
+                }
+                std::fs::remove_dir_all(&mangled).unwrap();
+            }
+            for folder in [real.clone(), real.join("in")] {
+                assert_eq!(chosen(&folder), Ok(text(&folder)));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_twin_counts_in_any_letter_case() {
+        let dir = temp();
+        let [mangled, real] = twins(dir.path());
+        std::fs::create_dir_all(real.join("in")).unwrap();
+        std::fs::create_dir(&mangled).unwrap();
+        let capitals = dir.path().join("CAF\u{fffd}");
+        let folders = [capitals.clone(), capitals.join("in")];
+        let chosen = |folder: &Path| chosen_folder(Some(folder.as_os_str()));
+        for folder in &folders {
+            assert_eq!(chosen(folder), Err(TWIN.to_owned()), "{folder:?}");
+        }
+        std::fs::remove_dir(&mangled).unwrap();
+        for folder in &folders {
+            assert_eq!(chosen(folder), Ok(text(folder)));
+        }
+    }
+
+    #[test]
+    fn a_real_replacement_character_beside_other_unicode_names_opens() {
+        let dir = temp();
+        for name in ["caf\u{fffd}", "caf\u{e9}", "caf", "caf\u{fffd}\u{fffd}"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let folder = dir.path().join("caf\u{fffd}");
+        assert_eq!(chosen_folder(Some(folder.as_os_str())), Ok(text(&folder)));
+    }
+
+    #[test]
+    fn only_the_folder_of_a_name_with_a_replacement_character_is_listed() {
+        let dir = temp();
+        let real = dir.path().join("caf\u{fffd}");
+        let inside = real.join("in");
+        std::fs::create_dir_all(&inside).unwrap();
+        let plain = dir.path().join("caf\u{e9}");
+        std::fs::create_dir(&plain).unwrap();
+        for (folder, is_listed) in [
+            (plain.clone(), false),
+            (plain.join("none"), false),
+            (real.join("none"), false),
+            (real, true),
+            (inside, true),
+        ] {
+            let folder = Some(folder.as_os_str());
+            let listed = std::cell::RefCell::new(Vec::new());
+            let answer = chosen_folder_among(folder, |at| {
+                listed.borrow_mut().push(at.to_owned());
+                names_in(at)
+            });
+            assert_eq!(answer, chosen_folder(folder));
+            let want = if is_listed { vec![dir.path()] } else { vec![] };
+            assert_eq!(listed.into_inner(), want, "{folder:?}");
+
+            // Nothing tells two folders apart then.
+            let unread = chosen_folder_among(folder, |_| Err(io::ErrorKind::Other.into()));
+            let want = if is_listed {
+                Err(TWIN.to_owned())
+            } else {
+                answer
+            };
+            assert_eq!(unread, want, "{folder:?}");
+        }
+        assert!(names_in(&dir.path().join("none")).is_err());
     }
 
     #[test]
