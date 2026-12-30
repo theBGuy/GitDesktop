@@ -1,11 +1,12 @@
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::{refuse_linked_file, refuse_off_thread};
 use crate::git::commit::{
     left_moved_hint, marker_oid, or_landed, ref_is_absent, ref_oid, ExpectedLanding, ExpectedRef,
     LandedAs,
@@ -4113,6 +4114,15 @@ pub async fn git_untrack(
     pathspecs: Vec<String>,
     ignore_patterns: Vec<String>,
 ) -> AppResult<()> {
+    git_untrack_core(&state, repo_path, pathspecs, ignore_patterns).await
+}
+
+pub(crate) async fn git_untrack_core(
+    state: &AppState,
+    repo_path: String,
+    pathspecs: Vec<String>,
+    ignore_patterns: Vec<String>,
+) -> AppResult<()> {
     let specs: Vec<&str> = pathspecs
         .iter()
         .map(|s| s.trim())
@@ -4121,9 +4131,17 @@ pub async fn git_untrack(
     if specs.is_empty() {
         return Ok(());
     }
+    // The append refuses a linked .gitignore too, but by then the files would be untracked and
+    // not ignored.
+    if ignore_patterns
+        .iter()
+        .any(|p| !crate::fsops::trim_ignore_pattern(p).is_empty())
+    {
+        refuse_off_thread(refuse_linked_file, &repo_path, ".gitignore").await?;
+    }
     let mut args: Vec<&str> = vec!["rm", "--cached", "--force", "-r", "--"];
     args.extend(specs);
-    run_git_mutating(&state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
+    run_git_mutating(state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
     crate::fsops::append_to_gitignore(repo_path, ignore_patterns).await?;
     Ok(())
 }
@@ -4362,25 +4380,23 @@ pub struct UnignoreRule {
 /// would delete both lines.
 #[tauri::command]
 pub async fn git_unignore_rules(repo_path: String, rules: Vec<UnignoreRule>) -> AppResult<()> {
-    let mut by_source: std::collections::HashMap<String, Vec<String>> =
+    let mut by_source: std::collections::HashMap<PathBuf, Vec<String>> =
         std::collections::HashMap::new();
     for r in rules {
         let pat = crate::fsops::trim_ignore_pattern(&r.pattern).to_string();
         if r.source.trim().is_empty() || pat.is_empty() {
             continue;
         }
-        by_source.entry(r.source).or_default().push(pat);
+        // An absolute source stands by itself.
+        let path = Path::new(&repo_path).join(&r.source);
+        by_source.entry(path).or_default().push(pat);
+    }
+    // All of them before the first write, so a refusal leaves every file as it is.
+    for path in by_source.keys() {
+        refuse_off_thread(refuse_linked_file, &repo_path, path).await?;
     }
 
-    for (source, patterns) in by_source {
-        let path = {
-            let p = Path::new(&source);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                Path::new(&repo_path).join(&source)
-            }
-        };
+    for (path, patterns) in by_source {
         let raw = match tokio::fs::read_to_string(&path).await {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -28946,6 +28962,181 @@ mod tests {
         git_unignore_rules(repo, vec![rule("*.log")]).await.unwrap();
         let out = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert_eq!(out, "\u{feff}build/\n");
+    }
+
+    fn rule_in(source: &str) -> UnignoreRule {
+        UnignoreRule {
+            source: source.into(),
+            pattern: "*.log".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unignore_lands_in_the_repository_or_is_refused() {
+        use crate::fsops::link_cases::{self, nothing_more, LinkedFile, Site};
+        link_cases::check(&[Site {
+            name: "git_unignore_rules",
+            file: "sub/.gitignore",
+            holds: "a\n*.log\n",
+            prepare: nothing_more,
+            act: |repo| Box::pin(git_unignore_rules(repo, vec![rule_in("sub/.gitignore")])),
+            linked_file: LinkedFile::Refused,
+        }])
+        .await;
+    }
+
+    /// A source is judged by where its file lies, however git writes it. `<base>` in a source
+    /// stands for the folder that holds the repository, `<rooted>` for it without its drive.
+    #[tokio::test]
+    async fn unignore_judges_a_source_by_the_place_of_its_file() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, Room};
+        const OUT: &[(&str, &str)] = &[("repo/shared", "repo-other")];
+        const INFO: &[(&str, &str)] = &[("repo/.git/info", "repo-other")];
+        const CONF: &[(&str, &str)] = &[("repo/conf", "repo-other/place")];
+        const OWN: &[(&str, &str)] = &[("own", "repo/shared")];
+        const OWN_OUT: &[(&str, &str)] = &[("repo/shared", "repo-other"), ("own", "repo/shared")];
+        /// The source, the links (each with its target) and the file that it names, all three
+        /// below the folder that holds the repository.
+        type Row = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            &'static str,
+        );
+        #[rustfmt::skip]
+        let mut works: Vec<Row> = vec![
+            ("../shared-ignore", &[], "shared-ignore"),
+            ("<base>/shared-ignore", &[], "shared-ignore"),
+            ("<base>/repo-other/ignore", &[], "repo-other/ignore"),
+            (".git/info/exclude", &[], "repo/.git/info/exclude"),
+            (".git/info/exclude", INFO, "repo-other/exclude"),
+            (".git/info/exclude", &[("repo/.git", "git")], "git/info/exclude"),
+            ("<base>/repo/.git/info/exclude", &[], "repo/.git/info/exclude"),
+            ("<base>/repo/.git/info/exclude", INFO, "repo-other/exclude"),
+            ("<base>/repo/shared/ignore", &[], "repo/shared/ignore"),
+            ("conf/../shared/ignore", &[], "repo/shared/ignore"),
+            ("../repo/shared/ignore", &[], "repo/shared/ignore"),
+            ("conf/../ignore", &[], "repo/ignore"),
+            ("<base>/own/ignore", OWN, "repo/shared/ignore"),
+        ];
+        // The refusal names a path below the repository's folder as it was spelled there.
+        #[rustfmt::skip]
+        let mut refused: Vec<(Row, &str)> = vec![
+            (("<base>/repo/shared/ignore", OUT, "repo-other/ignore"), "shared/ignore"),
+            (("conf/../shared/ignore", OUT, "repo-other/ignore"), "conf/../shared/ignore"),
+            (("../repo/shared/ignore", OUT, "repo-other/ignore"), "../repo/shared/ignore"),
+            (("<base>/own/ignore", OWN_OUT, "repo-other/ignore"), "<base>/own/ignore"),
+        ];
+        if cfg!(windows) {
+            // Windows collapses the `..` before it looks at the disk.
+            works.push(("conf/../ignore", CONF, "repo/ignore"));
+            works.push(("<rooted>/shared-ignore", &[], "shared-ignore"));
+        } else {
+            const CONF_GIT: &[(&str, &str)] = &[("repo/conf", "repo/.git/place")];
+            const FILE: &[(&str, &str)] = &[("ignore", "repo/shared/ignore")];
+            const FILE_OUT: &[(&str, &str)] = &[
+                ("repo/ignore", "repo-other/ignore"),
+                ("ignore", "repo/ignore"),
+            ];
+            works.push(("<base>/ignore", FILE, "repo/shared/ignore"));
+            let climbs = "conf/../ignore";
+            refused.push(((climbs, CONF, "repo-other/ignore"), climbs));
+            refused.push(((climbs, CONF_GIT, "repo/.git/ignore"), climbs));
+            refused.push((
+                ("<base>/ignore", FILE_OUT, "repo-other/ignore"),
+                "<base>/ignore",
+            ));
+        }
+        let rows = works.into_iter().map(|row| (row, None));
+        let rows = rows.chain(refused.into_iter().map(|(row, shown)| (row, Some(shown))));
+        let mut wrong = Vec::new();
+        for ((source, links, file), refused) in rows {
+            let room = Room::empty();
+            let base = slashed(&room.base);
+            let rooted = base.split_once(':').map_or("", |(_, rooted)| rooted);
+            let fill = |text: &str| text.replace("<base>", &base).replace("<rooted>", rooted);
+            let file = room.base.join(file);
+            put(&file, "a\n*.log\n");
+            for (at, target) in links {
+                let (at, target) = (room.base.join(at), room.base.join(target));
+                if at.is_dir() {
+                    std::fs::remove_dir_all(&at).unwrap();
+                }
+                if !target.exists() {
+                    std::fs::create_dir_all(&target).unwrap();
+                }
+                link(&at, &target);
+            }
+            if !links.contains(&CONF[0]) && !room.base.join("repo/conf").exists() {
+                std::fs::create_dir(room.base.join("repo/conf")).unwrap();
+            }
+            let case = format!("{source} with {links:?}");
+            let answer = git_unignore_rules(format!("{base}/repo"), vec![rule_in(&fill(source))]);
+            if let Some(shown) = refused {
+                wrong.extend(room.wrong_refusal(&case, &fill(shown), answer).await);
+                continue;
+            }
+            let answer = answer.await.map_err(|e| e.to_string());
+            let left = std::fs::read_to_string(&file).unwrap();
+            if (answer.as_ref(), left.as_str()) != (Ok(&()), "a\n") {
+                wrong.push(format!("{case}: {answer:?}, and the file holds {left:?}"));
+            }
+        }
+        assert_all_right(&wrong);
+    }
+
+    /// The order the sources are taken in is random, so one run could pass by luck.
+    #[tokio::test]
+    async fn unignore_writes_no_source_when_one_is_refused() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, Room};
+        let mut wrong = Vec::new();
+        for run in 0..20 {
+            let room = Room::empty();
+            let repo = room.base.join("repo");
+            put(&repo.join(".gitignore"), "a\n*.log\n");
+            put(&room.base.join("repo-other/.gitignore"), "a\n*.log\n");
+            link(&repo.join("sub"), &room.base.join("repo-other"));
+            let rules = vec![rule_in(".gitignore"), rule_in("sub/.gitignore")];
+            let answer = git_unignore_rules(slashed(&repo), rules);
+            let case = format!("run {run}");
+            wrong.extend(room.wrong_refusal(&case, "sub/.gitignore", answer).await);
+        }
+        assert_all_right(&wrong);
+    }
+
+    #[tokio::test]
+    async fn untrack_takes_the_file_from_the_index_and_ignores_it() {
+        let (dir, repo) = setup_repo("untrack").await;
+        let state = AppState::default();
+        let ignore = vec!["/a.txt".to_string()];
+        git_untrack_core(&state, repo.clone(), vec!["a.txt".into()], ignore)
+            .await
+            .unwrap();
+        assert_eq!(git(&repo, &["ls-files"]).await, "");
+        let ignored = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(ignored, "/a.txt\n");
+        assert!(dir.path().join("a.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untrack_with_a_linked_gitignore_changes_nothing_unless_it_appends_nothing() {
+        use crate::fsops::{led_away, link_cases::link};
+        let (dir, repo) = setup_repo("untrack-link").await;
+        let outside = tempfile::tempdir().unwrap();
+        let ignore = outside.path().join("ignore");
+        std::fs::write(&ignore, "kept\n").unwrap();
+        link(&dir.path().join(".gitignore"), &ignore);
+        let state = AppState::default();
+        let untrack = |patterns: &[&str]| {
+            let patterns = patterns.iter().map(|p| p.to_string()).collect();
+            git_untrack_core(&state, repo.clone(), vec!["a.txt".into()], patterns)
+        };
+        let refused = untrack(&["/a.txt"]).await.unwrap_err().to_string();
+        assert_eq!(refused, led_away(Path::new(".gitignore")).to_string());
+        assert_eq!(git(&repo, &["ls-files"]).await, "a.txt\n");
+        untrack(&["", "  "]).await.unwrap();
+        assert_eq!(git(&repo, &["ls-files"]).await, "");
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "kept\n");
     }
 
     fn lines(v: &[&str]) -> Vec<String> {

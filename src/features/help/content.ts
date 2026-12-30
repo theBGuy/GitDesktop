@@ -5507,7 +5507,9 @@ conversation says so when that couldn't be done or there was nothing to copy.
 A repo can also layer **extra tools** into the agent container: commit a
 \`.gitdesktop/agent.Dockerfile\` (it must start \`FROM gitdesktop-agent:latest\`), and,
 after you review and confirm it in **Settings → AI**, GitDesktop builds it into a
-per-repo image this repo's container sessions then run in.
+per-repo image this repo's container sessions then run in. When that file can't be read
+or starts differently, a session runs in the base image, and a note in the conversation
+says why.
 
 A CLI that is too old for a live session, or doesn't start one, can also run one turn at
 a time on this computer, with much the same limits. Codex stays in its sandbox there:
@@ -6228,10 +6230,13 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
   one keeps your edit and offers **Reload**. A hook whose script can't be read
   when you select it shows the reason and a **Retry**. **Save**, **Disable** and
   **Enable** stop with a notice when the terminal push guard was added or removed since
-  the list loaded, and GitDesktop never writes through a link: **Enable** and **Disable**
-  on a hook that is a link stop and say so, as does **Save** when the active hook is a
-  link. **Delete** removes a hook's active and disabled copies together. A copy that is a
-  link is removed as a link, so a file it points to elsewhere stays.
+  the list loaded. **Enable** and **Disable** on a hook that is a link stop and say so, as
+  does **Save** when the active hook is a link. When \`core.hooksPath\` names a folder in
+  your repository, all three and **Delete** also stop if a link takes that folder out of
+  the repository, into its Git folder or to a place that can't be found. A hooks folder
+  linked to another place in the repository works as usual. **Delete** removes a hook's
+  active and disabled copies together. A copy that is a link is removed as a link, so a
+  file it points to elsewhere stays.
 
 ## Hook managers
 

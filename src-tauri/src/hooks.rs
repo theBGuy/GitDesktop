@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::{refuse_linked_folder, refuse_off_thread};
 use crate::git::runner::{run_git, run_git_raw, DEFAULT_TIMEOUT};
 
 /// The client-side hooks GitDesktop surfaces, with a short description each.
@@ -590,8 +591,9 @@ impl HookWriteOutcome {
 /// there, a junction included, is removed itself, never followed; a failed removal is
 /// ignored). With an expected managed state, a hook whose
 /// managed state changed since the caller's list is left alone, and one that can't be
-/// read is the `Err`. A `<name>` that is a link is refused whatever is expected. Both
-/// refusals run before the hooks dir is created; check and write are not atomic.
+/// read is the `Err`. A hooks dir that a link leads away and a `<name>` that is a link are
+/// refused whatever is expected. Every refusal runs before the hooks dir is created; check
+/// and write are not atomic.
 #[tauri::command]
 pub async fn git_hook_write(
     repo_path: String,
@@ -607,6 +609,7 @@ pub async fn git_hook_write(
         return Ok(HookWriteOutcome::managed_changed(managed));
     }
     let path = dir.join(&name);
+    refuse_off_thread(refuse_linked_folder, &repo_path, &path).await?;
     refuse_link(&path, "saved", "save through it")?;
     tokio::fs::create_dir_all(&dir)
         .await
@@ -628,9 +631,10 @@ pub async fn git_hook_write(
 
 /// Enables/disables a hook by renaming between `<name>` and `<name>.disabled`,
 /// so the script is kept either way (git only runs the unsuffixed file). The expected
-/// managed state is checked as [`git_hook_write`] checks it, and a link at either name
-/// is refused, since the rename's checks and enable's chmod would follow it. A toggle
-/// with nothing to rename is `written`; check and rename are not atomic.
+/// managed state and the hooks dir are checked as [`git_hook_write`] checks them, and a
+/// link at either name is refused, since the rename's checks and enable's chmod would
+/// follow it. A toggle with nothing to rename is `written`; check and rename are not
+/// atomic.
 #[tauri::command]
 pub async fn git_hook_set_enabled(
     repo_path: String,
@@ -650,6 +654,7 @@ pub async fn git_hook_set_enabled(
     }
     let active = dir.join(&name);
     let disabled = dir.join(format!("{name}.disabled"));
+    refuse_off_thread(refuse_linked_folder, &repo_path, &active).await?;
     refuse_link(&active, verb, act)?;
     refuse_link(&disabled, verb, act)?;
     if enabled {
@@ -686,8 +691,9 @@ pub enum HookDeleteOutcome {
 /// hook's other name, and anything else at the path goes to the OS recycle bin, so a
 /// hand-written script can be recovered. With an
 /// expected managed state, a hook whose managed state changed since the caller's list is
-/// left alone, and one that can't be read is the `Err` with nothing deleted; the check
-/// and the delete are not atomic. A failure is a sentence naming what was already done.
+/// left alone, and one that can't be read is the `Err` with nothing deleted, as is a hooks
+/// dir that a link leads away; the check and the delete are not atomic. A failure is a
+/// sentence naming what was already done.
 #[tauri::command]
 pub async fn git_hook_delete(
     repo_path: String,
@@ -717,6 +723,7 @@ async fn hook_delete_core(
     {
         return Ok(HookDeleteOutcome::ManagedChanged { managed });
     }
+    refuse_off_thread(refuse_linked_folder, repo_path, dir.join(name)).await?;
     let name = name.to_string();
     tauri::async_runtime::spawn_blocking(move || delete_hook_files(&dir, &name, trash))
         .await
@@ -4553,5 +4560,208 @@ mod tests {
         );
         let wire = serde_json::to_value(refused.unwrap_err()).unwrap();
         assert_eq!(wire["kind"], "command", "{wire}");
+    }
+
+    // --- Hooks folders that a link leads to. ---
+
+    use crate::fsops::link_cases::{self, link, LinkedFile, Room, Site};
+
+    async fn init_with_hooks_path(repo: &str, value: &str) {
+        git_ok(repo, &["init", "-q", "--template=", "-b", "main"]).await;
+        git_ok(repo, &["config", "core.hooksPath", value]).await;
+    }
+
+    async fn save(repo: String) -> AppResult<()> {
+        let saved = git_hook_write(repo, "pre-commit".into(), "new".into(), Some(false));
+        saved.await.map(drop)
+    }
+
+    async fn switch(repo: String, on: bool) -> AppResult<()> {
+        let switched = git_hook_set_enabled(repo, "pre-commit".into(), on, Some(false));
+        switched.await.map(drop)
+    }
+
+    async fn delete(repo: String) -> AppResult<()> {
+        let remove = |path: &Path| std::fs::remove_file(path);
+        let deleted = hook_delete_core(&repo, "pre-commit", Some(false), remove);
+        deleted.await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn a_hook_change_lands_in_the_repository_or_is_refused() {
+        fn site(name: &'static str, act: fn(String) -> link_cases::Later<AppResult<()>>) -> Site {
+            Site {
+                name,
+                file: ".githooks/pre-commit",
+                holds: "old",
+                prepare: |repo| {
+                    Box::pin(async move { init_with_hooks_path(&repo, ".githooks").await })
+                },
+                act,
+                linked_file: LinkedFile::ItsOwn,
+            }
+        }
+        link_cases::check(&[
+            site("git_hook_write", |repo| Box::pin(save(repo))),
+            site("git_hook_set_enabled", |repo| Box::pin(switch(repo, false))),
+            site("git_hook_delete", |repo| Box::pin(delete(repo))),
+        ])
+        .await;
+    }
+
+    /// Saves, disables, enables and deletes a hook, each seen in `folder`.
+    async fn assert_hooks_land(case: &str, repo: &str, folder: &Path) {
+        let holds = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+        let now = || (holds("pre-commit"), holds("pre-commit.disabled"));
+        let new = || Some("new".to_string());
+        save(repo.into()).await.unwrap();
+        assert_eq!(now(), (new(), None), "{case}: saved");
+        switch(repo.into(), false).await.unwrap();
+        assert_eq!(now(), (None, new()), "{case}: disabled");
+        switch(repo.into(), true).await.unwrap();
+        assert_eq!(now(), (new(), None), "{case}: enabled");
+        delete(repo.into()).await.unwrap();
+        assert_eq!(now(), (None, None), "{case}: deleted");
+    }
+
+    /// A repository whose hooks folder is `value`, with `links` below the folder that holds it.
+    async fn room_with_hooks(value: &str, links: &[(&str, &str)]) -> (Room, String) {
+        let room = Room::empty();
+        let repo = slashed(&room.base.join("repo"));
+        let value = value.replace("<base>", &slashed(&room.base));
+        init_with_hooks_path(&repo, &value).await;
+        for (at, target) in links {
+            let (at, target) = (room.base.join(at), room.base.join(target));
+            if at.is_dir() {
+                std::fs::rename(&at, &target).unwrap();
+            }
+            std::fs::create_dir_all(&target).unwrap();
+            link(&at, &target);
+        }
+        (room, repo)
+    }
+
+    #[tokio::test]
+    async fn a_hooks_folder_that_is_the_users_own_setting_works_through_a_link() {
+        const OUT: &str = "repo-other";
+        const INSIDE: &str = "repo/tools/hooks";
+        type Links = &'static [(&'static str, &'static str)];
+        let rows: [(&str, Links, &str); 7] = [
+            (".githooks", &[("repo/.githooks", INSIDE)], INSIDE),
+            ("<base>/repo/.git/hooks", &[("repo/.git/hooks", OUT)], OUT),
+            (".git/hooks", &[("repo/.git", "git")], "git/hooks"),
+            ("<base>/repo-other", &[], OUT),
+            ("<base>/own", &[("own", OUT)], OUT),
+            ("<base>/own", &[("own", INSIDE)], INSIDE),
+            (
+                "<base>/own",
+                &[("repo/.git/hooks", OUT), ("own", "repo/.git/hooks")],
+                OUT,
+            ),
+        ];
+        for (value, links, folder) in rows {
+            let (room, repo) = room_with_hooks(value, links).await;
+            let case = format!("{value} with {links:?}");
+            assert_hooks_land(&case, &repo, &room.base.join(folder)).await;
+            assert!(room.base.join("repo-other/kept").is_file(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_change_through_the_users_own_link_is_refused_when_a_link_there_leads_away() {
+        let mut wrong = Vec::new();
+        for links in [
+            [("repo/hk", "repo-other"), ("own", "repo/hk")],
+            [("repo/hk", "repo/.git/place"), ("own", "repo/hk")],
+        ] {
+            let (room, repo) = room_with_hooks("<base>/own", &links).await;
+            let file = room.base.join("own/pre-commit");
+            link_cases::put(&file, "old");
+            let answers: [link_cases::Later<AppResult<()>>; 3] = [
+                Box::pin(save(repo.clone())),
+                Box::pin(switch(repo.clone(), false)),
+                Box::pin(delete(repo.clone())),
+            ];
+            for (act, answer) in ["save", "switch", "delete"].iter().zip(answers) {
+                let case = format!("{act}, {links:?}");
+                wrong.extend(room.wrong_refusal(&case, &slashed(&file), answer).await);
+            }
+        }
+        link_cases::assert_all_right(&wrong);
+    }
+
+    /// The kernel looks up a `..` at the place that the link before it leads to, and a folder that
+    /// is missing before one is made on the way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hooks_folder_behind_a_link_and_a_climb_is_judged_as_it_is_opened() {
+        const MISSING: &str = "missing";
+        const PLAIN: &str = "a plain folder";
+        const CIRCLE: &str = "a link in a circle";
+        const GONE: &str = "repo-other/gone";
+        const CLIMB: &str = "tools/../hk";
+        const THROUGH_NEW: &str = "tools/new/../../hk";
+        const PAST_NEW: &str = "tools/../new/../hk";
+        const BY_NAME: &str = "tools/new/../../repo/hk";
+        let mut wrong = Vec::new();
+        for (value, tools, lands) in [
+            (CLIMB, "repo-other/place", None),
+            (CLIMB, "repo/.git/place", None),
+            (CLIMB, GONE, None),
+            (CLIMB, CIRCLE, None),
+            (THROUGH_NEW, "repo-other/place", None),
+            (THROUGH_NEW, GONE, None),
+            (PAST_NEW, "repo-other/place", None),
+            (BY_NAME, "repo-other", None),
+            (CLIMB, "repo/sub/place", Some("repo/sub/hk")),
+            (THROUGH_NEW, "repo/sub/place", Some("repo/sub/hk")),
+            (PAST_NEW, "repo/sub/place", Some("repo/sub/hk")),
+            (CLIMB, PLAIN, Some("repo/hk")),
+            (THROUGH_NEW, PLAIN, Some("repo/hk")),
+            (PAST_NEW, PLAIN, Some("repo/hk")),
+            (CLIMB, MISSING, Some("repo/hk")),
+            (THROUGH_NEW, MISSING, Some("repo/hk")),
+            (PAST_NEW, MISSING, Some("repo/hk")),
+        ] {
+            let layout = format!("{value}, tools {tools}");
+            let room = Room::empty();
+            let repo = slashed(&room.base.join("repo"));
+            init_with_hooks_path(&repo, value).await;
+            let (at, hop) = (room.base.join("repo/tools"), room.base.join("repo/hop"));
+            match tools {
+                MISSING => {}
+                PLAIN => std::fs::create_dir(&at).unwrap(),
+                CIRCLE => {
+                    link(&at, &hop);
+                    link(&hop, &at);
+                }
+                GONE => link(&at, &room.base.join(GONE)),
+                target => {
+                    std::fs::create_dir_all(room.base.join(target)).unwrap();
+                    link(&at, &room.base.join(target));
+                }
+            }
+            if let Some(lands) = lands {
+                assert_hooks_land(&layout, &repo, &room.base.join(lands)).await;
+                continue;
+            }
+            if at.exists() {
+                // Where the change would land without the refusal.
+                let (_, last) = value.rsplit_once("../").unwrap();
+                let lands = room.base.join(tools).join("..").join(last);
+                link_cases::put(&lands.join("pre-commit"), "old");
+            }
+            let answers: [link_cases::Later<AppResult<()>>; 3] = [
+                Box::pin(save(repo.clone())),
+                Box::pin(switch(repo.clone(), false)),
+                Box::pin(delete(repo.clone())),
+            ];
+            for (act, answer) in ["save", "switch", "delete"].iter().zip(answers) {
+                let case = format!("{act}, {layout}");
+                let named = format!("{value}/pre-commit");
+                wrong.extend(room.wrong_refusal(&case, &named, answer).await);
+            }
+        }
+        link_cases::assert_all_right(&wrong);
     }
 }

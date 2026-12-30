@@ -522,9 +522,11 @@ function ReviewDialog({
             <span>{error}</span>
           </p>
         )}
-        <pre className="max-h-72 overflow-auto whitespace-pre rounded-md border border-border bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">
-          {dockerfile}
-        </pre>
+        {dockerfile && (
+          <pre className="max-h-72 overflow-auto whitespace-pre rounded-md border border-border bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">
+            {dockerfile}
+          </pre>
+        )}
         {canBuild && !basePresent && (
           <p className="flex items-start gap-1.5 text-xs text-foreground">
             <WarningCircleIcon

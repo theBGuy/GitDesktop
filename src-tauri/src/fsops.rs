@@ -341,6 +341,175 @@ pub(crate) fn remove_entry(path: &Path) -> std::io::Result<()> {
     std::fs::remove_file(path)
 }
 
+/// The part both sentences about such a file share.
+pub(crate) const LED_AWAY: &str = "a link on the way leads out of this repository, into its Git folder, or to a place that can't be found";
+
+/// The refusal for `path`, as it is to be shown.
+pub(crate) fn led_away(path: &Path) -> AppError {
+    let slashed = path
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let shown = crate::git::ops::discard_shown(&slashed);
+    AppError::Command(format!("GitDesktop didn't change {shown}: {LED_AWAY}."))
+}
+
+/// Refuses a change to a file that a link in the working tree leads out of the repository, into
+/// its git folder or to nothing. `path` is taken from the folder of `repo`, so an absolute one
+/// stands by itself; a link at the file itself counts.
+/// Check and write aren't one step: a program that runs in the folder can put a link in between.
+pub(crate) fn refuse_linked_file(repo: &str, path: &Path) -> AppResult<()> {
+    refuse_when(is_led_away(repo, path)?, repo, path)
+}
+
+/// The same for a change to the entry itself, which follows no link at `path`: only the folders
+/// above it count.
+pub(crate) fn refuse_linked_folder(repo: &str, path: &Path) -> AppResult<()> {
+    refuse_when(leads_away(repo, path, false)?, repo, path)
+}
+
+fn refuse_when(is_led_away: bool, repo: &str, path: &Path) -> AppResult<()> {
+    match is_led_away {
+        true => Err(led_away(path.strip_prefix(repo).unwrap_or(path))),
+        false => Ok(()),
+    }
+}
+
+/// One of the two refusals above, on a blocking thread.
+pub(crate) async fn refuse_off_thread(
+    refuse: fn(&str, &Path) -> AppResult<()>,
+    repo: &str,
+    path: impl Into<PathBuf>,
+) -> AppResult<()> {
+    let (repo, path) = (repo.to_string(), path.into());
+    tokio::task::spawn_blocking(move || refuse(&repo, &path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Whether a link leads `path` away, for a reader with words of its own. One in `.git`, or on the
+/// user's own way to the repository, never does. What can't be told in the working tree is an error
+/// or a yes. Not recognised, in a path that only the user can set: a network path where the
+/// repository is opened by its drive, or the other way round; a `..` that climbs out from the place
+/// a link inside leads to; and on Windows another name for `.git` behind such a link.
+pub(crate) fn is_led_away(repo: &str, path: &Path) -> std::io::Result<bool> {
+    leads_away(repo, path, true)
+}
+
+/// [`is_led_away`], where the last name counts only with `include_leaf`. Windows cuts dots and
+/// spaces off a name, and more of them where the name ends a path. A write opens the file, and
+/// makes each folder above it by a path that ends there, so each of these paths is walked.
+fn leads_away(repo: &str, path: &Path, include_leaf: bool) -> std::io::Result<bool> {
+    let path = Path::new(repo).join(path);
+    path.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let repo = std::path::absolute(repo)?;
+    let mut walked = PathBuf::new();
+    for (above, path) in path.ancestors().enumerate() {
+        let mut opened = std::path::absolute(path)?;
+        // The repository's folder is there, so nothing above it is made.
+        if repo.starts_with(&opened) {
+            break;
+        }
+        // Only now: as the last name of a path, the folder's own would be cut differently.
+        if above == 0 && !include_leaf {
+            opened.pop();
+        }
+        if walked.starts_with(&opened) {
+            continue;
+        }
+        walked = opened;
+        #[cfg(windows)]
+        let Some(walked) = verbatim_path(&walked) else {
+            // A device is no place on the disk.
+            continue;
+        };
+        if passes_out(&repo, &walked, 64)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The walk along `path`, name after name, each link followed before the next: a `..` goes up from
+/// the place that the part before it leads to, and a missing folder counts as made. `steps` is how
+/// many of the user's own links may still come, more than a system follows.
+fn passes_out(repo: &Path, path: &Path, steps: u8) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    use std::path::Component::{Normal, ParentDir};
+    #[cfg(windows)]
+    let repo = &verbatim_path(repo).ok_or(std::io::ErrorKind::InvalidInput)?;
+    // A link can spell `.git` in another case where the disk ignores it.
+    let is_git = |name: &std::ffi::OsStr| name.eq_ignore_ascii_case(".git");
+    let climbs = path.components().any(|part| part == ParentDir);
+    // The way to the repository's own folder is the user's.
+    let (mut at, rest) = match path.strip_prefix(repo) {
+        Ok(below) if !climbs => (repo.to_path_buf(), below),
+        _ => (PathBuf::new(), path),
+    };
+    // Whether a link of the working tree led here, and whether the folder refused a look.
+    let (mut led, mut shut) = (false, false);
+    let mut parts = rest.components();
+    while let Some(part) = parts.next() {
+        if part == ParentDir {
+            at.pop();
+            led = false;
+            continue;
+        }
+        at.push(part);
+        let Normal(name) = part else { continue };
+        if led && is_git(name) {
+            return Ok(true);
+        }
+        let look = at.symlink_metadata();
+        let plain = match &look {
+            Ok(there) => !there.is_symlink(),
+            Err(e) => matches!(e.kind(), NotFound | NotADirectory),
+        };
+        if plain {
+            shut = false;
+            continue;
+        }
+        let tree = std::fs::canonicalize(repo)?;
+        let in_tree = match std::fs::canonicalize(at.parent().unwrap_or(&at)) {
+            Ok(folder) => folder.strip_prefix(&tree).is_ok_and(|below| {
+                let first = below.iter().next().unwrap_or(name);
+                first != ".git" && !(cfg!(windows) && is_git(first))
+            }),
+            // What lies below a folder elsewhere lies elsewhere.
+            Err(_) if shut => false,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = look {
+            if in_tree {
+                return Err(e);
+            }
+            // Windows can still let a write through there. Elsewhere it fails by itself.
+            shut = true;
+        } else if in_tree {
+            let stays = |real: &PathBuf| {
+                let below = real.strip_prefix(&tree);
+                below.is_ok_and(|below| !below.iter().any(is_git))
+            };
+            match std::fs::canonicalize(&at).ok().filter(stays) {
+                Some(real) => at = real,
+                None => return Ok(true),
+            }
+            led = true;
+        } else {
+            // The user's own. Only one step, since the next link can be one of the tree's.
+            let Some(steps) = steps.checked_sub(1) else {
+                return Ok(true);
+            };
+            let target = std::fs::read_link(&at)?;
+            at.pop();
+            let onward = at.join(target).join(parts.as_path());
+            #[cfg(windows)]
+            let onward = verbatim_path(&onward).ok_or(std::io::ErrorKind::InvalidInput)?;
+            return passes_out(repo, &onward, steps);
+        }
+    }
+    Ok(false)
+}
+
 /// An open folder, closed when dropped.
 #[cfg(unix)]
 struct OpenFolder(std::ptr::NonNull<libc::DIR>);
@@ -684,6 +853,7 @@ pub async fn append_to_gitignore(repo_path: String, patterns: Vec<String>) -> Ap
         return Ok(0);
     }
 
+    refuse_off_thread(refuse_linked_file, &repo_path, ".gitignore").await?;
     let path = Path::new(&repo_path).join(".gitignore");
     let mut content = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
@@ -2102,8 +2272,359 @@ pub(crate) mod test_support {
     }
 }
 
+/// For the test of every function that changes a repository file: the file reached through a link
+/// in each way that is refused and each that isn't.
+#[cfg(test)]
+pub(crate) mod link_cases {
+    use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+
+    use super::led_away;
+    use crate::error::AppResult;
+
+    pub(crate) type Later<T> = Pin<Box<dyn Future<Output = T>>>;
+
+    /// One function that changes a repository file.
+    pub(crate) struct Site {
+        pub name: &'static str,
+        /// The file it changes, as its refusal names it.
+        pub file: &'static str,
+        /// What that file holds where it is there already; `act` changes it.
+        pub holds: &'static str,
+        /// What the repository needs besides its folders.
+        pub prepare: fn(String) -> Later<()>,
+        pub act: fn(String) -> Later<AppResult<()>>,
+        pub linked_file: LinkedFile,
+    }
+
+    /// What becomes of a file that is a link itself.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum LinkedFile {
+        /// Refused like a linked folder.
+        Refused,
+        /// The link goes and its target stays.
+        Goes,
+        /// The function has its own answer, and its own test.
+        ItsOwn,
+    }
+
+    pub(crate) fn nothing_more(_repo: String) -> Later<()> {
+        Box::pin(async {})
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Leads {
+        /// To a place that holds the file.
+        ToTheFile,
+        /// To a folder without it.
+        ToAnEmptyFolder,
+        /// Over a second link, to a place that holds the file.
+        OverAnother,
+        ToNothing,
+        InACircle,
+    }
+
+    struct Way {
+        name: &'static str,
+        /// The link's target below the folder that holds the repository.
+        target: &'static str,
+        leads: Leads,
+        /// The repository's own folder is reached through a link.
+        linked_repo: bool,
+    }
+
+    const fn way(name: &'static str, target: &'static str, leads: Leads) -> Way {
+        Way {
+            name,
+            target,
+            leads,
+            linked_repo: false,
+        }
+    }
+
+    // The folder beside the repository begins with its name.
+    const AWAY: [Way; 7] = [
+        way("out", "repo-other/place", Leads::ToTheFile),
+        way(
+            "out, no file there",
+            "repo-other/place",
+            Leads::ToAnEmptyFolder,
+        ),
+        way("into .git", "repo/.git/place", Leads::ToTheFile),
+        way("over a link, out", "repo-other/place", Leads::OverAnother),
+        way("to nothing", "repo-other/gone", Leads::ToNothing),
+        way("in a circle", "", Leads::InACircle),
+        Way {
+            linked_repo: true,
+            ..way(
+                "out of a linked repository",
+                "repo-other/place",
+                Leads::ToTheFile,
+            )
+        },
+    ];
+    const INSIDE: [Way; 4] = [
+        way("inside", "repo/tools/place", Leads::ToTheFile),
+        way(
+            "inside, no file there",
+            "repo/tools/place",
+            Leads::ToAnEmptyFolder,
+        ),
+        way(
+            "over a link, inside",
+            "repo/tools/place",
+            Leads::OverAnother,
+        ),
+        Way {
+            linked_repo: true,
+            ..way(
+                "inside a linked repository",
+                "repo/tools/place",
+                Leads::ToTheFile,
+            )
+        },
+    ];
+
+    /// Every case for every site, with the folder of its file as the link and, on unix, the file.
+    pub(crate) async fn check(sites: &[Site]) {
+        let mut wrong = Vec::new();
+        for site in sites {
+            let folder = Path::new(site.file).parent().unwrap().to_str().unwrap();
+            if !folder.is_empty() {
+                wrong.extend(wrong_through(site, folder).await);
+            }
+            // A link to a file needs a right on Windows.
+            match site.linked_file {
+                LinkedFile::Refused if cfg!(unix) => {
+                    wrong.extend(wrong_through(site, site.file).await)
+                }
+                LinkedFile::Goes if cfg!(unix) => {
+                    wrong.extend(wrong_when_the_link_goes(site).await)
+                }
+                _ => {}
+            }
+        }
+        assert_all_right(&wrong);
+    }
+
+    pub(crate) fn assert_all_right(wrong: &[String]) {
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// The cases that go wrong when `link`, the site's file or a folder above it, is a link.
+    pub(crate) async fn wrong_through(site: &Site, link: &str) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let as_file = link == site.file;
+        let fits = |way: &&Way| !as_file || way.leads != Leads::ToAnEmptyFolder;
+        for way in AWAY.iter().filter(fits) {
+            let room = Room::new(site, way).await;
+            room.link(site, link, way);
+            let case = format!("{}, {link} {}", site.name, way.name);
+            wrong.extend(
+                room.wrong_refusal(&case, site.file, (site.act)(room.repo(way)))
+                    .await,
+            );
+        }
+        for way in INSIDE.iter().filter(fits) {
+            // The same change where nothing is a link says what the change is.
+            let plain = Room::new(site, way).await;
+            if way.leads != Leads::ToAnEmptyFolder {
+                put(&plain.base.join("repo").join(site.file), site.holds);
+            }
+            let before = snapshot(&plain.base.join("repo").join(link));
+            let answer = (site.act)(plain.repo(way)).await.map_err(|e| e.to_string());
+            let expected = (answer, snapshot(&plain.base.join("repo").join(link)));
+            if way.leads != Leads::ToAnEmptyFolder && expected.1 == before {
+                wrong.push(format!(
+                    "{}: changes nothing even without a link",
+                    site.name
+                ));
+            }
+            let room = Room::new(site, way).await;
+            room.link(site, link, way);
+            let answer = (site.act)(room.repo(way)).await.map_err(|e| e.to_string());
+            let got = (answer, snapshot(&room.base.join(way.target)));
+            if got != expected || expected.0.is_err() {
+                wrong.push(format!(
+                    "{}, {link} {}: got {got:?}, not {expected:?}",
+                    site.name, way.name
+                ));
+            }
+        }
+        wrong
+    }
+
+    async fn wrong_when_the_link_goes(site: &Site) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for way in AWAY
+            .iter()
+            .filter(|way| way.leads != Leads::ToAnEmptyFolder)
+        {
+            let room = Room::new(site, way).await;
+            room.link(site, site.file, way);
+            let mut expected = snapshot(&room.base);
+            expected.remove(&Path::new("repo").join(site.file)).unwrap();
+            let answer = (site.act)(room.repo(way)).await.map_err(|e| e.to_string());
+            if answer.is_err() || snapshot(&room.base) != expected {
+                wrong.push(format!(
+                    "{}, the file {}: more or less than the link went: {answer:?}",
+                    site.name, way.name
+                ));
+            }
+        }
+        wrong
+    }
+
+    /// A folder with a repository in it and another beside it.
+    pub(crate) struct Room {
+        _dir: tempfile::TempDir,
+        pub base: PathBuf,
+    }
+
+    impl Room {
+        pub(crate) fn empty() -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("gd-file-links-")
+                .tempdir()
+                .unwrap();
+            let base = dir.path().to_path_buf();
+            put(&base.join("repo/.git/kept"), "kept");
+            put(&base.join("repo-other/kept"), "kept");
+            Self { _dir: dir, base }
+        }
+
+        async fn new(site: &Site, way: &Way) -> Self {
+            let room = Self::empty();
+            (site.prepare)(slashed(&room.base.join("repo"))).await;
+            if way.linked_repo {
+                link(&room.base.join("alias"), &room.base.join("repo"));
+            }
+            room
+        }
+
+        fn repo(&self, way: &Way) -> String {
+            let name = if way.linked_repo { "alias" } else { "repo" };
+            slashed(&self.base.join(name))
+        }
+
+        fn link(&self, site: &Site, at: &str, way: &Way) {
+            let rest = Path::new(site.file).strip_prefix(at).unwrap();
+            let (at, hop) = (self.base.join("repo").join(at), self.base.join("repo/hop"));
+            let target = self.base.join(way.target);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let file = match rest.as_os_str().is_empty() {
+                true => target.clone(),
+                false => target.join(rest),
+            };
+            match way.leads {
+                Leads::ToTheFile => put(&file, site.holds),
+                Leads::ToAnEmptyFolder => std::fs::create_dir_all(&target).unwrap(),
+                Leads::OverAnother => {
+                    put(&file, site.holds);
+                    link(&hop, &target);
+                    return link(&at, &hop);
+                }
+                Leads::ToNothing => return link_to_nothing(&at, &target),
+                Leads::InACircle => {
+                    link_to_nothing(&at, &hop);
+                    return link(&hop, &at);
+                }
+            }
+            link(&at, &target);
+        }
+
+        /// What is wrong with an answer that should be the refusal of `file` and leave every
+        /// file, folder and link as it is.
+        pub(crate) async fn wrong_refusal(
+            &self,
+            case: &str,
+            file: &str,
+            answer: impl Future<Output = AppResult<()>>,
+        ) -> Vec<String> {
+            let before = snapshot(&self.base);
+            let answer = answer.await.map_err(|e| e.to_string());
+            let refusal = Err(led_away(Path::new(file)).to_string());
+            let mut wrong = Vec::new();
+            if answer != refusal {
+                wrong.push(format!("{case}: answered {answer:?}, not {refusal:?}"));
+            }
+            let after = snapshot(&self.base);
+            if after != before {
+                let changed: Vec<_> = before
+                    .keys()
+                    .chain(after.keys())
+                    .filter(|path| before.get(*path) != after.get(*path))
+                    .collect();
+                wrong.push(format!("{case}: changed {changed:?}"));
+            }
+            wrong
+        }
+    }
+
+    pub(crate) fn slashed(path: &Path) -> String {
+        path.to_str().unwrap().replace('\\', "/")
+    }
+
+    pub(crate) fn put(file: &Path, text: &str) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    /// Makes `at` a link to `target`, on Windows a junction to a folder.
+    pub(crate) fn link(at: &Path, target: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(at, target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    fn link_to_nothing(at: &Path, target: &Path) {
+        std::fs::create_dir(target).unwrap();
+        link(at, target);
+        std::fs::remove_dir(target).unwrap();
+    }
+
+    /// Every file, folder and link at `root` and below, with what it holds or leads to.
+    pub(crate) fn snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
+        let mut found = BTreeMap::new();
+        let mut open = vec![PathBuf::new()];
+        while let Some(rel) = open.pop() {
+            let path = match rel.as_os_str().is_empty() {
+                true => root.to_path_buf(),
+                false => root.join(&rel),
+            };
+            let Ok(there) = path.symlink_metadata() else {
+                continue;
+            };
+            let holds = if there.is_symlink() {
+                format!("link to {:?}", std::fs::read_link(&path).unwrap())
+            } else if there.is_dir() {
+                let entries = std::fs::read_dir(&path).unwrap();
+                open.extend(entries.map(|entry| rel.join(entry.unwrap().file_name())));
+                "folder".into()
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                format!("file {}", bytes.escape_ascii())
+            };
+            // A folder that isn't there and an empty one hold the same.
+            if !rel.as_os_str().is_empty() || holds != "folder" {
+                found.insert(rel, holds);
+            }
+        }
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::link_cases::{self, link, nothing_more, put, LinkedFile, Room, Site};
     use super::*;
 
     #[test]
@@ -3982,6 +4503,570 @@ mod tests {
         assert_eq!(added, 0);
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn append_gitignore_lands_in_the_repository_or_is_refused() {
+        link_cases::check(&[Site {
+            name: "append_to_gitignore",
+            file: ".gitignore",
+            holds: "target/\n",
+            prepare: nothing_more,
+            act: |repo| {
+                Box::pin(async {
+                    append_to_gitignore(repo, vec!["*.log".into()])
+                        .await
+                        .map(drop)
+                })
+            },
+            linked_file: LinkedFile::Refused,
+        }])
+        .await;
+    }
+
+    #[test]
+    fn is_led_away_answers_by_the_place_a_path_leads_to() {
+        let room = Room::empty();
+        let repo = room.base.join("repo");
+        put(&repo.join("plain/file"), "");
+        put(&repo.join("tools/.GIT/file"), "");
+        link(&repo.join("out"), &room.base.join("repo-other"));
+        link(&repo.join("into"), &repo.join("plain"));
+        link(&repo.join("nested"), &repo.join("tools/.GIT"));
+        link(&repo.join("root"), &repo);
+        link(&repo.join(".git/out"), &room.base.join("repo-other"));
+        let mut rows = vec![
+            ("", false),
+            (".", false),
+            ("plain/file", false),
+            ("plain/file/below", false),
+            ("missing/file", false),
+            ("./out/file", true),
+            ("out", true),
+            ("out/a/b/c", true),
+            ("into/a/b/c", false),
+            ("into/file", false),
+            ("nested/file", true),
+            ("root/plain/file", false),
+            ("root/.git/file", true),
+            ("root/out/file", true),
+            (".git/out/file", false),
+            ("../repo-other/kept", false),
+            ("plain/../file", false),
+            ("plain/../out/file", true),
+            ("..", false),
+            ("/plain", false),
+        ];
+        if cfg!(windows) {
+            rows.extend([("C:plain", false), (r"C:plain", false)]);
+        }
+        // On macOS the answer rests on how the system spells the resolved folder.
+        if !cfg!(target_os = "macos") {
+            rows.push((".GIT/out/file", false));
+        }
+        let repo = repo.to_str().unwrap();
+        for (rel, away) in rows {
+            let got = is_led_away(repo, Path::new(rel));
+            assert_eq!(got.map_err(|e| e.to_string()), Ok(away), "{rel}");
+        }
+    }
+
+    /// Windows cuts a dot or spaces off a name, but not always: a link can have such a name.
+    #[cfg(windows)]
+    #[test]
+    fn is_led_away_reads_a_name_that_windows_cuts_as_windows_opens_it() {
+        let room = Room::empty();
+        let base = room.base.clone();
+        let repo = base.join("repo");
+        put(&repo.join("plain/file"), "");
+        link(&repo.join("out"), &base.join("repo-other"));
+        let renamed = |from: PathBuf, to: &str| {
+            let to = verbatim_path(&repo.join(to)).unwrap();
+            std::fs::rename(verbatim_path(&from).unwrap(), to).unwrap();
+        };
+        for name in ["space ", "dots.."] {
+            let (as_link, as_folder) = (repo.join("a link"), repo.join("a folder"));
+            link(&as_link, &base.join("repo-other"));
+            renamed(as_link, name);
+            std::fs::create_dir(&as_folder).unwrap();
+            renamed(as_folder, &format!("plain/{name}"));
+        }
+        let mut wrong = Vec::new();
+        for (rel, away) in [
+            ("out./file", true),
+            ("out /file", true),
+            ("space /file", true),
+            ("space /new/file", true),
+            ("dots../file", true),
+            ("dots../new/file", true),
+            ("space/file", false),
+            ("plain./file", false),
+            ("plain./missing", false),
+            ("plain/space /file", false),
+            ("plain/space /new/file", false),
+            ("plain/dots../file", false),
+            ("plain/dots../new/file", false),
+            ("missing./file", false),
+            (".git/file", false),
+            (".git./file", false),
+            ("nul", false),
+            ("plain/nul", false),
+        ] {
+            let (repo, rel) = (repo.to_str().unwrap(), Path::new(rel));
+            let file = is_led_away(repo, rel).map_err(|e| e.to_string());
+            if file != Ok(away) {
+                wrong.push(format!("{rel:?}, the file: got {file:?}, not {away}"));
+            }
+            let folder = refuse_linked_folder(repo, rel).map_err(|e| e.to_string());
+            let expected = match away {
+                true => Err(led_away(rel).to_string()),
+                false => Ok(()),
+            };
+            if folder != expected {
+                wrong.push(format!(
+                    "{rel:?}, its folder: got {folder:?}, not {expected:?}"
+                ));
+            }
+        }
+        link_cases::assert_all_right(&wrong);
+        drop(room);
+        assert!(!base.exists(), "the folder with those names is gone");
+    }
+
+    /// What becomes of a change in one layout.
+    #[derive(Clone, Copy, Debug)]
+    enum Fate {
+        /// Refused, whether the last name counts or not.
+        Refused,
+        /// Refused only where the last name counts.
+        RefusedAtTheFile,
+        /// Passes, and a real write changes this file alone, below the folder with the repository.
+        Lands(&'static str),
+        /// Passes, and a real write fails by itself.
+        Fails,
+        /// Passes. What a write to a device does depends on the Windows version.
+        #[cfg(windows)]
+        Device,
+    }
+    use Fate::{Fails, Lands, Refused, RefusedAtTheFile};
+
+    /// The repository as it is opened, the path as a change names it, the links (each with its
+    /// target, both below the folder with the repository) and the fate. `<base>` is that folder.
+    type Layout = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        Fate,
+    );
+
+    /// The folder with the repository `repo` and the folder `out` beside it.
+    fn laid_out(links: &[(&str, &str)]) -> (Room, PathBuf) {
+        let room = Room::empty();
+        // A junction names its target in the long form.
+        let base = dunce::canonicalize(&room.base).unwrap();
+        for folder in [
+            "repo/.git/place",
+            "repo/sub/deep",
+            "repo/vendor/.git",
+            "out/place",
+        ] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        for file in ["repo/.git/here", "repo/sub/here", "out/here"] {
+            put(&base.join(file), "");
+        }
+        for (at, target) in links {
+            let at = base.join(at);
+            if at.is_dir() {
+                std::fs::remove_dir_all(&at).unwrap();
+            }
+            // Neither the link's name nor its target's is cut, and the target can be missing.
+            #[cfg(windows)]
+            crate::git::junctions::test_support::make_link(
+                &verbatim_path(&at).unwrap(),
+                &base.join(target).to_str().unwrap().replace('/', "\\"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            link(&at, &base.join(target));
+        }
+        (room, base)
+    }
+
+    /// The files below `base` that differ between two looks at it.
+    fn files_changed(base: &Path, change: impl FnOnce()) -> Vec<String> {
+        #[cfg(windows)]
+        let base = &verbatim_path(base).unwrap();
+        let before = link_cases::snapshot(base);
+        change();
+        link_cases::snapshot(base)
+            .into_iter()
+            .filter(|(path, holds)| holds.starts_with("file ") && before.get(path) != Some(holds))
+            .map(|(path, _)| link_cases::slashed(&path))
+            .collect()
+    }
+
+    fn check_layouts(layouts: &[Layout], fill: impl Fn(&str, &Path) -> String) {
+        let mut wrong = Vec::new();
+        for (repo, path, links, fate) in layouts {
+            let (_room, base) = laid_out(links);
+            let case = format!("{path:?} in {repo:?} with {links:?}");
+            let repo = match fill(repo, &base) {
+                filled if filled == *repo => format!("{}/{repo}", link_cases::slashed(&base)),
+                filled => filled,
+            };
+            let path = PathBuf::from(fill(path, &base));
+            let answer = |leaf| leads_away(&repo, &path, leaf).map_err(|e| e.to_string());
+            let got = (answer(true), answer(false));
+            let expected = match fate {
+                Refused => (Ok(true), Ok(true)),
+                RefusedAtTheFile => (Ok(true), Ok(false)),
+                _ => (Ok(false), Ok(false)),
+            };
+            if got != expected {
+                wrong.push(format!("{case}: got {got:?}, not {expected:?}"));
+            }
+            let lands = match fate {
+                Lands(file) => vec![file.to_string()],
+                Fails => Vec::new(),
+                _ => continue,
+            };
+            let mut written = Ok(());
+            let changed = files_changed(&base, || {
+                let file = Path::new(&repo).join(&path);
+                written = std::fs::create_dir_all(file.parent().unwrap()).and_then(|()| {
+                    use std::io::Write;
+                    let mut open = std::fs::OpenOptions::new();
+                    open.append(true).create(true).open(&file)?.write_all(b"x")
+                });
+            });
+            if changed != lands || written.is_err() != lands.is_empty() {
+                wrong.push(format!(
+                    "{case}: a write gave {written:?} and changed {changed:?}, not {lands:?}"
+                ));
+            }
+        }
+        link_cases::assert_all_right(&wrong);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_is_refused_by_the_place_that_unix_opens() {
+        #[rustfmt::skip]
+        let layouts: &[Layout] = &[
+            // The app's own files.
+            ("repo", ".gitignore", &[], Lands("repo/.gitignore")),
+            ("repo", ".gitignore", &[("repo/.gitignore", "out/new")], RefusedAtTheFile),
+            ("repo", ".gitignore", &[("repo/.gitignore", "gone/new")], RefusedAtTheFile),
+            ("repo", ".gitignore", &[("repo/.gitignore", "repo/.gitignore")], RefusedAtTheFile),
+            ("repo", ".gitignore", &[("repo/.gitignore", "repo/sub/new")], RefusedAtTheFile),
+            ("repo", ".gitignore", &[("repo/.gitignore", "repo/sub/here")], Lands("repo/sub/here")),
+            ("repo", ".gitignore", &[("repo/.gitignore", "repo/.git/here")], RefusedAtTheFile),
+            ("repo", ".gitignore", &[("repo/.gitignore", "out/here")], RefusedAtTheFile),
+            ("repo", ".gitdesktop/a/b/x", &[("repo/.gitdesktop", "out")], Refused),
+            ("repo", ".gitdesktop/a/b/x", &[("repo/.gitdesktop", "repo/sub")], Lands("repo/sub/a/b/x")),
+            ("repo", ".gitdesktop/x", &[("repo/.gitdesktop", "repo/hop"), ("repo/hop", "repo/sub")], Lands("repo/sub/x")),
+            ("repo", ".gitdesktop/x", &[("repo/.gitdesktop", "repo/hop"), ("repo/hop", "out")], Refused),
+            // The end counts, also when a link outside is on the way.
+            ("repo", ".gitdesktop/x", &[("repo/.gitdesktop", "back"), ("back", "repo/sub")], Lands("repo/sub/x")),
+            // Hooks folders.
+            ("repo", ".githooks/x", &[("repo/.githooks", "repo/sub")], Lands("repo/sub/x")),
+            ("repo", ".githooks/x", &[("repo/.githooks", "out")], Refused),
+            ("repo", ".git/hooks/x", &[("repo/.git/hooks", "out")], Lands("out/x")),
+            ("repo", "tools/../.git/hooks/x", &[("repo/tools", "repo/sub")], Lands("repo/.git/hooks/x")),
+            ("repo", "tools/../hk/x", &[("repo/tools", "out/place")], Refused),
+            ("repo", "tools/../hk/x", &[("repo/tools", "repo/.git/place")], Refused),
+            ("repo", "tools/../hk/x", &[("repo/tools", "gone")], Refused),
+            ("repo", "tools/../hk/x", &[("repo/tools", "repo/hop"), ("repo/hop", "repo/tools")], Refused),
+            ("repo", "tools/../hk/x", &[("repo/tools", "repo/sub/deep")], Lands("repo/sub/hk/x")),
+            ("repo", "tools/../hk/x", &[("repo/tools", "repo/sub/deep"), ("repo/sub/hk", "out")], Refused),
+            ("repo", "tools/new/../../hk/x", &[("repo/tools", "out/place")], Refused),
+            ("repo", "tools/../new/../hk/x", &[("repo/tools", "out/place")], Refused),
+            ("repo", "tools/new/../../repo/hk/x", &[("repo/tools", "out")], Refused),
+            ("repo", "tools/new/../../hk/x", &[("repo/tools", "repo/sub/deep")], Lands("repo/sub/hk/x")),
+            ("repo", "tools/new/../../hk/x", &[], Lands("repo/hk/x")),
+            ("repo", "nope/../hk/x", &[], Lands("repo/hk/x")),
+            ("repo", "../repo/hk/x", &[], Lands("repo/hk/x")),
+            ("repo", "../repo/hk/x", &[("repo/hk", "out")], Refused),
+            ("repo", "../out/hk/x", &[], Lands("out/hk/x")),
+            ("repo", "<base>/out/hk/x", &[], Lands("out/hk/x")),
+            // Through the user's own link.
+            ("repo", "<base>/own/hk/x", &[("own", "out")], Lands("out/hk/x")),
+            ("repo", "<base>/own/hk/x", &[("own", "repo/sub")], Lands("repo/sub/hk/x")),
+            ("repo", "<base>/own/hk/x", &[("own", "repo/sub"), ("repo/sub/hk", "out")], Refused),
+            ("repo", "<base>/own/hk/x", &[("own", "repo"), ("repo/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "repo/hk"), ("repo/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "two"), ("two", "repo/hk"), ("repo/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "repo/.git/hooks"), ("repo/.git/hooks", "out")], Lands("out/x")),
+            ("repo", "<base>/a/x", &[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "out")], Lands("out/x")),
+            ("repo", "<base>/own/x", &[("own", "own")], Refused),
+            ("repo", "<base>/own/x", &[("own", "gone")], Fails),
+            ("repo", "<base>/own/../x",&[("own", "repo/hk"), ("repo/hk", "out")], Refused),
+            ("repo", "/dev/null/x", &[], Fails),
+            // The git folder is a link itself.
+            ("repo", ".git/hooks/x", &[("repo/.git", "out")], Lands("out/hooks/x")),
+            ("repo", ".git/info/exclude", &[("repo/.git", "out")], Lands("out/info/exclude")),
+            ("repo", "tools/hooks/x", &[("repo/.git", "out"), ("repo/tools", "repo/.git")], Refused),
+            ("repo", "<base>/own/hooks/x", &[("repo/.git", "out"), ("own", "repo/.git")], Lands("out/hooks/x")),
+            // A file of ignore rules that is the user's own link.
+            ("repo", "<base>/ignore", &[("ignore", "repo/sub/here")], Lands("repo/sub/here")),
+            ("repo", "<base>/ignore", &[("ignore", "repo/ig"), ("repo/ig", "out/here")], RefusedAtTheFile),
+            ("repo", "<base>/ignore", &[("ignore", "out/here")], Lands("out/here")),
+            // A nested repository's git folder is the working tree's.
+            ("repo", "vendor/.git/hooks/x", &[("repo/vendor/.git/hooks", "out")], Refused),
+            // A name after a link in the working tree can be a git folder's too.
+            ("repo", "root/.git/x", &[("repo/root", "repo")], Refused),
+            ("repo", "in/.git/x", &[("repo/in", "repo/vendor")], Refused),
+            ("repo", "root/sub/x", &[("repo/root", "repo")], Lands("repo/sub/x")),
+            ("repo", "root/../repo/.git/x", &[("repo/root", "repo")], Lands("repo/.git/x")),
+            ("repo", "../repo/.git/hooks/x", &[("repo/.git/hooks", "out")], Lands("out/x")),
+            ("repo", "<base>/own/.git/x", &[("own", "repo")], Lands("repo/.git/x")),
+            // The repository is opened through a link.
+            ("alias", ".githooks/x", &[("alias", "repo")], Lands("repo/.githooks/x")),
+            ("alias", ".githooks/x", &[("alias", "repo"), ("repo/.githooks", "out")], Refused),
+            ("alias", "tools/../hk/x", &[("alias", "repo"), ("repo/tools", "repo/sub/deep")], Lands("repo/sub/hk/x")),
+            ("alias", "../out/x", &[("alias", "repo")], Lands("out/x")),
+            ("alias", ".git/hooks/x", &[("alias", "repo"), ("repo/.git/hooks", "out")], Lands("out/x")),
+            ("out/alias", "../repo/hk/x", &[("out/alias", "repo"), ("repo/hk", "out/place")], Refused),
+        ];
+        check_layouts(layouts, |text, base| {
+            text.replace("<base>", base.to_str().unwrap())
+        });
+    }
+
+    /// Windows cuts a dot or spaces off a name, but not always: a link can have such a name.
+    #[cfg(windows)]
+    #[test]
+    fn a_change_is_refused_by_the_place_that_windows_opens() {
+        use Fate::Device;
+        const L: &[(&str, &str)] = &[("repo/link", "out")];
+        const SPACE: &[(&str, &str)] = &[("repo/sp ", "out")];
+        const DOTS: &[(&str, &str)] = &[("repo/dots..", "out")];
+        const IN: &[(&str, &str)] = &[("repo/in", "repo/sub")];
+        const HOOKS: &[(&str, &str)] = &[("repo/.git/hooks", "out")];
+        const GIT: &[(&str, &str)] = &[("repo/.git", "out")];
+        const ROOT: &[(&str, &str)] = &[("repo/root", "repo")];
+        const ALIAS: &[(&str, &str)] = &[("alias", "repo"), ("repo/link", "out")];
+        #[rustfmt::skip]
+        let layouts: &[Layout] = &[
+            ("repo", "link/x", L, Refused),
+            ("repo", "LINK/x", L, Refused),
+            ("repo", "link./x", L, Refused),
+            ("repo", "link /x", L, Refused),
+            ("repo", "sp /x", SPACE, Refused),
+            ("repo", "sp /b/x", SPACE, Refused),
+            ("repo", "sp/x", SPACE, Lands("repo/sp/x")),
+            ("repo", "dots../x", DOTS, Refused),
+            ("repo", "dots../b/x", DOTS, Refused),
+            ("repo", "sub./sp /x", &[("repo/sub/sp ", "out")], Refused),
+            ("repo", "sub./x", &[], Lands("repo/sub/x")),
+            ("repo", "sub./new/x", &[], Lands("repo/sub/new/x")),
+            ("repo", "x.", &[], Lands("repo/x")),
+            ("repo", "link::$INDEX_ALLOCATION/x", L, Refused),
+            ("repo", "link:$I30:$INDEX_ALLOCATION/x", L, Refused),
+            ("repo", "nul", &[], Device),
+            ("repo", "sub/nul", &[], Device),
+            ("repo", "aux/x", &[], Device),
+            ("repo", "link/nul", L, Refused),
+            ("repo", "link", L, RefusedAtTheFile),
+            // The git folder, by its own name and through a link.
+            ("repo", ".git/hooks/x", HOOKS, Lands("out/x")),
+            ("repo", ".GIT/hooks/x", HOOKS, Lands("out/x")),
+            ("repo", ".git./hooks/x", HOOKS, Lands("out/x")),
+            ("repo", ".git/hooks/x", GIT, Lands("out/hooks/x")),
+            ("repo", ".GIT/hooks/x", GIT, Lands("out/hooks/x")),
+            ("repo", "togit/x", &[("repo/togit", "repo/.git")], Refused),
+            ("repo", "tools/x", &[("repo/.git", "out"), ("repo/tools", "repo/.git")], Refused),
+            ("repo", "root/.git/x", ROOT, Refused),
+            ("repo", "root/sub/x", ROOT, Lands("repo/sub/x")),
+            // Links in the working tree.
+            ("repo", "in/x", IN, Lands("repo/sub/x")),
+            ("repo", "in/new/x", IN, Lands("repo/sub/new/x")),
+            ("repo", "in/x", &[("repo/in", "repo/hop"), ("repo/hop", "out")], Refused),
+            ("repo", "in/x", &[("repo/in", "repo/hop"), ("repo/hop", "repo/in")], Refused),
+            ("repo", "in/x", &[("repo/in", "gone")], Refused),
+            // Windows takes a `..` off before it looks at the disk.
+            ("repo", "link/../x", L, Lands("repo/x")),
+            ("repo", "sub/../link/x", L, Refused),
+            ("repo", "../repo/link/x", L, Refused),
+            ("repo", "../out/x", &[], Lands("out/x")),
+            // Other spellings of the same places.
+            ("repo", "<base>/out/x", &[], Lands("out/x")),
+            ("repo", "<base>/repo/link/x", L, Refused),
+            ("repo", "<BASE>/repo/link/x", L, Refused),
+            ("repo", "<BASE>/repo/sub/x", &[], Lands("repo/sub/x")),
+            ("repo", "<rooted>/repo/link/x", L, Refused),
+            ("repo", "<rooted>/out/x", L, Lands("out/x")),
+            // Through the user's own link.
+            ("repo", "<base>/own/x", &[("own", "out")], Lands("out/x")),
+            ("repo", "<base>/own/x", &[("own", "repo/sub")], Lands("repo/sub/x")),
+            ("repo", "<base>/own/hk/x", &[("own", "repo/sub"), ("repo/sub/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "repo/hk"), ("repo/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "two"), ("two", "repo/hk"), ("repo/hk", "out")], Refused),
+            ("repo", "<base>/own/x", &[("own", "own")], Refused),
+            ("repo", "<base>/own/x", &[("own", "gone")], Fails),
+            ("repo", "<base>/own/x", &[("own", "repo/.git/hooks"), ("repo/.git/hooks", "out")], Lands("out/x")),
+            ("repo", "<base>/own/x", &[("own", "repo/sp "), ("repo/sp ", "out")], Refused),
+            ("repo", "<base>/own/.git/x", &[("own", "repo")], Lands("repo/.git/x")),
+            // The repository, opened by another spelling or through a link.
+            ("alias", "link/x", ALIAS, Refused),
+            ("alias", "sub/x", ALIAS, Lands("repo/sub/x")),
+            ("alias", "<base>/repo/link/x", ALIAS, Refused),
+            ("alias", "../out/x", ALIAS, Lands("out/x")),
+            ("repo/", "link/x", L, Refused),
+            ("repo/.", "link/x", L, Refused),
+            ("x/../repo", "link/x", L, Refused),
+            ("./repo", "link/x", L, Refused),
+            ("repo./", "link/x", L, Refused),
+            ("<verbatim>/repo", "link/x", L, Refused),
+            ("<rooted>/repo", "link/x", L, Refused),
+            ("<rooted>/repo", "sub/x", L, Lands("repo/sub/x")),
+        ];
+        let fill = |text: &str, base: &Path| {
+            let base = link_cases::slashed(base);
+            let (drive, rooted) = base.split_once(':').unwrap();
+            text.replace("<base>", &base)
+                .replace("<BASE>", &base.to_uppercase())
+                .replace("<rooted>", rooted)
+                .replace("<network>", &format!("//localhost/{drive}${rooted}"))
+                .replace("<verbatim>", &format!(r"\\?\{}", base.replace('/', "\\")))
+        };
+        check_layouts(layouts, fill);
+        // Only an administrator reaches a drive by the computer's own network name.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let temp = dunce::simplified(&temp).to_path_buf();
+        if std::fs::read_dir(fill("<network>", &temp)).is_err() {
+            println!("not run: the repository opened by its network path");
+            return;
+        }
+        check_layouts(
+            &[
+                ("<network>/repo", "link/x", L, Refused),
+                ("<network>/repo", "sub/x", L, Lands("repo/sub/x")),
+                ("<network>/repo", "in/x", IN, Lands("repo/sub/x")),
+                ("repo", "<network>/repo/sub/x", L, Lands("repo/sub/x")),
+            ],
+            fill,
+        );
+    }
+
+    /// A folder that can't be looked at is an error in the working tree. Elsewhere it passes: on
+    /// Windows a write can still get through it.
+    #[test]
+    fn a_folder_that_refuses_the_look_is_an_error_in_the_working_tree_alone() {
+        let (_room, base) = laid_out(&[]);
+        let (own, tree) = (base.join("up"), base.join("repo/up"));
+        for up in [&own, &tree] {
+            put(&up.join("shut/deep/open/here"), "");
+        }
+        #[cfg(windows)]
+        {
+            link(&own.join("shut/deep/own"), &base.join("out"));
+            link(&own.join("shut/deep/tree"), &base.join("repo/sub"));
+            link(&base.join("repo/sub/hk"), &base.join("out"));
+        }
+        // On Windows a folder's own entries can be looked at while the folder above lists them.
+        let change = |shut: bool| {
+            for up in [&own, &tree] {
+                // Whoever closes a folder first can no longer reach the ones in it.
+                #[cfg(windows)]
+                for folder in match shut {
+                    true => ["shut/deep", "shut", ""],
+                    false => ["", "shut", "shut/deep"],
+                } {
+                    let how = match shut {
+                        true => ["/deny", "*S-1-1-0:(RD,RA)"],
+                        false => ["/remove:d", "*S-1-1-0"],
+                    };
+                    let mut icacls = std::process::Command::new("icacls.exe");
+                    let done = icacls.arg(up.join(folder)).args(how).output().unwrap();
+                    assert!(done.status.success(), "{done:?}");
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if shut { 0o000 } else { 0o755 };
+                    let mode = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(up.join("shut"), mode).unwrap();
+                }
+            }
+        };
+        change(true);
+        let is_shut = own.join("shut/deep").symlink_metadata().is_err();
+        let repo = base.join("repo");
+        let answer = |path: PathBuf| {
+            leads_away(repo.to_str().unwrap(), &path, true).map_err(|e| e.kind().to_string())
+        };
+        let mut got = Vec::new();
+        for path in ["shut/deep/x", "shut/deep/open/x"] {
+            got.push((path, answer(own.join(path)), answer(tree.join(path))));
+        }
+        let through = ["shut/deep/own/x", "shut/deep/tree/x", "shut/deep/tree/hk/x"]
+            .map(|path| answer(own.join(path)));
+        change(false);
+        if !is_shut {
+            println!("not run: this user may look at everything");
+            return;
+        }
+        for (path, elsewhere, in_the_tree) in got {
+            assert_eq!(elsewhere, Ok(false), "{path}");
+            assert_eq!(in_the_tree, Err("permission denied".into()), "{path}");
+        }
+        if cfg!(windows) {
+            assert_eq!(through, [Ok(false), Ok(false), Ok(true)]);
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_judged_is_an_error() {
+        let (_room, base) = laid_out(&[]);
+        #[cfg(unix)]
+        let name = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"a\xff");
+        #[cfg(windows)]
+        let name =
+            &<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0x61, 0xd800]);
+        let repo = base.join("repo");
+        let answer = is_led_away(repo.to_str().unwrap(), &Path::new("sub").join(name));
+        assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        // The name of the repository's folder is cut at the end of its path, not before a file's.
+        #[cfg(windows)]
+        {
+            link(&repo.join("link"), &base.join("out"));
+            let spaced = base.join("spaced ");
+            std::fs::rename(&repo, verbatim_path(&spaced).unwrap()).unwrap();
+            let answer = is_led_away(spaced.to_str().unwrap(), Path::new("link/x"));
+            assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_path_as_it_was_spelled_below_the_repository() {
+        let room = Room::empty();
+        let (repo, own) = (room.base.join("repo"), room.base.join("own"));
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        link(&repo.join("out"), &room.base.join("repo-other"));
+        link(&own, &repo);
+        for (path, shown) in [
+            (PathBuf::from("out/x"), "out/x".to_string()),
+            (PathBuf::from("sub/../out/x"), "sub/../out/x".into()),
+            (repo.join("sub/../out/x"), "sub/../out/x".into()),
+            (own.join("out/x"), link_cases::slashed(&own.join("out/x"))),
+        ] {
+            let refusal = format!("GitDesktop didn't change {shown}: {LED_AWAY}.");
+            for refuse in [refuse_linked_file, refuse_linked_folder] {
+                let answer = refuse(repo.to_str().unwrap(), &path).unwrap_err();
+                assert_eq!(answer.to_string(), refusal, "{path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_shows_a_path_in_forward_slashes_and_without_hidden_characters() {
+        let rel = Path::new("a").join("b\u{200b}c").join("d\u{7}");
+        assert_eq!(
+            led_away(&rel).to_string(),
+            format!("GitDesktop didn't change a/bc/d\u{fffd}: {LED_AWAY}.")
+        );
     }
 
     // ---- Terminal/editor detection cores (platform-neutral; run on every OS) ----
