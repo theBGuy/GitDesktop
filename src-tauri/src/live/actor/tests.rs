@@ -5,6 +5,7 @@ use tokio::sync::{watch, Semaphore};
 
 mod asks;
 mod changes;
+mod flagged;
 mod goal;
 mod late;
 mod lent;
@@ -58,6 +59,9 @@ struct World {
     mcp: Vec<ResolvedMcp>,
     /// `one_shot` of every launch.
     launches: Vec<bool>,
+    /// Starts Claude's own driver on this in place of the fake one.
+    claude: Option<Launch>,
+    launched_with: Vec<TurnSettings>,
     artifact: Option<Item>,
     artifact_gate: Option<Arc<Semaphore>>,
     answers: Vec<Answer>,
@@ -319,7 +323,14 @@ impl Host for TestHost {
         settings: &TurnSettings,
         one_shot: bool,
     ) -> AppResult<(DriverKind, Launch)> {
-        self.world(|world| world.launches.push(one_shot));
+        self.world(|world| {
+            world.launches.push(one_shot);
+            world.launched_with.push(settings.clone());
+        });
+        if let Some(launch) = self.world(|world| world.claude.clone()) {
+            let cwd = settings.cwd.clone();
+            return Ok((DriverKind::Claude, Launch { cwd, ..launch }));
+        }
         let launch = Launch {
             program: PathBuf::from("fake"),
             args: Vec::new(),

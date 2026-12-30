@@ -663,8 +663,10 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Withheld {
-    /// A hook of the user's own stopped it.
+    /// A hook of the user's own stopped it, so its agent never read it.
     Hook,
+    /// Claude's safety check stopped it. Claude did read it, and may have worked on it.
+    Flagged,
     #[serde(other)]
     Unknown,
 }
@@ -2154,7 +2156,7 @@ mod tests {
             Done = "done", Declined = "declined", Failed = "failed", Stopped = "stopped",
             Interrupted = "interrupted",
         }
-        Withheld { Hook = "hook" }
+        Withheld { Hook = "hook", Flagged = "flagged" }
         LineSide { Old = "old", New = "new" }
         NoCheckpoint { NoChanges = "noChanges", Refused = "refused" }
         ToolKind {

@@ -656,12 +656,16 @@ impl<H: Host> Actor<H> {
         Some(match turn.outcome? {
             Outcome::Done => First::Done(answer_in(turn)),
             Outcome::Declined => First::Declined,
-            // The hook's own words are for the user.
-            Outcome::Failed if turn.withheld.is_some() => {
-                First::Failed("a hook of the user's blocked the request".into())
-            }
-            Outcome::Failed if turn.items.iter().any(is_limit) => First::Limited,
-            Outcome::Failed => First::Failed(turn.error.clone().unwrap_or_default()),
+            Outcome::Failed => match turn.withheld {
+                // The words it failed with are for the user.
+                Some(why) => First::Failed(String::from(match why {
+                    Withheld::Hook => "a hook of the user's blocked the request",
+                    Withheld::Flagged => "Claude's safety check stopped the request",
+                    Withheld::Unknown => "the request was held back",
+                })),
+                None if turn.items.iter().any(is_limit) => First::Limited,
+                None => First::Failed(turn.error.clone().unwrap_or_default()),
+            },
             Outcome::Stopped => First::Stopped,
             Outcome::Interrupted | Outcome::Unknown => First::Interrupted,
         })

@@ -51,6 +51,7 @@ pub(super) fn subject_of(turns: &[Turn], id: &str) -> String {
 /// anything.
 fn planned(turns: &[Turn]) -> Option<&str> {
     let shown = turns.iter().rev().filter(|turn| !turn.hidden);
+    let shown = shown.filter(|turn| turn.withheld.is_none());
     let mut plans = shown.flat_map(|turn| {
         let items = turn.items.iter().rev();
         let titles = items.filter_map(|item| match item {

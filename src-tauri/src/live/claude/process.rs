@@ -129,6 +129,10 @@ impl Wire {
             }
             waiting.controls.insert(id.clone(), waiter);
         }
+        if request["subtype"] == "set_model" {
+            // Ahead of the write: its answer can be read before that returns.
+            self.mapper().asks_for_model(&id);
+        }
         let message = control_request(&id, request);
         let asked = async {
             // A failed write is a process on its way out: its last lines still say why.
@@ -277,6 +281,10 @@ async fn read(mut lines: Lines, shared: Arc<Shared>, sink: DriverSink) {
         EndNews::Muted => None,
     };
     if let Some(info) = news {
+        let why = lock(&shared.mapper).cut_off();
+        if let Some(why) = why {
+            sink.send(DriverEvent::Withheld { why }).await;
+        }
         sink.send(exited(info)).await;
     }
 }

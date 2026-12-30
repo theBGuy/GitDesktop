@@ -99,6 +99,7 @@ impl<H: Host> Actor<H> {
                 let id = turn.id.clone();
                 self.note(&id, &code, &text)
             }
+            DriverEvent::ModelSwitched { model } => self.model_switched(model),
             DriverEvent::Capabilities { capabilities } => {
                 self.set_capabilities(capabilities);
                 Ok(())
@@ -287,6 +288,9 @@ impl<H: Host> Actor<H> {
         self.save_refused = false;
         if let Some(work) = &mut self.work {
             work.missed = true;
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.outlived_others = true;
         }
     }
 

@@ -88,7 +88,7 @@ impl Rig {
         self.press(&card, option).await
     }
 
-    async fn call(&self, agent: Agent, task: &str) -> Result<Start, String> {
+    pub(super) async fn call(&self, agent: Agent, task: &str) -> Result<Start, String> {
         let may = async {
             let Some(turn_id) = self.handle.turn_that_asks().await.unwrap() else {
                 // So does a call that came while it still ran.
@@ -107,7 +107,7 @@ impl Rig {
         may.expect("the call is answered")
     }
 
-    async fn refused(&self, agent: Agent, task: &str) -> String {
+    pub(super) async fn refused(&self, agent: Agent, task: &str) -> String {
         match self.call(agent, task).await {
             Ok(start) => panic!("{} started", start.item_id),
             Err(why) => why,
@@ -1491,7 +1491,7 @@ async fn a_model_on_its_way_leaves_never_asks_sure() {
 
 impl Rig {
     /// The running turn is at Auto, by the first change that its driver was told.
-    async fn at_auto(agent: Agent) -> Self {
+    pub(super) async fn at_auto(agent: Agent) -> Self {
         let rig = Self::of(agent, EDIT).await;
         rig.host.world(|world| world.mcp = vec![server(AGENTS_ID)]);
         rig.started("go").await;
@@ -1904,7 +1904,7 @@ async fn a_turn_that_waits_for_another_agent_isnt_quiet() {
 
 impl Rig {
     /// A session at the turn another agent asked for.
-    async fn was_asked() -> Self {
+    pub(super) async fn was_asked() -> Self {
         let rig = Self::new(PLAN).await;
         let sent = rig
             .handle
@@ -1914,7 +1914,7 @@ impl Rig {
         rig
     }
 
-    async fn first(&self) -> First {
+    pub(super) async fn first(&self) -> First {
         let first = tokio::time::timeout(HANG_GUARD, self.handle.first_answer()).await;
         first.expect("it ended").unwrap()
     }
@@ -1948,7 +1948,7 @@ fn failed(error: &str) -> DriverEvent {
     }
 }
 
-fn plan_item() -> DriverEvent {
+pub(super) fn plan_item() -> DriverEvent {
     let item = json!({
         "type": "plan", "id": "p", "title": "T", "markdown": "The plan.", "state": "ready",
         "missingPaths": [],

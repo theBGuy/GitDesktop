@@ -817,6 +817,8 @@ pub(crate) fn spawn<H: Host>(
         agent: Agent::Unknown,
         applied: None,
         cli_has: None,
+        switched: None,
+        may_set_model: false,
         handed: None,
         changing: Vec::new(),
         marks: Marks::default(),
@@ -854,6 +856,7 @@ pub(crate) fn spawn<H: Host>(
         previewing: false,
         moving: None,
         forking: 0,
+        alone: Arc::default(),
         asides: Vec::new(),
         unlogged: HashSet::new(),
         in_log: HashSet::new(),
@@ -1127,13 +1130,20 @@ enum Move {
         to: Option<String>,
         restore_files: bool,
     },
+    /// Out of the agent's own memory goes a message that its safety check stopped. Nobody waits.
+    Forget {
+        agent: Agent,
+        /// The turn whose end it goes back to. `None` = its conversation starts anew.
+        to: Option<String>,
+    },
 }
 
 /// What a move did outside the log.
 enum Moved {
     /// With what there is to say of a new worktree's hook.
     Editing(AppResult<(Workspace, Capabilities, Option<String>)>),
-    /// Each agent whose memory went past the point, with what is left of it.
+    /// Each agent whose memory went past the point, with what is left of it. Not one whose
+    /// `Move::Forget` failed: its memory is as it was.
     Back(AppResult<Vec<(Agent, Option<Point>)>>),
 }
 
@@ -1275,6 +1285,8 @@ struct Running {
     declined: bool,
     limit: bool,
     quiet: bool,
+    /// Work of an earlier turn ended while this one ran, and its agent may not know that yet.
+    outlived_others: bool,
     /// Its message is told to nobody.
     withheld: Option<Withheld>,
     /// Its driver is done with it.
@@ -1304,6 +1316,7 @@ impl Running {
             declined: false,
             limit: false,
             quiet: false,
+            outlived_others: false,
             withheld: None,
             end: None,
         }
@@ -1422,6 +1435,11 @@ struct Actor<H> {
     /// What a turn has that the CLI begins by itself. There from when a connection begins to open
     /// until it is closed.
     cli_has: Option<Has>,
+    /// The model the agent went to by itself since the last call to its driver began, or since the
+    /// connection did. The answer to that call can be from before it.
+    switched: Option<String>,
+    /// That call may tell the driver another model than the connection had.
+    may_set_model: bool,
     /// What the instructions are for that the agent goes by: those it was last handed with a start,
     /// and before the first one those of a new conversation or of what a resumed one has read
     /// (`goes_by`). `None` = no connection, or nobody knows, as after a message that brought some
@@ -1496,6 +1514,9 @@ struct Actor<H> {
     moving: Option<Moving>,
     /// Copies an agent makes of its closed conversation: no turn may open it meanwhile.
     forking: usize,
+    /// Held while a closed conversation is open for a copy or a `Move::Forget`: the end of one
+    /// deletes the files that the launch of the other reads.
+    alone: Arc<tokio::sync::Mutex<()>>,
     asides: Vec<Pending<Aside>>,
     /// Item ids of the running turn that changed since they were logged, and those logged at
     /// least once.

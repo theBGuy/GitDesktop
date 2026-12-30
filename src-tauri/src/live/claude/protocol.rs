@@ -429,8 +429,73 @@ pub fn auto_models(models: &Value) -> Vec<String> {
     auto
 }
 
-/// Whether the chosen model runs in auto mode. A model the list doesn't name can't be promised
-/// it. KEEP IN SYNC with `forModel` in the page's `composer/start-choices.ts`.
+/// Whether the list names this model, whatever it says of it.
+pub fn is_listed(models: &Value, model: &str) -> bool {
+    let is_it = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str) == Some(model);
+    let mut entries = models.as_array().into_iter().flatten();
+    entries.any(|entry| is_it(entry, "value") || is_it(entry, "resolvedModel"))
+}
+
+/// The list's own name for the model with this id, since the pickers and the check for Auto go by
+/// that; the id where it has none. `default` names no model: what it stands for can change.
+pub fn listed_name(models: &Value, id: &str) -> String {
+    let named = models.as_array().into_iter().flatten().find_map(|entry| {
+        let of = |key: &str| entry.get(key).and_then(Value::as_str);
+        let is_it = of("resolvedModel") == Some(id) || of("value") == Some(id);
+        of("value").filter(|value| is_it && *value != "default")
+    });
+    named.unwrap_or(id).to_string()
+}
+
+/// `Opus 4.8` for `claude-opus-4-8`, also with a provider in front, or a date or a `[…]` behind
+/// it. An id that doesn't read that way stays as it is. KEEP IN SYNC with `modelName` in the page's
+/// `composer/model-name.ts`, which says where it differs.
+pub fn model_name(id: &str) -> String {
+    short_name(id.trim()).unwrap_or_else(|| id.to_string())
+}
+
+/// The id without a `[…]` behind it, such as `[1m]`. Claude Code keeps that with its model and leaves
+/// it out of what it asks the API for (read in 2.1.296), so a message can name its model without.
+pub fn without_suffix(id: &str) -> &str {
+    let id_of = |rest: &str| rest.rfind('[').map(|at| &id[..at]);
+    id.strip_suffix(']').and_then(id_of).unwrap_or(id)
+}
+
+fn short_name(id: &str) -> Option<String> {
+    let id = without_suffix(id);
+    let (provider, name) = id.split_at(id.find("claude-")?);
+    if !(provider.is_empty() || provider.ends_with(['.', '/'])) {
+        return None;
+    }
+    let is_number = |part: &str, digits: std::ops::RangeInclusive<usize>| {
+        digits.contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = name.split('-').skip(1).peekable();
+    let family = parts.next()?;
+    let mut version = Vec::new();
+    while let Some(number) = parts.next_if(|part| version.len() < 2 && is_number(part, 1..=2)) {
+        version.push(number);
+    }
+    // Its date.
+    parts.next_if(|part| is_number(part, 8..=8));
+    let is_whole = !version.is_empty() && parts.next().is_none();
+    let is_word = family.bytes().all(|byte| byte.is_ascii_lowercase());
+    let first = family.chars().next().filter(|_| is_whole && is_word)?;
+    let (first, version) = (first.to_ascii_uppercase(), version.join("."));
+    Some(format!("{first}{} {version}", &family[1..]))
+}
+
+/// Whether there is a list and it doesn't name the chosen model, so that only Claude itself can
+/// say what that one can do. The list names the current models alone, and Claude goes to older
+/// ones too. `default` is no model of its own.
+pub fn is_unnamed(models: &Value, model: &str) -> bool {
+    let model = model.trim();
+    models.is_array() && !["", "default"].contains(&model) && !is_listed(models, model)
+}
+
+/// Whether the list says that the chosen model runs in auto mode. The page's `forModel`
+/// (`composer/start-choices.ts`) offers by this alone: KEEP IN SYNC. The engine also takes
+/// Claude's own word for a model that `is_unnamed`.
 pub fn model_takes_auto(models: &Value, model: &str) -> bool {
     let wanted = match model.trim() {
         "" => "default",

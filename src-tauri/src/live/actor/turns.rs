@@ -739,6 +739,7 @@ impl<H: Host> Actor<H> {
             self.cli_has = Some(has);
         }
         self.events = Some(events);
+        self.switched = None;
         self.seen.clear();
         self.waited.clear();
         let settings = ready.settings.clone();
@@ -1069,6 +1070,8 @@ impl<H: Host> Actor<H> {
         end.withheld = turn.withheld;
         let outcome = end.outcome;
         self.last_end = Some(outcome);
+        // Before the connections below close, which ends what runs there.
+        let is_alone = !turn.outlived_others && !self.has_background();
 
         // First: they are no work of the CLI's that goes on after the turn.
         self.end_others()?;
@@ -1091,8 +1094,10 @@ impl<H: Host> Actor<H> {
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
         self.log_meter(&turn.id, end.cost_usd)?;
-        // However it was cut off, no agent got a message that was held back.
-        let unread = end.unread || turn.withheld.is_some();
+        // However it was cut off, no agent got a message that a hook held back, and Claude got one
+        // that its safety check stopped.
+        let unread = end.unread || turn.withheld == Some(Withheld::Hook);
+        turn.heard |= turn.withheld == Some(Withheld::Flagged);
         self.end_turn(&turn.id, end)?;
         if turn.withheld.is_some() {
             self.end_goal_with(&turn.id)?;
@@ -1144,9 +1149,12 @@ impl<H: Host> Actor<H> {
         }
         if self.has_checkpoints() {
             self.jobs.push_back(Job::Checkpoint {
-                turn_id: turn.id,
+                turn_id: turn.id.clone(),
                 leftover: false,
             });
+        }
+        if is_alone && turn.withheld == Some(Withheld::Flagged) {
+            self.forget_flagged(&turn.id);
         }
         let mut behind = self.behind.iter();
         if behind.any(|next| self.mustnt_follow(next)) {

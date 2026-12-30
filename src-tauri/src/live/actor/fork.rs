@@ -95,7 +95,9 @@ impl<H: Host> Actor<H> {
         }
         self.forking += 1;
         let (host, cwd) = (Arc::clone(&self.host), self.cwd());
+        let alone = Arc::clone(&self.alone);
         self.asides.push(Box::pin(async move {
+            let _alone = alone.lock().await;
             let copy = NativeMove::Copy;
             let id = moves_on(&*host, &run, &conversation, cwd, &after, copy).await;
             let _ = answer.send(Ok(forked.remembered(id, run.agent)));

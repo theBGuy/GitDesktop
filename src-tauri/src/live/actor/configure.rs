@@ -189,6 +189,16 @@ impl Has {
         }
     }
 
+    /// The agent said by itself which model it has.
+    fn surely_has_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        self.may_differ.clear("model");
+    }
+
+    pub(super) fn may_have_another_model(&self) -> bool {
+        self.unsure().has("model")
+    }
+
     pub(super) fn may_have_another(&mut self, field: &str) {
         self.may_differ.add(Marks::of([(field, true)]));
     }
@@ -382,12 +392,82 @@ impl<H: Host> Actor<H> {
         });
     }
 
+    /// The agent went to another model by itself. That becomes the session's, unless the user has
+    /// picked one meanwhile, or another agent. The turn's record keeps the one it began with.
+    pub(super) fn model_switched(&mut self, model: String) -> AppResult<()> {
+        self.switched = Some(model.clone());
+        let record = &self.session.record;
+        let is_no_pick = |has: &Has| self.agent == record.agent && has.model == record.model;
+        let is_sessions = self.reached().is_some_and(is_no_pick) && record.model != model;
+        // While it opens, `call_finished` comes back to this.
+        let Some(applied) = &mut self.applied else {
+            return Ok(());
+        };
+        applied.settings.model.clone_from(&model);
+        // An agent can leave Auto with its model.
+        let is_at_auto = (applied.access, applied.permission) == (Access::Edit, Permission::Auto);
+        // Not after a stricter pick that nobody confirmed: asking for Auto could take it back.
+        let asks = is_at_auto && applied.hold != Hold::Unsure { permission: true };
+        if asks {
+            applied.hold = Hold::Unsure { permission: false };
+        }
+        let goes_on = |has: &mut Has| {
+            has.surely_has_model(&model);
+            if is_at_auto {
+                has.may_have_another("permission");
+            }
+        };
+        // A message that is still on its way runs with it too.
+        self.undecided
+            .iter_mut()
+            .for_each(|one| goes_on(&mut one.has));
+        self.told_too().for_each(goes_on);
+        if is_sessions {
+            let patch = SessionPatch {
+                model: Some(model),
+                ..SessionPatch::default()
+            };
+            self.record(SessionEvent::SessionPatched { patch })?;
+        }
+        if asks {
+            self.ask_for_level_again(Permission::Auto);
+        }
+        Ok(())
+    }
+
+    /// As a page's change of that alone would, which nobody waits for. One that is on its way
+    /// already answers the same question.
+    fn ask_for_level_again(&mut self, permission: Permission) {
+        let mut changes = self.changing.iter();
+        if !self.capabilities.permission_live || changes.any(|one| one.permission.is_some()) {
+            return;
+        }
+        let change = Arc::new(SessionPatch {
+            permission: Some(permission),
+            ..SessionPatch::default()
+        });
+        self.changing.push(Arc::clone(&change));
+        self.asks.push_back(Ask::Adjust {
+            change,
+            settings: None,
+            live: vec!["permission".into()],
+            told: ConfigureResult {
+                now: Vec::new(),
+                next_turn: Vec::new(),
+            },
+            answer: oneshot::channel().0,
+        });
+    }
+
     /// Whether what a change reaches surely has it now. A turn that isn't with its agent yet
     /// isn't reached: it brings its own.
     pub(super) fn is_in_force(&self, change: &SessionPatch) -> bool {
+        self.reached().is_some_and(|has| has.surely_has(change))
+    }
+
+    fn reached(&self) -> Option<&Has> {
         let running = self.turn.as_ref().filter(|turn| turn.asked);
-        let reached = running.map(|turn| &turn.has).or(self.cli_has.as_ref());
-        reached.is_some_and(|has| has.surely_has(change))
+        running.map(|turn| &turn.has).or(self.cli_has.as_ref())
     }
 
     /// Where the running turn doesn't surely have what the record says; between two turns, the

@@ -86,6 +86,7 @@ struct State {
     holds: HashMap<&'static str, Arc<Semaphore>>,
     applied: Option<Applied>,
     unsure_of_permission: bool,
+    model: Option<String>,
     forked: Option<String>,
     rewinds: bool,
 }
@@ -233,6 +234,11 @@ impl Script {
         self.state().unsure_of_permission = is_unsure;
     }
 
+    /// The model the process has from now on, whatever it is told. Without it the driver names none.
+    pub fn set_model(&self, model: &str) {
+        self.state().model = Some(model.to_string());
+    }
+
     pub fn set_forked(&self, native_id: Option<&str>) {
         self.state().forked = native_id.map(str::to_string);
     }
@@ -332,6 +338,10 @@ impl Fake {
 
     pub fn is_unsure_of_permission(&self) -> bool {
         self.0.state().unsure_of_permission
+    }
+
+    pub fn model(&self) -> Option<String> {
+        self.0.state().model.clone()
     }
 
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {

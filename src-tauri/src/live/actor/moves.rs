@@ -24,7 +24,9 @@ impl<H: Host> Actor<H> {
         restore_files: bool,
         answer: Answering<()>,
     ) -> AppResult<()> {
-        if self.is_busy() {
+        // The user's own move takes the place of the one that a flagged turn asked for.
+        let only_forgets = self.only_forgets();
+        if self.is_busy() && !only_forgets {
             return refuse(answer, still_running());
         }
         if restore_files && self.session.record.workspace.mode != WorkspaceMode::Worktree {
@@ -38,8 +40,15 @@ impl<H: Host> Actor<H> {
             let e = AppError::InvalidArgument("This turn isn't in the conversation.".into());
             return refuse(answer, e);
         };
+        // One that changes no memory leaves that move to its work: the message would stay for good.
+        if only_forgets && self.agents_past(kept).is_empty() {
+            return refuse(answer, still_running());
+        }
         if let Err(e) = self.stop_goal() {
             return Err(super::steers::tell(Some(answer), e));
+        }
+        if only_forgets {
+            self.give_up_forgetting();
         }
         if !self.agents_past(kept).is_empty() {
             // Its memory is changed by a connection that does nothing else.
@@ -166,21 +175,102 @@ impl<H: Host> Actor<H> {
                     for (agent, known) in agents {
                         let mut memory = None;
                         if let Some((conversation, (record, turn))) = known {
-                            let after = turn.native_id.as_deref().unwrap_or_default();
-                            let (host, cwd) = (&*host, cwd.clone());
-                            let back = NativeMove::Back;
-                            let id = moves_on(host, &record, &conversation, cwd, after, back);
-                            memory = id.await.map(|native_id| Point {
-                                native_id,
-                                turn_id: turn.id,
-                            });
+                            let cwd = cwd.clone();
+                            memory = back_to(&*host, &record, &conversation, cwd, turn).await;
                         }
                         left.push((agent, memory));
                     }
                     Done::Moved(Moved::Back(Ok(left)))
                 }))
             }
+            Move::Forget { agent, to } => {
+                let starts_anew = to.is_none();
+                let turn = to.and_then(|id| self.turn_record(&id));
+                let turn = turn.map(|turn| (self.as_run(turn), turn.clone()));
+                let known = record.conversations.get(&agent).cloned().zip(turn);
+                let (cwd, alone) = (self.cwd(), Arc::clone(&self.alone));
+                Some(Box::pin(async move {
+                    let left = match known {
+                        Some((conversation, (record, turn))) => {
+                            let _alone = alone.lock().await;
+                            let memory = back_to(&*host, &record, &conversation, cwd, turn).await;
+                            memory.map(|memory| (agent, Some(memory)))
+                        }
+                        None => starts_anew.then_some((agent, None)),
+                    };
+                    Done::Moved(Moved::Back(Ok(left.into_iter().collect())))
+                }))
+            }
         }
+    }
+
+    /// The agent keeps a message that its safety check stopped, and sends it along with every
+    /// later one, which is then stopped too. So it goes back to before the turn, where it loses
+    /// nothing else by that. The turn stays shown.
+    pub(super) fn forget_flagged(&mut self, turn_id: &str) {
+        let Some(to) = self.before_flagged(turn_id) else {
+            return;
+        };
+        // Now, or its CLI could begin a turn of its own with the message still in its memory.
+        self.close_connection();
+        self.jobs.push_back(Job::Move);
+        let (answer, _) = oneshot::channel();
+        self.moving = Some(Moving { to, answer });
+    }
+
+    /// `None` = the agent's memory stays as it is. Work beside the turn is the caller's to look at.
+    fn before_flagged(&self, turn_id: &str) -> Option<Move> {
+        let turns = &self.session.turns;
+        let at = turns.iter().position(|turn| turn.id == turn_id)?;
+        let (earlier, turn) = (&turns[..at], &turns[at]);
+        let is_users = matches!(
+            turn.trigger,
+            Trigger::User | Trigger::Queue | Trigger::Schedule
+        );
+        let conversation = self.session.record.conversations.get(&turn.agent)?;
+        if !is_users || !is_forgettable(turn) || conversation.native_id.is_none() {
+            return None;
+        }
+        // The same as for a move of the user's: no process starts in a folder that goes away.
+        self.may_send().ok()?;
+        let point = last_point(earlier, turn.agent);
+        let own = earlier.iter().rev().filter(|one| !one.hidden);
+        let own = own.filter(|one| one.agent == turn.agent && was_asked(one));
+        let mut between = own.take_while(|one| point.is_none_or(|point| point.id != one.id));
+        let loses_nothing = match point {
+            Some(_) => between.all(did_nothing),
+            None => between.all(is_forgettable),
+        };
+        loses_nothing.then(|| Move::Forget {
+            agent: turn.agent,
+            to: point.map(|point| point.id.clone()),
+        })
+    }
+
+    /// A `Move::Forget` is all that keeps the session busy.
+    fn only_forgets(&self) -> bool {
+        let forgets = |moving: &Moving| matches!(moving.to, Move::Forget { .. });
+        self.moving.as_ref().is_some_and(forgets)
+            && self.forking == 0
+            && self.jobs.iter().all(|job| *job == Job::Move)
+            && (self.work.as_ref()).is_none_or(|work| work.job == Job::Move)
+    }
+
+    /// The agent's memory stays as it was: the move only ever works on a copy of it.
+    pub(super) fn give_up_forgetting(&mut self) {
+        let Some(Move::Forget { agent, .. }) = self.moving.as_ref().map(|moving| &moving.to) else {
+            return;
+        };
+        let conversation = self.session.record.conversations.get(agent);
+        if self.work.as_ref().is_some_and(|work| work.job == Job::Move) {
+            self.work = None;
+            // `moves_on` doesn't come to that any more.
+            if let Some(conversation) = conversation {
+                self.host.connection_closed(conversation);
+            }
+        }
+        self.jobs.retain(|job| *job != Job::Move);
+        self.moving = None;
     }
 
     pub(super) fn moved(&mut self, moved: Moved) -> AppResult<()> {
@@ -209,6 +299,7 @@ impl<H: Host> Actor<H> {
             (Move::Back { to, restore_files }, Moved::Back(Ok(left))) => {
                 self.went_back(to, restore_files, left)
             }
+            (Move::Forget { .. }, Moved::Back(Ok(left))) => self.remembers(left),
             _ => Ok(()),
         };
         match logged {
@@ -283,22 +374,8 @@ impl<H: Host> Actor<H> {
         restored_files: bool,
         left: Vec<(Agent, Option<Point>)>,
     ) -> AppResult<()> {
-        let mut conversations = self.session.record.conversations.clone();
-        for (agent, memory) in left {
-            if let Some(conversation) = conversations.get_mut(&agent) {
-                let (native_id, turn_id) = memory.map(|m| (m.native_id, m.turn_id)).unzip();
-                (conversation.native_id, conversation.last_turn_id) = (native_id, turn_id);
-            }
-        }
         // First, so that no agent remembers a turn that is hidden.
-        if conversations != self.session.record.conversations {
-            self.record(SessionEvent::SessionPatched {
-                patch: SessionPatch {
-                    conversations: Some(conversations),
-                    ..SessionPatch::default()
-                },
-            })?;
-        }
+        self.remembers(left)?;
         self.record(SessionEvent::Rewound {
             to_turn_id: to,
             restored_files,
@@ -312,6 +389,26 @@ impl<H: Host> Actor<H> {
             self.record(SessionEvent::ItemUpserted { turn_id, item })?;
         }
         self.pause(Paused::Rewound)
+    }
+
+    /// Each agent's own memory is what `left` says from now on.
+    fn remembers(&mut self, left: Vec<(Agent, Option<Point>)>) -> AppResult<()> {
+        let mut conversations = self.session.record.conversations.clone();
+        for (agent, memory) in left {
+            if let Some(conversation) = conversations.get_mut(&agent) {
+                let (native_id, turn_id) = memory.map(|m| (m.native_id, m.turn_id)).unzip();
+                (conversation.native_id, conversation.last_turn_id) = (native_id, turn_id);
+            }
+        }
+        if conversations != self.session.record.conversations {
+            self.record(SessionEvent::SessionPatched {
+                patch: SessionPatch {
+                    conversations: Some(conversations),
+                    ..SessionPatch::default()
+                },
+            })?;
+        }
+        Ok(())
     }
 
     /// How many turns stay when the session goes back to the end of `to`. `None` = that turn
@@ -376,10 +473,34 @@ pub(super) fn still_running() -> AppError {
     )
 }
 
-/// The last of `turns` whose end `agent` can go back to, or copy up to.
+/// The last of `turns` whose end `agent` can go back to, or copy up to. Not one that is
+/// forgettable: its end may be in no conversation any more, and behind it the agent would have the
+/// flagged message again.
 pub(super) fn last_point(turns: &[Turn], agent: Agent) -> Option<&Turn> {
     let mut turns = turns.iter().rev().filter(|turn| !turn.hidden);
-    turns.find(|turn| turn.agent == agent && turn.native_id.is_some())
+    turns.find(|turn| turn.agent == agent && turn.native_id.is_some() && !is_forgettable(turn))
+}
+
+/// The agent's memory of the turn is its message, which was flagged, and nothing worth keeping.
+fn is_forgettable(turn: &Turn) -> bool {
+    turn.withheld == Some(Withheld::Flagged) && did_nothing(turn)
+}
+
+/// No tool ran, no subagent, and no steer was read. A plan, a task list and an answer to a question
+/// come from a tool that has no row of its own.
+fn did_nothing(turn: &Turn) -> bool {
+    turn.items.iter().all(|item| {
+        matches!(
+            item,
+            Item::Text { .. }
+                | Item::Reasoning { .. }
+                | Item::Note { .. }
+                | Item::Steer {
+                    state: SteerState::Returned,
+                    ..
+                }
+        )
+    })
 }
 
 /// The newest plan still shown, as the current one, when every plan still shown was replaced by
@@ -406,6 +527,23 @@ pub(super) fn current_plan(turns: &[Turn]) -> Option<(String, Item)> {
         *state = PlanState::Ready;
     }
     Some((turn_id.clone(), item))
+}
+
+/// What the agent remembers once it went back in `conversation` to the end of `turn`. `None` = it
+/// can't, or didn't.
+async fn back_to<H: Host>(
+    host: &H,
+    record: &SessionRecord,
+    conversation: &Conversation,
+    cwd: PathBuf,
+    turn: Turn,
+) -> Option<Point> {
+    let after = turn.native_id.as_deref().unwrap_or_default();
+    let id = moves_on(host, record, conversation, cwd, after, NativeMove::Back);
+    id.await.map(|native_id| Point {
+        native_id,
+        turn_id: turn.id,
+    })
 }
 
 /// Opens an agent's own conversation for this one act and closes it again. Gives the id under

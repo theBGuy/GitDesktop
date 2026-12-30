@@ -198,8 +198,9 @@ export type Outcome = Stored<
 >;
 
 /** Why no agent is told a turn's message: each is told only that it was held back. The page shows
- *  it all the same. */
-export type Withheld = Stored<"hook">;
+ *  it all the same. "hook" = a hook of the user's own stopped it, "flagged" = Claude's safety
+ *  check did. */
+export type Withheld = Stored<"hook" | "flagged">;
 
 export interface Turn {
   id: string;

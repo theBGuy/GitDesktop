@@ -5692,6 +5692,10 @@ next turn at the latest. A new agent takes over with your next message, once the
 work has finished. It gets a summary of the conversation, or remembers its own part when
 it has worked here before. Requests that are still open stay with the agent that asked.
 
+When Claude's safety check flags a message, Claude can switch to another model. The
+session then stays on that one, and the agent's button names it. To go back, pick your
+model again.
+
 If the new agent doesn't offer the session's permission, the session goes on at a
 stricter one. Where only looser ones are left, nothing changes until you pick one. MCP
 servers the new agent can't use stay picked for the others. A session in a container

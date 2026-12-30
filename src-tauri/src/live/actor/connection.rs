@@ -129,6 +129,8 @@ impl<H: Host> Actor<H> {
                 _ => None,
             };
             let tells = tells.cloned();
+            self.switched = None;
+            self.may_set_model = tells.as_ref().is_some_and(|told| self.may_set_model(told));
             let (cancel, cancelled) = oneshot::channel();
             self.call = Some(CallInFlight {
                 cancel: Some(cancel),
@@ -146,10 +148,45 @@ impl<H: Host> Actor<H> {
         self.applied = Some(Known { settings, hold });
     }
 
+    fn may_set_model(&self, told: &TurnSettings) -> bool {
+        let applied = self.applied.as_ref();
+        applied.is_none_or(|applied| applied.model != told.model)
+            || self
+                .cli_has
+                .as_ref()
+                .is_some_and(Has::may_have_another_model)
+    }
+
+    /// What a call told its driver, with the model the agent went to by itself meanwhile. One that
+    /// the call brought stays: only the answer says which of the two came last. So does the one
+    /// told when the driver has it: it can have sent it after the agent went.
+    fn as_switched(&self, mut told: TurnSettings) -> TurnSettings {
+        let has = self.connection.as_ref().and_then(Connection::model);
+        let stays = self.may_set_model || has.as_ref() == Some(&told.model);
+        if let Some(model) = self.switched.as_ref().filter(|_| !stays) {
+            told.model.clone_from(model);
+        }
+        told
+    }
+
+    /// The answer to a call, unless the agent went to another model by itself meanwhile and the
+    /// driver doesn't have the one it was `told`.
+    fn unless_switched(&self, said: Applied, told: &TurnSettings) -> Applied {
+        let connection = self.connection.as_ref();
+        let has = connection.and_then(Connection::model);
+        let has_it = has.map_or(self.may_set_model, |has| has == told.model);
+        match said {
+            Applied::Now | Applied::NextTurn if self.switched.is_some() && !has_it => {
+                Applied::InPart
+            }
+            said => said,
+        }
+    }
+
     /// The turns and the connection that settings reach once the driver is told them. Not a turn
     /// that isn't with its agent yet: whatever became of a change, that one is started with its
     /// own.
-    fn told_too(&mut self) -> impl Iterator<Item = &mut Has> {
+    pub(super) fn told_too(&mut self) -> impl Iterator<Item = &mut Has> {
         let running = self.turn.iter_mut().filter(|turn| turn.asked);
         let turns = running.chain(&mut self.behind).map(|turn| &mut turn.has);
         turns.chain(&mut self.cli_has)
@@ -234,8 +271,9 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// Gives up what the driver still has to say, but for the words that a hook of the user's
-    /// refused: told again, they would be refused with every later message.
+    /// Gives up what the driver still has to say, but for the words that a hook of the user's or
+    /// the agent's safety check refused: told again, they would be refused with every later
+    /// message.
     pub(super) fn drop_events(&mut self) {
         let mut left = std::mem::take(&mut self.kept);
         if let Some(mut events) = self.events.take() {
@@ -245,16 +283,24 @@ impl<H: Host> Actor<H> {
         }
         let running = self.turn.as_ref().filter(|turn| turn.takes_events());
         let running = running.and_then(|turn| self.turn_record(&turn.id));
-        let is_ours = running.is_some_and(|turn| turn.trigger != Trigger::Agent);
+        let is_clis = running.is_some_and(|turn| turn.trigger == Trigger::Agent);
+        let mut is_running = running.is_some();
+        // The CLI can have had a whole turn of its own in front of the one that runs.
+        let mut is_in_front = false;
         for event in left {
             match event {
-                // Its driver has one message of ours at a time, and says it only of that one. While
-                // the CLI's own turn runs, ours waits behind it and isn't the one to mark.
-                DriverEvent::Withheld { why } if is_ours => {
+                // What a hook stopped is always ours. While the CLI's own turn runs, that waits
+                // behind it and isn't the one to mark.
+                DriverEvent::Withheld { why }
+                    if is_running && !is_in_front && !(is_clis && why == Withheld::Hook) =>
+                {
                     if let Some(turn) = &mut self.turn {
                         turn.withheld = Some(why);
                     }
                 }
+                DriverEvent::TurnStarted { .. } => is_in_front = is_running,
+                DriverEvent::TurnDone { .. } if is_in_front => is_in_front = false,
+                DriverEvent::TurnDone { .. } => is_running = false,
                 DriverEvent::SteerRefused { item_id } => self.refused.push(item_id),
                 _ => {}
             }
@@ -302,6 +348,9 @@ impl<H: Host> Actor<H> {
                 self.runs_with(&settings.mcp);
                 self.applies(settings);
                 self.set_capabilities(capabilities);
+                if let Some(model) = self.switched.take() {
+                    self.model_switched(model)?;
+                }
                 self.drain()?;
                 self.opened(kind)
             }
@@ -399,11 +448,12 @@ impl<H: Host> Actor<H> {
     pub(super) fn asked(&mut self, ask: Ask, result: AppResult<Said>) -> AppResult<()> {
         match (ask, result) {
             (Ask::Start { turn_id, input }, Ok(_)) => {
+                let settings = self.as_switched(input.settings);
                 // Some CLIs take the settings with the turn, and nobody hears from when on they
                 // count. Until the turn is heard, one of the CLI's own may have either, also one
                 // that runs by now.
                 for has in self.told_too() {
-                    has.may_have(&input.settings);
+                    has.may_have(&settings);
                 }
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == turn_id) {
                     (turn.sent, turn.on_its_way) = (true, false);
@@ -419,8 +469,9 @@ impl<H: Host> Actor<H> {
             (Ask::Start { turn_id, input }, Err(e)) => {
                 // Whatever the reason, the next turn hears its settings again. Taken for known,
                 // they would lead every one of them to the same refusal.
-                self.may_differ(&input.settings);
-                if input.instructions.is_some() {
+                let is_instructed = input.instructions.is_some();
+                self.may_differ(&self.as_switched(input.settings));
+                if is_instructed {
                     self.handed = None;
                     let style = self.turn_record(&turn_id).map(|turn| turn.research_style);
                     for has in self.told_too() {
@@ -451,6 +502,10 @@ impl<H: Host> Actor<H> {
                 // stays as it is, but what is answered `Now` reaches it, and what fails may have.
                 // Ours says its settings again when it comes up.
                 let is_for_it = self.is_current(&turn_id);
+                let result = result.map(|said| match said {
+                    Said::Applied(how) => Said::Applied(self.unless_switched(how, &settings)),
+                    said => said,
+                });
                 match result {
                     // The last two answer no change.
                     Ok(
@@ -459,7 +514,7 @@ impl<H: Host> Actor<H> {
                         | Said::Forked(_)),
                     ) => {
                         if matches!(said, Said::Applied(Applied::InPart)) {
-                            self.may_differ(&settings);
+                            self.may_differ(&self.as_switched(settings));
                         }
                         if is_for_it {
                             self.close_connection();
@@ -481,7 +536,7 @@ impl<H: Host> Actor<H> {
                         Ok(())
                     }
                     Err(e) => {
-                        self.may_differ(&settings);
+                        self.may_differ(&self.as_switched(settings));
                         if is_for_it {
                             return self.finish(End::failed(e));
                         }
@@ -499,6 +554,10 @@ impl<H: Host> Actor<H> {
                     self.adjusted(ask, false);
                     return Ok(());
                 };
+                let result = result.map(|said| match said {
+                    Said::Applied(how) => Said::Applied(self.unless_switched(how, settings)),
+                    said => said,
+                });
                 let now = match result {
                     Ok(Said::Applied(Applied::Now)) => {
                         self.in_force(settings);
@@ -513,7 +572,7 @@ impl<H: Host> Actor<H> {
                     // connection if it is still needed then. The last two answer no change.
                     Ok(Said::Applied(Applied::Reopen) | Said::Nothing | Said::Forked(_)) => false,
                     Ok(Said::Applied(Applied::InPart)) | Err(_) => {
-                        self.may_differ(settings);
+                        self.may_differ(&self.as_switched(settings.clone()));
                         false
                     }
                 };

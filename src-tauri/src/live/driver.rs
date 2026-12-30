@@ -201,6 +201,11 @@ pub enum DriverEvent {
         code: String,
         text: String,
     },
+    /// The agent is on another model from here on, without anybody asking for it. `model` as the
+    /// session's record names one.
+    ModelSwitched {
+        model: String,
+    },
     /// What the connection can do changed while it was open: all of it, not the difference.
     Capabilities {
         capabilities: Capabilities,
@@ -312,6 +317,16 @@ impl Connection {
             #[cfg(test)]
             Self::Fake(driver) => driver.is_unsure_of_permission(),
             _ => false,
+        }
+    }
+
+    /// The model its process has, from a driver whose agent can go to another one by itself.
+    pub fn model(&self) -> Option<String> {
+        match self {
+            Self::Claude(driver) => driver.model(),
+            #[cfg(test)]
+            Self::Fake(driver) => driver.model(),
+            _ => None,
         }
     }
 
@@ -486,6 +501,7 @@ mod tests {
             json!({ "kind": "nativeId", "id": "n", "replaces": true }),
             json!({ "kind": "fresh", "reason": "r" }),
             json!({ "kind": "note", "code": "c", "text": "t" }),
+            json!({ "kind": "modelSwitched", "model": "opus" }),
             json!({ "kind": "capabilities", "capabilities": {
                 "live": true, "steer": true, "interrupt": "clean", "stopItem": false,
                 "approvals": true, "questions": "blocking", "declineFeedback": true,

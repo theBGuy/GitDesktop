@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use super::contract::{
-    Approval, ApprovalAction, ContextBlock, FileChange, GoalState, Item, Outcome, Prompt, Question,
-    Request, SessionRecord, SteerState, SubagentStatus, ToolKind, ToolStatus, Trigger, Turn,
-    Withheld,
+    Approval, ApprovalAction, Checkpoint, ContextBlock, FileChange, GoalState, Item, Outcome,
+    Prompt, Question, Request, SessionRecord, SteerState, SubagentStatus, ToolKind, ToolStatus,
+    Trigger, Turn, Withheld,
 };
 use super::prompts::{comment_place, fenced, one_line};
 
@@ -178,10 +178,16 @@ fn indented(words: &str) -> String {
     words.replace("\r\n", "\n").replace(['\r', '\n'], "\n  ")
 }
 
+/// Nobody can tell which part of such a turn was flagged, so none of its words is told.
+fn is_flagged(turn: &Turn) -> bool {
+    turn.withheld == Some(Withheld::Flagged)
+}
+
 /// The newest plan or report. Its state says nothing here: going back can leave a replaced
 /// plan as the current one.
 fn newest_artifact(turns: &[&Turn]) -> Option<String> {
-    let mut items = turns.iter().rev().flat_map(|turn| turn.items.iter().rev());
+    let told = turns.iter().rev().filter(|turn| !is_flagged(turn));
+    let mut items = told.flat_map(|turn| turn.items.iter().rev());
     let (kind, title, markdown) = items.find_map(|item| match item {
         Item::Plan {
             title, markdown, ..
@@ -241,6 +247,9 @@ impl TurnText {
                 Withheld::Hook => {
                     "(a hook of the user's blocked this message before it was answered)"
                 }
+                Withheld::Flagged => {
+                    "(Claude's safety check stopped this message, so it was not answered)"
+                }
                 Withheld::Unknown => "(this message was held back before it was answered)",
             })),
             // The prompt of such a turn is ours, not the user's.
@@ -253,7 +262,14 @@ impl TurnText {
             }
             _ => prompt_parts(&turn.prompt, &mut before),
         }
-        for item in &turn.items {
+        let has_changes = matches!(
+            turn.checkpoint,
+            Some(Checkpoint::Commit { .. } | Checkpoint::Snapshot { .. })
+        );
+        if is_flagged(turn) && has_changes {
+            before.push(Part::new("(Files were changed before that.)"));
+        }
+        for item in turn.items.iter().filter(|_| !is_flagged(turn)) {
             match item {
                 Item::Steer { prompt, state, .. } if *state != SteerState::Returned => {
                     prompt_parts(prompt, &mut before);
@@ -264,10 +280,11 @@ impl TurnText {
                 _ => {}
             }
         }
+        let words = agent_words(turn).filter(|_| !is_flagged(turn));
         Self {
             head: format!("### Turn {}", turn.index.saturating_add(1)),
             before,
-            agent: agent_words(turn).map(|words| format!("Agent: {}", indented(&words))),
+            agent: words.map(|words| format!("Agent: {}", indented(&words))),
             now: match turn.outcome {
                 None => now_lines(turn, asks),
                 Some(_) => String::new(),
@@ -543,7 +560,9 @@ fn newest_that_fit(turns: &[&Turn], asks: &[Request], budget: usize) -> Vec<Stri
 fn files_touched(turns: &[&Turn]) -> Option<String> {
     let mut seen = HashSet::new();
     let mut files: Vec<(&str, &str)> = Vec::new();
-    for item in turns.iter().rev().flat_map(|turn| turn.items.iter().rev()) {
+    // Its line says that it changed some.
+    let told = turns.iter().rev().filter(|turn| !is_flagged(turn));
+    for item in told.flat_map(|turn| turn.items.iter().rev()) {
         let Item::Tool {
             tool,
             status,
@@ -776,6 +795,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn nothing_of_a_flagged_message_is_told() {
+        let line = "(Claude's safety check stopped this message, so it was not answered)";
+        let changed = "\n(Files were changed before that.)";
+        let commit = json!({ "type": "commit", "hash": "c" });
+        let snapshot = json!({ "type": "snapshot", "hash": "c" });
+        let none = json!({ "type": "none", "reason": "refused" });
+        let held = |outcome: &str, trigger: &str, checkpoint: &Value| -> Turn {
+            let prompt = json!({
+                "text": "SECRET",
+                "attachments": [{ "id": "a", "name": "SECRET", "mime": "SECRET", "bytes": 1 }],
+                "comments": [{ "path": "SECRET", "side": "new", "line": 1, "excerpt": "SECRET",
+                    "text": "SECRET" }],
+                "context": [
+                    { "type": "issue", "title": "SECRET", "body": "SECRET", "ref": "SECRET" },
+                    { "type": "answer", "title": "SECRET", "body": "SECRET" },
+                    { "type": "quote", "title": "SECRET", "body": "SECRET" },
+                ],
+            });
+            let items = json!([
+                { "type": "steer", "id": "s", "state": "read", "prompt": said("SECRET") },
+                { "type": "answered", "id": "q", "requestId": "r", "summary": "SECRET" },
+                tool("edit", "done", "SECRET", json!([{ "path": "SECRET", "change": "edit" }])),
+                plan("SECRET", "SECRET", "ready"),
+                { "type": "report", "id": "o", "title": "SECRET", "markdown": "SECRET",
+                    "sources": [] },
+                answer("SECRET"),
+            ]);
+            let mut held = serde_json::to_value(turn(1, prompt, outcome, items)).unwrap();
+            assert_eq!(
+                held["items"].as_array().unwrap().len(),
+                6,
+                "each one is read"
+            );
+            held["withheld"] = json!("flagged");
+            held["trigger"] = json!(trigger);
+            held["checkpoint"] = checkpoint.clone();
+            serde_json::from_value(held).unwrap()
+        };
+        for outcome in ["failed", "stopped"] {
+            for trigger in ["user", "goal", "asked", "agent", "continue"] {
+                for (checkpoint, more) in [(&commit, changed), (&snapshot, changed), (&none, "")] {
+                    let turns = [held(outcome, trigger, checkpoint)];
+                    let expected = format!("{INTRO}\n\n### Turn 2\n{line}{more}");
+                    assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
+                }
+            }
+        }
+        // What the others wrote and changed is told as ever.
+        let earlier = json!([
+            tool("edit", "done", "a.ts", Value::Null),
+            plan("Peel", "One. Two.", "superseded"),
+        ]);
+        let turns = [
+            turn(0, said("one"), "done", earlier),
+            held("failed", "user", &commit),
+        ];
+        let told = body(&turns, None).unwrap();
+        assert!(told.contains("## The latest plan: Peel\n"), "{told}");
+        let end = format!("{line}{changed}\n\nFiles touched:\n- a.ts (edited)");
+        assert!(told.ends_with(&end), "{told}");
+        assert!(!told.contains("SECRET"), "{told}");
     }
 
     #[test]

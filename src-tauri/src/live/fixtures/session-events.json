@@ -739,7 +739,8 @@
     "kind": "turnEnded",
     "turnId": "t2",
     "outcome": "stopped",
-    "endedAt": 3500
+    "endedAt": 3500,
+    "withheld": "flagged"
   },
   {
     "kind": "queueChanged",

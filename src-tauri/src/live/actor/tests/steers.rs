@@ -26,7 +26,7 @@ fn started_with(ids: &[&str]) -> DriverEvent {
 
 impl Rig {
     /// Sends `text` into the running turn, and gives the id its driver knows it by.
-    async fn steered(&self, text: &str) -> String {
+    pub(super) async fn steered(&self, text: &str) -> String {
         let before = self.script.names();
         let before = before.iter().filter(|name| **name == "steer").count();
         assert_eq!(self.send(text).await, Sent::Steered);

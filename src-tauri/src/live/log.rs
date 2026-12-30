@@ -784,6 +784,7 @@ mod tests {
         for (written, read) in [
             (None, None),
             (Some("hook"), Some(Withheld::Hook)),
+            (Some("flagged"), Some(Withheld::Flagged)),
             (Some("of a newer build"), Some(Withheld::Unknown)),
         ] {
             let mut ended = json!({ "v": 2, "seq": 3, "at": 1, "kind": "turnEnded", "turnId": "t1",

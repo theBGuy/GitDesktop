@@ -75,8 +75,17 @@ struct Live {
     /// was answered with another mode: the process may differ from `settings` until it ends. It
     /// holds the permissions the process may have in place of the one there.
     doubt: Option<Vec<Permission>>,
-    /// The `models` list of the `initialize` reply.
+    /// The `models` list of the `initialize` reply, and what Claude has confirmed Auto for beside it.
     models: Value,
+    /// Claude has gone to another model at Auto, which it can leave with that, and hasn't said
+    /// since which mode it is in.
+    may_have_left_auto: bool,
+    /// A message about the model went unanswered, so what the process says is about one that
+    /// nobody here can name. Until it ends.
+    doubts_model: bool,
+    version: String,
+    own_rules: bool,
+    hooks_unknown: bool,
     /// Instructions Claude still has to get: too long for the command line, or lost with a
     /// message that was cancelled.
     pending_instructions: Option<String>,
@@ -106,7 +115,8 @@ impl From<Stuck> for AppError {
 }
 
 enum Begun {
-    Live(Wire, Value),
+    /// With its version and its models.
+    Live(Wire, String, Value),
     /// Not answering as this driver needs, and in the user's words why that is.
     NotLive(&'static str),
     /// The conversation to resume is gone.
@@ -343,15 +353,28 @@ async fn begin(
     let Some(version) = version.filter(|version| supports_live(version)) else {
         return Ok(Begun::NotLive(TOO_OLD));
     };
-    auto::add_auto(version, &reply["models"]);
+    let models = &reply["models"];
+    auto::add_auto(version, models);
     let mode = protocol::permission_mode(settings.access, settings.permission)?;
-    let holds = same_mode(tools::str_of(&reply, "current_permission_mode"), mode)
-        && !lacks_auto(&reply["models"], settings);
+    let mut holds = same_mode(tools::str_of(&reply, "current_permission_mode"), mode)
+        && !lacks_auto(models, settings);
+    if holds && wants_auto(settings) && protocol::is_unnamed(models, &settings.model) {
+        // That mode can still be the one of the flag: whether the model has it is looked at beside
+        // the start, and nothing waits for that (read in 2.1.296).
+        let again = Step::Permission(settings.permission, mode).request();
+        let answer = wire.control(again, CONTROL_LIMIT).await;
+        holds = answer.is_ok_and(|a| same_mode(tools::str_of(&a, "mode"), mode));
+        if holds {
+            auto::confirm_auto(version, settings.model.trim());
+        }
+    }
     if !holds {
         wire.close().await;
         return Err(not_held(settings.permission));
     }
-    Ok(Begun::Live(wire, reply["models"].clone()))
+    // With that one, so that the abilities made from it offer what this open was accepted for.
+    let models = auto::with_confirmed(version, models.clone());
+    Ok(Begun::Live(wire, version.to_string(), models))
 }
 
 /// What a start comes to whose first request got no answer.
@@ -418,11 +441,16 @@ fn setup(
     }
 }
 
-/// Whether these settings want Auto of a model that doesn't have it.
+fn wants_auto(settings: &TurnSettings) -> bool {
+    (settings.access, settings.permission) == (Access::Edit, Permission::Auto)
+}
+
+/// Whether these settings want Auto of a model that the list names without it, or nobody has a
+/// list. Of one that it doesn't name, only Claude can say it, when it is asked for the mode.
 fn lacks_auto(models: &Value, settings: &TurnSettings) -> bool {
-    settings.access == Access::Edit
-        && settings.permission == Permission::Auto
+    wants_auto(settings)
         && !protocol::model_takes_auto(models, &settings.model)
+        && !protocol::is_unnamed(models, &settings.model)
 }
 
 impl Claude {
@@ -481,8 +509,8 @@ impl Claude {
                 sink.send(DriverEvent::Fresh { reason }).await;
             }
         }
-        let (wire, models) = match begun {
-            Begun::Live(wire, models) => (wire, models),
+        let (wire, version, models) = match begun {
+            Begun::Live(wire, version, models) => (wire, version, models),
             Begun::NotLive(why) => return Ok((Self { live: None }, not_live(why))),
             Begun::ConversationMissing => return Ok((Self { live: None }, not_live(TOO_OLD))),
         };
@@ -516,6 +544,11 @@ impl Claude {
             doubt: None,
             settings,
             models,
+            may_have_left_auto: false,
+            doubts_model: false,
+            version,
+            own_rules,
+            hooks_unknown,
             pending_instructions,
             last_instructions,
             carrier: None,
@@ -586,12 +619,23 @@ impl Claude {
 
     /// An empty `doubt` names no other permission that the process may be at.
     pub fn is_unsure_of_permission(&self) -> bool {
-        let mut doubts = self.live.iter().filter_map(|live| live.doubt.as_ref());
-        doubts.any(|levels| !levels.is_empty())
+        self.live.as_ref().is_some_and(|live| {
+            let mut levels = live.doubt.iter().flatten();
+            let switched = live.is_at_auto() && live.wire.mapper().switched().is_some();
+            live.may_have_left_auto || switched || levels.next().is_some()
+        })
+    }
+
+    /// The one Claude went to by itself counts as soon as it has said so.
+    pub fn model(&self) -> Option<String> {
+        let live = self.live.as_ref()?;
+        let switched = live.wire.mapper().switched().map(String::from);
+        Some(switched.unwrap_or_else(|| live.settings.model.clone()))
     }
 
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {
         let live = self.live()?;
+        live.follow_switch();
         // Nobody listens to the process that makes the copy.
         let (sink, _) = DriverSink::channel();
         let Some((wire, id)) = live.copy(after_native_turn, sink).await? else {
@@ -612,6 +656,7 @@ impl Claude {
                 "Claude is still working. Stop it before going back.".into(),
             ));
         }
+        live.follow_switch();
         // Going back in place isn't safe: until a turn is written, a plain resume would
         // bring the hidden ones back. A copy never held them.
         let sink = live.sink.clone();
@@ -626,6 +671,8 @@ impl Claude {
         live.started = Started::with(&live.settings);
         live.asks = Some(protocol::is_guarded(&live.settings));
         live.doubt = None;
+        live.may_have_left_auto = false;
+        live.doubts_model = false;
         old.close().await;
         let news = DriverEvent::NativeId { id, replaces: true };
         live.sink.send(news).await;
@@ -654,8 +701,9 @@ impl Live {
         } = input;
         // Before anything is sent: a refused turn changes nothing.
         self.wire.mapper().check_idle()?;
+        self.follow_switch();
         let steps = match self.is_known() {
-            true => protocol::changes(&self.settings, &settings, self.started, &self.ask)?,
+            true => self.steps_to(&settings)?,
             false => None,
         };
         let Some(steps) = steps else {
@@ -761,20 +809,60 @@ impl Live {
         sent
     }
 
+    /// Takes over the model Claude went to by itself, before anything is worked out from
+    /// `settings`. Whether there was one.
+    fn follow_switch(&mut self) -> bool {
+        let Some(model) = self.wire.mapper().take_switched() else {
+            return false;
+        };
+        if self.is_at_auto() {
+            self.may_have_left_auto = true;
+            if self.doubt.is_some() {
+                self.doubts();
+            }
+        }
+        self.settings.model = model;
+        true
+    }
+
+    fn is_at_auto(&self) -> bool {
+        wants_auto(&self.settings)
+    }
+
+    /// As `changes`, and asks for Auto again where Claude may have left it with its model.
+    fn steps_to(&self, next: &TurnSettings) -> AppResult<Option<Vec<Step>>> {
+        let mut steps = protocol::changes(&self.settings, next, self.started, &self.ask)?;
+        if let Some(steps) = steps
+            .as_mut()
+            .filter(|_| wants_auto(next) && self.may_have_left_auto)
+        {
+            if !steps
+                .iter()
+                .any(|step| matches!(step, Step::Permission(..)))
+            {
+                let mode = protocol::permission_mode(next.access, next.permission)?;
+                steps.push(Step::Permission(next.permission, mode));
+            }
+        }
+        Ok(steps)
+    }
+
     /// `limit` = how long the CLI may take over each answer.
     async fn configure(&mut self, next: &TurnSettings, limit: Duration) -> AppResult<Applied> {
+        self.follow_switch();
         if lacks_auto(&self.models, next) {
             return Err(not_held(next.permission));
         }
         if !self.is_known() {
             return Ok(self.tighten(next, limit).await);
         }
-        let changes = protocol::changes(&self.settings, next, self.started, &self.ask)?;
-        let Some(steps) = changes else {
+        let Some(steps) = self.steps_to(next)? else {
             return Ok(Applied::Reopen);
         };
         let before = self.settings.clone();
         match self.apply(steps, next, limit).await {
+            // One that came meanwhile: nobody can say whether `next` was meant with it.
+            Ok(()) if self.follow_switch() => Ok(Applied::InPart),
             Ok(()) => Ok(Applied::Now),
             // A new process has the right rules from its command line.
             Err(Stuck::Rules(_)) => {
@@ -797,7 +885,7 @@ impl Live {
         let (Ok(mode), true) = (mode, self.can_tighten(next)) else {
             return Applied::Reopen;
         };
-        self.doubt.get_or_insert_default();
+        self.doubts();
         // As in `changes`: rules come before the mode that needs them, and go after it.
         let rules = self.rules_of(next);
         let comes = !rules.is_empty();
@@ -878,6 +966,10 @@ impl Live {
         match answer {
             Ok(a) if same_mode(tools::str_of(&a, "mode"), mode) => {
                 self.settings.permission = permission;
+                self.may_have_left_auto = false;
+                if permission == Permission::Auto {
+                    self.auto_confirmed().await;
+                }
                 // The process takes one message after the other, so no earlier one counts.
                 if let Some(others) = &mut self.doubt {
                     others.clear();
@@ -896,11 +988,44 @@ impl Live {
         }
     }
 
+    /// Claude runs at Auto with the model it has. Where its list doesn't name that one, it counts
+    /// as listed from now on, and is offered for as long as the app runs.
+    async fn auto_confirmed(&mut self) {
+        let model = self.settings.model.trim().to_string();
+        // The answer can be about a model that nobody here has heard of yet.
+        let is_about_it = !self.doubts_model && self.wire.mapper().switched().is_none();
+        if !is_about_it || !protocol::is_unnamed(&self.models, &model) {
+            return;
+        }
+        auto::confirm_auto(&self.version, &model);
+        auto::list_with_auto(&mut self.models, &model);
+        let capabilities = capabilities(
+            self.settings.access,
+            self.launch.container.is_none(),
+            Auto::of(&self.models),
+            self.own_rules,
+            self.hooks_unknown,
+        );
+        let news = DriverEvent::Capabilities { capabilities };
+        self.sink.send(news).await;
+    }
+
     fn may_be_at(&mut self, permission: Permission) {
-        let levels = self.doubt.get_or_insert_default();
+        let levels = self.doubts();
         if !levels.contains(&permission) {
             levels.push(permission);
         }
+    }
+
+    /// From here on nobody can say what the process has. One that may have left Auto with its
+    /// model is at Manual then.
+    fn doubts(&mut self) -> &mut Vec<Permission> {
+        let has_left = std::mem::take(&mut self.may_have_left_auto);
+        let levels = self.doubt.get_or_insert_default();
+        if has_left && !levels.contains(&Permission::AskAll) {
+            levels.push(Permission::AskAll);
+        }
+        levels
     }
 
     /// After a refused permission, whose rules went out ahead of it. When this fails too,
@@ -931,7 +1056,7 @@ impl Live {
     /// process may have taken it all the same.
     fn failed(&mut self, why: Unanswered, what: &str) -> AppError {
         if !matches!(why, Unanswered::Refused(_)) {
-            self.doubt.get_or_insert_default();
+            self.doubts();
         }
         why.into_error(what)
     }
@@ -948,8 +1073,8 @@ impl Live {
                 Step::Model(model) => {
                     let answer = self.wire.control(step.request(), limit).await;
                     let went = !matches!(answer, Err(Unanswered::Refused(_)));
-                    let had = (self.settings.access, self.settings.permission);
-                    if went && had == (Access::Edit, Permission::Auto) {
+                    self.doubts_model |= went && answer.is_err();
+                    if went && self.is_at_auto() {
                         // Claude can leave Auto with its model. Only a permission that it takes
                         // after that says where it is, so whatever fails first leaves this doubt.
                         self.may_be_at(Permission::AskAll);
@@ -1035,7 +1160,7 @@ impl Live {
         )
         .await;
         // Whatever went wrong, the conversation itself is untouched.
-        let Ok(Begun::Live(wire, _)) = begun else {
+        let Ok(Begun::Live(wire, ..)) = begun else {
             return Ok(None);
         };
         let id = wire.copy().await;

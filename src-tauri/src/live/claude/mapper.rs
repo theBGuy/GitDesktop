@@ -16,7 +16,10 @@ use super::super::driver::DriverEvent;
 use super::super::places::Places;
 use super::super::proposed::{self, OnDisk};
 use super::super::redact::{redact, Part, Secrets};
-use super::protocol::{control_answer, control_error, control_request, deny, same_mode};
+use super::protocol::{
+    control_answer, control_error, control_request, deny, listed_name, model_name, same_mode,
+    without_suffix,
+};
 use super::tools::{self, str_of, Asked, Shape};
 use crate::error::{AppError, AppResult};
 
@@ -188,6 +191,16 @@ pub struct Mapper {
     capabilities: HashSet<String>,
     reported_mode: Option<String>,
     main_model: Option<String>,
+    /// The `models` list of the `initialize` reply.
+    models: Value,
+    /// The model Claude went to by itself, until the driver takes it over or Claude takes one of
+    /// ours. Kept here, since only the order of the lines says which of the two came last.
+    switched: Option<String>,
+    /// The id of the model it left with that. A later message of its own by that one says that it
+    /// is back there, which nothing else does.
+    left: Option<String>,
+    /// The requests for another model that have no answer yet.
+    model_requests: HashSet<String>,
     noted_servers: HashSet<String>,
     start_failure: Option<StartFailure>,
 
@@ -210,6 +223,8 @@ pub struct Mapper {
     completed: u64,
     /// A hook of the user's own stopped what runs now.
     stopped_by_hook: bool,
+    /// Claude's safety check stopped what runs now, and nothing has answered it since.
+    flagged: bool,
     interrupts: HashSet<String>,
     interrupted: bool,
     /// Our last message that Claude never read: an interrupt took it out of the CLI's queue, or
@@ -222,6 +237,10 @@ pub struct Mapper {
     /// What a finished background task said, until the turn that answers it.
     notice: Option<String>,
     last_message: Option<String>,
+    /// The texts of this turn, by the message that brought them: Claude can take one back.
+    texts: HashMap<String, Vec<String>>,
+    /// The switch to another model that this turn has told of.
+    noted_switch: Option<String>,
     synthetic: Option<String>,
     error_kind: Option<String>,
     retry_noted: bool,
@@ -249,6 +268,10 @@ impl Mapper {
             capabilities: HashSet::new(),
             reported_mode: None,
             main_model: None,
+            models: Value::Null,
+            switched: None,
+            left: None,
+            model_requests: HashSet::new(),
             noted_servers: HashSet::new(),
             start_failure: None,
             items: Vec::new(),
@@ -263,12 +286,15 @@ impl Mapper {
             steers: Vec::new(),
             completed: 0,
             stopped_by_hook: false,
+            flagged: false,
             interrupts: HashSet::new(),
             interrupted: false,
             cancelled: None,
             silenced: false,
             notice: None,
             last_message: None,
+            texts: HashMap::new(),
+            noted_switch: None,
             synthetic: None,
             error_kind: None,
             retry_noted: false,
@@ -319,6 +345,20 @@ impl Mapper {
         self.reported_mode.is_some() && !same_mode(self.reported_mode.as_deref(), mode)
     }
 
+    /// The control request `id` asks for another model. Comes before the request goes out.
+    pub fn asks_for_model(&mut self, id: &str) {
+        self.model_requests.insert(id.to_string());
+    }
+
+    /// The model Claude went to by itself, newer than every one it took from us.
+    pub fn switched(&self) -> Option<&str> {
+        self.switched.as_deref()
+    }
+
+    pub fn take_switched(&mut self) -> Option<String> {
+        self.switched.take()
+    }
+
     /// The message's own frames can arrive before its write returns, so this comes first.
     pub fn begin_turn(&mut self, uuid: &str) -> AppResult<()> {
         self.check_idle()?;
@@ -357,6 +397,16 @@ impl Mapper {
     /// comes ahead of it, and only once the message was taken.
     pub fn allow_read(&mut self, uuid: &str, paths: Vec<PathBuf>) {
         self.setup.readable.add(uuid, paths);
+    }
+
+    /// What a turn that has no end yet is held back for, once its process is gone.
+    pub fn cut_off(&mut self) -> Option<Withheld> {
+        let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
+        let is_flagged = std::mem::take(&mut self.flagged) && is_running;
+        is_flagged.then(|| {
+            self.take_files_back(&[]);
+            Withheld::Flagged
+        })
     }
 
     /// Whether the CLI gave this message up before Claude read it.
@@ -512,6 +562,7 @@ impl Mapper {
             if kind == "result" {
                 self.silenced = false;
                 self.stopped_by_hook = false;
+                self.flagged = false;
                 // Its cost is lost, and must not count for the next turn.
                 self.usage(&frame);
             }
@@ -580,6 +631,7 @@ impl Mapper {
                     self.ensure_started(frame, out);
                     // Claude goes on, so no hook holds this turn back, and it has what is named.
                     self.stopped_by_hook = false;
+                    self.flagged = false;
                     let named = answered_messages(frame).unwrap_or_default();
                     self.read_steers(&named, out);
                 }
@@ -617,14 +669,12 @@ impl Mapper {
                     self.hook_stopped(out);
                 }
             }
-            "model_refusal_fallback" => {
-                if let Some(model) = str_of(frame, "fallback_model") {
-                    let text = format!("Claude answered with {model} instead.");
-                    out.note("modelRerouted", text);
-                }
-            }
+            "model_refusal_fallback" => self.fell_back(frame, out),
+            // Only ever about the main thread.
             "model_refusal_no_fallback" => {
-                let model = str_of(frame, "original_model").unwrap_or("The model");
+                self.flagged = true;
+                let model = str_of(frame, "original_model").map(model_name);
+                let model = model.unwrap_or_else(|| "The model".into());
                 out.note("modelRefused", format!("{model} declined to answer this."));
             }
             "session_writes_lost" => out.note(
@@ -647,6 +697,61 @@ impl Mapper {
             | "mirror_error"
             | "elicitation_complete" => {}
             other => self.unknown(&format!("system/{other}")),
+        }
+    }
+
+    /// Claude's safety check flagged something, and another model goes on. This comes ahead of that
+    /// one's answer or behind it, and can come again in the same turn.
+    fn fell_back(&mut self, frame: &Value, out: &mut Mapped) {
+        let Some(id) = str_of(frame, "fallback_model") else {
+            return;
+        };
+        let name = model_name(id);
+        // Only a subagent's. Side questions and forks in the background are the other kinds with
+        // this scope, and GitDesktop never sends the requests for them.
+        if str_of(frame, "scope") == Some("local") {
+            let text = format!(
+                "A subagent answered with {name}, because Claude's safety check flagged its request."
+            );
+            return out.note("modelRerouted", text);
+        }
+        self.left = str_of(frame, "original_model").map(String::from);
+        let model = self.goes_to(id, out);
+        if self.noted_switch.as_ref() != Some(&model) {
+            self.noted_switch = Some(model);
+            let text = format!(
+                "Claude switched to {name}, because its safety check flagged this message."
+            );
+            out.note("modelRerouted", text);
+        }
+        // A tool ran whatever became of the message that called it, so its item stays.
+        let uuids = frame.get("retracted_message_uuids");
+        let uuids = uuids.and_then(Value::as_array).into_iter().flatten();
+        for uuid in uuids.filter_map(Value::as_str) {
+            for id in self.texts.remove(uuid).unwrap_or_default() {
+                out.events.push(DriverEvent::Item {
+                    item: prose(true, id, String::new(), true),
+                });
+            }
+        }
+    }
+
+    /// Claude has the model with this id by itself. Returns the session's name for it.
+    fn goes_to(&mut self, id: &str, out: &mut Mapped) -> String {
+        let model = listed_name(&self.models, id);
+        self.switched = Some(model.clone());
+        out.events.push(DriverEvent::ModelSwitched {
+            model: model.clone(),
+        });
+        model
+    }
+
+    /// `model` = the one that a message of the main thread is by.
+    fn is_by(&mut self, model: Option<&str>, out: &mut Mapped) {
+        let by = model.map(without_suffix);
+        let back = self.left.take_if(|left| Some(without_suffix(left)) == by);
+        if let Some(id) = back {
+            self.goes_to(&id, out);
         }
     }
 
@@ -705,7 +810,10 @@ impl Mapper {
         self.interrupted = false;
         self.silenced = false;
         self.stopped_by_hook = false;
+        self.flagged = false;
         self.last_message = None;
+        self.texts.clear();
+        self.noted_switch = None;
         self.synthetic = None;
         self.error_kind = None;
         self.retry_noted = false;
@@ -804,12 +912,16 @@ impl Mapper {
         if empty && (origin.is_some() || self.turn == Turn::Idle) {
             return;
         }
+        // Taken ahead of the turn that can start here, which would forget it.
+        let flagged = std::mem::take(&mut self.flagged);
         // The messages it is about, when a hook held them back. Its reason doesn't count: a Stop
         // can come right behind the hook's answer.
+        let by_hook = by_hook && !flagged;
         let withheld = uuids.as_deref().filter(|_| by_hook && turns == Some(0));
         // An error that is about no message has an empty list.
         let withheld = withheld.filter(|uuids| !uuids.is_empty());
-        if turns == Some(0) && self.turn == Turn::Idle && is_error && withheld.is_none() {
+        let is_about_none = withheld.is_none() && !flagged;
+        if turns == Some(0) && self.turn == Turn::Idle && is_error && is_about_none {
             let text = error().unwrap_or_default();
             self.start_failure = Some(StartFailure {
                 conversation_missing: str_of(frame, "startup_failure_reason")
@@ -847,23 +959,21 @@ impl Mapper {
         let aborted = matches!(reason, Some("aborted_streaming" | "aborted_tools"));
         // A hook of the user's own blocked the message, whether or not it said so before.
         let blocked = turns == Some(0) && uuids.is_some() && reason.is_none();
-        let blocked = blocked || withheld.is_some();
+        let blocked = !flagged && (blocked || withheld.is_some());
         if let (true, Turn::Ours(uuid)) = (blocked, &self.turn) {
             self.cancelled = Some(uuid.clone());
         }
-        if blocked {
-            for uuid in uuids.iter().flatten() {
-                self.setup.readable.take_back(uuid);
-            }
+        if blocked || flagged {
+            self.take_files_back(uuids.as_deref().unwrap_or_default());
         }
-        let (outcome, error) = if aborted && self.interrupted {
+        let (outcome, error) = if (aborted || flagged) && self.interrupted {
             (Outcome::Stopped, None)
-        } else if aborted {
+        } else if aborted && !flagged {
             (Outcome::Interrupted, error())
         } else if self.error_kind.as_deref() == Some("authentication_failed") && is_error {
             let text = "Claude Code isn't signed in. Run `claude` in a terminal and sign in.";
             (Outcome::Failed, Some(text.to_string()))
-        } else if is_error || blocked {
+        } else if is_error || blocked || flagged {
             let text = error().or_else(|| {
                 let text = "Claude Code ended the turn without saying why.";
                 Some(text.to_string())
@@ -873,6 +983,7 @@ impl Mapper {
             (Outcome::Done, None)
         };
         let limited = outcome == Outcome::Failed
+            && !flagged
             && (self.error_kind.as_deref() == Some("rate_limit")
                 || frame.get("api_error_status").and_then(Value::as_u64) == Some(429)
                 || reason == Some("blocking_limit")
@@ -888,11 +999,26 @@ impl Mapper {
             };
             out.note("limit", text);
         }
-        if withheld.is_some() && matches!(self.turn, Turn::Ours(_)) {
-            let why = Withheld::Hook;
-            out.events.push(DriverEvent::Withheld { why });
-        }
+        let is_ours = matches!(self.turn, Turn::Ours(_));
+        let why = match withheld {
+            _ if flagged => Some(Withheld::Flagged),
+            Some(_) if is_ours => Some(Withheld::Hook),
+            _ => None,
+        };
+        out.events
+            .extend(why.map(|why| DriverEvent::Withheld { why }));
         self.end_turn(outcome, error, (usage, cost), out);
+    }
+
+    /// The files that the turn's own message brought, and those `uuids` did.
+    fn take_files_back(&self, uuids: &[&str]) {
+        let own = match &self.turn {
+            Turn::Ours(uuid) => Some(uuid.as_str()),
+            _ => None,
+        };
+        for uuid in own.iter().chain(uuids) {
+            self.setup.readable.take_back(uuid);
+        }
     }
 
     /// Closes what belongs to the turn alone. `read` = the messages it answered.
@@ -1088,6 +1214,8 @@ impl Mapper {
                 if let Some(model) = str_of(message, "model") {
                     self.main_model = Some(model.to_string());
                 }
+                self.is_by(str_of(message, "model"), out);
+                self.flagged = false;
             }
             "content_block_start" => {
                 let block = &event["content_block"];
@@ -1111,7 +1239,7 @@ impl Mapper {
                             }
                         }
                     }
-                    "redacted_thinking" | "server_tool_use" => {}
+                    "redacted_thinking" | "server_tool_use" | "fallback" => {}
                     other => self.unknown(&format!("block/{other}")),
                 }
             }
@@ -1178,6 +1306,7 @@ impl Mapper {
             return;
         }
         self.ensure_started(frame, out);
+        let is_refusal = str_of(message, "stop_reason") == Some("refusal");
         if let Some(uuid) = str_of(frame, "uuid") {
             self.last_message = Some(uuid.to_string());
         }
@@ -1189,12 +1318,16 @@ impl Mapper {
         {
             // The result says it again, and decides whether it was a failure.
             self.error_kind = kind.map(String::from).or(self.error_kind.take());
+            self.flagged |= is_refusal;
             let text: String = blocks.iter().filter_map(|b| str_of(b, "text")).collect();
             if !text.trim().is_empty() {
                 self.synthetic = Some(text.trim().to_string());
             }
             return;
         }
+        self.is_by(str_of(message, "model"), out);
+        // A refusal by a model itself settles nothing: the CLI can try again after it.
+        self.flagged &= is_refusal;
         let id = str_of(message, "id").unwrap_or_default();
         if self.blocks.0 != id {
             self.blocks = (id.to_string(), 0);
@@ -1209,7 +1342,7 @@ impl Mapper {
                     self.tool_use(block, None, out);
                     continue;
                 }
-                "redacted_thinking" | "server_tool_use" => continue,
+                "redacted_thinking" | "server_tool_use" | "fallback" => continue,
                 other => {
                     self.unknown(&format!("block/{other}"));
                     continue;
@@ -1223,8 +1356,14 @@ impl Mapper {
             let open = self.block.as_ref();
             let open = open.filter(|open| open.message == id && open.text == text);
             let index = open.map_or(counted, |open| open.index);
+            let item_id = format!("{id}:{index}");
+            // Not a thought: the page keeps the row of an empty one.
+            if let Some(uuid) = str_of(frame, "uuid").filter(|_| text) {
+                let of_message = self.texts.entry(uuid.to_string()).or_default();
+                of_message.push(item_id.clone());
+            }
             out.events.push(DriverEvent::Item {
-                item: prose(text, format!("{id}:{index}"), words.to_string(), true),
+                item: prose(text, item_id, words.to_string(), true),
             });
         }
     }
@@ -1896,6 +2035,12 @@ impl Mapper {
             if let Some(mode) = mode {
                 self.reported_mode = Some(mode.to_string());
             }
+            if let Some(models) = answer.get("models") {
+                self.models = models.clone();
+            }
+        }
+        if self.model_requests.remove(id) && answer.is_ok() {
+            (self.switched, self.left) = (None, None);
         }
         if self.interrupts.remove(id) {
             let cancelled = answer
