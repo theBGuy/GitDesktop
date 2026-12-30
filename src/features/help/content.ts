@@ -2541,7 +2541,9 @@ close that posts your draft, the pull request isn't closed and the draft is kept
 a lock caused it, closing again closes it without the comment. **Request changes**
 on a read-only conversation goes ahead without your draft and keeps it. A reaction
 GitHub refuses says the pull request may be archived, or that you may not have
-permission to react.
+permission to react. If a conversation's reactions can't be loaded, a line beside the
+description's reaction button says so and offers **Retry**, and the reaction buttons
+stay off until the reactions have loaded.
 
 CI checks appear as a **rollup summary** — **✓ N passed · ✕ M failed · ● K pending ·
 ⊖ J skipped**, each count with its own icon and word so status never rides on color
@@ -3679,7 +3681,8 @@ reopen all land there. A cross-reference, link, or duplicate row pointing inside
 repository jumps to the pull request or issue it names. One pointing at another GitHub
 repository, and every one under the **Upstream** lens, opens on GitHub in your browser.
 **GitLab** issues get the same feed for labels, state changes, milestones, assignment,
-locks, duplicates, and same-project mentions.
+locks, duplicates, and same-project mentions. If the issue's reactions can't be loaded,
+a line beside the description's reaction button says so and offers **Retry**.
 
 In the sections below, a parent, sub-issue, dependency, or linked pull request from
 another repository shows that repository's name and opens on GitHub in your browser. A
@@ -4471,7 +4474,9 @@ repo.)
   one-line strip and completes **@** mentions and **#** references the same way it does
   on the Pull Requests tab.
 - In a Q&A discussion, **mark a reply as the answer**.
-- Add **reactions** and upvotes. The upvote chip stays keyboard-reachable while a vote is
+- Add **reactions**. If they can't be loaded, a line beside the discussion's own reaction
+  button says so and offers **Retry**.
+- **Upvote** it or its comments. The upvote chip stays keyboard-reachable while a vote is
   being recorded, or while the discussion you picked is still loading, and says what it's
   waiting on.
 - Manage a discussion's lifecycle: **close** (as resolved / outdated / duplicate),
