@@ -57,6 +57,7 @@ import type {
 } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -109,6 +110,10 @@ vi.mock("@/lib/git/worktree", async (importOriginal) => ({
 // is another worktree of REPO's repository, every other path its own.
 const identityOf = (path: string) =>
   path === "C:/repos/keep-wt" ? "C:/repos/keep/.git" : `${path}/.git`;
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
+}));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => identityOf(path),
@@ -233,6 +238,7 @@ function answerReads() {
   vi.mocked(getSecret).mockResolvedValue(null);
   // The forge read stays pending: no PR chips, no forge-gated items.
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitSetBranchKeepLocal).mockResolvedValue(undefined);
   vi.mocked(gitKeepLocalHookStatus).mockImplementation(async () => reads.hook);

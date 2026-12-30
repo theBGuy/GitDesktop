@@ -136,6 +136,24 @@ describe("the open", () => {
     },
   );
 
+  it("of settings looks at the file again when a failed step left only the mark in memory", async () => {
+    const { openerOf } = await start();
+    putSettings(null);
+    step.kept[KEPT.replace("a.json", "settings.json")] = "{";
+    disk.isSaveFailing = true;
+    let inPause: string[] = [];
+    step.onSaveFailed = () => {
+      // Another window has them again before the second look.
+      setTimeout(() => {
+        inPause = Object.keys(disk.memory);
+        putSettings({ theme: "dark" });
+      }, 0);
+    };
+    const store = await openerOf("settings.json")();
+    expect(inPause).toEqual(["unchecked", "keptAt"]);
+    expect(await store.entries()).toEqual([["settings", { theme: "dark" }]]);
+  });
+
   it("of a store that never had a file lets its first save make one", async () => {
     const { reloadToleratingEmptyStore, file, store } = await opened(
       null,
@@ -651,6 +669,133 @@ describe("a re-read", () => {
   });
 });
 
+describe("a save", () => {
+  const SAVED = '{"x":1}';
+  /** The store with a value to save, and the commands of ours its save runs. The disk refuses
+   *  either command for a store of the other kind. */
+  async function saving(name: string) {
+    const { openerOf } = await start();
+    const { invoke } = await import("@/lib/tauri/invoke");
+    const file = putFile(name, null);
+    const store = await openerOf(name.replace(/^coldstart-(b-)?/, ""))();
+    await store.set("x", 1);
+    return { file, store, invoke, openerOf };
+  }
+
+  it.each(["local-prs.json", "local-issues.json", "a.json", "pr-reviews.json"])(
+    "of %s reaches its file by the one way the store has",
+    async (name) => {
+      const { file, store } = await saving(name);
+      await store.save();
+      expect(file.text).toBe(SAVED);
+      expect(file.writes).toEqual(["set x", "save"]);
+    },
+  );
+
+  it("of a test instance's local pull requests goes to its own file", async () => {
+    vi.stubEnv("VITE_COLD_START", "1");
+    Object.assign(window, { __GD_INSTANCE_ID__: "b" });
+    const { file, store } = await saving("coldstart-b-local-prs.json");
+    await store.save();
+    expect(file.text).toBe(SAVED);
+  });
+
+  it.each(["is closed", "was opened again"])(
+    "rejects when the store %s, since that one lacks the change",
+    async (how) => {
+      const { file, store, openerOf } = await saving("local-prs.json");
+      file.text = "{}";
+      await store.close();
+      if (how === "was opened again") await openerOf("local-prs.json")();
+      await expect(store.set("x", 2)).rejects.toBe(
+        `The resource id ${store.rid} is invalid.`,
+      );
+      await expect(store.save()).rejects.toEqual({
+        kind: "command",
+        message: "Couldn't save local-prs.json: the store isn't open",
+      });
+      expect(file.isOpen).toBe(how === "was opened again");
+      if (file.isOpen) expect(file.memory).toEqual({});
+      expect(file.text).toBe("{}");
+    },
+  );
+
+  it.each(["before its repair", "from its move on"])(
+    "of a repair says that the file can't be read when it is held %s",
+    async (when) => {
+      const { file, store } = await saving("local-prs.json");
+      const { reloadToleratingEmptyStore } = await import("@/lib/plugin-store");
+      const logged = vi.spyOn(console, "warn").mockReturnValue(undefined);
+      file.text = "{";
+      const hold = () => {
+        file.isLocked = true;
+      };
+      if (when === "before its repair") step.onStart = hold;
+      else step.onMoved = hold;
+      await expect(reloadToleratingEmptyStore(store)).rejects.toMatch(DAMAGED);
+      const [[, cause]] = logged.mock.calls;
+      logged.mockRestore();
+      expect(cause).toEqual({
+        kind: "command",
+        message: expect.stringMatching(
+          /^Couldn't set aside local-prs\.json: The process .*? \(os error 32\)/,
+        ),
+      });
+    },
+  );
+
+  it.each(["local-prs.json", "a.json"])(
+    "of %s while another program holds its file",
+    async (name) => {
+      const { file, store } = await saving(name);
+      file.text = "{}";
+      file.isLocked = true;
+      const isWhole = name === "local-prs.json";
+      const saved = store.save();
+      // The plugin writes into the file, which only its readers were refused here.
+      if (!isWhole) await saved;
+      else
+        await expect(saved).rejects.toEqual({
+          kind: "command",
+          message:
+            "Couldn't save local-prs.json: Access is denied. (os error 5)",
+        });
+      expect(file.text).toBe(isWhole ? "{}" : SAVED);
+      file.isFreeForWrites = true;
+      await store.save();
+      expect(file.text).toBe(SAVED);
+    },
+  );
+
+  it.each([
+    ["local-prs.json", "leaves", "{"],
+    ["a.json", "empties", ""],
+  ])(
+    "of %s that fails at the quit %s an empty file that holds cut-off bytes by then",
+    async (name, _does, left) => {
+      const { file } = await saving(name);
+      file.text = "";
+      file.isSaveFailing = true;
+      step.onSaveFailed = () => {
+        file.text = "{";
+      };
+      quit();
+      expect(file.text).toBe(left);
+    },
+  );
+
+  it("that fails leaves the file whole, and says which store it was", async () => {
+    const { file, store } = await saving("local-prs.json");
+    file.text = "{}";
+    file.isSaveFailing = true;
+    await expect(store.save()).rejects.toEqual({
+      kind: "command",
+      message: expect.stringMatching(/^Couldn't save local-prs\.json: /),
+    });
+    expect(file.text).toBe("{}");
+  });
+});
+
 describe("the notice", () => {
   it("comes once for each kept file, stays, and shows the file", async () => {
     const { openerOf } = await start();
@@ -693,6 +838,41 @@ describe("the notice", () => {
     });
     expect(texts()).toEqual([
       "GitDesktop couldn't read settings.json. It kept that file as settings.json.damaged-2 and saved your current data again.",
+    ]);
+  });
+
+  const APPROVE_AGAIN =
+    " Local pull requests you approved need your approval again.";
+  it.each([
+    ["local-prs.json", "with", APPROVE_AGAIN],
+    ["coldstart-b-local-prs.json", "with", APPROVE_AGAIN],
+    ["local-issues.json", "without", ""],
+  ])(
+    "of %s, saved again, comes %s a word on approvals",
+    async (name, _with, more) => {
+      if (name.startsWith("coldstart")) {
+        vi.stubEnv("VITE_COLD_START", "1");
+        Object.assign(window, { __GD_INSTANCE_ID__: "b" });
+      }
+      const { openerOf, reloadToleratingEmptyStore } = await start();
+      const file = putFile(name, '{"x":1}');
+      const store = await openerOf(name.replace("coldstart-b-", ""))();
+      file.text = "{";
+      expect(await reloadToleratingEmptyStore(store)).toBe("rewritten");
+      await noticed(1);
+      expect(texts()).toEqual([
+        `GitDesktop couldn't read ${name}. It kept that file as ${name}.damaged and saved your current data again.${more}`,
+      ]);
+    },
+  );
+
+  it("of local pull requests, when nothing was saved, asks for no approval", async () => {
+    const { openerOf } = await start();
+    putFile("local-prs.json", "{");
+    await openerOf("local-prs.json")();
+    await noticed(1);
+    expect(texts()).toEqual([
+      "GitDesktop couldn't read local-prs.json. It kept that file as local-prs.json.damaged.",
     ]);
   });
 

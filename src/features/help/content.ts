@@ -3399,7 +3399,9 @@ An approval is for one commit. When the PR's branch moves to another one, after 
 commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
 above the buttons names the commit that was approved, and **Merge** waits until you press
 **Approve** again or the branch is back on that commit. An approval from an older
-GitDesktop version doesn't name a commit, so it asks for a new one too.
+GitDesktop version doesn't name a commit, so it asks for a new one too. Approvals also
+end when GitDesktop has to save your local pull requests again because their file was
+damaged or lost.
 
 A local PR can change elsewhere while you have it open, in another GitDesktop
 window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**

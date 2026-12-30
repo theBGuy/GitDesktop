@@ -55,6 +55,7 @@ import type {
 } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -114,6 +115,10 @@ const REPO = "C:/repos/ren-row";
 // Another checkout of the same repository: both resolve to one identity.
 const SIBLING = "C:/repos/ren-row-wt";
 const IDENTITY = `${REPO}/.git`;
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
+}));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: () => IDENTITY,
@@ -246,6 +251,7 @@ beforeEach(() => {
   vi.mocked(getSecret).mockResolvedValue(null);
   // The forge read stays pending: no PR chips, no forge-gated items.
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitKeepLocalHookStatus).mockResolvedValue({
     state: "absent",

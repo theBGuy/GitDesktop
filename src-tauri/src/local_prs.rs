@@ -1,13 +1,13 @@
 //! Local-PR storage core for the MCP server's write tools.
 //!
 //! **Local PRs are GitDesktop's own app-data review artifacts** — no git or remote
-//! writes are involved. The GUI persists them via the Tauri Store plugin
-//! (`src/lib/pulls/local.ts`); this module is the headless mirror the MCP server
-//! (which has NO `AppHandle`) uses to read/modify the SAME file.
+//! writes are involved. The GUI holds them in a Tauri Store plugin store that it saves
+//! through `app_store_save` (`src/lib/pulls/local.ts`); this module is the headless mirror
+//! the MCP server (which has NO `AppHandle`) uses to read/modify the SAME file.
 //!
 //! ## Storage-dir mirroring contract (the make-or-break detail)
 //!
-//! The frontend loads `load("local-prs.json", { autoSave: true })`.
+//! The frontend loads `load("local-prs.json", { autoSave: false })`.
 //! `tauri-plugin-store` v2 resolves a relative store path against
 //! `BaseDirectory::AppData` (its `store.rs::resolve_store_path`), and Tauri's `AppData`
 //! resolver is `dirs::data_dir()/<identifier>` with our identifier
@@ -27,7 +27,7 @@
 //!
 //! ## Statelessness
 //!
-//! The GUI holds this store in memory (`autoSave`), so every call here does a FRESH
+//! The GUI holds this store in memory, so every call here does a FRESH
 //! read → modify → atomic write. Never write from stale memory.
 //!
 //! ## Concurrency
@@ -448,11 +448,35 @@ fn approved_commit(pr: &Map<String, Value>) -> Option<String> {
         .filter(|_| is_approved(pr))
 }
 
+/// Whether `pr` carries a mark, however malformed. Only `true` approves ([`is_approved`]), but
+/// an older build can take an odd one for an approval, so clearing goes by this.
+fn has_mark(pr: &Map<String, Value>) -> bool {
+    !matches!(
+        pr.get("approved"),
+        None | Some(Value::Null | Value::Bool(false))
+    )
+}
+
 /// Takes `pr`'s approval away: the mark and the commit it was for go together, so an older
 /// build that later sets the mark alone approves nothing.
 fn drop_approval(pr: &mut Map<String, Value>) {
     pr.insert("approved".to_string(), Value::Bool(false));
     pr.remove("approvedCommit");
+}
+
+/// Drops the approval of every record in `prs`, one key's value of the store, whatever its
+/// status, and answers whether one changed. What is no array and no record stays as it is. The
+/// page's twin for one record is `clearApproval` in `src/lib/pulls/approval.ts`.
+pub(crate) fn drop_approvals(prs: &mut Value) -> bool {
+    let mut changed = false;
+    let records = prs.as_array_mut().into_iter().flatten();
+    for pr in records.filter_map(Value::as_object_mut) {
+        if has_mark(pr) || pr.contains_key("approvedCommit") {
+            drop_approval(pr);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Clears the approval of every unmerged local PR filed under any of `repos` whose `head`
@@ -504,10 +528,7 @@ fn clear_approvals_in(
     for pr in filed.flatten().filter_map(Value::as_object_mut) {
         let is_merged = pr.get("status").and_then(Value::as_str) == Some("merged");
         let head = pr.get("head").and_then(Value::as_str);
-        let is_marked = !matches!(
-            pr.get("approved"),
-            None | Some(Value::Null | Value::Bool(false))
-        );
+        let is_marked = has_mark(pr);
         let names_commit = pr.contains_key("approvedCommit");
         if !is_merged && (is_marked || names_commit) && head.is_some_and(&has_moved) {
             drop_approval(pr);
@@ -1941,6 +1962,47 @@ pub(crate) mod tests {
         approve(repo, "pr-1", "h", &commit).await.unwrap();
         assert!(clear().await.unwrap());
         assert_eq!(get(repo, "pr-1").unwrap(), plain);
+    }
+
+    #[test]
+    fn drop_approvals_takes_every_mark_and_commit_and_nothing_else() {
+        let commit = "a1".repeat(20);
+        let marks = [json!(true), json!("false"), json!(0), json!({})];
+        let approved = marks.into_iter().flat_map(|mark| {
+            let marked = json!({ "id": "1", "approved": mark });
+            let mut both = marked.clone();
+            both["approvedCommit"] = json!(commit);
+            [marked, both]
+        });
+        let commit_alone = [
+            json!({ "id": "1", "approvedCommit": commit }),
+            json!({ "id": "1", "approved": false, "approvedCommit": null }),
+            json!({ "id": "1", "approved": null, "approvedCommit": 7 }),
+        ];
+        for pr in approved.chain(commit_alone) {
+            for status in ["open", "closed", "merged"] {
+                let (mut one, mut plain) = (pr.clone(), json!({ "id": "1", "approved": false }));
+                one["status"] = json!(status);
+                plain["status"] = json!(status);
+                let mut prs = json!([null, 7, one, "x", { "id": "2" }]);
+                assert!(drop_approvals(&mut prs), "{pr}");
+                let left = json!([null, 7, plain, "x", { "id": "2" }]);
+                assert_eq!(prs, left, "{pr}");
+                assert!(!drop_approvals(&mut prs), "{pr}: all gone");
+            }
+        }
+        for mut kept in [
+            json!(null),
+            json!(7),
+            json!({ "approved": true, "approvedCommit": commit }),
+            json!([]),
+            json!([null, 7, [{ "approved": true }]]),
+            json!([{ "id": "1" }, { "approved": null }, { "approved": false, "x": 1 }]),
+        ] {
+            let before = kept.clone();
+            assert!(!drop_approvals(&mut kept), "{before}");
+            assert_eq!(kept, before);
+        }
     }
 
     #[test]

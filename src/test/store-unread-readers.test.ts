@@ -355,7 +355,8 @@ it("a relocate waits once for all the held files, and not for a damaged or missi
   for (const file of held) file.isLocked = true;
   h.relocateNotes.mockRejectedValueOnce({ kind: "io", message: "held" });
   const done = await migrated();
-  await vi.advanceTimersByTimeAsync(299);
+  // The opens of the two queued stores pause for 150 ms each ahead of the one wait for all.
+  await vi.advanceTimersByTimeAsync(599);
   expect(done).not.toHaveBeenCalled();
   for (const file of held) file.isLocked = false;
   await vi.advanceTimersByTimeAsync(1);
