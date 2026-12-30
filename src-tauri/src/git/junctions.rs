@@ -2218,15 +2218,25 @@ mod linked_away {
         assert!(was_folder.load(Ordering::Relaxed), "put back too early");
         assert_linked(&link, &data);
 
-        let forever = removal.run(true, std::future::pending());
-        let ended = tokio::time::timeout(Duration::from_secs(2), forever).await;
+        let (started, is_started) = tokio::sync::oneshot::channel();
+        let mut forever = Box::pin(removal.run(true, async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        }));
+        // The time-out starts once git has: one that ends during the clearing leaves the link to
+        // another thread, which can put it back after the look below.
+        tokio::select! {
+            _ = &mut forever => panic!("nothing ends it"),
+            started = is_started => started.unwrap(),
+        }
+        let ended = tokio::time::timeout(Duration::from_millis(10), forever).await;
         assert!(ended.is_err());
         assert_linked(&link, &data);
     }
 
-    /// Dropped while the clearing waits its turn, which it still takes: the one blocking thread is
-    /// held until the drop, so the run can't get to git before that. What the thread is given last
-    /// begins once the clearing, and what it left behind, is over.
+    /// Dropped while the clearing waits its turn, which it still takes: a gate that opens after the
+    /// drop comes before it on the one blocking thread, so the run can't get to git before that.
+    /// What the thread is given last begins once the clearing, and what it left behind, is over.
     #[test]
     fn a_run_dropped_before_its_links_are_cleared_puts_back() {
         let runtime = tokio::runtime::Builder::new_current_thread()

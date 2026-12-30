@@ -310,8 +310,8 @@ const scroller = () => {
 };
 const drawn = (count: number) =>
   waitFor(() => expect(rowsIn(scroller())).toHaveLength(count));
-/** The first review group's header, or null in the flat list. Never asked for by role: over
- *  200 rows one such query can take most of the second that a wait has. */
+/** The first review group's header, or null in the flat list. Not asked for by role: over 200
+ *  drawn rows one such query can take most of the second that a wait has. */
 const firstGroup = () =>
   [...scroller().querySelectorAll<HTMLElement>("button:not([data-row])")].find(
     (button) => button.textContent.startsWith("Not reviewed"),
@@ -981,6 +981,14 @@ it("a press that unfolds the group holding the highlighted row moves nothing", a
   const group = await grouped();
   fireEvent.click(group);
   await drawn(0);
+  // The headers by role, while there is no row to make that slow: this one is folded, an empty
+  // group's is not.
+  expect(
+    screen.getByRole("button", { name: /^Not reviewed/, expanded: false }),
+  ).toBe(group);
+  expect(
+    screen.getByRole("button", { name: /^Updated since/, expanded: true }),
+  ).toBeInTheDocument();
   type("keep");
   await ticks();
   expectTop();
