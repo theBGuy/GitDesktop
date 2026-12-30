@@ -98,6 +98,16 @@ struct Bench {
 
 impl Bench {
     async fn new() -> Self {
+        Self::made(&[]).await.expect("git makes one")
+    }
+
+    /// One that keeps its refs in a reftable. None = this git can't make one.
+    async fn with_a_reftable() -> Option<Self> {
+        Self::made(&["--ref-format=reftable"]).await
+    }
+
+    /// By `git init` with `options`. None = this git doesn't know them.
+    async fn made(options: &[&str]) -> Option<Self> {
         let dir = tempfile::Builder::new()
             .prefix("gd-junction-guard-")
             .tempdir()
@@ -105,17 +115,24 @@ impl Bench {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
-        run(&repo, &["init", "-q", "-b", "main"]).await;
+        let init = [&["init", "-q", "-b", "main"], options].concat();
+        let init = run_git_raw(Some(&repo), &init, TEST_GIT_HANG_GUARD).await;
+        let init = init.unwrap();
+        if init.code != 0 {
+            let is_unknown = init.code == 129 || init.stderr.contains("unknown ref storage format");
+            assert!(is_unknown, "{}", init.stderr);
+            return None;
+        }
         identify(&repo).await;
         write(&repo, "f.txt", "base\n");
         commit(&repo, "base").await;
         let behind = outside(dir.path(), "behind");
-        Self {
+        Some(Self {
             dir,
             repo,
             behind,
             state: AppState::default(),
-        }
+        })
     }
 
     fn beside(&self, name: &str) -> String {
@@ -1416,16 +1433,24 @@ async fn rebasing_past_an_ignored_folder_elsewhere_works() {
 
 #[tokio::test]
 async fn rebasing_with_a_stash_onto_a_file_where_the_junction_is() {
-    let b = Bench::new().await;
-    b.other(Shape::File).await;
-    b.own_commit().await;
-    b.edit();
-    b.block(Shape::File).await;
-    b.refused("Rebase", async |b| {
-        let (repo, name) = (b.repo.clone(), "other".to_string());
-        autostash::git_rebase_autostash_core(&b.state, repo, name, None).await
-    })
-    .await;
+    for is_pinned in [false, true] {
+        println!("pinned: {is_pinned}");
+        let b = Bench::new().await;
+        let onto_tip = b.other(Shape::File).await;
+        let head_tip = b.own_commit().await;
+        b.edit();
+        b.block(Shape::File).await;
+        let pin = is_pinned.then(|| ops::RebasePin {
+            head_branch: Some("main".into()),
+            head_tip,
+            onto_tip,
+        });
+        b.refused("Rebase", async |b| {
+            let (repo, name) = (b.repo.clone(), "other".to_string());
+            autostash::git_rebase_autostash_core(&b.state, repo, name, pin.clone()).await
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -1443,9 +1468,10 @@ async fn moving_commits_with_a_stash_onto_a_file_where_the_junction_is() {
     .await;
 }
 
-/// The branch is asked for once, for the look and for the rebase.
+/// Each branch is asked for once for the look, and again for the rebase: the stash between them can
+/// change what a name means.
 #[tokio::test]
-async fn rebasing_with_a_stash_asks_what_a_branch_is_once() {
+async fn rebasing_with_a_stash_asks_what_a_branch_is_for_the_look_and_the_run() {
     for is_part in [false, true] {
         let b = Bench::new().await;
         run(&b.repo, &["branch", "old-base"]).await;
@@ -1469,8 +1495,8 @@ async fn rebasing_with_a_stash_asks_what_a_branch_is_once() {
             autostash::AutostashOutcome::Reapplied { .. }
         ));
         let asked: Vec<_> = asked.iter().map(|argv| argv[2].as_str()).collect();
-        let once = ["other", "old-base"];
-        assert_eq!(asked, once[..=usize::from(is_part)]);
+        let once = &["other", "old-base"][..=usize::from(is_part)];
+        assert_eq!(asked, [once, once].concat());
         assert_eq!(read(&b.repo, "node_modules"), "tracked\n");
     }
 }
@@ -1910,7 +1936,10 @@ async fn ending_a_merge_past_a_junction_in_nobodys_way_works() {
 /// now resolved. Then `stashed` is a junction. Git keeps no `MERGE_HEAD` for it, so an amend
 /// works.
 async fn stopped_squash() -> Bench {
-    let b = Bench::new().await;
+    stopped_squash_in(Bench::new().await).await
+}
+
+async fn stopped_squash_in(b: Bench) -> Bench {
     b.two_sides_of_f().await;
     write(&b.repo, "stashed", "stashed\n");
     run(&b.repo, &["add", "stashed"]).await;
@@ -1986,6 +2015,26 @@ async fn every_commit_after_a_squash_whose_stash_has_a_file_where_the_junction_i
         println!("{way}");
         let b = stopped_squash().await;
         b.refused("Commit", async |b| commit_by(b, way).await).await;
+        assert_eq!(read(&b.repo, "stashed"), "stashed\n");
+    }
+}
+
+/// Git keeps that stash in the reftable, so no file tells of it.
+#[tokio::test]
+async fn a_commit_after_a_squash_whose_stash_is_in_a_reftable() {
+    for way in ["plain"].into_iter().chain(COMMITS) {
+        println!("{way}");
+        let Some(b) = Bench::with_a_reftable().await else {
+            eprintln!("note: this git can't make a reftable repository; skipping");
+            return;
+        };
+        let b = stopped_squash_in(b).await;
+        assert!(!is_there(&Path::new(&b.repo).join(".git/MERGE_AUTOSTASH")));
+        let committing = async |b: &Bench| match way {
+            "plain" => commit_the_merge(b).await,
+            way => commit_by(b, way).await,
+        };
+        b.refused("Commit", committing).await;
         assert_eq!(read(&b.repo, "stashed"), "stashed\n");
     }
 }

@@ -967,6 +967,25 @@ async fn what_was_staged_where_a_sparse_checkout_leaves_a_file_out_counts() {
     assert_eq!(b.look(moving(&without)).await, found);
 }
 
+/// Git brings back what a stash holds of untracked files wherever it was, and leaves out a
+/// tracked one.
+#[tokio::test]
+async fn an_untracked_file_of_a_stash_counts_where_a_sparse_checkout_leaves_it_out() {
+    let b = Bench::new().await;
+    write(&b.repo, "docs/tracked.txt", "tracked\n");
+    b.git(&["add", "docs"]).await;
+    write(&b.repo, "out/generated.txt", "new\n");
+    b.git(&["stash", "push", "-q", "-u"]).await;
+    b.link("docs");
+    b.link("out");
+    let entry = "stash@{0}";
+    let (docs, out) = (hit("docs", What::Written), hit("out", What::Written));
+    let found = b.look(Writes::Stash { entry }).await;
+    assert_eq!(found, [docs, out.clone()]);
+    b.git(&["sparse-checkout", "set", "--cone", "src"]).await;
+    assert_eq!(b.look(Writes::Stash { entry }).await, [out]);
+}
+
 /// Whether HEAD has `g` in the place of `out/f0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Renamed {

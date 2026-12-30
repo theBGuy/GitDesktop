@@ -7091,8 +7091,6 @@ pub async fn gh_pr_checkout_worktree(
     // A deleted branch's settings go before the gate for the same reason: the drop waits for the
     // config lock. An error from here on puts them back.
     let run = Box::pin(async {
-        // That wait is long enough for the user to make this branch.
-        refuse_changed_branch(&repo_path, &pr, local, existed, path).await?;
         crate::git::pr_checkout::refuse_gh_worktree_over_links(
             &state,
             &repo_path,
@@ -7104,6 +7102,9 @@ pub async fn gh_pr_checkout_worktree(
             &gh_checkout_source_from(pr.clone(), lens.as_deref(), number)?,
         )
         .await?;
+        // The wait for the config lock is long enough for the user to make this branch, and the
+        // look for junctions can wait for a fetch.
+        refuse_changed_branch(&repo_path, &pr, local, existed, path).await?;
         let pre = checkout_pre_spawn_gate(
             &repo_path,
             path,
@@ -22974,8 +22975,8 @@ mod checkout_source_tests {
     }
 
     /// A deleted branch's settings are gone before the gate, with nothing between that and gh, and
-    /// every error from the gate on puts them back. The branch is looked at again after the wait
-    /// for the drop, ahead of the gate.
+    /// every error from the gate on puts them back. The branch is looked at again after the waits
+    /// for the drop and for the look for junctions, ahead of the gate.
     #[test]
     fn the_worktree_command_starts_gh_without_leftover_settings() {
         use crate::source_scan::{flips, open_text, Scan};
@@ -23019,11 +23020,11 @@ mod checkout_source_tests {
             if look.at().end > gate.at().start {
                 return Err("looks before the gate".into());
             }
-            // It can wait for a fetch, and nothing may wait between the gate and gh.
+            // It can wait for a fetch, and the user can make the branch meanwhile.
             let links = s.calls("refuse_gh_worktree_over_links");
             let links = links.filter(|c| c.chain_names() == ["await", "?"]);
-            if !links.first().is_some_and(|c| c.at().end < gate.at().start) {
-                return Err("looks for junctions before the gate".into());
+            if !links.first().is_some_and(|c| c.at().end < look.at().start) {
+                return Err("looks for junctions before the branch".into());
             }
             Ok(())
         };
@@ -23051,6 +23052,10 @@ mod checkout_source_tests {
             let moved = unlooked.replacen(from, &format!("{look} {from}"), 1);
             flips(&around, &scan, &moved, what, clause);
         }
+        let run = "Box::pin(async {";
+        let swapped = unlooked.replacen(run, &format!("{run} {look}"), 1);
+        let clause = "looks for junctions before the branch";
+        flips(&around, &scan, &swapped, "the two swapped", clause);
         for (what, from, to, clause) in [
             (
                 "a look that goes on",
@@ -23068,7 +23073,7 @@ mod checkout_source_tests {
                 "a look for junctions that goes on",
                 "number)?,\n        )\n        .await?;",
                 "number)?,\n        )\n        .await.ok();",
-                "looks for junctions before the gate",
+                "looks for junctions before the branch",
             ),
             (
                 "no look for junctions",

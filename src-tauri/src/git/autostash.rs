@@ -1364,17 +1364,11 @@ pub(crate) async fn git_rebase_autostash_core(
         None => None,
     };
     crate::git::ops::refuse_mid_op(&repo_path).await?;
-    // Read once, for the look and for the run: the stash between them moves no branch.
-    let rev = match &pinned {
-        Some((onto_tip, _)) => onto_tip.clone(),
-        None => crate::git::branches::branch_first_rev(&repo_path, &branch).await,
+    let onto = match &pinned {
+        Some((onto_tip, _)) => &format!("{onto_tip}^{{commit}}"),
+        None => &branch,
     };
-    let rebase = Writes::Rebase {
-        onto: &rev,
-        upstream: &rev,
-        recurses: false,
-    };
-    junction_guard::refuse(&repo_path, "Rebase", &[Writes::STASH_PUSH, rebase]).await?;
+    junction_guard::refuse_stashed_rebase(&repo_path, onto, onto).await?;
 
     let stashed = autostash_push(&repo_path).await?;
     // Inlined rather than delegating to `git_rebase_core`: it takes the working-tree
@@ -1382,6 +1376,8 @@ pub(crate) async fn git_rebase_autostash_core(
     // `core.editor=true` mirrors it so git never blocks on an editor.
     let op = match pinned {
         None => {
+            // Read after the push, as in `merge_autostash`.
+            let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
             run_git_raw(
                 Some(&repo_path),
                 &["-c", "core.editor=true", "rebase", &rev],
@@ -1435,17 +1431,12 @@ pub(crate) async fn git_rebase_onto_autostash_core(
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a rebase").await?;
     crate::git::ops::refuse_mid_op(&repo_path).await?;
-    // Read once, as in `git_rebase_autostash_core`.
-    let new_base = crate::git::branches::branch_first_rev(&repo_path, &new_base).await;
-    let old_base = crate::git::branches::branch_first_rev(&repo_path, &old_base).await;
-    let rebase = Writes::Rebase {
-        onto: &new_base,
-        upstream: &old_base,
-        recurses: false,
-    };
-    junction_guard::refuse(&repo_path, "Rebase", &[Writes::STASH_PUSH, rebase]).await?;
+    junction_guard::refuse_stashed_rebase(&repo_path, &new_base, &old_base).await?;
 
     let stashed = autostash_push(&repo_path).await?;
+    // Read after the push, as in `merge_autostash`.
+    let new_base = crate::git::branches::branch_first_rev(&repo_path, &new_base).await;
+    let old_base = crate::git::branches::branch_first_rev(&repo_path, &old_base).await;
     // Inlined for the same reason as `git_rebase_autostash_core` above.
     let op = run_git_raw(
         Some(&repo_path),
@@ -2221,6 +2212,70 @@ mod tests {
         );
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await, branch_tip);
         assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+    }
+
+    /// `topic`, one commit after `from`, checked out with an edit and a new file. Beside it is a
+    /// branch named `stash`, one commit after `main`. No stash is there yet.
+    async fn setup_topic_beside_stash(marker: &str, from: &str) -> (tempfile::TempDir, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        git(&repo, &["switch", "-c", "stash"]).await;
+        write(dir.path(), "s.txt", "branch\n");
+        commit_all(&repo, "stash branch work").await;
+        git(&repo, &["switch", from]).await;
+        git(&repo, &["switch", "-c", "topic"]).await;
+        write(dir.path(), "c.txt", "topic\n");
+        commit_all(&repo, "topic").await;
+        write(dir.path(), "b.txt", "mine\n");
+        write(dir.path(), "new.txt", "new\n");
+        assert!(stash_list(&repo).await.is_empty());
+        (dir, repo)
+    }
+
+    /// The one commit of `topic` is on the commit `base`, none of a stash's is, and the changes
+    /// are back.
+    async fn assert_topic_is_on(dir: &Path, repo: &str, base: &str, outcome: AutostashOutcome) {
+        let subjects = git(repo, &["log", "--format=%s"]).await;
+        let of_a_stash = ["WIP on", "index on", "untracked files on"];
+        let is_of_a_stash = |subject: &str| of_a_stash.iter().any(|lead| subject.starts_with(lead));
+        assert!(!subjects.lines().any(is_of_a_stash), "{subjects}");
+        assert_eq!(subjects.lines().next(), Some("topic"), "{subjects}");
+        assert_eq!(git(repo, &["rev-parse", "HEAD~1"]).await, base);
+        assert!(
+            matches!(outcome, AutostashOutcome::Reapplied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(read(dir, "b.txt"), "mine\n");
+        assert_eq!(read(dir, "new.txt"), "new\n");
+    }
+
+    /// As [`merge_autostash_takes_a_branch_named_stash`].
+    #[tokio::test]
+    async fn rebase_autostash_takes_a_branch_named_stash() {
+        let (dir, repo) = setup_topic_beside_stash("rebase-branch-named-stash", "main").await;
+        let state = AppState::default();
+        let outcome = git_rebase_autostash_core(&state, repo.clone(), "stash".into(), None).await;
+        let tip = git(&repo, &["rev-parse", "refs/heads/stash"]).await;
+        assert_topic_is_on(dir.path(), &repo, &tip, outcome.unwrap()).await;
+    }
+
+    /// As [`merge_autostash_takes_a_branch_named_stash`], for the new base.
+    #[tokio::test]
+    async fn rebase_onto_autostash_takes_a_new_base_named_stash() {
+        let (dir, repo) = setup_topic_beside_stash("onto-new-base-stash", "main").await;
+        let (state, onto, from) = (AppState::default(), "stash".into(), "main".into());
+        let outcome = git_rebase_onto_autostash_core(&state, repo.clone(), onto, from).await;
+        let tip = git(&repo, &["rev-parse", "refs/heads/stash"]).await;
+        assert_topic_is_on(dir.path(), &repo, &tip, outcome.unwrap()).await;
+    }
+
+    /// As [`merge_autostash_takes_a_branch_named_stash`], for the old base.
+    #[tokio::test]
+    async fn rebase_onto_autostash_takes_an_old_base_named_stash() {
+        let (dir, repo) = setup_topic_beside_stash("onto-old-base-stash", "stash").await;
+        let (state, onto, from) = (AppState::default(), "main".into(), "stash".into());
+        let outcome = git_rebase_onto_autostash_core(&state, repo.clone(), onto, from).await;
+        let tip = git(&repo, &["rev-parse", "refs/heads/main"]).await;
+        assert_topic_is_on(dir.path(), &repo, &tip, outcome.unwrap()).await;
     }
 
     #[tokio::test]

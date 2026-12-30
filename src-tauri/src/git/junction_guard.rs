@@ -32,6 +32,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
+use crate::git::branches::branch_first_rev;
 use crate::git::commit::marker_oid;
 use crate::git::ignored_guard::upstream_commit;
 use crate::git::junctions::TakenOut;
@@ -454,6 +455,29 @@ impl OwnStash {
     }
 }
 
+/// [`refuse`] for a rebase that the caller stashes the changes for first. The caller reads both
+/// names again after that stash: it can make `refs/stash`, which the short name `stash` means
+/// from then on, and no longer a branch of that name.
+pub(crate) async fn refuse_stashed_rebase(dir: &str, onto: &str, upstream: &str) -> AppResult<()> {
+    if cfg!(not(windows)) {
+        return Ok(());
+    }
+    Box::pin(async {
+        let new_base = branch_first_rev(dir, onto).await;
+        let old_base = match upstream == onto {
+            true => new_base.clone(),
+            false => branch_first_rev(dir, upstream).await,
+        };
+        let rebase = Writes::Rebase {
+            onto: &new_base,
+            upstream: &old_base,
+            recurses: false,
+        };
+        refuse(dir, "Rebase", &[Writes::STASH_PUSH, rebase]).await
+    })
+    .await
+}
+
 /// [`refuse`] for a switch to `name`, a local branch or else, unless `no_guess`, the one that git
 /// makes from a remote's branch of that name. `stashing`: the caller stashes the changes first.
 pub(crate) async fn refuse_switch(
@@ -556,11 +580,16 @@ impl ToCome {
         }
     }
 
-    /// Runs git only while a merge is stopped, since every commit asks. `MERGE_HEAD` is a file
-    /// with either kind of ref storage, `MERGE_AUTOSTASH` with one of them (measured, 2.51.1).
+    /// Every commit asks, so git runs only where its files leave it open. `MERGE_HEAD` is a file
+    /// with either kind of ref storage. `MERGE_AUTOSTASH` is no file with a reftable, which every
+    /// checkout's own git folder then holds (measured, 2.51.1), so there each commit pays one or
+    /// two git calls.
     async fn of_merge(dir: &str, git_dir: &Path, what: Paused) -> AppResult<Self> {
         let is_merging = git_dir.join("MERGE_HEAD").try_exists()?;
-        if !is_merging && !git_dir.join("MERGE_AUTOSTASH").try_exists()? {
+        let can_have_stash = is_merging
+            || git_dir.join("MERGE_AUTOSTASH").try_exists()?
+            || git_dir.join("reftable").try_exists()?;
+        if !can_have_stash {
             return Ok(Self::default());
         }
         Ok(Self {
@@ -887,6 +916,9 @@ mod on_windows {
         changes: HashSet<String>,
         /// Of its paths, those that only the index has: they go with a file above them.
         staged: HashSet<String>,
+        /// Whether git writes it with an index of its own, so that a sparse checkout leaves none of
+        /// its paths out: the new files of a stash (measured, 2.51.1).
+        ignores_sparse: bool,
         merge: Option<Merge>,
     }
 
@@ -913,6 +945,7 @@ mod on_windows {
                 into: None,
                 changes: HashSet::new(),
                 staged: HashSet::new(),
+                ignores_sparse: false,
                 merge: None,
             }
         }
@@ -1992,7 +2025,11 @@ mod on_windows {
             let added = moving(git, None, &untracked).await?;
             // That commit holds nothing but the untracked files.
             let after = After::Tree(entry);
-            steps.push(Step { after, ..added });
+            steps.push(Step {
+                after,
+                ignores_sparse: true,
+                ..added
+            });
         }
         Ok(steps)
     }
@@ -2189,7 +2226,8 @@ mod on_windows {
     /// those are (`check-rules` came with 2.41), every hit stays. So does one in the place of a file
     /// that a merging step changes: where that file was deleted here, this is a conflict, and git
     /// writes the file all the same (measured, 2.51.1 and 2.56.0). A file it adds is left out. One
-    /// that was staged there isn't, so git deletes it (measured, the same).
+    /// that was staged there isn't, so git deletes it (measured, the same). Nor is a new file that
+    /// a stash brings back.
     async fn drop_left_out(git: &impl Git, steps: &[Step], hits: &mut Vec<Hit>) {
         if !is_on(git, "core.sparseCheckout").await.unwrap_or(false) {
             return;
@@ -2205,7 +2243,8 @@ mod on_windows {
                     is_at_file && step.into.is_some() && step.changes.contains(&hit.path);
                 let is_untracked = step.after == After::Untracked;
                 let is_staged = step.staged.contains(&hit.path);
-                is_untracked || can_conflict || is_staged || kept.contains(hit.path.as_str())
+                let is_never_left_out = is_untracked || is_staged || step.ignores_sparse;
+                is_never_left_out || can_conflict || kept.contains(hit.path.as_str())
             });
         }
     }

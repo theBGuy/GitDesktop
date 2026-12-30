@@ -41,9 +41,10 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         let (ours, theirs) = (root.join("ours"), root.join("theirs"));
         make_junction(&ours, &target);
+        // By their bare names: cmd expands a `%VAR%` in the path of the temp folder.
         let made = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .args([&theirs, &target])
+            .args(["/d", "/c", "mklink", "/J", "theirs", "the target"])
+            .current_dir(&root)
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");

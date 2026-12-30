@@ -582,7 +582,9 @@ async fn off_branch(worktree: &str, branch: &str, known_head: &str, on: Option<&
 /// refuse any more: what the user has staged is written down nowhere else.
 ///
 /// A junction in the way of the move is taken out first, since git would empty the folder that it
-/// leads to. Every failure after that puts it back, and so does a drop of this future.
+/// leads to. Every failure after that puts it back, and so does a drop of this future, but only
+/// where nothing stands in its place: what git has put there by then stays, and the junction isn't
+/// made.
 pub(crate) async fn restore_worktree(
     state: &AppState,
     worktree: &str,

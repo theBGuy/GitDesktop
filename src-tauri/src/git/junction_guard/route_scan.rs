@@ -29,7 +29,7 @@ const GUARD: &str = "git/junction_guard.rs";
 
 /// The fns that look. Each one calls one above it, or the platform's half of the guard, and uses
 /// the answer.
-const LOOKS: [(&str, &str); 16] = [
+const LOOKS: [(&str, &str); 17] = [
     (GUARD, "refuse"),
     (GUARD, "refuse_elsewhere"),
     (GUARD, "refuse_with"),
@@ -38,6 +38,7 @@ const LOOKS: [(&str, &str); 16] = [
     (GUARD, "refuse_stashing"),
     (GUARD, "refuse_stashing_elsewhere"),
     (GUARD, "refuse_bare_pull"),
+    (GUARD, "refuse_stashed_rebase"),
     (GUARD, "refuse_switch"),
     (GUARD, "refuse_paused"),
     ("git/branches/create_checkout.rs", "run_minting_checkout"),
@@ -201,7 +202,7 @@ fn judged(verb: &str, rest: &[&str]) -> Does {
             .any(|word| word.contains(short))
     };
     let writes = |is_so: bool| if is_so { Write } else { Nothing };
-    let sub = rest.iter().find(|word| !word.starts_with('-')).copied();
+    let sub = options.iter().find(|word| !word.starts_with('-')).copied();
     match verb {
         "switch" | "checkout" | "checkout-index" | "pull" | "am" | "bisect" | "mv" => Write,
         // It ends a stopped merge, and git then brings the stash back that the merge made.
@@ -220,7 +221,8 @@ fn judged(verb: &str, rest: &[&str]) -> Does {
             let is_dry = has("--dry-run") || has_short('n');
             writes(has_short('u') && !is_dry)
         }
-        "stash" => match sub {
+        // With any other word right behind it, it is a push.
+        "stash" => match rest.first().copied() {
             Some("list" | "show" | "drop" | "clear" | "create" | "store") => Nothing,
             _ => Write,
         },
@@ -858,12 +860,15 @@ fn every_writing_verb_needs_a_look() {
         ("stash", r#""stash", "apply", n"#),
         ("stash", r#""stash", "branch", n"#),
         ("stash", r#""stash", sub, n"#),
+        ("stash", r#""stash", "--", "list""#),
+        ("stash", r#""stash", "-m", "list""#),
         ("pull", r#""pull", flag"#),
         ("submodule", r#""submodule", "update""#),
         ("submodule--helper", r#""submodule--helper", "update""#),
         ("am", r#""am", n"#),
         ("bisect", r#""bisect", "start""#),
         ("sparse-checkout", r#""sparse-checkout", "set", n"#),
+        ("sparse-checkout", r#""sparse-checkout", "--", "list""#),
         ("mv", r#""mv", a, b"#),
         ("commit", r#""commit", "-m", n"#),
         ("pr", r#""pr", "checkout", n"#),
