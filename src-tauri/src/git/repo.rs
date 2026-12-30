@@ -5,8 +5,8 @@ use tauri::State;
 
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
-    first_branch, gitignore_template, identity_git_dir, identity_refusal, init_repository,
-    Initialized,
+    blocking, first_branch, gitignore_template, identity_git_dir, identity_refusal,
+    init_repository, is_link, write_new, Initialized,
 };
 use crate::git::runner::{
     run_git, run_git_raw, toplevel_from, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
@@ -715,14 +715,14 @@ async fn prepare_repo(options: &CreateRepoOptions) -> AppResult<(PathBuf, String
     if commits || identity.is_some() {
         let git_dir = identity_git_dir(Some(&root_str)).await?;
         if let Some(refusal) = identity_refusal(&git_dir, identity).await? {
-            return Err(refusal);
+            return Err(refusal.into());
         }
     }
     Ok((root, branch))
 }
 
 /// Makes what [`prepare_repo`] allowed. The folder is looked at again, since the author was
-/// asked in between and the chosen files are written over whatever is there.
+/// asked in between.
 async fn make_repo(
     state: &AppState,
     root: &Path,
@@ -773,7 +773,8 @@ fn occupied(root: &Path) -> AppError {
 }
 
 /// Everything after `git init`: the author, the description, the chosen files and the first
-/// commit of them.
+/// commit. A file that another program put there meanwhile is kept, and only those written here
+/// are staged: with none there is no commit.
 async fn set_up_repo(
     state: &AppState,
     root: &Path,
@@ -788,27 +789,27 @@ async fn set_up_repo(
     let description = options.description.trim();
     if !description.is_empty() {
         let desc_path = root.join(".git").join("description");
-        tokio::fs::write(&desc_path, format!("{description}\n"))
-            .await
-            .map_err(AppError::Io)?;
+        let text = format!("{description}\n");
+        blocking(move || {
+            // Git copies a link in the user's template folder as one, and it leads to their file.
+            if is_link(&desc_path) {
+                std::fs::remove_file(&desc_path)?;
+            }
+            Ok(std::fs::write(&desc_path, text)?)
+        })
+        .await?;
     }
 
-    let mut wrote_files = false;
+    let mut files = Vec::new();
     if options.init_readme {
         let mut readme = format!("# {name}\n");
         if !description.is_empty() {
             readme.push_str(&format!("\n{description}\n"));
         }
-        tokio::fs::write(root.join("README.md"), readme)
-            .await
-            .map_err(AppError::Io)?;
-        wrote_files = true;
+        files.push(("README.md", readme));
     }
     if let Some(content) = options.gitignore.as_deref().and_then(gitignore_template) {
-        tokio::fs::write(root.join(".gitignore"), content)
-            .await
-            .map_err(AppError::Io)?;
-        wrote_files = true;
+        files.push((".gitignore", content.to_string()));
     }
     if let Some(license) = options.license.as_deref() {
         let text = match license {
@@ -829,16 +830,26 @@ async fn set_up_repo(
             _ => None,
         };
         if let Some(text) = text {
-            tokio::fs::write(root.join("LICENSE"), text)
-                .await
-                .map_err(AppError::Io)?;
-            wrote_files = true;
+            files.push(("LICENSE", text));
         }
     }
 
-    if wrote_files {
-        crate::git::runner::run_git_mutating(state, &root_str, &["add", "-A"], DEFAULT_TIMEOUT)
-            .await?;
+    let root = root.to_path_buf();
+    let written = blocking(move || {
+        let mut written = Vec::new();
+        for (name, text) in files {
+            if write_new(&root.join(name), &text)? {
+                written.push(name);
+            }
+        }
+        Ok(written)
+    })
+    .await?;
+
+    if !written.is_empty() {
+        // The user chose them, so a global ignore file that covers one doesn't count.
+        let add = [&["add", "-f", "--"], &written[..]].concat();
+        crate::git::runner::run_git_mutating(state, &root_str, &add, DEFAULT_TIMEOUT).await?;
         crate::git::runner::run_git_mutating(
             state,
             &root_str,
@@ -1411,8 +1422,9 @@ pub(super) mod validate_repo_tests {
 mod create_repo_tests {
     use super::validate_repo_tests::outside_any_repo;
     use super::*;
-    use crate::git::init_folder::test_support::{put_at_git, snapshot, THINGS};
+    use crate::git::init_folder::test_support::{link, put_at_git, snapshot, THINGS};
     use crate::git::runner::{GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
+    use std::sync::{Arc, Mutex};
 
     /// `useConfigOnly`: without it git makes up `user@host` on a machine whose name has a dot.
     const NOBODY: &str = "[user]\n\tuseConfigOnly = true\n";
@@ -1744,22 +1756,246 @@ mod create_repo_tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_description_replaces_the_one_of_gits_own_template() {
+        let fx = fx(SAM);
+        let options = CreateRepoOptions {
+            description: "ours".into(),
+            ..fx.options()
+        };
+        let made = fx.create(options).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        let text = std::fs::read_to_string(fx.root.join(".git/description")).unwrap();
+        assert_eq!(text, "ours\n");
+    }
+
+    /// Git copies a link in the template folder as a link. A file link needs a privilege on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_description_is_not_written_through_a_link_of_the_users_template() {
+        let mut fx = fx(SAM);
+        fx.name_template("ref: refs/heads/main\n", false);
+        let theirs = fx.parent.join("my-description");
+        std::fs::write(&theirs, "theirs\n").unwrap();
+        link(&fx.parent.join("template/description"), &theirs);
+        let options = CreateRepoOptions {
+            description: "ours".into(),
+            ..fx.options()
+        };
+        let made = fx.create(options).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs\n");
+        let text = std::fs::read_to_string(fx.root.join(".git/description")).unwrap();
+        assert_eq!(text, "ours\n");
+    }
+
+    /// The files that GitDesktop writes for [`Fx::with_every_file`], in git's order.
+    const OURS: [&str; 3] = [".gitignore", "LICENSE", "README.md"];
+
+    impl Fx {
+        fn with_every_file(&self) -> CreateRepoOptions {
+            CreateRepoOptions {
+                gitignore: Some("Go".into()),
+                license: Some("Unlicense".into()),
+                ..self.options()
+            }
+        }
+
+        /// Creates with every file, and runs `arrive` when git is about to start the repository,
+        /// after the last look at the folder. Answers the argument lists of the git runs, too.
+        async fn create_while(
+            &self,
+            arrive: impl Fn(&Path) + Send + Sync + 'static,
+        ) -> (CreatedRepo, Vec<Vec<String>>) {
+            let runs = Arc::new(Mutex::new(Vec::new()));
+            let (log, root) = (runs.clone(), self.root.clone());
+            let hook = move |args: &[&str]| {
+                if args.starts_with(&["init", "-b"]) {
+                    arrive(&root);
+                }
+                let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+                log.lock().unwrap().push(args);
+            };
+            let create = self.create(self.with_every_file());
+            let made = GIT_SPAWN_LOG.scope(Arc::new(hook), create).await;
+            let runs = std::mem::take(&mut *runs.lock().unwrap());
+            (made.unwrap(), runs)
+        }
+
+        /// The first commit holds `names` and nothing else, each with GitDesktop's text.
+        async fn assert_committed(&self, names: &[&str], case: &str) {
+            let listed = self.git(&["ls-tree", "-r", "--name-only", "HEAD"]).await;
+            assert_eq!(listed.lines().collect::<Vec<_>>(), names, "{case}");
+            for name in names {
+                let blob = ["cat-file", "blob", &format!("HEAD:{name}")];
+                let blob = run_git_raw(self.root.to_str(), &blob, TEST_GIT_HANG_GUARD).await;
+                let text = match *name {
+                    "README.md" => "# new\n",
+                    ".gitignore" => gitignore_template("Go").unwrap(),
+                    _ => UNLICENSE,
+                };
+                assert_eq!(blob.unwrap().stdout_lossy(), text, "{case}: {name}");
+            }
+        }
+    }
+
+    fn ours_without(late: &str) -> Vec<&'static str> {
+        OURS.into_iter().filter(|name| *name != late).collect()
+    }
+
+    #[tokio::test]
+    async fn a_file_that_comes_late_is_kept_and_not_committed() {
+        for (late, status) in [
+            ("README.md", "?? README.md"),
+            (".gitignore", "?? .gitignore"),
+            ("LICENSE", "?? LICENSE"),
+            ("notes.txt", "?? notes.txt"),
+            ("src/a.txt", "?? src/"),
+            ("README.md/a.txt", "?? README.md/"),
+        ] {
+            let fx = fx(SAM);
+            let arrive = move |root: &Path| {
+                let at = root.join(late);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(at, "mine\r\n").unwrap();
+            };
+            let (made, _) = fx.create_while(arrive).await;
+            let kept = std::fs::read(fx.root.join(late)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&kept), "mine\r\n", "{late}");
+            let error = made.setup_error;
+            assert!(error.is_none(), "{late}: {error:?}");
+            let at_top = late.split('/').next().unwrap();
+            fx.assert_committed(&ours_without(at_top), late).await;
+            assert_eq!(fx.git(&["status", "--porcelain"]).await, status, "{late}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_committed_when_every_chosen_file_came_late() {
+        let fx = fx(SAM);
+        let arrive = |root: &Path| {
+            for name in OURS {
+                std::fs::write(root.join(name), format!("my {name}\r\n")).unwrap();
+            }
+        };
+        let (made, runs) = fx.create_while(arrive).await;
+        for name in OURS {
+            let kept = std::fs::read(fx.root.join(name)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&kept), format!("my {name}\r\n"));
+        }
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        let has_committed = runs.iter().flatten().any(|arg| arg == "commit");
+        assert!(!has_committed, "{runs:?}");
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        assert_eq!(fx.git(&head).await, "");
+        assert_eq!(
+            fx.git(&["status", "--porcelain"]).await,
+            "?? .gitignore\n?? LICENSE\n?? README.md"
+        );
+    }
+
+    /// On Windows it leads to a folder, since a link to a file needs a privilege there.
+    #[tokio::test]
+    async fn a_link_that_comes_late_is_kept_and_nothing_is_written_through_it() {
+        for is_dead in [false, true] {
+            let case = if is_dead { "a dead link" } else { "a link" };
+            let fx = fx(SAM);
+            let away = fx.parent.join("away");
+            let file = match cfg!(windows) {
+                true => away.join("a.txt"),
+                false => away.clone(),
+            };
+            let (to, theirs) = (away.clone(), file.clone());
+            let arrive = move |root: &Path| {
+                std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+                std::fs::write(&theirs, "theirs\r\n").unwrap();
+                link(&root.join("README.md"), &to);
+                match is_dead {
+                    true if to.is_dir() => std::fs::remove_dir_all(&to).unwrap(),
+                    true => std::fs::remove_file(&to).unwrap(),
+                    false => {}
+                }
+            };
+            let (made, _) = fx.create_while(arrive).await;
+            let leads_to = std::fs::read_link(fx.root.join("README.md")).unwrap();
+            assert!(leads_to.ends_with("away"), "{case}: {leads_to:?}");
+            match is_dead {
+                true => assert!(!away.exists(), "{case}: something was written there"),
+                false => {
+                    let kept = std::fs::read(&file).unwrap();
+                    assert_eq!(String::from_utf8_lossy(&kept), "theirs\r\n", "{case}");
+                }
+            }
+            let error = made.setup_error;
+            assert!(error.is_none(), "{case}: {error:?}");
+            fx.assert_committed(&ours_without("README.md"), case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_commit_has_every_chosen_file_whatever_the_user_ignores_everywhere() {
+        let mut fx = fx(SAM);
+        let ignored = fx.parent.join("ignored");
+        std::fs::write(&ignored, "LICENSE\nREADME.md\n").unwrap();
+        let ignored = ignored.to_string_lossy().replace('\\', "/");
+        let line = format!("[core]\n\texcludesFile = {ignored}\n");
+        fx.config.push_str(&line);
+        std::fs::write(&fx.global, &fx.config).unwrap();
+        let made = fx.create(fx.with_every_file()).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        fx.assert_committed(&OURS, "ignored everywhere").await;
+        assert_eq!(fx.git(&["status", "--porcelain"]).await, "");
+    }
+
     /// The name given is fine, but the commit would take the config's committer.
     #[tokio::test]
     async fn a_committer_git_cannot_use_makes_nothing_whatever_name_is_given() {
-        let fx = fx("[user]\n\tuseConfigOnly = true\n[committer]\n\tname = ,\n");
-        let made = fx
-            .create(CreateRepoOptions {
-                identity: author("Sam", "sam@example.invalid"),
-                ..fx.options()
-            })
-            .await;
-        assert!(!fx.root.exists(), "{made:?}");
-        assert!(
-            matches!(&made, Err(AppError::Git { stderr, .. })
-                if stderr.starts_with("fatal: name consists only of disallowed characters")),
-            "{made:?}"
+        let mut fx = fx("[user]\n\tuseConfigOnly = true\n[committer]\n\tname = ,\n");
+        let options = |fx: &Fx| CreateRepoOptions {
+            identity: author("Sam", "sam@example.invalid"),
+            ..fx.options()
+        };
+        let sentence = format!(
+            "Git can't use the name in committer.name, which comes before yours: it's blank or has \
+             only punctuation that Git leaves out. Change or remove it in {}, then try again.",
+            fx.global.display()
         );
+        let checked = fx.check(options(&fx)).await;
+        let made = fx.create(options(&fx)).await.map(|_| ());
+        for refused in [checked, made] {
+            let Err(AppError::Command(message)) = refused else {
+                panic!("expected a refusal, got {refused:?}");
+            };
+            let (first, rest) = message.split_once('\n').unwrap();
+            assert_eq!(first, sentence);
+            assert!(
+                rest.starts_with("fatal: name consists only of disallowed characters"),
+                "{rest}"
+            );
+            assert_eq!(rest.lines().count(), 1, "{rest}");
+        }
+        assert!(!fx.root.exists());
+        fx.config = NOBODY.into();
+        std::fs::write(&fx.global, &fx.config).unwrap();
+        let made = fx.create(options(&fx)).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        assert_eq!(fx.git(&["log", "--format=%cn"]).await, "Sam");
+    }
+
+    /// The setting that is to blame is in the rule's file.
+    #[tokio::test]
+    async fn the_check_names_no_file_that_holds_a_good_name() {
+        let mut fx = fx(SAM);
+        let work = "[committer]\n\tname = ,\n";
+        std::fs::write(fx.parent.join("work.config"), work).unwrap();
+        let parent = fx.parent.to_string_lossy().replace('\\', "/");
+        fx.config.push_str(&format!(
+            "[committer]\n\tname = Ann\n[includeIf \"gitdir:{parent}/\"]\n\tpath = work.config\n"
+        ));
+        std::fs::write(&fx.global, &fx.config).unwrap();
+        let refused = fx.check(fx.options()).await.unwrap_err().to_string();
+        assert!(refused.contains("the name in committer.name,"), "{refused}");
+        assert!(!refused.contains("global.config"), "{refused}");
     }
 
     /// The files are staged and the author saved, so only the commit is left to do.

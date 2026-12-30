@@ -1085,8 +1085,8 @@ export function isDirtyTreeRefusal(e: unknown): boolean {
  *  `missing` when it has no name or email, `unusable` when the name it was given is
  *  blank or has nothing git keeps, which it says without the "tell me" line.
  *  Whole lines, never substrings: a commit message or a path can quote them.
- *  `identity_refusal` in src-tauri/src/git/init_folder.rs matches the same three
- *  lines before a repository is made, and the two must stay the same. */
+ *  `TELL_ME` and `UNUSABLE` in src-tauri/src/git/init_folder.rs hold the same three
+ *  lines, matched before a repository is made, and the two must stay the same. */
 function identityRefusal(error: unknown): "missing" | "unusable" | null {
   if (!isAppError(error) || error.kind !== "git") return null;
   const detail = appErrorDetail(error.kind, error.message ?? "");
@@ -1113,9 +1113,18 @@ const IDENTITY_COPY = {
   },
   unusable: {
     summary: "Git can't use your name",
-    hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
+    hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings. If that doesn't help, Details lists where else it can come from.",
   },
 };
+
+/** Stands below git's text for an `unusable` name: git words the refusal the same
+ *  wherever the name comes from, so the places besides Settings are listed. */
+const NAME_PLACES = `Settings changes user.name in your global Git config. Git can take a name from these instead:
+  GIT_AUTHOR_NAME and GIT_COMMITTER_NAME, set as environment variables
+  author.name and committer.name, in any Git config file
+  user.name, in this repository's own Git config or an included file
+To see what your config files hold, run this in the repository:
+  git config --show-origin --get-regexp "(user|author|committer)\\.name"`;
 
 /** First lines from `git/ops.rs` that say where the user's work stands (edits put
  *  aside, a branch or checkout not put back, a rebase left in progress). Only their
@@ -1437,7 +1446,8 @@ export function presentError(e: unknown): ErrorPresentation {
         label,
         ...IDENTITY_COPY[identity],
         fix: "git-identity",
-        fullText,
+        fullText:
+          identity === "unusable" ? `${fullText}\n\n${NAME_PLACES}` : fullText,
         long: true,
       };
     const isConflict =

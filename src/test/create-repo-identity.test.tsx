@@ -1332,6 +1332,63 @@ describe("Git refuses although nobody was asked", () => {
   });
 });
 
+describe("a name that outranks the user's, which Git can't use", () => {
+  const OUTRANKED: CommitIdentity = { kind: "outranked" };
+  const GIT_LINE = "fatal: name consists only of disallowed characters: ,";
+
+  it.each([
+    [
+      "a setting in a file",
+      "Git can't use the name in committer.name, which comes before yours: it's blank or has only punctuation that Git leaves out. Change or remove it in C:/Users/sam/.gitconfig, then try again.",
+    ],
+    [
+      "an environment variable",
+      "Git can't use the name in GIT_AUTHOR_NAME, which comes before yours: it's blank or has only punctuation that Git leaves out. Change or remove that environment variable, then restart GitDesktop.",
+    ],
+  ])(
+    "asks for no name, says so in a toast, and can be pressed again (%s)",
+    async (_from, sentence) => {
+      const user = userEvent.setup();
+      identityOf.mockResolvedValue(OUTRANKED);
+      createRepo.mockRejectedValueOnce({
+        kind: "command",
+        message: `${sentence}\n${GIT_LINE}`,
+      });
+      mount();
+      await openDialog();
+      fillPlace();
+      expect(field("Your name")).toBeNull();
+      expect(field("Your email")).toBeNull();
+      expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+      await user.click(submit());
+      await waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+      expect(createRepo).toHaveBeenCalledTimes(1);
+      expect(createRepo.mock.calls[0][0].identity).toBeNull();
+      const [text, shown] = failed.mock.calls[0];
+      expect(text).toBe(sentence);
+      // Details alone: no Open Settings, which could not mend this name.
+      expect(shown).toMatchObject({
+        description: undefined,
+        action: { label: "Details" },
+        cancel: undefined,
+      });
+      expect(field("Your name")).toBeNull();
+      expect(saveGlobal).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toBeVisible();
+      expect(box("Name")).toHaveValue("harbor");
+      await waitFor(() =>
+        expect(submit()).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      await user.click(submit());
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(createRepo).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(toast.success).mock.calls).toEqual([["Created harbor"]]);
+      expect(failed).toHaveBeenCalledTimes(1);
+      expect(saveGlobal).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("a repository that was made, but not all of it", () => {
   it.each([
     [true, "Created harbor, but its first commit didn't finish"],
