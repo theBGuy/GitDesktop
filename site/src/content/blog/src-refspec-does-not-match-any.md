@@ -174,6 +174,8 @@ conflict. Edit the file down to one version and run `git add README.md`, and
 do the same for any other file Git lists. Then run `git rebase --continue`
 and save the commit message it opens. If it stops again at a later commit,
 repeat those steps. Once Git says "Successfully rebased", run that push again.
+If a pull without `--rebase` ended in "refusing to merge unrelated histories",
+[its own post](/blog/refusing-to-merge-unrelated-histories/) covers that case.
 
 You'll also see `git push -u origin master:main` suggested. In a push, the name
 before the colon is yours and the one after it is the server's (in a fetch,
