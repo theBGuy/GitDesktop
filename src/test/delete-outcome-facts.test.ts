@@ -93,6 +93,26 @@ describe("removeWorktree's outcome facts", () => {
     });
   });
 
+  it("sends secondTry only for a second try", async () => {
+    const answer = {
+      branchCleanup: "notRequested",
+      branchTip: null,
+      branchKeptLocal: null,
+      branchUpstream: null,
+      tipMoved: null,
+    };
+    vi.mocked(invoke).mockClear();
+    const first = { repoPath: REPO, path: "C:/wt", branch: null, force: false };
+    for (const secondTry of [false, true]) {
+      vi.mocked(invoke).mockResolvedValueOnce(answer);
+      await removeWorktree(REPO, "C:/wt", null, false, undefined, secondTry);
+    }
+    expect(vi.mocked(invoke).mock.calls).toStrictEqual([
+      ["git_worktree_remove", first],
+      ["git_worktree_remove", { ...first, secondTry: true }],
+    ]);
+  });
+
   it("carries no mark for a branch it spared", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       branchCleanup: "sparedMoved",

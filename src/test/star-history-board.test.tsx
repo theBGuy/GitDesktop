@@ -74,6 +74,11 @@ import { useUiStore } from "@/lib/stores/ui";
 import { mockChartSize } from "./chart-size";
 import { unmockedCommands } from "./setup";
 
+// The cleanup of missing worktrees ahead of a write that needs a branch free.
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => {
   // The board's other reads stay loading: only the star read is under test.
   const loading = () => new Promise<never>(() => undefined);

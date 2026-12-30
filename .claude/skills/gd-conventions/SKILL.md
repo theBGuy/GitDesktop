@@ -1867,29 +1867,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   read. A submodule remove walks the backend's own check order in
   `certainSubmoduleRemoveAnswer` (`useRemoveSubmodule`). The refusal read
   takes the repository the removal runs against and errs for another
-  repository's worktree; a path that isn't the worktree git registered (a
-  subdirectory, a copied folder) reads doubt on every axis. Any doubt (a
-  failed read, an unread axis, a lock whose reason the read can't name, a
-  pin it can't compare with the fresh list's HEAD) releases first and runs
-  the removal, and so does a Keep that will squash, since the squash can
-  leave the tree clean. Git decides for a registered worktree (an unreadable
-  list counts as one); for a path git doesn't list, or lists only as
-  prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, except over another
-  worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one in the
-  folder, one in git's data for it, or one elsewhere whose record is there), for a
-  submodule `worktreeInsideRefusal` (one inside the folder). The worktree dialog offers
-  Force only for the refusals its classifier reads (dirty, locked), and
-  git's submodule refusal is not among them. Every release
-  first awaits the close of the terminals a previous page load left
-  running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
-  start and no folder write runs. A task run's stop has one owner, `stopRun`
-  in `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a
-  release join; a Clear whose close a newer start joined leaves the run to
-  that start. Every delete site's release and its `done()` in a `finally` are
-  pinned by `scripts/folder-delete-release.test.mjs` (a certain-refusal arm
-  that writes nothing passes it as any early exit does), the forget half and
-  the certain arms by the component and store tests.
+  repository's worktree; a copied worktree folder reads doubt on every axis, and
+  a folder without a checkout of its own (a subdirectory, or one git no longer
+  lists) answers `leftover`. Any doubt (a failed read, an unread axis, a lock
+  whose reason the read can't name, a pin it can't compare with the fresh list's
+  HEAD) releases first and runs the removal, and so does a Keep that will
+  squash, since the squash can leave the tree clean. Git decides for a
+  registered worktree (an unreadable list counts as one); for a path git doesn't
+  list, or lists only as prunable, `remove_worktree`'s fallback deletes the
+  folder itself once git refuses, unless the folder holds a checkout of its own
+  (`holds_checkout`): then it refuses too. So does a plain unforced call while
+  the unlisted folder holds files. Not the second try (`secondTry`) after a
+  delete that a file in use stopped, nor a session's own removal (`Answered`),
+  which looks at the files itself. A forced removal always releases
+  first, except over another worktree, forced or not: for a worktree
+  `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
+  elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
+  inside the folder). The worktree dialog offers Force only for the refusals its
+  classifier reads (dirty, locked), and git's submodule refusal is not among
+  them. Every release first awaits the close of the terminals a previous page
+  load left running (`closeLeftoverTerminals`, a success-only latch): while it
+  fails, no start and no folder write runs. A task run's stop has one owner,
+  `stopRun` in `src/lib/stores/taskRun.ts`, which a press, a replacement, a
+  Clear and a release join; a Clear whose close a newer start joined leaves the
+  run to that start. Every delete site's release and its `done()` in a `finally`
+  are pinned by `scripts/folder-delete-release.test.mjs` (a certain-refusal arm
+  that writes nothing passes it as any early exit does), the forget half and the
+  certain arms by the component and store tests.
 - **Forge item in a local clone** — opening a forge issue or pull request in a
   local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`openableMatches` in `match.ts`, which
@@ -2309,6 +2313,27 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
+- **Missing worktrees** — git counts the branch of a worktree whose folder is
+  missing as in use, until its record is pruned. A passive list read never
+  prunes, since that forgets a worktree on an unplugged drive for good;
+  `listUserWorktrees` makes every caller choose (`prune`). A write that needs
+  such a branch or folder free cleans up right before it, through
+  `clearMissingWorktrees(queryClient, repo)`, however fresh an earlier
+  cleanup is; only a branch row's checkout trusts one for 30 s. A write with
+  refusals to ask again asks them after that wait; the branch delete also
+  asks between its two halves. The branch menu, Clean up branches and
+  Worktrees… run `useWorktreeCleanup`, one cleanup per opening (none over one
+  under 30 s old, or for a repository that a switch landed under them).
+  Every cleaning read goes through `cleanedUserWorktreesOptions`, whose answer
+  becomes the visible list, unless a look landed there or a write invalidated it
+  meanwhile: then the list reads again, as it does when a look was still running.
+  Nothing observes the cleaning read: a refocus, a poll or an invalidation would
+  then prune. A row can still outlive its record (another program's prune), so
+  `certainRemoveRefusal` answers a folder with files that git doesn't list as a
+  dirty one, and an unforced removal asks first; where that look fails, the
+  backend refuses by itself. The backend's removal, forced or not, refuses a
+  folder that holds a live checkout git doesn't list, except for a session's own
+  Keep and Discard (`Answered`).
 - **View-diff whitespace mode** — a view-diff fetch (working tree, commit,
   compare, stash, session) reads `useHideWhitespace()`, keys on it last, and
   fetches through `readViewDiff` (`src/lib/git/whitespace-diff.ts`), which
@@ -3791,19 +3816,24 @@ one grep away on the named symbol. Grows via Conventions-sync.
   temporary worktree goes through `git::worktree::force_remove_worktree`, and
   every prune through `prune_worktrees` beside it, which takes no lock itself
   (`prune_worktrees_locked` does) and first deletes, for good, the links in the
-  entries that git is about to prune. While a junction out of a submodule's
-  folder is in place, at the folder or anywhere in it, Remove runs no git call
-  that absorbs (`absorbgitdirs`, `deinit`, `git rm` without `--cached`, a dry
-  run too): git would follow it and move a repository of the user's. Such a
-  call that deletes nothing runs inside `Removal::ask`, and `is_unchanged`
-  reads, links in place, what a cleared one hides or makes. Links below a
-  `.git` stay links while git is asked, since they move with it. On Windows
-  `git submodule--helper` takes the unforced `deinit` of a path with a glob
-  character, with literal pathspecs: `git submodule` would match a neighbour
-  too, and move the `.git` of a clone behind it. Pass absolute paths: a
-  relative one is an error, and a worktree's without a drive (`/mnt/c/x`) is
-  taken on the repository's drive. Guard: the scan test in `git/junctions.rs`.
-  Our own `std::fs::remove_dir_all` removes a link as one.
+  entries that git is about to prune. The teardown of the app's own merge and
+  review checkouts clears its record with `clear_own_records`, which deletes
+  that record alone: a prune also takes a user's missing worktrees, and `git
+  worktree remove` a folder that is back by then. A worktree's record is looked
+  up with `entries_naming`, since git's list waits for every worktree's place.
+  While a junction out of a submodule's folder is in place, at the folder or
+  anywhere in it, Remove runs no git call that absorbs (`absorbgitdirs`,
+  `deinit`, `git rm` without `--cached`, a dry run too): git would follow it
+  and move a repository of the user's. Such a call that deletes nothing runs
+  inside `Removal::ask`, and `is_unchanged` reads, links in place, what a
+  cleared one hides or makes. Links below a `.git` stay links while git is
+  asked, since they move with it. On Windows `git submodule--helper` takes the
+  unforced `deinit` of a path with a glob character, with literal pathspecs:
+  `git submodule` would match a neighbour too, and move the `.git` of a clone
+  behind it. Pass absolute paths: a relative one is an error, and a worktree's
+  without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
+  scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
+  link as one.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,

@@ -1,14 +1,38 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { WorktreesDialog } from "@/features/repository/WorktreesDialog";
 import {
   composePickedPath,
   isAbsolutePath,
 } from "@/features/repository/worktree-paths";
-import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
+import { validateRepo } from "@/lib/git/api";
+import { cleanedUserWorktreesOptions, worktreeKey } from "@/lib/git/queries";
+import {
+  addUserWorktree,
+  listUserWorktrees,
+  lockWorktree,
+  moveUserWorktree,
+  removeWorktree,
+  type UserWorktree,
+  worktreeRemoveRefusal,
+} from "@/lib/git/worktree";
 import {
   deriveDefaultWorktreePath,
   folderKey,
@@ -16,7 +40,17 @@ import {
   rowAtPath,
   sameCheckout,
 } from "@/lib/git/worktree-default-path";
+import { queryClient } from "@/lib/query-client";
+import { releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
+
+/** The refusal read with every axis unknown, as over a folder without a record. */
+const DOUBT = vi.hoisted(() => ({
+  locked: null,
+  lockReason: null,
+  dirty: null,
+  submodules: null,
+}));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -25,10 +59,26 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   // Shell reads these cases never need answered.
   gitStatus: vi.fn(() => new Promise(() => undefined)),
   gitDefaultBranch: vi.fn(() => new Promise(() => undefined)),
+  gitOpState: vi.fn(() => new Promise(() => undefined)),
+  // The first call of a promote.
+  validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  addUserWorktree: vi.fn(async () => undefined),
   listUserWorktrees: vi.fn(),
+  lockWorktree: vi.fn(async () => undefined),
+  moveUserWorktree: vi.fn(async () => undefined),
+  pruneWorktrees: vi.fn(async () => undefined),
+  removeWorktree: vi.fn(),
+  worktreeNestedRefusal: vi.fn(async () => null),
+  worktreeRemoveRefusal: vi.fn(async () => DOUBT),
+}));
+vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/terminal/session-shells")
+  >()),
+  releaseFolder: vi.fn(async (folder: string) => releaseHandle(folder)),
 }));
 // The fixtures are Windows paths, so absolute-path checks answer as Windows.
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
@@ -90,6 +140,419 @@ function shownText(el: Element | null): string {
   for (const sr of copy.querySelectorAll(".sr-only")) sr.remove();
   return copy.textContent ?? "";
 }
+
+describe("the cleanup of missing worktrees", () => {
+  const cleaning = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
+  const CLEANS = [REPO, { prune: true }];
+
+  it("runs as the manager opens, and not as its form does, even over an older one", async () => {
+    vi.mocked(listUserWorktrees).mockClear();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <WorktreesDialog
+          repoPath={REPO}
+          open={open}
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(false));
+    expect(listUserWorktrees).not.toHaveBeenCalled();
+    rerender(dialog(true));
+    const add = await screen.findByRole("button", { name: "Add worktree" });
+    await waitFor(() => expect(cleaning()).toEqual([CLEANS]));
+    const { queryKey } = cleanedUserWorktreesOptions(REPO);
+    await waitFor(() => expect(client.getQueryData(queryKey)).toEqual([MAIN]));
+    client.setQueryData(queryKey, [MAIN], { updatedAt: Date.now() - 31_000 });
+    fireEvent.click(add);
+    await screen.findByLabelText("Branch name");
+    await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+    expect(cleaning()).toEqual([CLEANS]);
+  });
+
+  const OTHER = "C:/repos/other";
+  const OTHER_CLEANS = [OTHER, { prune: true }];
+  const tick = () => act(() => new Promise<void>((r) => setTimeout(r, 30)));
+
+  /** The dialog open on `REPO`, and a switch that lands under it. */
+  async function renderOpen() {
+    vi.mocked(listUserWorktrees).mockClear();
+    vi.mocked(addUserWorktree).mockClear();
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const dialog = (repo: string) => (
+      <QueryClientProvider client={client}>
+        <WorktreesDialog repoPath={repo} open onOpenChange={() => undefined} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(REPO));
+    await waitFor(() => expect(cleaning()).toEqual([CLEANS]));
+    return { user, land: () => rerender(dialog(OTHER)) };
+  }
+
+  /** `OTHER` lists `rows`; its cleaning read waits until the test ends it. */
+  function holdOtherCleaning(rows: UserWorktree[]) {
+    let clean: () => void = () => undefined;
+    vi.mocked(listUserWorktrees).mockImplementation(async (repo, opts) => {
+      if (repo !== OTHER) return [MAIN];
+      if (opts.prune)
+        await new Promise<void>((resolve) => {
+          clean = resolve;
+        });
+      return rows;
+    });
+    return () => clean();
+  }
+
+  it("runs ahead of the move for a rename in a list that a repository landed under", async () => {
+    const { user, land } = await renderOpen();
+    vi.mocked(moveUserWorktree).mockClear();
+    const linked = { ...MAIN, path: "C:/wt/feat", branch: "feat" };
+    const clean = holdOtherCleaning([
+      { ...MAIN, path: OTHER },
+      { ...linked, isMain: false },
+    ]);
+    land();
+    await user.click(
+      await screen.findByRole("button", { name: "Actions for feat" }),
+    );
+    expect(cleaning()).toEqual([CLEANS]);
+    await user.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+    const name = await screen.findByLabelText("Folder name");
+    await user.clear(name);
+    await user.type(name, "feat-new{Enter}");
+    await tick();
+    expect(cleaning()).toEqual([CLEANS, OTHER_CLEANS]);
+    expect(moveUserWorktree).not.toHaveBeenCalled();
+    await act(async () => clean());
+    await waitFor(() =>
+      expect(vi.mocked(moveUserWorktree).mock.calls).toEqual([
+        [OTHER, "C:/wt/feat", "C:/wt/feat-new"],
+      ]),
+    );
+  });
+
+  it.each(["create", "rename"] as const)(
+    "runs again ahead of a %s, over a fresh one",
+    async (act_) => {
+      const linked = { ...MAIN, path: "C:/wt/feat", branch: "feat" };
+      const rows = [MAIN, { ...linked, isMain: false }];
+      vi.mocked(listUserWorktrees).mockResolvedValue(rows);
+      vi.mocked(moveUserWorktree).mockClear();
+      const { user } = await renderOpen();
+      await screen.findByRole("button", { name: "Actions for feat" });
+      if (act_ === "create") {
+        await user.click(screen.getByRole("button", { name: "Add worktree" }));
+        await user.type(screen.getByLabelText("Branch name"), "feat/login");
+      }
+      await tick();
+      expect(cleaning()).toEqual([CLEANS]);
+      let clean: () => void = () => undefined;
+      vi.mocked(listUserWorktrees).mockImplementation(async (_repo, opts) => {
+        if (opts.prune)
+          await new Promise<void>((resolve) => {
+            clean = resolve;
+          });
+        return rows;
+      });
+      const write = act_ === "create" ? addUserWorktree : moveUserWorktree;
+      if (act_ === "create")
+        await user.click(
+          screen.getByRole("button", { name: "Create worktree" }),
+        );
+      else {
+        await user.click(
+          screen.getByRole("button", { name: "Actions for feat" }),
+        );
+        await user.click(
+          await screen.findByRole("menuitem", { name: "Rename…" }),
+        );
+        const name = await screen.findByLabelText("Folder name");
+        await user.clear(name);
+        await user.type(name, "feat-new{Enter}");
+      }
+      await tick();
+      expect(cleaning()).toEqual([CLEANS, CLEANS]);
+      expect(write).not.toHaveBeenCalled();
+      await act(async () => clean());
+      await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it("doesn't run for a repository that landed under the list", async () => {
+    const { land } = await renderOpen();
+    land();
+    await tick();
+    expect(listUserWorktrees).toHaveBeenCalledWith(OTHER, { prune: false });
+    expect(cleaning()).toEqual([CLEANS]);
+  });
+
+  it("doesn't run for the list that a create started before the switch returns to", async () => {
+    const { user, land } = await renderOpen();
+    await user.click(screen.getByRole("button", { name: "Add worktree" }));
+    await user.type(screen.getByLabelText("Branch name"), "feat/login");
+    let added: () => void = () => undefined;
+    vi.mocked(addUserWorktree).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          added = () => resolve(undefined);
+        }),
+    );
+    await user.click(screen.getByRole("button", { name: "Create worktree" }));
+    await waitFor(() => expect(addUserWorktree).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(addUserWorktree).mock.calls[0][0]).toBe(REPO);
+    land();
+    await act(async () => added());
+    await screen.findByRole("button", { name: "Add worktree" });
+    await tick();
+    expect(cleaning().filter(([path]) => path === OTHER)).toEqual([]);
+  });
+
+  it("runs ahead of the add for a repository that landed under the form", async () => {
+    const { user, land } = await renderOpen();
+    await user.click(screen.getByRole("button", { name: "Add worktree" }));
+    await user.type(screen.getByLabelText("Branch name"), "feat/login");
+    const clean = holdOtherCleaning([{ ...MAIN, path: OTHER }]);
+    land();
+    await tick();
+    expect(cleaning()).toEqual([CLEANS]);
+    await user.click(screen.getByRole("button", { name: "Create worktree" }));
+    await tick();
+    expect(cleaning()).toEqual([CLEANS, OTHER_CLEANS]);
+    expect(addUserWorktree).not.toHaveBeenCalled();
+    await act(async () => clean());
+    await waitFor(() => expect(addUserWorktree).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(addUserWorktree).mock.calls[0].slice(0, 3)).toEqual([
+      OTHER,
+      ".gitdesktop/worktrees/feat-login",
+      "feat/login",
+    ]);
+  });
+});
+
+describe("Delete worktree over a cleanup that dropped the row", () => {
+  const FEAT: UserWorktree = {
+    ...MAIN,
+    path: "D:/wt/feat",
+    branch: "feat",
+    isMain: false,
+  };
+  const leftover = (holds: "empty" | "files") =>
+    vi.mocked(worktreeRemoveRefusal).mockResolvedValue({
+      ...DOUBT,
+      leftover: holds,
+    });
+
+  /** The manager open on a cached list that still holds the row, its cleanup
+   *  running, and the row's confirm open. */
+  async function confirmDuringCleanup() {
+    vi.mocked(removeWorktree).mockReset();
+    let land!: (rows: UserWorktree[]) => void;
+    const held = new Promise<UserWorktree[]>((r) => {
+      land = r;
+    });
+    vi.mocked(listUserWorktrees).mockImplementation(async (_repo, { prune }) =>
+      prune ? held : [MAIN],
+    );
+    // The app's own client, which the removal store settles in.
+    queryClient.clear();
+    onTestFinished(() => {
+      vi.mocked(worktreeRemoveRefusal).mockResolvedValue(DOUBT);
+      queryClient.clear();
+    });
+    queryClient.setQueryData(worktreeKey(REPO), [MAIN, FEAT]);
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <WorktreesDialog repoPath={REPO} open onOpenChange={() => undefined} />
+      </QueryClientProvider>,
+    );
+    const remove = () => screen.findByRole("button", { name: "Remove" });
+    const confirm = async () => {
+      await user.click(
+        await screen.findByRole("button", { name: "Actions for feat" }),
+      );
+      await user.click(
+        await screen.findByRole("menuitem", { name: /^Delete worktree/ }),
+      );
+      await remove();
+    };
+    await confirm();
+    return {
+      user,
+      confirm,
+      press: async () => user.click(await remove()),
+      land: (rows: UserWorktree[]) =>
+        act(async () => {
+          land(rows);
+          await new Promise((r) => setTimeout(r, 20));
+        }),
+    };
+  }
+
+  const OUTCOME = {
+    branchCleanup: "notRequested" as const,
+    branchTip: null,
+    branchKeptLocal: null,
+    branchUpstream: null,
+    tipMoved: null,
+  };
+  const forces = () =>
+    vi
+      .mocked(removeWorktree)
+      .mock.calls.map(([, path, , force]) => [path, force]);
+
+  it("takes the row off the list, and asks before it forces a folder that holds files", async () => {
+    leftover("files");
+    const { user, press, land } = await confirmDuringCleanup();
+    await land([MAIN]);
+    expect(
+      screen.queryByRole("button", { name: "Actions for feat", hidden: true }),
+    ).toBeNull();
+    await press();
+    const force = await screen.findByRole("button", { name: "Force remove" });
+    expect(removeWorktree).not.toHaveBeenCalled();
+    vi.mocked(removeWorktree).mockResolvedValueOnce(OUTCOME);
+    await user.click(force);
+    await waitFor(() => expect(forces()).toEqual([[FEAT.path, true]]));
+  });
+
+  it("asks as well when the look failed and the removal itself refuses", async () => {
+    const { user, press, land } = await confirmDuringCleanup();
+    await land([MAIN]);
+    vi.mocked(worktreeRemoveRefusal).mockRejectedValue(
+      new Error("look failed"),
+    );
+    const refusal = `fatal: '${FEAT.path}' contains modified or untracked files, use --force to delete it`;
+    vi.mocked(removeWorktree)
+      .mockRejectedValueOnce({
+        kind: "git",
+        message: refusal,
+        code: 128,
+        stderr: refusal,
+      })
+      .mockResolvedValueOnce(OUTCOME);
+    await press();
+    await user.click(
+      await screen.findByRole("button", { name: "Force remove" }),
+    );
+    await waitFor(() =>
+      expect(forces()).toEqual([
+        [FEAT.path, false],
+        [FEAT.path, true],
+      ]),
+    );
+  });
+
+  it("removes a folder without a file unasked", async () => {
+    leftover("empty");
+    const { press, land } = await confirmDuringCleanup();
+    await land([MAIN]);
+    vi.mocked(removeWorktree).mockResolvedValueOnce(OUTCOME);
+    await press();
+    await waitFor(() => expect(forces()).toEqual([[FEAT.path, false]]));
+  });
+
+  it("asks again over the rest that its own failed removal left", async () => {
+    const { press, land } = await confirmDuringCleanup();
+    await land([MAIN, FEAT]);
+    vi.mocked(removeWorktree).mockRejectedValueOnce({
+      kind: "command",
+      message: "folder held",
+    });
+    await press();
+    await waitFor(() => expect(removeWorktree).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("button", { name: "Force remove" })).toBeNull();
+    // Git dropped the record before its delete of the folder failed.
+    leftover("files");
+    await press();
+    await screen.findByRole("button", { name: "Force remove" });
+    expect(forces()).toEqual([[FEAT.path, false]]);
+  });
+});
+
+describe("a dialog that names a worktree, as another repository lands", () => {
+  const OTHER = "C:/repos/other";
+  const FEAT: UserWorktree = {
+    ...MAIN,
+    path: "D:/wt/feat",
+    branch: "feat",
+    isMain: false,
+  };
+  const writes = [removeWorktree, moveUserWorktree, lockWorktree, validateRepo];
+
+  async function openOver(item: RegExp, title: string) {
+    for (const write of writes) vi.mocked(write).mockClear();
+    vi.mocked(listUserWorktrees).mockImplementation(async (repo) => [
+      { ...MAIN, path: repo },
+      ...(repo === REPO ? [FEAT] : [{ ...FEAT, path: "D:/wt/other" }]),
+    ]);
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = (repo: string) => (
+      <QueryClientProvider client={client}>
+        <WorktreesDialog repoPath={repo} open onOpenChange={() => undefined} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(REPO));
+    const open = async () => {
+      await user.click(
+        await screen.findByRole("button", { name: "Actions for feat" }),
+      );
+      await user.click(await screen.findByRole("menuitem", { name: item }));
+      return screen.findByRole("dialog", { name: title });
+    };
+    await open();
+    return { user, open, land: () => rerender(view(OTHER)) };
+  }
+
+  it.each<[string, RegExp, string]>([
+    ["Delete", /^Delete worktree/, "Delete this worktree?"],
+    ["Rename", /^Rename/, "Rename worktree"],
+    ["Lock", /^Lock/, "Lock worktree"],
+    ["Promote", /^Promote/, "Promote to main workspace?"],
+  ])("%s closes and sends nothing", async (_name, item, title) => {
+    const { land } = await openOver(item, title);
+    land();
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: title })).toBeNull(),
+    );
+    expect(screen.getByRole("dialog", { name: "Worktrees" })).toBeVisible();
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps the next repository's Rename open as the first one's move ends", async () => {
+    const { user, open, land } = await openOver(/^Rename/, "Rename worktree");
+    let end: () => void = () => undefined;
+    vi.mocked(moveUserWorktree).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          end = resolve;
+        }),
+    );
+    await user.type(screen.getByLabelText("Folder name"), "-2{Enter}");
+    await waitFor(() => expect(moveUserWorktree).toHaveBeenCalledTimes(1));
+    land();
+    await screen.findByText("D:/wt/other");
+    await open();
+    await act(async () => {
+      end();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Rename worktree" }),
+    ).toBeVisible();
+    expect(moveUserWorktree).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("WorktreesDialog folder Browse", () => {
   it("derives the in-repo path exactly as the shared helper does", async () => {

@@ -121,8 +121,9 @@ export function DeleteWorktreeDialog({
     onSuccess: () => onClose(),
     onError: (e: unknown, force: boolean) => {
       if (!worktree) return;
-      // The app's own refusal (another worktree inside the folder): force doesn't
-      // override it, and it names a path the word test below would read.
+      // The app's own refusal (another worktree inside the folder, or another
+      // checkout in its place): force doesn't override it, and it names a path the
+      // word test below would read.
       if (isAppError(e) && e.kind === "invalidArgument") {
         toastError(e);
         return;

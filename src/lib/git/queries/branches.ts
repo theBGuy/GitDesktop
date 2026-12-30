@@ -35,6 +35,7 @@ import {
 export type { RemoteRenameVars };
 
 import { repoStatusOptions } from "./status";
+import { clearMissingWorktrees } from "./worktrees";
 
 /** Shared by the hook and the shell warm-up, so the branch menu's local list is
  *  cached before the menu first opens. */
@@ -606,8 +607,10 @@ export function useUpdateBranchFrom(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { branch: string; base: string }) =>
-      api.gitUpdateBranchFrom(repo, args.branch, args.base),
+    async (args: { branch: string; base: string }) => {
+      await clearMissingWorktrees(queryClient, repo);
+      return api.gitUpdateBranchFrom(repo, args.branch, args.base);
+    },
     {
       // Local branch write — never park it offline.
       networkMode: "always",
@@ -683,15 +686,22 @@ export const carriesAllLocalCommits = (
  *  since the caller measured them. The current branch takes commit-ops.ts's
  *  `useHardResetToCommit` instead — only that moves the working tree with it. */
 export function useBranchResetToUpstream(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { branch: string; expectedTip: string; expectedLocalTip: string }) =>
-      api.gitBranchResetToUpstream(
+    async (args: {
+      branch: string;
+      expectedTip: string;
+      expectedLocalTip: string;
+    }) => {
+      await clearMissingWorktrees(queryClient, repo);
+      return api.gitBranchResetToUpstream(
         repo,
         args.branch,
         args.expectedTip,
         args.expectedLocalTip,
-      ),
+      );
+    },
     {
       // Local branch write — never park it offline.
       networkMode: "always",
