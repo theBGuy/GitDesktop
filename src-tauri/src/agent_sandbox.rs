@@ -2,8 +2,9 @@
 //!
 //! By default a session runs the agent CLI full-auto on the host, confined only
 //! by its throwaway git worktree (a soft boundary). With container isolation on,
-//! the same CLI runs in an ephemeral `--rm` container with **only** the worktree
-//! bind-mounted, so the kernel confines its writes and full-auto bypass is safe.
+//! the same CLI runs in an ephemeral `--rm` container. The kernel confines its writes on the host
+//! to the worktree, its home and its npm cache (the user's skills are read-only), so full-auto is
+//! safe.
 //! The host still drives git (the worktree `.git` is a file-pointer that doesn't
 //! resolve in-container), and treats the folder as untrusted input: that pointer is
 //! mounted read-only, and `git::container_worktree` hardens each git call on the folder.
@@ -12,8 +13,8 @@
 //! mounted read-write at the CLI's dotdir (`host_creds`/`agent_dotdir`) — the
 //! container authenticates with no API key, refreshes its own token, and never
 //! sees the host's real config. Every turn starts with the home cleared of all but
-//! the agent's conversation (so `--resume` works), and a discard removes it
-//! (`clean_start`, `stays`). The image's opencode (2.x) keeps
+//! the agent's conversation, so `--resume` works, and opencode's sign-in (`clean_start`,
+//! `stays`), and a discard removes it. The image's opencode (2.x) keeps
 //! sign-ins in its own database: a 2.x host's are exported and piped into the
 //! container on the session's first turn, unless an earlier copied `auth.json`
 //! could not be removed (it would stay the active sign-in). A 1.x host's `auth.json` is
@@ -25,10 +26,11 @@
 //! Every agent runs host or container; only Codex's **MCP** support is
 //! container-only (see `mcp.rs`). Details: docs/agent-sandbox-docker.md.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -1311,8 +1313,8 @@ pub(crate) fn prepare_session_home(
     Ok(home)
 }
 
-/// Makes `home`, gives its owner back the rights an agent can take away, and removes the
-/// temporary files a crash left of the two files written there.
+/// Makes `home`, gives its owner back the rights an agent can take away, and removes a
+/// temporary file of the two files written there, should one be left.
 fn ready_home(home: &Path, agent: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     crate::fsops::own_again(home);
@@ -1516,7 +1518,7 @@ type Answer = AppResult<(i32, String, String)>;
 const OTHER_ENGINES_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a start waits for a container to go: on a busy computer one that was writing took
-/// up to 19.4 s (Docker 29.9.2, 2026-12-30). Only the last look can run past it.
+/// up to 19.4 s (Docker 29.9.2, 2026-12-30). Only the last pause and look can run past it.
 const CONTAINER_GONE_WAIT: Duration = Duration::from_secs(30);
 
 /// Between two looks for a container that was told to go. A look itself takes about 0.5 s.
@@ -1528,6 +1530,100 @@ const HELD_FILE_WAIT: Duration = Duration::from_secs(2);
 /// Between two tries to clear a home that holds such a file.
 const HELD_FILE_PAUSE: Duration = Duration::from_millis(100);
 
+/// The engines that still have to answer that no container of a session is left, to a look that
+/// is waited for: a detached one's empty answer doesn't count. Entered by any look that lists a
+/// container, and by a removal after a run that wasn't answered with 0. The session's container
+/// name and the engine's, with the engine's program.
+#[derive(Clone, Default)]
+struct Unsettled(Arc<Mutex<BTreeMap<(String, String), PathBuf>>>);
+
+/// Kept for this run of the app, since the next turn can run on another engine.
+static UNSETTLED: LazyLock<Unsettled> = LazyLock::new(Unsettled::default);
+
+impl Unsettled {
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<(String, String), PathBuf>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn remember(&self, session: &str, (bin, engine): &Engine) {
+        let key = (session.to_string(), engine.clone());
+        self.entries().insert(key, bin.clone());
+    }
+
+    fn settle(&self, session: &str, engine: &str) {
+        self.entries()
+            .remove(&(session.to_string(), engine.to_string()));
+    }
+
+    /// Those of `session` but for `own`, the engine of its turn. One whose program is gone is
+    /// forgotten.
+    async fn others(&self, session: &str, own: &str) -> Vec<Engine> {
+        let entries = self.entries().clone();
+        let mut others = Vec::new();
+        for ((of, engine), bin) in entries {
+            if of != session || engine == own {
+                continue;
+            }
+            let at = bin.clone();
+            let gone = off_thread(move || Ok(program_is_gone(&at))).await;
+            if gone.unwrap_or(false) {
+                self.settle(session, &engine);
+            } else {
+                others.push((bin, engine));
+            }
+        }
+        others
+    }
+}
+
+/// A link without its target counts as gone, a program on a drive that is away doesn't.
+fn program_is_gone(bin: &Path) -> bool {
+    match bin.metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bin.is_symlink() || known_gone(bin, e).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// A container of a session, for its removal once the client that ran it was killed or ended
+/// without proof that the container did: neither stops it.
+pub(crate) struct SessionContainer {
+    engine: Engine,
+    session_id: String,
+    pub(crate) name: String,
+}
+
+impl SessionContainer {
+    pub(crate) fn new(runtime: &Path, runtime_name: &str, session_id: &str, name: String) -> Self {
+        Self {
+            engine: (runtime.to_path_buf(), runtime_name.to_string()),
+            session_id: session_id.to_string(),
+            name,
+        }
+    }
+
+    pub(crate) async fn remove_after_kill(&self) {
+        self.remove_with(ask_engine, &UNSETTLED).await;
+    }
+
+    /// Without an answer of 0 the container can still run, and the session's next turn can be on
+    /// another engine.
+    async fn remove_with<Fut>(
+        &self,
+        ask: impl Fn(PathBuf, Vec<String>, Duration) -> Fut,
+        unsettled: &Unsettled,
+    ) where
+        Fut: Future<Output = Answer>,
+    {
+        let args = ["rm", "-f", &self.name].map(String::from).to_vec();
+        let answer = ask(self.engine.0.clone(), args, DETECT_TIMEOUT).await;
+        if !matches!(answer, Ok((0, ..))) {
+            unsettled.remember(&container_name(&self.session_id), &self.engine);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EngineLimits {
     /// For one command.
@@ -1538,9 +1634,9 @@ struct EngineLimits {
 }
 
 /// Makes sure that no container of the session is left on any engine that answers, then clears
-/// `agent`'s home of all but its conversation (see [`stays`]), or makes an empty one: settings
-/// it left there would count in a stricter turn. Call it under the session's container hold.
-/// `None` = the turn was stopped.
+/// `agent`'s home of all but what [`stays`], or makes an empty one, so that every turn starts
+/// from the same state. Call it under the session's container hold. `None` = the turn was
+/// stopped.
 pub(crate) async fn clean_start(
     app: &AppHandle,
     runtime: &Path,
@@ -1559,8 +1655,11 @@ pub(crate) async fn clean_start(
         pause: CONTAINER_LOOK_PAUSE,
     };
     let names = session_containers(session_id);
-    let Some(()) =
-        nothing_runs(own, runtime_candidates(), names, ask_engine, limits, cancel).await?
+    let installed = runtime_candidates();
+    let Some(()) = nothing_runs(
+        own, installed, names, ask_engine, limits, &UNSETTLED, cancel,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -1573,53 +1672,96 @@ async fn ask_engine(bin: PathBuf, args: Vec<String>, limit: Duration) -> Answer 
 }
 
 /// Removes the containers called `names` and waits until no engine lists one. `own` runs the
-/// turn, so it has to answer; another one of `installed` that doesn't is passed over.
-/// `None` = `cancel` fired.
+/// turn, so it has to answer, and so does one in `unsettled` as long as its program is there;
+/// another one of `installed` is passed over when its first look gets no answer in time. `None`
+/// = `cancel` fired.
 async fn nothing_runs<F, Fut>(
     own: Engine,
     installed: impl Future<Output = Vec<Engine>> + Send + 'static,
     names: [String; 3],
     ask: F,
     limits: EngineLimits,
+    unsettled: &Unsettled,
     cancel: &Notify,
 ) -> AppResult<Option<()>>
 where
     F: Fn(PathBuf, Vec<String>, Duration) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Answer> + Send + 'static,
 {
-    // It only looks: a removal sent late could hit a later turn's container. It is never
-    // aborted, so that a slow lookup still fills its cache for the next turn.
-    let look_at_others = {
-        let (own, names, ask) = (own.0.clone(), names.clone(), ask.clone());
-        tokio::spawn(async move {
-            let mut found = Vec::new();
-            for engine in installed.await {
-                if engine.0 != own {
-                    let listed = listed_on(&ask, &engine.0, &names, limits.call).await;
-                    found.extend(listed.map(|listed| (engine, listed)));
-                }
-            }
-            found
-        })
-    };
-    let on_own = async {
-        let Some(listed) = listed_on(&ask, &own.0, &names, limits.call).await else {
-            return Err(not_checked(&own.1));
-        };
-        until_gone(&ask, &own, &names, listed, limits).await
-    };
-    let on_others = async {
-        let found = tokio::time::timeout(limits.others, look_at_others).await;
-        for (engine, listed) in found.ok().and_then(Result::ok).unwrap_or_default() {
-            until_gone(&ask, &engine, &names, listed, limits).await?;
+    let session = names[0].as_str();
+    let remembered_ones_answer = |engines: Vec<Engine>| {
+        let (ask, names) = (&ask, &names);
+        async move {
+            let answers = engines.iter().map(|engine| {
+                has_to_answer(ask, engine, names, limits, unsettled, not_checked_elsewhere)
+            });
+            let answers = crate::forge::futures_join_all(answers).await;
+            answers.into_iter().collect::<AppResult<()>>()
         }
-        Ok(())
+    };
+    let on_every_engine = async {
+        let remembered = unsettled.others(session, &own.1).await;
+        // It only looks: a removal sent late could hit a later turn's container. It is never
+        // aborted, so that a slow lookup still fills its cache for the next turn.
+        let look_at_the_rest = {
+            let asked = remembered.iter().chain([&own]);
+            let asked: Vec<String> = asked.map(|engine| engine.1.clone()).collect();
+            let (names, ask, unsettled) = (names.clone(), ask.clone(), unsettled.clone());
+            tokio::spawn(async move {
+                let mut found = Vec::new();
+                for engine in installed.await {
+                    if !asked.contains(&engine.1) {
+                        let limit = limits.call;
+                        let listed = listed_on(&ask, &engine, &names, limit, &unsettled).await;
+                        found.extend(listed.map(|listed| (engine, listed)));
+                    }
+                }
+                found
+            })
+        };
+        let on_own = has_to_answer(&ask, &own, &names, limits, unsettled, not_checked);
+        let on_the_rest = async {
+            let found = tokio::time::timeout(limits.others, look_at_the_rest).await;
+            for (engine, listed) in found.ok().and_then(Result::ok).unwrap_or_default() {
+                let unanswered = not_checked_elsewhere;
+                until_gone(&ask, &engine, &names, listed, limits, unsettled, unanswered).await?;
+            }
+            Ok(())
+        };
+        tokio::try_join!(on_own, remembered_ones_answer(remembered), on_the_rest)?;
+        // A look that ended after its time can have found a container meanwhile.
+        loop {
+            let late = unsettled.others(session, &own.1).await;
+            if late.is_empty() {
+                return Ok(());
+            }
+            remembered_ones_answer(late).await?;
+        }
     };
     tokio::select! {
         biased;
         () = cancel.notified() => Ok(None),
-        gone = async { tokio::try_join!(on_own, on_others) } => gone.map(|_| Some(())),
+        gone = on_every_engine => gone.map(Some),
     }
+}
+
+/// Looks at `engine` with the limit of a command, and removes what it lists. `unanswered` makes
+/// the refusal for an engine that doesn't answer, here and in [`until_gone`].
+async fn has_to_answer<F, Fut>(
+    ask: &F,
+    engine: &Engine,
+    names: &[String; 3],
+    limits: EngineLimits,
+    unsettled: &Unsettled,
+    unanswered: fn(&str) -> AppError,
+) -> AppResult<()>
+where
+    F: Fn(PathBuf, Vec<String>, Duration) -> Fut,
+    Fut: Future<Output = Answer>,
+{
+    let listed = listed_on(ask, engine, names, limits.call, unsettled).await;
+    let listed = listed.ok_or_else(|| unanswered(&engine.1))?;
+    until_gone(ask, engine, names, listed, limits, unsettled, unanswered).await
 }
 
 fn not_checked(engine: &str) -> AppError {
@@ -1629,21 +1771,30 @@ fn not_checked(engine: &str) -> AppError {
     ))
 }
 
-/// Which of `names` the engine lists, running or not. `None` = it gave no answer. Its warnings
-/// go to stderr and are no names, and the names are compared here, since Docker and Podman read
-/// a name filter differently.
+/// [`not_checked`] for an engine the turn doesn't run on: the user can be done with that one.
+fn not_checked_elsewhere(engine: &str) -> AppError {
+    let engine = runtime_label(engine);
+    AppError::Command(format!(
+        "GitDesktop couldn't check whether a container of this session is still running in {engine}, so this turn didn't start. Start or restart {engine}, then try again. If it no longer starts, restart GitDesktop."
+    ))
+}
+
+/// Which of `names` the engine lists, running or not; one that lists any is `unsettled` from then
+/// on. `None` = it gave no answer. Its warnings go to stderr and are no names, and the names are
+/// compared here, since Docker and Podman read a name filter differently.
 async fn listed_on<F, Fut>(
     ask: &F,
-    bin: &Path,
-    names: &[String],
+    engine: &Engine,
+    names: &[String; 3],
     limit: Duration,
+    unsettled: &Unsettled,
 ) -> Option<Vec<String>>
 where
     F: Fn(PathBuf, Vec<String>, Duration) -> Fut,
     Fut: Future<Output = Answer>,
 {
     let args = ["ps", "-a", "--format", "{{.Names}}"].map(String::from);
-    let Ok((0, stdout, _)) = ask(bin.to_path_buf(), args.to_vec(), limit).await else {
+    let Ok((0, stdout, _)) = ask(engine.0.clone(), args.to_vec(), limit).await else {
         return None;
     };
     let printed: Vec<&str> = stdout
@@ -1652,16 +1803,22 @@ where
         .map(str::trim)
         .collect();
     let listed = names.iter().filter(|name| printed.contains(&name.as_str()));
-    Some(listed.cloned().collect())
+    let listed: Vec<String> = listed.cloned().collect();
+    if !listed.is_empty() {
+        unsettled.remember(&names[0], engine);
+    }
+    Some(listed)
 }
 
-/// Removes the containers `listed` on one engine until it lists none of `names`.
+/// Removes the containers `listed` on one engine until it lists none of `names`, which settles it.
 async fn until_gone<F, Fut>(
     ask: &F,
-    (bin, engine): &Engine,
-    names: &[String],
+    engine: &Engine,
+    names: &[String; 3],
     mut listed: Vec<String>,
     limits: EngineLimits,
+    unsettled: &Unsettled,
+    unanswered: fn(&str) -> AppError,
 ) -> AppResult<()>
 where
     F: Fn(PathBuf, Vec<String>, Duration) -> Fut,
@@ -1672,31 +1829,33 @@ where
         let left = refuse_at.saturating_duration_since(Instant::now());
         let removals = listed.iter().map(|name| {
             let args = ["rm", "-f", name].map(String::from).to_vec();
-            ask(bin.clone(), args, limits.call.min(left))
+            ask(engine.0.clone(), args, limits.call.min(left))
         });
         // Only the next look tells: a removal that is under way makes this one fail.
         crate::forge::futures_join_all(removals).await;
         tokio::time::sleep(limits.pause).await;
-        let look = listed_on(ask, bin, names, limits.call).await;
+        let look = listed_on(ask, engine, names, limits.call, unsettled).await;
         let is_answered = look.is_some();
         listed = look.unwrap_or(listed);
         if let Some(name) = listed.first().filter(|_| Instant::now() >= refuse_at) {
             // An older answer is enough for one more removal, but the container can be gone.
             if !is_answered {
-                return Err(not_checked(engine));
+                return Err(unanswered(&engine.1));
             }
             return Err(AppError::Command(format!(
                 "A container of this session couldn't be removed, so this turn didn't start. Remove {name} in {}, then try again.",
-                runtime_label(engine)
+                runtime_label(&engine.1)
             )));
         }
     }
+    unsettled.settle(&names[0], &engine.1);
     Ok(())
 }
 
-/// Whether the entry `name` of `agent`'s home belongs to its conversation. All else goes, an
-/// unknown name too: it can be a setting of a later version. Names compare exactly, and a link
-/// is no folder and no file. opencode imports its `auth.json` itself, and once only.
+/// Whether the entry `name` of `agent`'s home belongs to its conversation or is opencode's
+/// sign-in: `auth.json`, which it imports itself and once only, and then its database. All else
+/// goes, an unknown name too: it can be a setting of a later version. Names compare exactly, and
+/// a link is no folder and no file.
 fn stays(agent: &str, name: &str, there: &std::fs::Metadata) -> bool {
     if there.is_dir() {
         let folders: &[&str] = match agent {
@@ -1768,7 +1927,7 @@ impl NotCleared {
                 path.display()
             ),
             NotCleared::Refused(path, _) if self.is_held() => format!(
-                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file of it open, then try again. ({})",
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file in that folder open, then try again. ({})",
                 path.display()
             ),
             NotCleared::Refused(path, e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1799,8 +1958,8 @@ fn real_folder(path: &Path) -> Result<(), NotCleared> {
     }
 }
 
-/// Clears `home` of all that doesn't stay, and tries again for `wait` when another program
-/// holds a file of it open. `None` = `cancel` fired while it couldn't be cleared.
+/// Clears `home` of all that doesn't stay, or makes it, and tries again for `wait` when another
+/// program has a file in it open. `None` = `cancel` fired while it couldn't be cleared.
 async fn clear_home(
     home: &Path,
     agent: &str,
@@ -1947,8 +2106,8 @@ pub(crate) fn auth_import_container_name(session_id: &str) -> String {
     format!("{}-auth", container_name(session_id))
 }
 
-/// Every container a session can have. Killing a container's runtime client does not stop
-/// it, so one of any of the three can be left behind.
+/// Every container that mounts a session's home: killing its runtime client doesn't stop it, so
+/// one can be left behind. The test terminal's doesn't mount it, and a start leaves it running.
 fn session_containers(session_id: &str) -> [String; 3] {
     [
         container_name(session_id),
@@ -2666,6 +2825,7 @@ pub(crate) fn build_run_args_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn discard_script_on_err_removes_only_an_unlaunched_script() {
@@ -5886,7 +6046,7 @@ mod tests {
             let said = refusal_of(ended);
             assert!(start.elapsed() >= SHORT, "{agent}");
             let expected = format!(
-                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file of it open, then try again. ({})",
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file in that folder open, then try again. ({})",
                 home.join("held").display()
             );
             assert_eq!(said, expected, "{agent}");
@@ -5953,6 +6113,8 @@ mod tests {
                     close(&seat.home(), NO_RIGHTS);
                 }
                 assert_cleared(clear(&seat.home(), seat.agent).await, &who);
+                // Root clears a closed home too, so the rights are looked at themselves.
+                assert_eq!(mode_of(&seat.home()) & 0o700, 0o700, "{who}");
                 assert!(seat.in_home().is_empty(), "{who}: {:?}", seat.in_home());
                 assert_outside_kept(&seat);
             }
@@ -6002,7 +6164,8 @@ mod tests {
     #[test]
     fn what_kept_a_home_from_being_cleared_is_said_with_its_path() {
         let start = "GitDesktop couldn't clear the container's folder, so this turn didn't start";
-        let held = "Close any program that has a file of it open, then try again. (skills)";
+        let held =
+            "Close any program that has a file in that folder open, then try again. (skills)";
         let said = |e: std::io::Error| {
             let left = NotCleared::Refused("skills".into(), e);
             (refusal_of(Err(left.refusal())), left.is_held())
@@ -6150,6 +6313,8 @@ mod tests {
         Fails,
         /// The command stands until its limit ends it.
         Hangs,
+        /// Exit 0 with nothing listed, once this is notified.
+        Waits(Arc<Notify>),
     }
 
     /// A look's answer, by the engine and the number of its look, counted from 1.
@@ -6159,20 +6324,47 @@ mod tests {
     /// or stands until its limit ends it.
     #[derive(Clone)]
     struct Engines {
-        script: std::sync::Arc<Script>,
-        asked: std::sync::Arc<Mutex<Vec<String>>>,
+        script: Arc<Script>,
+        asked: Arc<Mutex<Vec<String>>>,
+        /// The engine and the time limit of each look, in order.
+        look_limits: Arc<Mutex<Vec<(String, Duration)>>>,
         rm_hangs: bool,
+        /// The engine of the turn, and its session.
+        own: &'static str,
+        session: &'static str,
+        unsettled: Unsettled,
+        /// Holds each engine's program.
+        programs: Arc<tempfile::TempDir>,
     }
 
     impl Engines {
         fn new(script: impl Fn(&str, usize) -> Look + Send + Sync + 'static) -> Self {
-            let asked = std::sync::Arc::default();
-            let script = std::sync::Arc::new(script);
-            Self {
-                script,
-                asked,
-                rm_hangs: false,
+            let programs = tempfile::tempdir().unwrap();
+            for name in ["docker", "podman"] {
+                std::fs::write(programs.path().join(name), "").unwrap();
             }
+            Self {
+                programs: Arc::new(programs),
+                script: Arc::new(script),
+                asked: Arc::default(),
+                look_limits: Arc::default(),
+                rm_hangs: false,
+                own: "docker",
+                session: "abc",
+                unsettled: Unsettled::default(),
+            }
+        }
+        /// These engines in a later start of the same run of the app.
+        fn after(self, earlier: &Engines) -> Self {
+            Self {
+                unsettled: earlier.unsettled.clone(),
+                programs: earlier.programs.clone(),
+                ..self
+            }
+        }
+        /// The engine `name` with its program.
+        fn installed(&self, name: &str) -> Engine {
+            (self.programs.path().join(name), name.into())
         }
         /// `podman` answers every look with `podmans`, Docker with nothing.
         fn podman(podmans: impl Fn(usize) -> Look + Send + Sync + 'static) -> Self {
@@ -6182,8 +6374,12 @@ mod tests {
             })
         }
         async fn answer(self, bin: PathBuf, args: Vec<String>, limit: Duration) -> Answer {
-            let engine = bin.to_str().unwrap().to_string();
+            let engine = bin.file_name().unwrap().to_str().unwrap().to_string();
             let is_look = args[0] == "ps";
+            if is_look {
+                let mut limits = self.look_limits.lock().unwrap();
+                limits.push((engine.clone(), limit));
+            }
             let nth = {
                 let mut asked = self.asked.lock().unwrap();
                 asked.push(format!("{engine} {}", args.join(" ")));
@@ -6201,6 +6397,10 @@ mod tests {
             match (self.script)(&engine, nth) {
                 Look::Lists(stdout, stderr) => Ok((0, stdout, stderr.into())),
                 Look::Fails => Ok((125, String::new(), "no connection".into())),
+                Look::Waits(gate) => {
+                    gate.notified().await;
+                    Ok((0, String::new(), String::new()))
+                }
                 Look::Hangs => {
                     tokio::time::sleep(limit).await;
                     Err(AppError::Timeout(limit.as_secs()))
@@ -6219,8 +6419,13 @@ mod tests {
         ) -> AppResult<Option<()>> {
             let engines = self.clone();
             let ask = move |bin, args, limit| engines.clone().answer(bin, args, limit);
-            let names = session_containers("abc");
-            nothing_runs(engine("docker"), installed, names, ask, limits, cancel).await
+            let (own, names) = (self.installed(self.own), session_containers(self.session));
+            let programs = self.programs.path().to_path_buf();
+            let installed = async move {
+                let found = installed.await.into_iter();
+                found.map(|(at, name)| (programs.join(at), name)).collect()
+            };
+            nothing_runs(own, installed, names, ask, limits, &self.unsettled, cancel).await
         }
         /// The removals asked for, in order.
         fn removals(&self) -> Vec<String> {
@@ -6264,6 +6469,11 @@ mod tests {
 
     fn no_answer(engine: &str) -> String {
         format!("GitDesktop couldn't check whether a container of this session is still running, so this turn didn't start. Start or restart {engine}, then try again.")
+    }
+
+    /// For an engine the turn doesn't run on.
+    fn no_answer_elsewhere(engine: &str) -> String {
+        format!("GitDesktop couldn't check whether a container of this session is still running in {engine}, so this turn didn't start. Start or restart {engine}, then try again. If it no longer starts, restart GitDesktop.")
     }
 
     #[test]
@@ -6338,20 +6548,26 @@ mod tests {
             let ended = engines.start_with(both(), limits, &Notify::new()).await;
             assert_eq!(refusal_of(ended), still_there(PROBE, label));
             assert!(start.elapsed() >= SHORT, "{on}");
+            let first_round = [PROBE, AUTH].map(|name| format!("{on} rm -f {name}"));
+            let removals = engines.removals();
+            assert!(removals.starts_with(&first_round), "{on}: {removals:?}");
             let other = if on == "docker" {
                 "podman rm"
             } else {
                 "docker rm"
             };
-            let elsewhere = engines.removals().iter().any(|a| a.starts_with(other));
-            assert!(!elsewhere, "{on}: {:?}", engines.removals());
+            let elsewhere = removals.iter().any(|a| a.starts_with(other));
+            assert!(!elsewhere, "{on}: {removals:?}");
         }
     }
 
     /// Nobody knows then whether the container is still there.
     #[tokio::test]
     async fn an_engine_that_stops_answering_after_a_removal_is_named_and_no_container() {
-        for (on, label) in [("docker", "Docker"), ("podman", "Podman")] {
+        for (on, said) in [
+            ("docker", no_answer("Docker")),
+            ("podman", no_answer_elsewhere("Podman")),
+        ] {
             let engines = Engines::new(move |engine, nth| match (engine == on, nth) {
                 (true, 1) => lists(RUN),
                 (true, _) => Look::Fails,
@@ -6362,8 +6578,11 @@ mod tests {
                 ..PATIENT
             };
             let ended = engines.start_with(both(), limits, &Notify::new()).await;
-            assert_eq!(refusal_of(ended), no_answer(label));
+            assert_eq!(refusal_of(ended), said);
             assert!(engines.looks_at(on) > 1, "{on}");
+            let removals = engines.removals();
+            let first_round = [format!("{on} rm -f {RUN}")];
+            assert!(removals.starts_with(&first_round), "{on}: {removals:?}");
         }
     }
 
@@ -6402,8 +6621,294 @@ mod tests {
         }
     }
 
-    /// Its answer may only fill the lookup's cache: by then the next turn can run in a container
-    /// of the same name.
+    const HASTY: EngineLimits = EngineLimits {
+        call: SHORT,
+        others: SHORT,
+        gone: SHORT,
+        ..PATIENT
+    };
+
+    /// A start whose waits end soon.
+    async fn start_soon(engines: &Engines) -> AppResult<Option<()>> {
+        engines.start_with(both(), HASTY, &Notify::new()).await
+    }
+
+    /// A start that was refused after Podman listed a container of the session.
+    async fn refused_after_a_listing(then: Look) -> Engines {
+        let engines = Engines::podman(move |nth| match nth {
+            1 => lists(RUN),
+            _ => then.clone(),
+        });
+        refusal_of(start_soon(&engines).await);
+        engines
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_listed_a_container_has_to_say_that_it_is_gone() {
+        for then in [Look::Fails, lists(RUN)] {
+            let first = refused_after_a_listing(then).await;
+            for look in [Look::Fails, Look::Hangs] {
+                let silent = Engines::podman(move |_| look.clone()).after(&first);
+                let said = refusal_of(start_soon(&silent).await);
+                assert_eq!(said, no_answer_elsewhere("Podman"));
+                assert_eq!(silent.looks_at("podman"), 1, "asked once");
+            }
+            let quiet = Engines::new(|_, _| nothing()).after(&first);
+            assert_cleared(start_soon(&quiet).await, "Podman lists none");
+            let silent = Engines::podman(|_| Look::Fails).after(&first);
+            assert_cleared(start_soon(&silent).await, "settled");
+        }
+    }
+
+    /// The lookup can take long, or miss an engine that is there.
+    #[tokio::test]
+    async fn a_remembered_engine_is_asked_whatever_the_lookup_says() {
+        for is_missed in [false, true] {
+            let first = refused_after_a_listing(Look::Fails).await;
+            let start = |engines: Engines| async move {
+                let installed = async move {
+                    if !is_missed {
+                        std::future::pending::<()>().await;
+                    }
+                    vec![engine("docker")]
+                };
+                engines.start_with(installed, HASTY, &Notify::new()).await
+            };
+            let silent = Engines::podman(|_| Look::Fails).after(&first);
+            let said = refusal_of(start(silent).await);
+            assert_eq!(said, no_answer_elsewhere("Podman"));
+            let quiet = Engines::new(|_, _| nothing()).after(&first);
+            assert_cleared(start(quiet.clone()).await, "Podman lists none");
+            assert_eq!(quiet.looks_at("podman"), 1);
+            assert_cleared(start(quiet.clone()).await, "nobody is remembered");
+            assert_eq!(quiet.looks_at("podman"), 1, "asked once more");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remembered_engine_gets_longer_than_the_others() {
+        let first = refused_after_a_listing(Look::Fails).await;
+        let answers = Arc::new(Notify::new());
+        let gate = answers.clone();
+        let slow = Engines::podman(move |_| Look::Waits(gate.clone())).after(&first);
+        let limits = EngineLimits {
+            others: Duration::ZERO,
+            ..PATIENT
+        };
+        let start = async { slow.start_with(both(), limits, &Notify::new()).await };
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            answers.notify_one();
+        };
+        let (ended, ()) = tokio::join!(start, late);
+        assert_cleared(ended, "a slow answer");
+        let mut looks = slow.look_limits.lock().unwrap().clone();
+        looks.retain(|(engine, _)| engine == "podman");
+        assert_eq!(looks, [("podman".to_string(), limits.call)]);
+        let silent = Engines::podman(|_| Look::Fails).after(&first);
+        assert_cleared(start_soon(&silent).await, "settled");
+    }
+
+    /// Runs `sequence`, which keeps in `awaited` what it waits for, and names that when it
+    /// doesn't come.
+    async fn in_time<T>(awaited: &Cell<&str>, sequence: impl Future<Output = T>) -> T {
+        match tokio::time::timeout(Duration::from_secs(60), sequence).await {
+            Ok(ended) => ended,
+            Err(_) => panic!("never came: {}", awaited.get()),
+        }
+    }
+
+    /// The other engines were passed over, and then a look at one ends ahead of the turn's own
+    /// engine.
+    #[tokio::test]
+    async fn a_container_that_is_listed_late_counts_before_the_clearing() {
+        for then_answers in [true, false] {
+            let own_answers = Arc::new(Notify::new());
+            let gate = own_answers.clone();
+            let engines = Engines::new(move |engine, nth| match (engine, nth) {
+                ("docker", _) => Look::Waits(gate.clone()),
+                (_, 1) => lists(RUN),
+                (_, 2) if then_answers => lists(RUN),
+                _ if then_answers => nothing(),
+                _ => Look::Fails,
+            });
+            let (found, lookup) = tokio::sync::oneshot::channel();
+            let installed = async { lookup.await.unwrap() };
+            let limits = EngineLimits {
+                others: Duration::ZERO,
+                ..PATIENT
+            };
+            let start = async { engines.start_with(installed, limits, &Notify::new()).await };
+            let awaited = Cell::new("the look at Docker");
+            let late = async {
+                while engines.looks_at("docker") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(found.send(both().await).is_ok(), "the lookup was ended");
+                awaited.set("the container that Podman lists");
+                while engines.unsettled.entries().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(engines.removals(), [""; 0], "premise: only looked at");
+                own_answers.notify_one();
+                awaited.set("the end of the start");
+            };
+            let sequence = async { tokio::join!(start, late) };
+            let (ended, ()) = in_time(&awaited, sequence).await;
+            if then_answers {
+                assert_cleared(ended, "removed on Podman");
+                assert_eq!(engines.removals(), [format!("podman rm -f {RUN}")]);
+            } else {
+                assert_eq!(refusal_of(ended), no_answer_elsewhere("Podman"));
+            }
+        }
+    }
+
+    /// The turn ran on Podman and was stopped, and the next one runs on Docker.
+    #[tokio::test]
+    async fn a_removal_after_a_kill_counts_only_with_an_answer_of_0() {
+        let answers: [(fn() -> Answer, bool); 3] = [
+            (|| Ok((0, String::new(), String::new())), true),
+            (|| Ok((125, String::new(), "no connection".into())), false),
+            (|| Err(AppError::Timeout(15)), false),
+        ];
+        for name in [RUN, PROBE, AUTH] {
+            for (answer, is_removed) in answers {
+                let silent = Engines::podman(|_| Look::Fails);
+                let (bin, engine) = silent.installed("podman");
+                let killed = SessionContainer::new(&bin, &engine, "abc", name.into());
+                let asked = Mutex::new(Vec::new());
+                let ask = |bin: PathBuf, args: Vec<String>, _| {
+                    asked.lock().unwrap().push((bin, args.join(" ")));
+                    std::future::ready(answer())
+                };
+                killed.remove_with(ask, &silent.unsettled).await;
+                let removal = (bin, format!("rm -f {name}"));
+                assert_eq!(asked.into_inner().unwrap(), [removal]);
+                let ended = start_soon(&silent).await;
+                if is_removed {
+                    assert_cleared(ended, name);
+                    continue;
+                }
+                assert_eq!(refusal_of(ended), no_answer_elsewhere("Podman"), "{name}");
+                let quiet = Engines::new(|_, _| nothing()).after(&silent);
+                assert_cleared(start_soon(&quiet).await, name);
+                assert_cleared(start_soon(&silent).await, "settled");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turns_own_engine_that_listed_a_container_has_to_answer_the_next_turn_on_another() {
+        let own = "podman";
+        let on_podman = Engines {
+            own,
+            ..Engines::podman(|nth| match nth {
+                1 => lists(RUN),
+                _ => Look::Fails,
+            })
+        };
+        assert_eq!(
+            refusal_of(start_soon(&on_podman).await),
+            no_answer("Podman")
+        );
+        let silent = Engines::podman(|_| Look::Fails).after(&on_podman);
+        let said = refusal_of(start_soon(&silent).await);
+        assert_eq!(said, no_answer_elsewhere("Podman"));
+        let on_podman = Engines {
+            own,
+            ..Engines::new(|_, _| nothing()).after(&silent)
+        };
+        assert_cleared(start_soon(&on_podman).await, "its own engine lists none");
+        assert_cleared(start_soon(&silent).await, "settled");
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_is_not_installed_any_more_is_forgotten() {
+        let first = refused_after_a_listing(Look::Fails).await;
+        let (program, _) = first.installed("podman");
+        std::fs::remove_file(&program).unwrap();
+        // One that the lookup finds in another place is like any other engine.
+        let moved = async { vec![engine("docker"), ("elsewhere".into(), "podman".into())] };
+        let elsewhere = Engines::new(|engine, _| match engine {
+            "docker" => nothing(),
+            _ => Look::Fails,
+        });
+        let elsewhere = elsewhere.after(&first);
+        let ended = elsewhere.start_with(moved, HASTY, &Notify::new()).await;
+        assert_cleared(ended, "Podman is gone");
+        assert_eq!(elsewhere.looks_at("podman"), 0);
+        assert_eq!(elsewhere.looks_at("elsewhere"), 1);
+        std::fs::write(&program, "").unwrap();
+        let silent = Engines::podman(|_| Look::Fails).after(&first);
+        assert_cleared(start_soon(&silent).await, "installed again");
+    }
+
+    #[test]
+    fn only_a_program_that_was_deleted_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("podman");
+        assert!(program_is_gone(&program));
+        assert!(program_is_gone(&dir.path().join("no").join("podman")));
+        std::fs::write(&program, "").unwrap();
+        assert!(!program_is_gone(&program));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&program, &link).unwrap();
+            assert!(!program_is_gone(&link));
+            std::fs::remove_file(&program).unwrap();
+            assert!(program_is_gone(&link), "without its target");
+            let away = dir.path().join("away");
+            std::os::unix::fs::symlink(dir.path().join("drive"), &away).unwrap();
+            assert!(
+                !program_is_gone(&away.join("podman")),
+                "a drive that is away"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_engine_owes_one_session_is_nothing_to_another() {
+        let first = refused_after_a_listing(Look::Fails).await;
+        let of_another = |engines: Engines| Engines {
+            session: "abd",
+            ..engines.after(&first)
+        };
+        let silent = of_another(Engines::podman(|_| Look::Fails));
+        assert_cleared(start_soon(&silent).await, "another session");
+        let quiet = of_another(Engines::new(|_, _| nothing()));
+        assert_cleared(start_soon(&quiet).await, "another session");
+        let silent = Engines::podman(|_| Look::Fails).after(&first);
+        let said = refusal_of(start_soon(&silent).await);
+        assert_eq!(said, no_answer_elsewhere("Podman"));
+    }
+
+    #[tokio::test]
+    async fn a_stop_settles_no_engine() {
+        let listed = Engines {
+            rm_hangs: true,
+            ..Engines::podman(|_| lists(RUN))
+        };
+        let hangs = Engines::podman(|_| Look::Hangs).after(&listed);
+        for (engines, what) in [(&listed, "a removal"), (&hangs, "the wait for an answer")] {
+            let cancel = Notify::new();
+            let stops = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.notify_one();
+            };
+            let (ended, ()) = tokio::join!(engines.start_with(both(), PATIENT, &cancel), stops);
+            assert!(matches!(ended, Ok(None)), "{what}: {ended:?}");
+            let silent = Engines::podman(|_| Look::Fails).after(engines);
+            let said = refusal_of(start_soon(&silent).await);
+            assert_eq!(said, no_answer_elsewhere("Podman"), "{what}");
+        }
+        assert_eq!(listed.removals(), [format!("podman rm -f {RUN}")]);
+    }
+
+    /// By then the next turn can run in a container of the same name, so a late listing is only
+    /// remembered.
     #[tokio::test]
     async fn an_engine_found_too_late_is_still_looked_at_and_nothing_is_removed_there() {
         let engines = Engines::podman(|_| lists(RUN));
@@ -6426,6 +6931,33 @@ mod tests {
         assert!(looked.is_ok(), "no look at the engine found late");
         tokio::time::sleep(PATIENT.pause * 10).await;
         assert_eq!(engines.removals(), [""; 0]);
+        let silent = Engines::podman(|_| Look::Fails).after(&engines);
+        let said = refusal_of(start_soon(&silent).await);
+        assert_eq!(said, no_answer_elsewhere("Podman"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_that_comes_too_late_settles_nothing() {
+        let engines = Engines::new(|_, _| nothing());
+        let (found, lookup) = tokio::sync::oneshot::channel();
+        let late = async { lookup.await.unwrap() };
+        let awaited = Cell::new("the end of the start");
+        let sequence = async {
+            let ended = engines.start_with(late, HASTY, &Notify::new()).await;
+            assert_cleared(ended, "a slow lookup");
+            // As a later start does.
+            let podman = engines.installed("podman");
+            engines.unsettled.remember(RUN, &podman);
+            assert!(found.send(vec![engine("podman")]).is_ok());
+            awaited.set("the look at Podman");
+            while engines.looks_at("podman") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(PATIENT.pause * 10).await;
+            awaited.set("the remembered engines");
+            assert_eq!(engines.unsettled.others(RUN, "docker").await, [podman]);
+        };
+        in_time(&awaited, sequence).await;
     }
 
     #[tokio::test]
@@ -6472,7 +7004,7 @@ mod tests {
         const ENDS: &str = "a refusal of the check, or a stop in it, ends the start";
         const ANSWERS: &str = "the clearing's answer is the start's";
         const VALID: &str = "the id is checked before it names a folder";
-        const CHECK: &str = "let Some(()) = nothing_runs(own, runtime_candidates(), names, ask_engine, limits, cancel).await? else { return Ok(None); };";
+        const CHECK: &str = "let Some(()) = nothing_runs(own, installed, names, ask_engine, limits, &UNSETTLED, cancel,).await? else { return Ok(None); };";
         const CLEAR: &str = "clear_home(&home, agent, HELD_FILE_WAIT, cancel).await";
         const ID: &str = "crate::sessions::validate_id(session_id)?;";
         const WHOSE: &str = "the home is the one of this session and agent";

@@ -21,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::process::Command;
 use tokio::sync::Notify;
 
+use crate::agent_sandbox::SessionContainer;
 use crate::error::{AppError, AppResult};
 use crate::fsops::write_owner_only;
 use crate::live::launch::CODEX_UNELEVATED;
@@ -2267,11 +2268,20 @@ pub(crate) enum Captured {
     Cancelled,
 }
 
-/// Whether a runtime client's container may outlive this capture. A client's own non-negative
-/// exit code means its container ended or never started; a negative one (a signal death, `-1`
-/// on unix, or a crash status) may leave it running: `--rm` acts on the container's exit.
+/// Whether the exit code of a `docker/podman run` client proves that its container has ended;
+/// `None` = it had no code. Only 0 does: the client also exits with 1 when its connection breaks
+/// and with 125 when it can't read the container's state, while the container goes on.
+fn container_has_ended(client_code: Option<i32>) -> bool {
+    client_code == Some(0)
+}
+
+/// Whether a runtime client's container may outlive this capture. A needless removal is harmless:
+/// current engines answer 0 for a container that is gone, and an older one's next look settles it.
 fn container_may_remain(captured: &AppResult<Captured>) -> bool {
-    !matches!(captured, Ok(Captured::Exited { code, .. }) if *code >= 0)
+    match captured {
+        Ok(Captured::Exited { code, .. }) => !container_has_ended(Some(*code)),
+        _ => true,
+    }
 }
 
 /// The command `capture_tree` spawns: the base env of every agent spawn, then the
@@ -6569,11 +6579,10 @@ async fn stream_agent(
     // Whether a timeout message may point at the "Review timeout" setting — true
     // only for the review flows that setting governs (see `timeout_message`).
     timeout_hint: bool,
-    // When the run is wrapped in a container (`binary` = docker/podman), the
-    // `(runtime, container name)` to force-remove after every forced end (cancel,
-    // timeout, expired exit grace): killing the `run` client alone leaves the engine's
-    // container running.
-    container_kill: Option<(PathBuf, String)>,
+    // When the run is wrapped in a container (`binary` = docker/podman), the container
+    // to force-remove after every forced end (cancel, timeout, expired exit grace) and
+    // after every end of the `run` client that doesn't prove that the container ended.
+    container_kill: Option<SessionContainer>,
     // Whether the run's whole tree dies at EVERY exit, the clean one included: true for
     // reviews. A session passes false and keeps what its turn started when the turn ends
     // cleanly; cancel, timeout and an expired exit grace still take the tree.
@@ -6841,14 +6850,17 @@ async fn stream_agent(
     // `taskkill /T` instead). A Stop during either wait ends it at once and sets
     // `cancelled`; here it also counts as an expired grace, since the wait never saw the
     // leader exit, so the leader is killed before its reap.
-    let grace_expired = !group_killed
-        && unless_stopped(
+    let leader_end = if group_killed {
+        None
+    } else {
+        unless_stopped(
             &cancel,
             &mut cancelled,
             tokio::time::timeout(CHILD_EXIT_GRACE, child.wait()),
         )
         .await
-        .is_none_or(|waited| waited.is_err());
+    };
+    let grace_expired = !group_killed && leader_end.as_ref().is_none_or(|end| end.is_err());
     if grace_expired {
         kill_process_tree(&mut child, &tree);
         let _ = tokio::time::timeout(CHILD_REAP_GRACE, child.wait()).await;
@@ -6866,11 +6878,16 @@ async fn stream_agent(
     } else {
         tree.kill();
     }
-    // A killed `docker/podman run` client doesn't stop its container, so every forced
-    // end (cancel, timeout, expired exit grace) force-removes it.
-    if forced {
-        if let Some((runtime, name)) = &container_kill {
-            let _ = run_capture(runtime, &["rm", "-f", name], DETECT_TIMEOUT).await;
+    // A `docker/podman run` client that is killed, or ends by itself with anything but 0, can
+    // leave its container running. Its engine is asked now, since the session's next turn can
+    // run on another one.
+    let client_code = match leader_end {
+        Some(Ok(Ok(status))) => status.code(),
+        _ => None,
+    };
+    if forced || !container_has_ended(client_code) {
+        if let Some(container) = &container_kill {
+            container.remove_after_kill().await;
         }
     }
     // A Stop during the join ends the turn as stopped and kills nothing: a session that
@@ -7895,8 +7912,9 @@ pub(crate) async fn agent_session(
         }
         let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;
         let home = seeded_home(kind, home)?;
-        // The closing connection of a stopped turn can have removed the tools file by now, and
-        // then nobody would remove a new one.
+        // A stop seen here keeps the tools from being written, and one during their write is
+        // `put_tools_file`'s. After it the file stays, as after a turn that ended, until the
+        // connection closes or the next turn's clearing takes it.
         if turn_cancel_fired(&cancel.notify) {
             return Ok(None);
         }
@@ -7904,7 +7922,6 @@ pub(crate) async fn agent_session(
         // told its path and reads no other (`--strict-mcp-config`). Codex and Copilot read the
         // file by themselves: a turn without servers rests on `clean_start`, which took an older one.
         if let Some((filename, _)) = crate::agent_sandbox::container_mcp_config(agent_name) {
-            let config_path = home.join(filename);
             // opencode Research also needs its generated read-only-web agent in the
             // file even with no MCP servers; every other case writes only for servers.
             if !mcp_specs.is_empty() || opencode_research {
@@ -7925,9 +7942,11 @@ pub(crate) async fn agent_session(
                         return Err(AppError::Command(crate::agy::AGY_CONTAINER_REFUSAL.into()))
                     }
                 };
-                write_owner_only(&config_path, body.as_bytes())
-                    .await
-                    .map_err(|e| tools_not_put_in(&e))?;
+                let Some(()) =
+                    put_tools_file(&home, agent_name, filename, &body, &cancel.notify).await?
+                else {
+                    return Ok(None);
+                };
             }
         }
         // Mount the user's global skills read-only so a skill nudged by name resolves
@@ -7965,6 +7984,7 @@ pub(crate) async fn agent_session(
             &container_env,
             &inner,
         );
+        let container = SessionContainer::new(&runtime, &runtime_name, &session_id, name);
         return stream_agent(
             cancel.notify.clone(),
             kind,
@@ -7975,7 +7995,7 @@ pub(crate) async fn agent_session(
             SESSION_TIMEOUT,
             "session",
             false,
-            Some((runtime.clone(), name)),
+            Some(container),
             false,
             &extra_env,
             &on_event,
@@ -8068,6 +8088,30 @@ fn seeded_home(
         Err(e) => e.to_string(),
     };
     Err(not_put_in(&format!("{}'s sign-in", kind.label()), &reason))
+}
+
+/// Writes `body` as the tools file `name` of `agent` into `home`. `None` = the turn was stopped:
+/// its closing connection waits only so long before it removes that file, so one that landed
+/// later is removed here. Call it under the session's container hold.
+async fn put_tools_file(
+    home: &Path,
+    agent: &str,
+    name: &str,
+    body: &str,
+    cancel: &Notify,
+) -> AppResult<Option<()>> {
+    let written = write_owner_only(&home.join(name), body.as_bytes()).await;
+    if turn_cancel_fired(cancel) {
+        let (home, agent) = (home.to_path_buf(), agent.to_string());
+        let forget = move || {
+            crate::agent_sandbox::forget_tools_file(&home, &agent);
+            Ok(())
+        };
+        let _ = crate::fsops::off_thread(forget).await;
+        return Ok(None);
+    }
+    written.map_err(|e| tools_not_put_in(&e))?;
+    Ok(Some(()))
 }
 
 fn tools_not_put_in(error: &std::io::Error) -> AppError {
@@ -8412,20 +8456,20 @@ async fn opencode2_container_session(
             EventSink::send(&on_event, ReviewEvent::Notice { code, text });
         }
     }
-    // As in `agent_session`: a tools file written after the connection closed would stay.
+    // As in `agent_session`: a stop seen here keeps the tools from being written.
     if turn_cancel_fired(&cancel) {
         return Ok(None);
     }
     if let Some((filename, _)) = crate::agent_sandbox::container_mcp_config("opencode") {
-        let config_file = home.join(filename);
         if !mcp_specs.is_empty() {
             let body = crate::mcp::build_opencode2_config(
                 mcp_specs,
                 Some(crate::mcp::CONTAINER_TOOL_START),
             )?;
-            write_owner_only(&config_file, body.as_bytes())
-                .await
-                .map_err(|e| tools_not_put_in(&e))?;
+            let Some(()) = put_tools_file(&home, "opencode", filename, &body, &cancel).await?
+            else {
+                return Ok(None);
+            };
         }
     }
     let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
@@ -8433,6 +8477,8 @@ async fn opencode2_container_session(
     let npm_cache = crate::agent_sandbox::npm_cache_dir(&app, &session_id).await;
     let name = crate::agent_sandbox::container_name(&session_id);
     let probe_name = crate::agent_sandbox::probe_container_name(&session_id);
+    let of_session =
+        |name: String| SessionContainer::new(&runtime, &runtime_name, &session_id, name);
     let notify: &Notify = &cancel;
     if let Some((host, ..)) = export_host.as_ref().filter(|_| fresh) {
         // A sign-in file an earlier copy-route turn left would be imported first and
@@ -8451,7 +8497,9 @@ async fn opencode2_container_session(
                         &session_id,
                         &image,
                     ),
-                    &crate::agent_sandbox::auth_import_container_name(&session_id),
+                    &of_session(crate::agent_sandbox::auth_import_container_name(
+                        &session_id,
+                    )),
                     &worktree_path,
                     notify,
                 )
@@ -8495,7 +8543,7 @@ async fn opencode2_container_session(
     let mounted: &crate::agent_sandbox::Workspace = &workspace;
     let home_dir: &Path = &home;
     let image_tag: &str = &image;
-    let probe_container: &str = &probe_name;
+    let probe: &SessionContainer = &of_session(probe_name);
     let skills_src = skills.as_deref().and_then(Path::to_str);
     let npm_cache_src = npm_cache.as_deref().and_then(Path::to_str);
     let variant = || {
@@ -8511,14 +8559,14 @@ async fn opencode2_container_session(
     let plan = opencode2_compose(&inputs, variant, |plan: SpawnPlan| async move {
         // Killing the runtime client does not stop its container, and every attempt
         // reuses the name.
-        let _ = run_capture(runtime_bin, &["rm", "-f", probe_container], DETECT_TIMEOUT).await;
+        let _ = run_capture(runtime_bin, &["rm", "-f", &probe.name], DETECT_TIMEOUT).await;
         let (container_env, client_env) = split_container_env(plan.env);
         let probe_args = crate::agent_sandbox::build_run_args_full(
             runtime_kind,
             "opencode",
             mounted,
             home_dir,
-            probe_container,
+            &probe.name,
             image_tag,
             skills_src,
             // No npm cache: this container ends within seconds and would cut an install off.
@@ -8538,7 +8586,7 @@ async fn opencode2_container_session(
         })
         .await;
         if container_may_remain(&captured) {
-            let _ = run_capture(runtime_bin, &["rm", "-f", probe_container], DETECT_TIMEOUT).await;
+            probe.remove_after_kill().await;
         }
         opencode2_probe_answer(captured, OPENCODE2_CONTAINER_PROBE_TIMEOUT)
     })
@@ -8598,7 +8646,7 @@ async fn opencode2_container_session(
         SESSION_TIMEOUT,
         "session",
         false,
-        Some((runtime.clone(), name)),
+        Some(of_session(name)),
         false,
         &client_env,
         &on_event,
@@ -8978,7 +9026,7 @@ async fn opencode2_copy_sign_ins(
     host: &Path,
     runtime: &Path,
     import_args: Vec<String>,
-    import_container: &str,
+    container: &SessionContainer,
     worktree_path: &str,
     cancel: &Notify,
 ) -> Option<(&'static str, String)> {
@@ -9019,6 +9067,7 @@ async fn opencode2_copy_sign_ins(
             ))
         }
     }
+    let import_container = container.name.as_str();
     // A container left by an earlier, killed attempt would fail the import on its name.
     let _ = run_capture(runtime, &["rm", "-f", import_container], DETECT_TIMEOUT).await;
     let import = capture_tree(CaptureRequest {
@@ -9032,8 +9081,7 @@ async fn opencode2_copy_sign_ins(
     })
     .await;
     if container_may_remain(&import) {
-        // Killing the runtime client does not stop its container.
-        let _ = run_capture(runtime, &["rm", "-f", import_container], DETECT_TIMEOUT).await;
+        container.remove_after_kill().await;
     }
     match import {
         Ok(Captured::Exited { code: 0, .. }) => {
@@ -16083,7 +16131,7 @@ opencode/x-preview-f-free
     }
 
     #[test]
-    fn container_may_remain_unless_the_client_exited() {
+    fn container_may_remain_unless_the_client_exited_with_0() {
         let exited = |code| {
             Ok(Captured::Exited {
                 code,
@@ -16091,10 +16139,12 @@ opencode/x-preview-f-free
                 stderr: String::new(),
             })
         };
-        let cases: [(AppResult<Captured>, bool); 9] = [
+        let cases: [(AppResult<Captured>, bool); 10] = [
             (exited(0), false),
-            (exited(1), false),
-            (exited(137), false),
+            // A connection that broke, a state that couldn't be read, an ordinary failure.
+            (exited(1), true),
+            (exited(125), true),
+            (exited(137), true),
             // A client killed by a signal.
             (exited(-1), true),
             // Any other negative code.
@@ -18590,6 +18640,61 @@ opencode/x-preview-f-free
             .any(|e| matches!(e, ReviewEvent::Done { .. } | ReviewEvent::Error { .. })));
     }
 
+    /// The engine here is a script that writes down what it is asked.
+    #[tokio::test]
+    async fn a_run_asks_for_its_containers_removal_unless_the_client_exited_with_0() {
+        const NAME: &str = "gd-agent-client-ends";
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let (engine, body) = if cfg!(windows) {
+            ("engine.cmd", "@>>\"%~dp0asked.txt\" echo %*\r\n")
+        } else {
+            (
+                "engine",
+                "#!/bin/sh\necho \"$*\" >> \"${0%/*}/asked.txt\"\n",
+            )
+        };
+        let engine = dir.path().join(engine);
+        crate::test_exec::write_executable(&engine, body);
+        let asked = dir.path().join("asked.txt");
+        let removal = format!("rm -f {NAME}");
+        let mut ends = vec![("exit 0", ""), ("exit 1", &removal), ("exit 125", &removal)];
+        if cfg!(unix) {
+            ends.push(("kill -9 $$", &removal));
+        }
+        let mut wanted = Vec::new();
+        for (end, asks) in ends {
+            wanted.extend((!asks.is_empty()).then_some(asks));
+            let (bin, flag) = if cfg!(windows) {
+                ("cmd", "/C")
+            } else {
+                ("sh", "-c")
+            };
+            let container = SessionContainer::new(&engine, "docker", "client-ends", NAME.into());
+            let ended = stream_agent(
+                Arc::new(Notify::new()),
+                AgentKind::Claude,
+                Path::new(bin),
+                vec![flag.into(), end.into()],
+                String::new(),
+                dir.path().to_str().expect("utf-8 temp dir"),
+                Duration::from_secs(60),
+                "session",
+                false,
+                Some(container),
+                false,
+                &[],
+                &collector(),
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(ended, Ok(Some(_))), "{end}: {ended:?}");
+            let said = std::fs::read_to_string(&asked).unwrap_or_default();
+            let said: Vec<&str> = said.lines().map(str::trim).collect();
+            assert_eq!(said, wanted, "{end}");
+        }
+    }
+
     #[tokio::test]
     async fn a_permit_stored_before_the_call_ends_every_kind_before_its_spawn() {
         let dir = std::env::temp_dir();
@@ -19985,7 +20090,7 @@ opencode/x-preview-f-free
     const DECISION_CALL: &str = "tree_guard_disarms(cfg!(unix),reaped,kill_tree_on_exit,forced)";
     const DECISION: &str = "iftree_guard_disarms(cfg!(unix),reaped,kill_tree_on_exit,forced){tree.disarm();}else{tree.kill();}";
     const GRACE_KILL: &str = "ifgrace_expired{kill_process_tree(&mutchild,&tree);let_=tokio::time::timeout(CHILD_REAP_GRACE,child.wait()).await;}";
-    const CONTAINER_RM: &str = "ifforced{ifletSome((runtime,name))=&container_kill{let_=run_capture(runtime,&[\"rm\",\"-f\",name],DETECT_TIMEOUT).await;}}";
+    const CONTAINER_RM: &str = "letclient_code=matchleader_end{Some(Ok(Ok(status)))=>status.code(),_=>None,};ifforced||!container_has_ended(client_code){ifletSome(container)=&container_kill{container.remove_after_kill().await;}}";
     /// The grace wait's race: the run's Stop, which sets `cancelled`, against the bounded wait.
     const GRACE_RACE_ARGS: [&str; 3] = [
         "&cancel",
@@ -19999,25 +20104,42 @@ opencode/x-preview-f-free
     const JOIN_ABANDON: &str = "Some(Err(_))|None=>{stderr_task.abort();String::new()}";
     const GROUP_KILL: &str = "kill_process_tree(&mut child, &tree);";
 
-    /// Whether a Local's pattern text binds `grace_expired` itself, `mut` or a type annotation
-    /// aside (`pat()` joins tokens by one space).
-    fn binds_grace(pat: &str) -> bool {
-        let name = pat.split(" : ").next().unwrap_or(pat);
-        name.strip_prefix("mut ").unwrap_or(name) == "grace_expired"
+    /// Whether a Local's pattern text binds `name` itself, `mut` or a type annotation aside
+    /// (`pat()` joins tokens by one space).
+    fn binds(pat: &str, name: &str) -> bool {
+        let bound = pat.split(" : ").next().unwrap_or(pat);
+        bound.strip_prefix("mut ").unwrap_or(bound) == name
     }
 
-    /// The sole `let grace_expired` statement, or how many statements bind it.
-    fn grace_local(
-        scan: &crate::source_scan::Scan,
-    ) -> Result<crate::source_scan::Node<'_>, String> {
+    /// The sole statement that binds `name`, or how many do.
+    fn sole_local<'s>(
+        scan: &'s crate::source_scan::Scan,
+        name: &str,
+    ) -> Result<crate::source_scan::Node<'s>, String> {
         let locals = scan
             .nodes()
             .kind(crate::source_scan::Kind::Local)
-            .filter(|l| l.pat().is_some_and(|p| binds_grace(&p)));
+            .filter(|l| l.pat().is_some_and(|p| binds(&p, name)));
         match locals.len() {
             1 => Ok(locals.expect_one()),
-            n => Err(format!("{n} statements start `letgrace_expired=`")),
+            n => Err(format!("{n} statements start `let{name}=`")),
         }
+    }
+
+    /// The grace wait's statement, then the one that reads `grace_expired` off it.
+    fn grace_locals(
+        scan: &crate::source_scan::Scan,
+    ) -> Result<[crate::source_scan::Node<'_>; 2], String> {
+        Ok([
+            sole_local(scan, "leader_end")?,
+            sole_local(scan, "grace_expired")?,
+        ])
+    }
+
+    /// Rule 1's message for `locals`.
+    fn not_the_waits(locals: [crate::source_scan::Node; 2]) -> String {
+        let [end, grace] = locals.map(|local| stripped_code(local.src()));
+        format!("1: grace_expired is not the bounded wait's result: {end}{grace}")
     }
 
     /// Whether `call` races the run's Stop: `&cancel, &mut cancelled` lead its arguments.
@@ -20029,16 +20151,17 @@ opencode/x-preview-f-free
     /// `grace_expired` is the bounded child wait raced against the Stop, and a Stop or a
     /// timed-out wait both count as an expired grace.
     fn grace_wait_shape(scan: &crate::source_scan::Scan) -> Result<(), String> {
-        let local = grace_local(scan)?;
-        let calls = scan.calls("unless_stopped").within(&local);
+        let [end, grace] = grace_locals(scan)?;
+        let calls = scan.calls("unless_stopped").within(&end);
         let call = (calls.len() == 1).then(|| calls.expect_one());
-        let stop_expires = call.is_some_and(|c| c.chain_names() == ["await", "is_none_or"]);
-        let timeout_expires = stop_expires
-            && call.is_some_and(|c| {
-                c.chain()[1]
-                    .arg(0)
-                    .is_some_and(|a| a.is("|waited| waited.is_err()"))
-            });
+        let reads = scan.methods("is_none_or").within(&grace);
+        let read = reads.first().filter(|r| {
+            r.receiver()
+                .is_some_and(|from| from.is("leader_end.as_ref()"))
+        });
+        let stop_expires = call.is_some_and(|c| c.chain_names() == ["await"]) && read.is_some();
+        let timeout_expires =
+            read.is_some_and(|r| r.arg(0).is_some_and(|a| a.is("|end| end.is_err()")));
         crate::source_scan::first_failing(&[
             (
                 call.is_some_and(|c| races_the_stop(&c)),
@@ -20116,16 +20239,14 @@ opencode/x-preview-f-free
     }
 
     /// Breaches of stream_agent's guard decision wiring, one message per broken rule led by
-    /// its number; rules 1 and 11 read the scan's nodes, the rest its stripped body. No process
-    /// test reaches them: no fixture outlives the exit grace, and `let reaped = true;` passes.
+    /// its number; rules 1 and 11 read the scan's nodes, the rest its stripped body. Process
+    /// tests reach only rule 10, since no fixture outlives the exit grace and `let reaped = true;`
+    /// passes them.
     fn run_tree_wiring_violations(scan: &crate::source_scan::Scan, body: &str) -> Vec<String> {
         let mut bad = Vec::new();
-        match grace_local(scan) {
+        match grace_locals(scan) {
             Err(e) => bad.push(format!("1: {e}")),
-            Ok(local) if grace_wait_shape(scan).is_err() => bad.push(format!(
-                "1: grace_expired is not the bounded wait's result: {}",
-                stripped_code(local.src())
-            )),
+            Ok(locals) if grace_wait_shape(scan).is_err() => bad.push(not_the_waits(locals)),
             Ok(_) => {}
         }
         match sole_statement(body, "letforced=") {
@@ -20157,7 +20278,7 @@ opencode/x-preview-f-free
             body.find("letforced="),
             body.find(DECISION_CALL),
             body.find("tree.kill()"),
-            body.find("\"rm\""),
+            body.find("remove_after_kill("),
             body.find("&mutstderr_task"),
         ];
         match at {
@@ -20224,7 +20345,7 @@ opencode/x-preview-f-free
             bad.push("9: an expired grace does not kill the tree, then reap".into());
         }
         if body.matches(CONTAINER_RM).count() != 1 {
-            bad.push("10: a forced end does not remove the session container".into());
+            bad.push("10: an end that doesn't prove the container's asks for no removal".into());
         }
         if stop_wait_shape(scan).is_err() {
             bad.push("11: a post-loop wait does not end on a Stop".into());
@@ -20272,18 +20393,14 @@ opencode/x-preview-f-free
         };
         let shape_message = |mutant: &str| {
             let edited = Scan::body(scan.label(), mutant);
-            let local = grace_local(&edited).expect("one grace statement");
-            format!(
-                "1: grace_expired is not the bounded wait's result: {}",
-                stripped_code(local.src())
-            )
+            not_the_waits(grace_locals(&edited).expect("one wait and one grace statement"))
         };
         let grace_check = |s: &Scan| grace_wait_shape(s);
         let stop_check = |s: &Scan| stop_wait_shape(s);
         let stop_unraced = "11: a post-loop wait does not end on a Stop";
-        let local = grace_local(&scan).expect("the grace statement");
-        let grace = local.at();
-        let grace_call = scan.calls("unless_stopped").within(&local).expect_one();
+        let [end_local, local] = grace_locals(&scan).expect("the grace statements");
+        let (end, grace) = (end_local.at(), local.at());
+        let grace_call = scan.calls("unless_stopped").within(&end_local).expect_one();
         let unix_call = scan
             .calls("unless_stopped")
             .filter(|c| !scan.calls("wait_exit_unreaped").within(c).is_empty())
@@ -20293,7 +20410,7 @@ opencode/x-preview-f-free
             .filter(|c| c.arg(2).is_some_and(|a| a.src().contains("stderr_task")))
             .expect_one();
         let is_err = scan.methods("is_err").within(&local).expect_one().at();
-        let is_ok_mutant = spliced(&open, is_err, "waited.is_ok()");
+        let is_ok_mutant = spliced(&open, is_err, "end.is_ok()");
         flips(
             &grace_check,
             &scan,
@@ -20302,9 +20419,10 @@ opencode/x-preview-f-free
             "a timed-out wait counts as an expired grace",
         );
         let is_ok = concat!(
-            "1: grace_expired is not the bounded wait's result: letgrace_expired=",
-            "!group_killed&&unless_stopped(&cancel,&mutcancelled,",
-            "tokio::time::timeout(CHILD_EXIT_GRACE,child.wait())).await.is_none_or(|waited|waited.is_ok());",
+            "1: grace_expired is not the bounded wait's result: letleader_end=",
+            "ifgroup_killed{None}else{unless_stopped(&cancel,&mutcancelled,",
+            "tokio::time::timeout(CHILD_EXIT_GRACE,child.wait())).await};",
+            "letgrace_expired=!group_killed&&leader_end.as_ref().is_none_or(|end|end.is_ok());",
         );
         assert_eq!(violations_of(&is_ok_mutant), [is_ok]);
         // A Stop that ends the grace wait must still take the grace's kill.
@@ -20477,11 +20595,10 @@ opencode/x-preview-f-free
         assert_eq!(violations_of(&reap_first), [stop_unraced]);
         // The reads do not hang on rustfmt's line breaks or its trailing commas.
         let one_line = concat!(
-            "let grace_expired = !group_killed && unless_stopped(&cancel, &mut cancelled, ",
-            "tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())).await",
-            ".is_none_or(|waited| waited.is_err());",
+            "let leader_end = if group_killed { None } else { unless_stopped(&cancel, ",
+            "&mut cancelled, tokio::time::timeout(CHILD_EXIT_GRACE, child.wait())).await };",
         );
-        let one_line = spliced(&open, grace.clone(), one_line);
+        let one_line = spliced(&open, end.clone(), one_line);
         holds(&grace_check, &scan, &one_line, "the grace wait on one line");
         holds(&stop_check, &scan, &one_line, "the grace wait on one line");
         // Nor on how the binding is spelled: a typed or mutable binding is the same rule.
@@ -20510,45 +20627,39 @@ opencode/x-preview-f-free
             &unix_one_line,
             "the unix wait on one line",
         );
+        let unread = spliced(&open, grace.clone(), "let grace_expired = false;");
+        assert_eq!(violations_of(&unread), [shape_message(&unread)]);
         // Dropping the bounded wait altogether also drops one of rule 7's awaits.
+        let unwaited = spliced(&open, end.clone(), "let leader_end = None;");
         assert_eq!(
-            violations_of(&spliced(&open, grace.clone(), "let grace_expired = false;")),
+            violations_of(&unwaited),
             [
-                "1: grace_expired is not the bounded wait's result: letgrace_expired=false;",
+                shape_message(&unwaited).as_str(),
                 "7: 3 awaits from group_killed to the last reap, expected 4",
                 stop_unraced,
             ]
         );
-        // The grace statement holds an await, so a copy or a removal of it also breaks
+        // The wait's statement holds an await, so a copy or a removal of it also breaks
         // rule 7's count.
-        let doubled = spliced(
-            &open,
-            grace.clone(),
-            &format!("{}\n    {}", local.src(), local.src()),
-        );
-        flips(
-            &grace_check,
-            &scan,
-            &doubled,
-            "the grace statement doubled",
-            "2 statements start `letgrace_expired=`",
-        );
-        assert_eq!(
-            violations_of(&doubled),
-            [
-                "1: 2 statements start `letgrace_expired=`",
-                "7: 5 awaits from group_killed to the last reap, expected 4",
-                stop_unraced,
-            ],
-        );
-        assert_eq!(
-            violations_of(&spliced(&open, grace.clone(), "")),
-            [
-                "1: 0 statements start `letgrace_expired=`",
-                "7: 3 awaits from group_killed to the last reap, expected 4",
-                stop_unraced,
-            ],
-        );
+        for (stmt, name, holds_the_wait) in [
+            (&end_local, "leader_end", true),
+            (&local, "grace_expired", false),
+        ] {
+            let twice = format!("{}\n    {}", stmt.src(), stmt.src());
+            for (with, times, awaits) in [(twice, 2, 5), (String::new(), 0, 3)] {
+                let edited = spliced(&open, stmt.at(), &with);
+                let bound = format!("{times} statements start `let{name}=`");
+                flips(&grace_check, &scan, &edited, name, &bound);
+                let mut want = vec![format!("1: {bound}")];
+                if holds_the_wait {
+                    want.push(format!(
+                        "7: {awaits} awaits from group_killed to the last reap, expected 4"
+                    ));
+                    want.push(stop_unraced.to_string());
+                }
+                assert_eq!(violations_of(&edited), want);
+            }
+        }
         breaks(
             &mutate("letreaped=child.id().is_none();", "letreaped=true;"),
             "3: reaped is not asked of the child: letreaped=true;",
@@ -20610,10 +20721,19 @@ opencode/x-preview-f-free
             ),
             "9: an expired grace does not kill the tree, then reap",
         );
-        breaks(
-            &mutate("ifforced{iflet", "ifcancelled||timed_out{iflet"),
-            "10: a forced end does not remove the session container",
-        );
+        for (code, mutant) in [
+            ("ifforced||!container_has_ended(client_code){", "ifforced{"),
+            (
+                "ifforced||!container_has_ended(client_code){",
+                "if!container_has_ended(client_code){",
+            ),
+            ("Some(Ok(Ok(status)))=>status.code(),_=>None", "_=>None"),
+        ] {
+            breaks(
+                &mutate(code, mutant),
+                "10: an end that doesn't prove the container's asks for no removal",
+            );
+        }
         let reaped = "letreaped=child.id().is_none();";
         breaks(
             &mutate(reaped, &format!("{reaped}{reaped}")),
@@ -21026,7 +21146,7 @@ opencode/x-preview-f-free
             let lets = scan.nodes().kind(Kind::Local);
             let removals = scan.calls("run_capture").filter(|call| call.is(REMOVAL));
             let ahead_of = |name: &str| scan.ordered(&[&starts, &scan.reach(name)]);
-            let puts = ["seed_session_home", "write_owner_only", "npm_cache_dir"];
+            let puts = ["seed_session_home", "put_tools_file", "npm_cache_dir"];
             let own = starts.iter().all(|start| start.args_are(&args));
             let ends = lets.iter().any(|stmt| stmt.is(&whole));
             let checks = scan.reach("ready_workspace");
@@ -21102,12 +21222,12 @@ opencode/x-preview-f-free
         flips(&check, &scan, &late, "looked too late", STOP);
     }
 
-    /// A stopped turn's connection removes the tools file when it closes: one written after that
-    /// would keep its secrets on the disk.
+    /// What a stop during the write leaves is `put_tools_file`'s to remove.
     #[test]
     fn a_turn_that_was_stopped_during_its_sign_in_writes_no_tools_file() {
         use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
         const STOP: &str = "a look at the stop between the sign-in and the tools file";
+        const ALWAYS: &str = "no condition of the look's own";
         for (name, sign_in, cancel) in [
             ("agent_session", "seeded_home", "&cancel.notify"),
             (
@@ -21119,19 +21239,25 @@ opencode/x-preview-f-free
             let look = format!("if turn_cancel_fired({cancel}) {{ return Ok(None); }}");
             let window = |scan: &Scan| {
                 let signed_in = scan.reach(sign_in).last()?.at().end;
-                Some(signed_in..scan.reach("write_owner_only").first()?.at().start)
+                Some(signed_in..scan.reach("put_tools_file").first()?.at().start)
             };
             let check = |scan: &Scan| {
-                let looks = scan.nodes().kind(Kind::If).filter(|at| at.is(&look));
-                let between = window(scan).map(|window| looks.in_range(window));
-                first_failing(&[(between.is_some_and(|looks| looks.len() == 1), STOP)])
+                let looks = scan.nodes().kind(Kind::Stmt).filter(|at| at.is(&look));
+                let looks = looks.in_range(window(scan).unwrap_or_default());
+                // The block that holds the look as its statement holds the write too.
+                let block = looks.first().and_then(|look| look.parent());
+                let written = scan.reach("put_tools_file");
+                let always = block.is_some_and(|block| !written.within(&block).is_empty());
+                first_failing(&[(looks.len() == 1, STOP), (always, ALWAYS)])
             };
             let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
             assert_eq!(check(&scan), Ok(()), "{name}");
             let text = open_text(&scan);
             let window = window(&scan).unwrap();
-            let looks = scan.nodes().kind(Kind::If).filter(|at| at.is(&look));
+            let looks = scan.nodes().kind(Kind::Stmt).filter(|at| at.is(&look));
             let at = looks.in_range(window).expect_one().at();
+            let sometimes = spliced(&text, at.clone(), &format!("if fresh {{ {look} }}"));
+            flips(&check, &scan, &sometimes, "looked in some turns", ALWAYS);
             let without = spliced(&text, at, "");
             flips(&check, &scan, &without, "no look at the stop", STOP);
             let npm = "let npm_cache = crate::agent_sandbox::npm_cache_dir";
@@ -21170,6 +21296,163 @@ opencode/x-preview-f-free
         let clears = "crate::agent_sandbox::clean_start(&app).await?;";
         let mutant = prepended(scan.label(), &open_text(&scan), clears);
         flips(&check, &scan, &mutant, "cleared again", AGAIN);
+    }
+
+    /// Only this removal remembers an engine that didn't answer.
+    #[test]
+    fn a_container_whose_client_was_killed_is_removed_through_its_session() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+        const REMOVED: &str = "a container that may remain is removed as one of its session's";
+        const OF_SESSION: &str = "the container is this session's, on this turn's engine";
+        const NEW: &str = "SessionContainer::new(&runtime, &runtime_name, &session_id, name)";
+        for (name, captured, container) in [
+            ("opencode2_container_session", "captured", "probe"),
+            ("opencode2_copy_sign_ins", "import", "container"),
+        ] {
+            let removal = format!("{container}.remove_after_kill().await;");
+            let whole = format!("if container_may_remain(&{captured}) {{ {removal} }}");
+            let check = |scan: &Scan| {
+                let ifs = scan.nodes().kind(Kind::If).filter(|look| look.is(&whole));
+                first_failing(&[(ifs.len() == 1, REMOVED)])
+            };
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let at = scan.nodes().kind(Kind::If);
+            let at = at.filter(|look| look.is(&whole)).expect_one().at();
+            let forgets = "let _ = run_capture(runtime, &[\"rm\"], DETECT_TIMEOUT).await;";
+            let plain = spliced(&open_text(&scan), at, forgets);
+            flips(&check, &scan, &plain, "a removal of its own", REMOVED);
+        }
+        for name in ["agent_session", "opencode2_container_session"] {
+            let check = |scan: &Scan| {
+                let made = scan.nodes().kind(Kind::Call).filter(|call| call.is(NEW));
+                first_failing(&[(made.len() == 1, OF_SESSION)])
+            };
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let other = NEW.replacen("&runtime_name", "\"docker\"", 1);
+            let other = open_text(&scan).replacen(NEW, &other, 1);
+            flips(&check, &scan, &other, "another engine", OF_SESSION);
+        }
+
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let mut misread = Vec::new();
+        let text = crate::github::runner::tree_fixture::production_text(&src, &mut misread);
+        assert_eq!(misread, Vec::<String>::new());
+        // Each run's fn and the container it is given, in source order.
+        let given = |text: &str| -> Vec<String> {
+            let calls = stream_agent_calls(text).into_iter();
+            calls
+                .map(|(caller, args)| format!("{caller}:{}", &text[args[9].clone()]))
+                .collect()
+        };
+        let mut want = RUN_KINDS.map(|run| format!("{}:None", run.split(':').next().unwrap()));
+        want[1] = "agent_session:Some(container)".into();
+        want[5] = "opencode2_container_session:Some(of_session(name))".into();
+        assert_eq!(given(&text), want);
+        for n in [1, 5] {
+            let at = stream_agent_calls(&text)[n].1[9].clone();
+            let found = given(&spliced(&text, at, "None"));
+            assert_ne!(found[n], want[n]);
+            assert!(found[n].ends_with(":None"), "{}", found[n]);
+        }
+    }
+
+    /// The one removal of a turn's own, beside the two that `clean_start` and the closing
+    /// connection make.
+    #[test]
+    fn a_tools_file_is_removed_after_its_write_and_only_for_a_stopped_turn() {
+        use crate::source_scan::{first_failing, flips, open_text, prepended, Kind, Scan};
+        const ONE: &str = "one removal, and it is `forget_tools_file`";
+        const STOPPED: &str = "the removal is awaited where the turn is stopped, and ends it";
+        const AFTER: &str = "the look at the stop after the write";
+        const FORGET: &str = "let _ = crate::fsops::off_thread(forget).await;";
+        const WRITE: &str =
+            "let written = write_owner_only(&home.join(name), body.as_bytes()).await;";
+        let check = |scan: &Scan| {
+            let writes = scan.nodes().kind(Kind::Local);
+            let writes = writes.filter(|stmt| stmt.is(WRITE));
+            let forgets = scan.reach("forget_tools_file");
+            let others = ["remove_file", "remove_entry", "clean_start", "clear_home"];
+            let none = others.iter().all(|name| scan.reach(name).is_empty());
+            let looks = scan.nodes().kind(Kind::If);
+            let looks = looks.filter(|look| look.src().starts_with("if turn_cancel_fired(cancel)"));
+            let removes = looks.first().is_some_and(|look| {
+                let within = |stmts: Kind, code: &str| {
+                    let stmts = scan.nodes().kind(stmts).within(&look);
+                    let found = stmts.iter().any(|stmt| stmt.is(code));
+                    found
+                };
+                !forgets.within(&look).is_empty()
+                    && within(Kind::Local, FORGET)
+                    && within(Kind::Stmt, "return Ok(None);")
+            });
+            first_failing(&[
+                (forgets.len() == 1 && none, ONE),
+                (removes, STOPPED),
+                (writes.len() == 1 && scan.ordered(&[&writes, &looks]), AFTER),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "put_tools_file");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let twice = prepended(scan.label(), &text, "std::fs::remove_file(name)?;");
+        flips(&check, &scan, &twice, "another removal", ONE);
+        let unawaited = text.replacen("(forget).await;", "(forget);", 1);
+        flips(&check, &scan, &unawaited, "not awaited", STOPPED);
+        let goes_on = text.replacen("return Ok(None);", "", 1);
+        flips(&check, &scan, &goes_on, "the turn goes on", STOPPED);
+        let late = text.replacen(WRITE, "", 1);
+        let late = late.replacen("written.map_err", &format!("{WRITE} written.map_err"), 1);
+        flips(&check, &scan, &late, "written after the look", AFTER);
+        let begun = text.replacen(WRITE, &WRITE.replacen(".await", "", 1), 1);
+        let begun = begun.replacen("written.map_err", "written.await.map_err", 1);
+        flips(&check, &scan, &begun, "awaited after the look", AFTER);
+    }
+
+    /// A home with the folders a start makes for it, and the temporary file of a write that was
+    /// cut off.
+    fn home_with_a_temporary(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("abc").join("agent");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(crate::fsops::temp_name(name, "tmp")), "older").unwrap();
+        (dir, home)
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_tools_file_is_written_leaves_nothing_of_it() {
+        for agent in ["claude", "codex", "copilot", "opencode"] {
+            let (name, _) = crate::agent_sandbox::container_mcp_config(agent).unwrap();
+            let (_dir, home) = home_with_a_temporary(name);
+            std::fs::write(home.join("transcript"), "talk").unwrap();
+            let cancel = Notify::new();
+            // Stored until the one look, which comes after the write.
+            cancel.notify_one();
+            let put = put_tools_file(&home, agent, name, "secret", &cancel).await;
+            assert!(matches!(put, Ok(None)), "{agent}: {put:?}");
+            let left: Vec<_> = std::fs::read_dir(&home).unwrap().flatten().collect();
+            let left: Vec<_> = left.iter().map(|entry| entry.file_name()).collect();
+            assert_eq!(left, ["transcript"], "{agent}");
+            let put = put_tools_file(&home, agent, name, "secret", &cancel).await;
+            assert!(matches!(put, Ok(Some(()))), "{agent}: {put:?}");
+            let kept = std::fs::read_to_string(home.join(name)).unwrap();
+            assert_eq!(kept, "secret", "{agent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tools_file_that_fails_is_an_error_unless_the_turn_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let nowhere = dir.path().join("abc").join("claude");
+        let cancel = Notify::new();
+        let failed = write_owner_only(&nowhere.join("mcp.json"), b"").await;
+        let expected = tools_not_put_in(&failed.unwrap_err()).to_string();
+        let put = put_tools_file(&nowhere, "claude", "mcp.json", "", &cancel).await;
+        assert_eq!(put.unwrap_err().to_string(), expected);
+        cancel.notify_one();
+        let put = put_tools_file(&nowhere, "claude", "mcp.json", "", &cancel).await;
+        assert!(matches!(put, Ok(None)), "{put:?}");
     }
 
     /// A fresh turn (agent_session's own first-turn joins and both opencode 2 paths)
@@ -23314,32 +23597,44 @@ mod session_core_tests {
     #[test]
     fn a_containers_mcp_file_is_written_for_its_owner_only() {
         const OWNER: &str = "one owner-only write, and no ordinary one";
-        const SAID: &str = "a failed write says which files are missing";
-        const ENDS: &str = "a failed write ends the turn";
-        const LEFT: &str = ".map_err(|e| tools_not_put_in(&e))?";
-        let check = |scan: &Scan| {
-            let (private, plain) = (scan.calls("write_owner_only"), scan.calls("write"));
-            let ends = scan.nodes().kind(Kind::Try).iter().any(|tried| {
-                ["config_path", "config_file"].iter().any(|file| {
-                    let write = format!("write_owner_only(&{file}, body.as_bytes()).await");
-                    tried.is(&format!("{write}{LEFT}"))
-                })
-            });
-            first_failing(&[
-                (private.len() == 1 && plain.is_empty(), OWNER),
-                (scan.calls("tools_not_put_in").len() == 1, SAID),
-                (ends, ENDS),
-            ])
+        const ENDS: &str = "a failed write or a stop ends the turn";
+        let writes = |scan: &Scan, name: &str| {
+            let others = ["write_owner_only", "put_tools_file", "write"];
+            let others = others.iter().filter(|other| **other != name);
+            scan.calls(name).len() == 1 && others.into_iter().all(|o| scan.calls(o).is_empty())
         };
-        for name in ["agent_session", "opencode2_container_session"] {
+        let helper = |scan: &Scan| first_failing(&[(writes(scan, "write_owner_only"), OWNER)]);
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "put_tools_file");
+        assert_eq!(helper(&scan), Ok(()));
+        let plain = open_text(&scan).replacen("write_owner_only(", "std::fs::write(", 1);
+        flips(&helper, &scan, &plain, "ordinary rights", OWNER);
+        for (name, args) in [
+            (
+                "agent_session",
+                "&home, agent_name, filename, &body, &cancel.notify",
+            ),
+            (
+                "opencode2_container_session",
+                "&home, \"opencode\", filename, &body, &cancel",
+            ),
+        ] {
+            let put = format!(
+                "let Some(()) = put_tools_file({args}).await? else {{ return Ok(None); }};"
+            );
+            let check = |scan: &Scan| {
+                let lets = scan.nodes().kind(Kind::Local);
+                let ends = lets.iter().any(|stmt| stmt.is(&put));
+                first_failing(&[(writes(scan, "put_tools_file"), OWNER), (ends, ENDS)])
+            };
             let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
             assert_eq!(check(&scan), Ok(()), "{name}");
-            let plain = open_text(&scan).replacen("write_owner_only(", "std::fs::write(", 1);
+            let text = open_text(&scan);
+            let plain = text.replacen("put_tools_file(", "std::fs::write(", 1);
             flips(&check, &scan, &plain, "ordinary rights", OWNER);
-            let bare = open_text(&scan).replacen("tools_not_put_in(&e)", "AppError::Io(e)", 1);
-            flips(&check, &scan, &bare, "a bare system error", SAID);
-            let kept = LEFT.replace('?', ".ok()");
-            let goes_on = open_text(&scan).replacen(LEFT, &kept, 1);
+            let at = scan.nodes().kind(Kind::Local);
+            let at = at.filter(|stmt| stmt.is(&put)).expect_one().at();
+            let goes_on = format!("let _ = put_tools_file({args}).await;");
+            let goes_on = spliced(&text, at, &goes_on);
             flips(&check, &scan, &goes_on, "the turn goes on", ENDS);
         }
     }
@@ -24141,7 +24436,9 @@ mod repo_program_tests {
                 Duration::from_secs(60),
                 "review",
                 false,
-                (how == Start::Container).then(|| (launcher.clone(), "gd-inert".to_string())),
+                (how == Start::Container).then(|| {
+                    SessionContainer::new(&launcher, "docker", "inert", "gd-inert".into())
+                }),
                 true,
                 &env,
                 &Nowhere,
