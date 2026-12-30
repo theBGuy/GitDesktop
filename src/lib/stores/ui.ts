@@ -190,10 +190,16 @@ export type RepoTab =
   | "agent";
 /** Where the guide was opened from: the open repository tab, or the screen it was opened over. */
 export type GuideOrigin = RepoTab | Exclude<AppView, "repo" | "help">;
-/** The guide page last read and how far down it was. */
+/** The guide page last read and how far down it was, by its text rather than in
+ *  pixels, since another window size lays the text out anew. */
 export interface GuidePlace {
   page: string;
-  scrollTop: number;
+  /** Text of the heading being read; null before the first. No page repeats one,
+   *  and an index would shift when Hide AI takes an earlier heading out. */
+  heading: string | null;
+  /** How far the pane's top was from that heading to the next one, or to the end
+   *  of the text, as a fraction. Below 0 while the heading is still under it. */
+  through: number;
 }
 /** Total over {@link RepoTab}, so the runtime check below can't drift from the union. */
 const REPO_TAB_KEYS: Record<RepoTab, true> = {
@@ -2931,7 +2937,12 @@ export const useUiStore = create<UiState>()((set, get) => {
     },
     setGuidePlace: (place) => {
       const now = get().guidePlace;
-      if (now?.page === place.page && now.scrollTop === place.scrollTop) return;
+      if (
+        now?.page === place.page &&
+        now.heading === place.heading &&
+        now.through === place.through
+      )
+        return;
       set({ guidePlace: place });
     },
     openExplore: () => {

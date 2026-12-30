@@ -12,14 +12,22 @@ export interface GuideSearchPage {
 export type GuideTarget =
   | { page: string; kind: "title" }
   | { page: string; kind: "heading"; heading: number }
-  /** `heading` is the block's nearest one above, -1 before the first. */
-  | { page: string; kind: "block"; position: number; heading: number };
+  /** `heading` is the block's nearest one above, -1 before the first. `words`
+   *  are the query's, some of which only that heading or the page may hold. */
+  | {
+      page: string;
+      kind: "block";
+      position: number;
+      heading: number;
+      words: string[];
+    };
 
 export interface GuideResult {
   title: string;
-  /** The page, and the heading the entry sits under; "" when there is nothing to add. */
+  /** The page, and the headings the entry sits under; "" when there is nothing to add. */
   context: string;
-  /** The text around the match, for a block matched outside its lead. */
+  /** A block's text around the match it opens at. A match in its lead opens at
+   *  the block's top, so then what follows the lead; null when nothing does. */
   excerpt: string | null;
   target: GuideTarget;
 }
@@ -32,25 +40,29 @@ interface GuideEntry {
   lead: string | null;
   title: string;
   context: string;
-  target: GuideTarget;
+  target:
+    | Exclude<GuideTarget, { kind: "block" }>
+    | Omit<Extract<GuideTarget, { kind: "block" }>, "words">;
 }
 
-/** `phrase` is `own` in lower case without spaces and hyphens. Made with the
- *  index, since folding every match on each key costs more than the search. */
-export type GuideIndex = readonly (GuideEntry & { phrase: string })[];
-
-const unspaced = (text: string) => text.toLowerCase().replace(/[\s-]/g, "");
+export type GuideIndex = readonly GuideEntry[];
 
 /** The entries of `pages`, which come in guide order: per page its title, its
  *  headings, then its blocks. */
 export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
-  const entries = pages.flatMap(({ id, label, text }): GuideEntry[] => {
-    const under = (heading: string | null) =>
-      heading ? `${label} · ${heading}` : label;
-    let section: string | null = null;
+  return pages.flatMap(({ id, label, text }): GuideEntry[] => {
+    const under = (path: string[]) => [label, ...path].join(" · ");
+    // Each heading's text, after that of the level 2 heading it sits under.
+    let section: string[] = [];
+    const paths = text.headings.map((h) => {
+      if (h.level === 3) return [...section, h.text];
+      section = [h.text];
+      return section;
+    });
     return [
       {
-        own: `${label} ${text.title}`,
+        // The mark between keeps a phrase from running from one into the other.
+        own: `${label} · ${text.title}`,
         around: label,
         lead: null,
         title: label,
@@ -58,25 +70,26 @@ export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
         target: { page: id, kind: "title" },
       },
       ...text.headings.map((h, heading): GuideEntry => {
-        const parent = h.level === 3 ? section : null;
-        if (h.level === 2) section = h.text;
+        const parents = paths[heading].slice(0, -1);
         return {
           own: h.text,
-          around: `${parent ?? ""} ${label}`,
+          around: [...parents, label].join(" "),
           lead: null,
           title: h.text,
-          context: under(parent),
+          context: under(parents),
           target: { page: id, kind: "heading", heading },
         };
       }),
       ...text.blocks.map((b): GuideEntry => {
-        const heading = text.headings[b.heading]?.text ?? null;
+        const path = paths[b.heading] ?? [];
+        // Without a lead the nearest heading, else the page, is the title.
+        const above = b.lead ? path : path.slice(0, -1);
         return {
           own: b.text,
-          around: `${heading ?? ""} ${label}`,
+          around: [...path, label].join(" "),
           lead: b.lead,
-          title: b.lead ?? heading ?? label,
-          context: b.lead ? under(heading) : heading === null ? "" : label,
+          title: b.lead ?? path.at(-1) ?? label,
+          context: b.lead || path.length > 0 ? under(above) : "",
           target: {
             page: id,
             kind: "block",
@@ -87,24 +100,41 @@ export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
       }),
     ];
   });
-  return entries.map((entry) => ({ ...entry, phrase: unspaced(entry.own) }));
 }
 
-/** Pages, then headings, then blocks matched in their lead, then the others. */
-function tierOf(entry: GuideEntry, tokens: string[]): number {
-  if (entry.target.kind === "title") return 0;
-  if (entry.target.kind === "heading") return 1;
-  const { lead } = entry;
-  return lead && tokens.some((t) => matchesActionText([t], lead, "")) ? 2 : 3;
+const TIER: Record<GuideTarget["kind"], number> = {
+  title: 0,
+  heading: 1,
+  block: 2,
+};
+
+/** `tokens` in a row: only white space and hyphens between two, and inside one
+ *  only hyphens, which `queryTokens` dropped. "Sign-in" holds "sign in"; "pull
+ *  request stack" doesn't hold "pull requests". */
+export function phrasePattern(tokens: string[]): RegExp {
+  const words = tokens.map((token) =>
+    Array.from(token, (c) => c.replace(/[\\^$.*+?()[\]{}|]/, "\\$&")).join(
+      "-*",
+    ),
+  );
+  return new RegExp(words.join("[\\s-]+"), "iu");
 }
 
-/** How far an entry's own text is from the query: 0 holds it as one phrase
- *  ("sign in" is in "Sign-in"), 1 holds every token, 2 only some. */
-function distanceOf(entry: GuideIndex[number], tokens: string[]): number {
+/** How far an entry is from the query: 0 holds it as one phrase, 1 holds every
+ *  token, 2 only some. A lead that holds a token counts with the headings over
+ *  it, since the three together are the row's title and path. */
+function distanceOf(
+  { own, lead, around }: GuideEntry,
+  tokens: string[],
+  phrase: RegExp,
+  inLead: boolean,
+): number {
   // A match always has one token in its own text, so one alone tells nothing apart.
-  if (tokens.length === 1) return 0;
-  if (entry.phrase.includes(tokens.join(""))) return 0;
-  return matchesActionText(tokens, entry.own, "") ? 1 : 2;
+  if (tokens.length === 1 || phrase.test(own)) return 0;
+  return matchesActionText(tokens, own, "") ||
+    (inLead && matchesActionText(tokens, lead ?? "", around))
+    ? 1
+    : 2;
 }
 
 /**
@@ -120,20 +150,31 @@ export function searchGuide(
 ): { total: number; results: GuideResult[] } {
   const tokens = queryTokens(query);
   if (tokens.length === 0) return { total: 0, results: [] };
+  const phrase = phrasePattern(tokens);
   const found = index
     .filter(
       (e) =>
         matchesActionText(tokens, e.own, e.around) &&
         tokens.some((t) => matchesActionText([t], e.own, "")),
     )
-    .map((entry) => ({
-      entry,
-      tier: tierOf(entry, tokens),
-      distance: distanceOf(entry, tokens),
-      away: entry.target.page === openPageId ? 0 : 1,
-    }))
+    .map((entry) => {
+      const { lead, target } = entry;
+      const inLead = tokens.some((t) => matchesActionText([t], lead ?? "", ""));
+      return {
+        entry,
+        tier: TIER[target.kind],
+        distance: distanceOf(entry, tokens, phrase, inLead),
+        // Below the distance: a short word is in many leads by chance.
+        offLead: inLead ? 0 : 1,
+        away: target.page === openPageId ? 0 : 1,
+      };
+    })
     .sort(
-      (a, b) => a.tier - b.tier || a.distance - b.distance || a.away - b.away,
+      (a, b) =>
+        a.tier - b.tier ||
+        a.distance - b.distance ||
+        a.offLead - b.offLead ||
+        a.away - b.away,
     );
   // Only the rows asked for get an excerpt: cutting one is the costly part, and
   // a short query matches most of the guide.
@@ -144,9 +185,32 @@ export function searchGuide(
       entry.target.kind === "block"
         ? excerptOf(entry.own, entry.lead?.length ?? 0, tokens)
         : null,
-    target: entry.target,
+    target:
+      entry.target.kind === "block"
+        ? { ...entry.target, words: tokens }
+        : entry.target,
   }));
   return { total: found.length, results };
+}
+
+/** The one match a result stands for, in its row and where it opens: the first
+ *  occurrence of the whole phrase, else the furthest of the words' first ones. */
+export function matchIn(
+  text: string,
+  words: string[],
+): [start: number, end: number] | null {
+  const first = (some: string[]): [number, number] | null => {
+    const hit = phrasePattern(some).exec(text);
+    return hit && [hit.index, hit.index + hit[0].length];
+  };
+  const phrase = first(words);
+  if (phrase) return phrase;
+  let furthest: [number, number] | null = null;
+  for (const word of words) {
+    const hit = first([word]);
+    if (hit && hit[0] >= (furthest?.[0] ?? 0)) furthest = hit;
+  }
+  return furthest;
 }
 
 /** Where `tokens` match in `text`, merged and in order. Hyphens are dropped and
@@ -191,22 +255,28 @@ const EXCERPT_BEFORE = 40;
 /** Punctuation that stands apart from the next word; the mark that opens
  *  `.gitignore` or `--force` is that word's own. */
 const LOOSE_START = /^[\s\-–—:·,.]*\s/;
+/** More than such punctuation. */
+const SOME_TEXT = /[^\s\-–—:·,.]/;
 
-/** The words around the first match that reaches past the lead; null without
- *  one. For a match after the lead they leave the lead out, which is the title. */
+/** The words around the match, without the lead, which is the row's title, unless
+ *  the match runs from it into the text. For a match inside the lead, the words
+ *  right after it; null when there are none. */
 function excerptOf(
   text: string,
   leadLength: number,
   tokens: string[],
 ): string | null {
-  const hit = matchRanges(text, tokens).find(([, end]) => end > leadLength);
-  if (!hit) return null;
-  const [hitStart, hitEnd] = hit;
+  let [hitStart, hitEnd] = matchIn(text, tokens) ?? [0, 0];
   let first = 0;
-  if (leadLength > 0 && hitStart >= leadLength) {
-    const space = text.indexOf(" ", leadLength);
+  const space = text.indexOf(" ", leadLength);
+  if (leadLength > 0 && hitEnd <= leadLength) {
+    first = space === -1 ? leadLength : space;
+    first += LOOSE_START.exec(text.slice(first))?.[0].length ?? 0;
+    if (!SOME_TEXT.test(text.slice(first))) return null;
+    hitStart = first;
+    hitEnd = first;
+  } else if (leadLength > 0 && hitStart >= leadLength)
     first = space !== -1 && space < hitStart ? space : leadLength;
-  }
 
   let start = Math.min(hitStart - EXCERPT_BEFORE, text.length - EXCERPT_LENGTH);
   if (start <= first) start = first;

@@ -277,18 +277,18 @@ Home and End bubble to the list. `listKeyboardNav` drops the ones it handles
 a hand-written handler for any of those keys, Home and End included, on a
 container that can hold a dialog calls it first (a plain DOM containment test
 would also drop a key pressed while a row menu fades out).
-A combobox-driven listbox whose rows aren't tabbable (My work, Explore) takes
-`keepNonRowPressOffList` (same module) as its `onMouseDown`, so a press off the
-rows never moves focus out of the input.
+A combobox-driven listbox whose rows aren't tabbable (My work, Explore, the
+guide search) takes `keepNonRowPressOffList` (same module) as its
+`onMouseDown`, so a press off the rows never moves focus out of the input.
 The clamped pickers (command palette, task picker, the co-author and
-Bitbucket add-reviewer popovers, RepoList, the session composer's @ and /
-menus) read one cursor that `clampHighlight` derives from the stored index
-(`src/features/shortcuts/palette-highlight.ts`; RepoList keeps a -1 no-cursor
-sentinel ahead of it), so the marker, Enter and any aria or scroll the picker
-has read one clamped index even when the list shrinks under it. They step with
-`stepHighlight`, except the composer's @ and / menus, which wrap with a modulo
-from the clamped cursor (don't move them onto `stepHighlight`: it clamps at the
-ends). `scripts/palette-highlight.test.mjs` pins each one, uniform
+Bitbucket add-reviewer popovers, RepoList, the guide search, the session
+composer's @ and / menus) read one cursor that `clampHighlight` derives from the
+stored index (`src/features/shortcuts/palette-highlight.ts`; RepoList keeps a
+-1 no-cursor sentinel ahead of it), so the marker, Enter and any aria or scroll
+the picker has read one clamped index even when the list shrinks under it. They
+step with `stepHighlight`, except the composer's @ and / menus, which wrap with
+a modulo from the clamped cursor (don't move them onto `stepHighlight`: it
+clamps at the ends). `scripts/palette-highlight.test.mjs` pins each one, uniform
 palette-shaped pickers in `CALL_SITES` and the rest in per-site `SITE_PINS`.
 Not adopters: `mention-autocomplete.tsx` keys its highlight by candidate (a later
 read's rows can land above it); `listKeyboardNav` lists are a separate primitive.
@@ -4056,7 +4056,7 @@ block (`src/test/help-guide-markdown.test.tsx` fails on one). Every page sets a
 `group` and has its place in `GUIDE_GROUPS`
 (`src/features/help/guide-groups.ts`). Its `##` and `###` headings feed the
 guide's **On this page** outline and its search, so a heading says in two to
-five words what the reader wants to do or know, and covers everything down to
+six words what the reader wants to do or know, and covers everything down to
 the next one. Keep each stretch under one heading to about 800 words (a single
 longer list item is the exception). A heading over AI-only text sits inside the
 `{{ai}}` block, and a heading or the end of the page follows that block's

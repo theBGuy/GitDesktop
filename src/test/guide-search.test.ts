@@ -6,6 +6,8 @@ import {
   buildGuideIndex,
   type GuideIndex,
   markParts,
+  matchIn,
+  phrasePattern,
   searchGuide,
 } from "@/features/help/guide-search";
 import { resolveBody } from "@/features/help/resolve-body";
@@ -83,7 +85,13 @@ describe("what matches", () => {
         title: "Create a branch",
         context: "Branches",
         excerpt: "Plain item about rebasing.",
-        target: { page: "branches", kind: "block", position: 2, heading: 0 },
+        target: {
+          page: "branches",
+          kind: "block",
+          position: 2,
+          heading: 0,
+          words: ["rebasing"],
+        },
       },
     ]);
   });
@@ -91,13 +99,29 @@ describe("what matches", () => {
   it("tokens split between the heading and the body", () => {
     expect(
       allMatches(small, "create rebasing", "branches").map((r) => r.target),
-    ).toEqual([{ page: "branches", kind: "block", position: 2, heading: 0 }]);
+    ).toEqual([
+      {
+        page: "branches",
+        kind: "block",
+        position: 2,
+        heading: 0,
+        words: ["create", "rebasing"],
+      },
+    ]);
   });
 
   it("tokens split between the page label and the body", () => {
     expect(
       allMatches(small, "stashes carry", "branches").map((r) => r.target),
-    ).toEqual([{ page: "stashes", kind: "block", position: 0, heading: 0 }]);
+    ).toEqual([
+      {
+        page: "stashes",
+        kind: "block",
+        position: 0,
+        heading: 0,
+        words: ["stashes", "carry"],
+      },
+    ]);
   });
 
   it("nothing for a block whose heading alone holds the token", () => {
@@ -111,13 +135,26 @@ describe("what matches", () => {
     ]);
   });
 
-  it("a level 3 heading by its level 2 heading too", () => {
+  // "Pick the tag first." comes along: it sits under both headings as well.
+  it("a level 3 heading by its level 2 heading too, and so its block", () => {
     expect(allMatches(small, "tag create", "branches")).toEqual([
       {
         title: "From a tag",
         context: "Branches · Create a branch",
         excerpt: null,
         target: { page: "branches", kind: "heading", heading: 1 },
+      },
+      {
+        title: "From a tag",
+        context: "Branches · Create a branch",
+        excerpt: "Pick the tag first.",
+        target: {
+          page: "branches",
+          kind: "block",
+          position: 3,
+          heading: 1,
+          words: ["tag", "create"],
+        },
       },
     ]);
   });
@@ -128,9 +165,43 @@ describe("what matches", () => {
         title: "Branches",
         context: "",
         excerpt: "Intro above any heading.",
-        target: { page: "branches", kind: "block", position: 0, heading: -1 },
+        target: {
+          page: "branches",
+          kind: "block",
+          position: 0,
+          heading: -1,
+          words: ["intro"],
+        },
       },
     ]);
+  });
+
+  it.each([
+    ["servers warns", "Escalation.", "MCP · Servers · Destructive tools"],
+    ["servers quoll", "Destructive tools", "MCP · Servers"],
+    ["servers bilby", "Servers", "MCP"],
+    ["mcp numbat", "Alone", "MCP"],
+  ])("a block by every heading above it: %j", (query, title, context) => {
+    const index = pages({
+      MCP: `# M
+
+### Alone
+
+A numbat.
+
+## Servers
+
+A bilby.
+
+### Destructive tools
+
+**Escalation.** It warns.
+
+A quoll.`,
+    });
+    expect(
+      allMatches(index, query, "mcp").map((r) => [r.title, r.context]),
+    ).toEqual([[title, context]]);
   });
 
   it("a page by its level 1 title, which the row shows as context", () => {
@@ -142,6 +213,16 @@ describe("what matches", () => {
       target: { page: "stashes", kind: "title" },
     });
     expect(marked(page.context, "aside")).toEqual(["aside"]);
+  });
+
+  it("no phrase across a page's label and its title", () => {
+    const index = pages({
+      "Repo and repositories": "# X",
+      Repositories: "# Repositories",
+    });
+    expect(
+      allMatches(index, "repositories repo", "x").map((r) => r.title),
+    ).toEqual(["Repo and repositories", "Repositories"]);
   });
 
   it("a page whose title is its label, with no context", () => {
@@ -170,8 +251,10 @@ describe("the order", () => {
 
   it("is pages, headings, leads, then the rest, the open page first in each", () => {
     expect(
-      allMatches(index, "fetch", "fetch b").map(
-        (r) => r.excerpt ?? `${r.title} (${r.context})`,
+      allMatches(index, "fetch", "fetch b").map((r) =>
+        r.excerpt?.startsWith("plain") || r.excerpt?.startsWith("last")
+          ? r.excerpt
+          : `${r.title} (${r.context})`,
       ),
     ).toEqual([
       "Fetch B (P2)",
@@ -251,6 +334,73 @@ describe("the closest first, inside a tier", () => {
     ]);
   });
 
+  it("puts a block's distance before a word in its lead", () => {
+    const index = pages({
+      Page: `# P
+
+**Other binary files.** Sign here.
+
+**In a sign.** Text.
+
+Then sign in.`,
+    });
+    expect(
+      allMatches(index, "sign in", "page").map((r) => r.excerpt ?? r.title),
+    ).toEqual(["Then sign in.", "…Sign here.", "…Text."]);
+  });
+
+  it.each([
+    ["sign in", "Sign-in problems", true],
+    ["sign in", "to SIGN  in", true],
+    ["sign in", "signing", false],
+    ["sub-issues", "Sub-issues", true],
+    ["re-run all", "Rerun all jobs", true],
+    ["pull requests", "a pull request stack", false],
+    ["pull requests", "your Pull\nRequests", true],
+    ["c++ (a|b)", "in C++ (a|b).", true],
+    ["a.c d", "abc d", false],
+  ])("the phrase %j in %j: %s", (query, text, held) => {
+    expect(phrasePattern(queryTokens(query)).test(text)).toBe(held);
+  });
+
+  it("takes no phrase across the end of a word", () => {
+    const index = pages({
+      Page: "# P\n\n**Create a pull request stack.** It requests.\n\nThe pull requests.",
+    });
+    expect(
+      allMatches(index, "pull requests", "page").map(
+        (r) => r.excerpt ?? r.title,
+      ),
+    ).toEqual(["The pull requests.", "…It requests."]);
+  });
+
+  it("counts a lead together with the headings over it", () => {
+    const index = pages({
+      Changes: `# C
+
+A commit has a message, and AI can generate one.
+
+## Committing
+
+### Write the message
+
+**Generate with AI.** Fills it in.
+
+## Other
+
+To generate commit message text, wait.`,
+    });
+    expect(
+      allMatches(index, "generate commit message", "changes").map(
+        (r) => r.excerpt ?? r.title,
+      ),
+    ).toEqual([
+      "To generate commit message text, wait.",
+      "…Fills it in.",
+      "A commit has a message, and AI can generate one.",
+    ]);
+  });
+
   it("changes nothing for one word", () => {
     const index = pages({
       A: "# P\n\n## Assigned\n\n## Sign",
@@ -280,6 +430,16 @@ describe("the limit", () => {
     expect(total).toBe(51);
     expect(results).toHaveLength(rows);
     expect(results).toEqual(allMatches(index, "needle", "many").slice(0, rows));
+  });
+
+  it("cuts after the order: a late heading beats early paragraphs", () => {
+    const both = pages({
+      Many: ["# Many", ...lines].join("\n\n"),
+      Late: "# Late\n\n## The needle",
+    });
+    const { total, results } = searchGuide(both, "needle", "many", 1);
+    expect(total).toBe(52);
+    expect(results.map((r) => r.title)).toEqual(["The needle"]);
   });
 
   it("no token counts nothing", () => {
@@ -320,11 +480,36 @@ describe("the excerpt", () => {
     ).toMatch(/^…(a )*x{200}…$/);
   });
 
-  it("is there for a match in the lead and after it, not in the lead alone", () => {
-    expect(excerpt("**Stash it.** Then stash again.", "stash")).toBe(
-      "…Then stash again.",
+  const long = words(40, "filler");
+
+  it.each([
+    ["**Stash it.** Then go on.", "stash", "…Then go on."],
+    ["**Stash** — then go on.", "stash", "…then go on."],
+    [
+      `**Edit it.** Go on. ${long} Edit again.`,
+      "edit",
+      /^…Go on[.]( filler)+…$/,
+    ],
+    ["**Stash it.**", "stash", null],
+    ["**Stash it**.", "stash", null],
+  ])("is what follows a lead that holds the match: %j", (body, query, text) => {
+    if (text instanceof RegExp) expect(excerpt(body, query)).toMatch(text);
+    else expect(excerpt(body, query)).toBe(text);
+  });
+
+  it("is around the phrase, not the words that come before it", () => {
+    expect(
+      excerpt(
+        `**Find.** A match, whose word is whole. ${long} The Match whole word box.`,
+        "match whole word",
+      ),
+    ).toMatch(/^…(filler )+The Match whole word box[.]$/);
+  });
+
+  it("is around the furthest word where there is no phrase", () => {
+    expect(excerpt(`A quoll. ${long} A bilby.`, "quoll bilby")).toMatch(
+      /^…(filler )+A bilby[.]$/,
     );
-    expect(excerpt("**Stash it.** Then go on.", "stash")).toBeNull();
   });
 
   it.each([
@@ -402,6 +587,46 @@ describe("over the real guide", () => {
     expect(pagesLeft).toEqual(
       new Set(GUIDE_SECTIONS.filter((s) => !s.ai).map((s) => s.id)),
     );
+  });
+
+  it.each([
+    "match whole word",
+    "history",
+    "stash",
+    "sign in",
+    "generate commit message",
+    "generated draft",
+  ])("a row for %j shows the passage it opens at", (query) => {
+    const bindings = effectiveBindings({});
+    const blocks = new Map(
+      GUIDE_SECTIONS.map((s) => [
+        s.id,
+        readGuidePage(resolveBody(s.body, true, bindings)).blocks,
+      ]),
+    );
+    let compared = 0;
+    for (const { target, excerpt } of allMatches(guide(true), query, "tasks")) {
+      if (target.kind !== "block") continue;
+      const block = blocks
+        .get(target.page)
+        ?.find((b) => b.position === target.position);
+      const text = block?.text ?? "";
+      const [start, end] = matchIn(text, target.words) ?? [-1, -1];
+      expect(start).toBeGreaterThanOrEqual(0);
+      const lead = block?.lead?.length ?? 0;
+      const shown = (excerpt ?? "").replace(/^…|…$/g, "");
+      if (end <= lead) {
+        // It opens at its top: only marks stand between the lead and the preview.
+        const after = text.slice(lead);
+        expect(after.slice(0, after.indexOf(shown))).not.toMatch(/[a-z]/i);
+      } else {
+        const from = text.lastIndexOf(shown, start);
+        expect(from).toBeGreaterThanOrEqual(0);
+        expect(from + shown.length).toBeGreaterThanOrEqual(end);
+      }
+      compared++;
+    }
+    expect(compared).toBeGreaterThan(0);
   });
 
   it("a rebound shortcut is found by its new keys only", () => {

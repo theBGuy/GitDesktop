@@ -221,8 +221,8 @@ export function HelpScreen() {
             />
           )}
           {searching ? <GuideSearchResults search={search} /> : null}
-          {/* Held back until the width is known, so a restored offset meets the
-              layout it was saved under. */}
+          {/* Held back until the width is known, so a place is restored into the
+              layout that is shown. */}
           {searching || width === null ? null : (
             <GuidePage
               key={active.id}

@@ -105,11 +105,15 @@ function setBody(id: string, body: string) {
 // `scrollTop`, and a detached scroller answers 0 as a browser's does.
 
 const PANE = { top: 100, height: 500 };
-const HEADING_AT = (i: number) => 200 + i * 400;
+/** From one heading to the next: what another width changes. */
+let gapOf = () => 400;
+const HEADING_AT = (i: number) => 200 + i * gapOf();
 const BLOCK_AT = (i: number) => 60 + i * 130;
 /** Every other scroller holds rows of this height. */
 const ROW = 40;
 const LIST = { top: 50, height: 200 };
+/** How far each letter of a block pushes the next one down; 0 is one line. */
+let perLetter = 0;
 /** How far the menu's opening zoom has got: 1 once it is over. */
 let menuZoom = 1;
 
@@ -130,14 +134,20 @@ function rectOf(el: Element): DOMRect {
   if (el === columns()) return new DOMRect(0, 40, width, 600);
   const main = el.closest("main");
   const page = main?.closest('[data-slot="scroll-area-viewport"]') ?? null;
-  if (page && el !== main) {
+  if (page && el === main) {
+    const n = page.querySelectorAll(GUIDE_HEADING_SELECTOR).length;
+    return inner(0, n > 0 ? HEADING_AT(n) : gapOf(), page);
+  }
+  if (page) {
     const at = (selector: string) =>
       Array.from(page.querySelectorAll(selector)).indexOf(el);
     if (el.tagName === "H1") return inner(24, 30, page);
     if (el.matches(GUIDE_HEADING_SELECTOR))
       return inner(HEADING_AT(at(GUIDE_HEADING_SELECTOR)), 20, page);
-    if (el.matches(GUIDE_BLOCK_SELECTOR))
-      return inner(BLOCK_AT(at(GUIDE_BLOCK_SELECTOR)), 20, page);
+    if (el.matches(GUIDE_BLOCK_SELECTOR)) {
+      const height = 20 + (el.textContent ?? "").length * perLetter;
+      return inner(BLOCK_AT(at(GUIDE_BLOCK_SELECTOR)), height, page);
+    }
   }
   if (el === reader()) return new DOMRect(0, PANE.top, 600, PANE.height);
   const menu = el.closest("[role=menu]");
@@ -157,6 +167,18 @@ function rectOf(el: Element): DOMRect {
     return inner(i * ROW, ROW, list);
   }
   return new DOMRect(0, 0, 0, 0);
+}
+
+/** The line of a match, as far down its block as the text before it. */
+function lineOf(match: Range): DOMRect {
+  const block = match.startContainer.parentElement?.closest(
+    GUIDE_BLOCK_SELECTOR,
+  ) as Element;
+  const before = document.createRange();
+  before.setStart(block, 0);
+  before.setEnd(match.startContainer, match.startOffset);
+  const { top } = block.getBoundingClientRect();
+  return new DOMRect(0, top + before.toString().length * perLetter, 50, 20);
 }
 
 /** Whether a row of a list scroller is wholly inside its box. */
@@ -207,6 +229,12 @@ function scrollTo(top: number) {
     fireEvent.scroll(el);
   });
 }
+/** What the browser delivers once `el` has a new layout. */
+const relaid = (el: Element) =>
+  act(() => {
+    for (const o of RecordingResizeObserver.made)
+      if (!o.disconnected && o.observed.includes(el)) o.fire(el);
+  });
 /** The event the browser sends, a frame later, for a scroll of ours. */
 const echo = () => act(() => void fireEvent.scroll(reader() as HTMLElement));
 
@@ -285,6 +313,8 @@ beforeEach(() => {
   width = 0;
   maxTop = Number.POSITIVE_INFINITY;
   menuZoom = 1;
+  perLetter = 0;
+  gapOf = () => 400;
   RecordingResizeObserver.made = [];
   vi.stubGlobal("ResizeObserver", RecordingResizeObserver);
   Element.prototype.scrollIntoView = vi.fn();
@@ -293,6 +323,10 @@ beforeEach(() => {
       return rectOf(this);
     },
   );
+  // jsdom has none.
+  Range.prototype.getBoundingClientRect = function () {
+    return lineOf(this);
+  };
   Object.defineProperty(Element.prototype, "scrollTop", {
     configurable: true,
     get(this: Element) {
@@ -310,6 +344,7 @@ afterEach(() => {
   setPainterForTests(null);
   for (const [i, body] of shipped.entries()) GUIDE_SECTIONS[i].body = body;
   Object.defineProperty(Element.prototype, "scrollTop", scrollTopOf);
+  Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -406,6 +441,18 @@ describe("the page list", () => {
     }
   });
 
+  it("keeps its open entry in view when the width folds the outline", () => {
+    width = 900;
+    draw({ from: "tasks" });
+    const list = railList() as HTMLElement;
+    for (const to of [1280, 900]) {
+      list.scrollTop = 0;
+      expect(shown(page(), list)).toBe(false);
+      resize(to);
+      expect(shown(page(), list)).toBe(true);
+    }
+  });
+
   it("a pick during a search clears it and shows the page at the top", async () => {
     const user = draw();
     scrollTo(300);
@@ -489,6 +536,91 @@ describe("the outline", () => {
     expect(shown(entries()[0], nav)).toBe(true);
   });
 
+  it.each([
+    ["to the text", () => heading("H11").focus()],
+    ["to the page", () => (document.activeElement as HTMLElement).blur()],
+  ])("shows the current entry once focus leaves it %s", (_, go) => {
+    setBody("changes", many(12));
+    draw();
+    const nav = outline() as HTMLElement;
+    act(() => entries()[0].focus());
+    scrollTo(HEADING_AT(11));
+    heading("H11").tabIndex = -1;
+    expect(shown(entries()[11], nav)).toBe(false);
+    act(go);
+    expect(current()).toEqual(["H11"]);
+    expect(shown(entries()[11], nav)).toBe(true);
+  });
+
+  it("stays put when the window loses focus with an entry in it", () => {
+    setBody("changes", many(12));
+    draw();
+    act(() => entries()[0].focus());
+    scrollTo(HEADING_AT(11));
+    fireEvent.blur(entries()[0]);
+    expect(entries()[0]).toHaveFocus();
+    expect(outline()?.scrollTop).toBe(0);
+  });
+
+  it.each(["press", "Enter"])(
+    "a jump by %s never shows the old entry on its way",
+    async (how) => {
+      setBody("changes", many(12));
+      const user = draw();
+      const nav = outline() as HTMLElement;
+      act(() => entries()[1].focus());
+      scrollTo(HEADING_AT(11));
+      expect(shown(entries()[11], nav)).toBe(false);
+      const written: number[] = [];
+      const { get, set } = Object.getOwnPropertyDescriptor(
+        Element.prototype,
+        "scrollTop",
+      ) as Required<PropertyDescriptor>;
+      Object.defineProperty(nav, "scrollTop", {
+        configurable: true,
+        get,
+        set(this: Element, to: number) {
+          written.push(to);
+          set.call(this, to);
+        },
+      });
+      // The new entry is in view already, so the outline has nowhere to go.
+      if (how === "press") await user.click(entries()[1]);
+      else await user.keyboard("{Enter}");
+      expect(heading("H1")).toHaveFocus();
+      expect(current()).toEqual(["H1"]);
+      expect(written).toEqual([]);
+    },
+  );
+
+  it("stays put while one of its entries has focus", () => {
+    setBody("changes", many(12));
+    draw();
+    const nav = outline() as HTMLElement;
+    act(() => entries()[0].focus());
+    scrollTo(HEADING_AT(11));
+    expect(current()).toEqual(["H11"]);
+    expect(nav.scrollTop).toBe(0);
+    expect(shown(entries()[0], nav)).toBe(true);
+    act(() => entries()[11].focus());
+    nav.scrollTop = 280;
+    scrollTo(0);
+    expect(current()).toEqual([]);
+    expect(nav.scrollTop).toBe(280);
+  });
+
+  it("shows the entry a jump from the keyboard took", async () => {
+    setBody("changes", many(12));
+    const user = draw();
+    const nav = outline() as HTMLElement;
+    act(() => entries()[11].focus());
+    expect(shown(entries()[11], nav)).toBe(false);
+    await user.keyboard("{Enter}");
+    expect(heading("H11")).toHaveFocus();
+    expect(current()).toEqual(["H11"]);
+    expect(shown(entries()[11], nav)).toBe(true);
+  });
+
   it("goes back to its top above the first heading", () => {
     setBody("changes", many(12));
     draw();
@@ -523,7 +655,7 @@ describe("the outline", () => {
     echo();
     expect(current()).toEqual(["Third"]);
     // A new layout moves the offset without the user.
-    maxTop -= 100;
+    maxTop -= 50;
     act(() => {
       const el = reader() as HTMLElement;
       el.scrollTop = maxTop;
@@ -545,7 +677,7 @@ describe("the outline", () => {
       const sized = vi.spyOn(el, size, "get").mockReturnValue(700);
       await user.click(entries()[3]);
       sized.mockReturnValue(640);
-      maxTop -= 100;
+      maxTop -= 50;
       scrollTo(maxTop);
       expect(current()).toEqual(["Third"]);
       act(() => {
@@ -558,6 +690,77 @@ describe("the outline", () => {
       expect(current()).toEqual(["Second"]);
     },
   );
+
+  it.each([
+    ["out of view marks the heading being read", 3, ["Third"]],
+    ["on the pane's edge does too", -0.25, []],
+    ["still in view keeps it", 0.75, ["Second"]],
+  ])(
+    "a scroll in a new layout that leaves the held heading %s",
+    async (_, to, marks) => {
+      const user = draw();
+      const el = reader() as HTMLElement;
+      const height = vi.spyOn(el, "clientHeight", "get").mockReturnValue(500);
+      await user.click(entries()[1]);
+      height.mockReturnValue(460);
+      scrollTo(HEADING_AT(to));
+      expect(current()).toEqual(marks);
+      relaid(el);
+      expect(current()).toEqual(marks);
+    },
+  );
+
+  it("marks a jumped heading again when a second layout brings it back", async () => {
+    // Cut short by the page's end, so its place alone never marks it.
+    maxTop = HEADING_AT(2);
+    const user = draw();
+    const el = reader() as HTMLElement;
+    await user.click(entries()[3]);
+    gapOf = () => 600;
+    relaid(el);
+    expect(current()).toEqual(["Second"]);
+    echo();
+    expect(current()).toEqual(["Second"]);
+    gapOf = () => 400;
+    relaid(el);
+    expect(current()).toEqual(["Third"]);
+  });
+
+  it("a scroll while its heading is out of view ends the hold for good", async () => {
+    const user = draw();
+    const el = reader() as HTMLElement;
+    await user.click(entries()[3]);
+    gapOf = () => 600;
+    relaid(el);
+    scrollTo(1000);
+    gapOf = () => 400;
+    relaid(el);
+    expect(topIn(heading("Third"))).toBeLessThan(PANE.height);
+    expect(current()).toEqual(["Second child"]);
+  });
+
+  it("a new layout keeps the heading of a block landed on far below it", async () => {
+    setBody(
+      "changes",
+      `# T\n\n## Far\n\n${"filler\n\n".repeat(9)}quokka\n\n## Next\n\ntext`,
+    );
+    const user = draw();
+    await user.type(search(), "quokka{Enter}");
+    expect(topIn(heading("Far"))).toBeLessThan(-PANE.height);
+    // Read by its headings alone, this place would be under the other one.
+    expect(topIn(heading("Next"))).toBeLessThan(0);
+    relaid(reader() as HTMLElement);
+    expect(current()).toEqual(["Far"]);
+  });
+
+  it("follows the text when it wraps anew in a pane that keeps its size", () => {
+    draw();
+    scrollTo(HEADING_AT(1));
+    expect(current()).toEqual(["Second"]);
+    gapOf = () => 200;
+    relaid(screen.getByRole("main"));
+    expect(current()).toEqual(["Second child"]);
+  });
 
   it("drops the hold when the headings change", async () => {
     setBody(
@@ -575,13 +778,17 @@ describe("the outline", () => {
   });
 
   it("starts over on another page", async () => {
+    setBody("history", many(4));
     const user = draw();
     act(() => entries()[0].focus());
     await user.keyboard("{ArrowDown}");
     scrollTo(HEADING_AT(3));
     await user.click(pick(HISTORY_LABEL));
     expect(entries().map((e) => [e.textContent, e.tabIndex])).toEqual([
-      ["Only", 0],
+      ["H0", 0],
+      ["H1", -1],
+      ["H2", -1],
+      ["H3", -1],
     ]);
     expect(current()).toEqual([]);
   });
@@ -921,9 +1128,40 @@ describe("the search", () => {
     expect(shown(marked()[0], list)).toBe(true);
     await user.keyboard("{ArrowUp}");
     expect(index()).toBe(6);
-    // A new query starts over.
-    await user.type(search(), " 3");
+    // A new query starts over, though as many rows are left.
+    await user.keyboard("{Backspace}");
+    expect(options()).toHaveLength(8);
     expect(index()).toBe(0);
+  });
+
+  it.each(["ArrowDown", "ArrowUp"])("Shift+%s is the field's own", (key) => {
+    setBody("changes", quolls(3));
+    draw();
+    fireEvent.change(search(), { target: { value: "quoll" } });
+    fireEvent.keyDown(search(), { key: "ArrowDown" });
+    expect(marked()).toEqual([options()[1]]);
+    expect(fireEvent.keyDown(search(), { key, shiftKey: true })).toBe(true);
+    expect(marked()).toEqual([options()[1]]);
+  });
+
+  it("shows the first row again when another letter brings new rows", async () => {
+    setBody("changes", quolls(8));
+    const user = draw();
+    await user.type(search(), "quol");
+    const list = screen.getByRole("listbox");
+    list.scrollTop = 120;
+    expect(shown(options()[0], list)).toBe(false);
+    await user.keyboard("l");
+    expect(marked()).toEqual([options()[0]]);
+    expect(shown(options()[0], list)).toBe(true);
+  });
+
+  it("a press on a row leaves focus in the field until it opens", async () => {
+    const user = draw();
+    await user.type(search(), "alpha");
+    await user.pointer({ target: options()[0], keys: "[MouseLeft>]" });
+    expect(search()).toHaveFocus();
+    expect(options()).not.toEqual([]);
   });
 
   it("reads one clamped cursor when the list shrinks under it", async () => {
@@ -1016,6 +1254,70 @@ describe("opening a result", () => {
     expect(entries()[1]).toHaveAttribute("aria-current", "location");
     echo();
     expect(entries()[1]).toHaveAttribute("aria-current", "location");
+  });
+
+  describe("in a long block", () => {
+    const FILLER = "filler ".repeat(30);
+    const third = PANE.height / 3;
+    beforeEach(() => {
+      width = 1280;
+      perLetter = 5;
+      setBody(
+        "changes",
+        `# T
+
+## Quokka
+
+Start **wom**bat ${FILLER}re-run a num**bat**, then a wombat.
+
+## Bilby
+
+- outer
+  - ${FILLER}bilby`,
+      );
+    });
+
+    it.each([
+      ["RERUN wombat", "re-run"],
+      ["numbat", "numbat"],
+      ["wombat numbat", "numbat"],
+    ])(
+      "%j brings its furthest word to a third of the pane",
+      async (q, word) => {
+        const user = draw({ from: "history" });
+        await user.type(search(), `${q}{Enter}`);
+        const block = screen.getByText(/^Start .*filler/);
+        const before = (block.textContent as string).indexOf(word);
+        expect(topIn(block) + before * perLetter).toBeCloseTo(third);
+        expect(block).toHaveFocus();
+        echo();
+        expect(entries()[0]).toHaveAttribute("aria-current", "location");
+      },
+    );
+
+    it("goes to the phrase, where its words come first apart from each other", async () => {
+      setBody(
+        "changes",
+        `# T\n\nStart zorilla, then a quagga. ${FILLER}a zorilla-**qua**gga.`,
+      );
+      const user = draw({ from: "history" });
+      await user.type(search(), "zorilla quagga{Enter}");
+      const block = screen.getByText(/^Start .*filler/);
+      const text = block.textContent as string;
+      const before = text.indexOf("zorilla-quagga");
+      expect(before).toBeGreaterThan(200);
+      expect(topIn(block) + before * perLetter).toBeCloseTo(third);
+    });
+
+    it.each([
+      ["wombat", "a first match in view", /^Start .*filler/],
+      ["quokka wombat", "a word only its heading has", /^Start .*filler/],
+      ["bilby outer", "a word only a nested block has", /^outer/],
+    ])("%j leaves the block's top there: %s", async (q, _, text) => {
+      const user = draw({ from: "history" });
+      await user.type(search(), `${q}{Enter}`);
+      expect(topIn(screen.getByText(text))).toBe(16);
+    });
   });
 
   it("lands on a heading, and on a page's own title", async () => {
@@ -1132,6 +1434,71 @@ describe("the place", () => {
     expect(written).toEqual([true]);
   });
 
+  it.each([
+    ["inside a stretch", "changes", 2, 0.25],
+    ["in the last stretch", "changes", 3, 0.5],
+    ["on a heading just jumped to", "changes", 1, -0.04],
+    ["on a page without headings", "tasks", -1, 0.75],
+  ] as const)(
+    "%s, it comes back to the same text in another layout",
+    (_, from, i, through) => {
+      width = 1280;
+      const spot = () => (i < 0 ? 0 : HEADING_AT(i)) + through * gapOf();
+      draw({ from });
+      scrollTo(spot());
+      leave();
+      openGuide();
+      expect(at()).toBe(spot());
+      leave();
+      gapOf = () => 800;
+      openGuide();
+      expect(at()).toBeCloseTo(spot());
+      expect(
+        outline()?.querySelector("[aria-current]")?.textContent ?? null,
+      ).toBe(from === "tasks" ? null : OUTLINE[i].text);
+    },
+  );
+
+  it("a stretch of no height counts as none of it read", () => {
+    gapOf = () => 0;
+    draw();
+    scrollTo(HEADING_AT(0) + 5);
+    leave();
+    expect(useUiStore.getState().guidePlace).toEqual({
+      page: "changes",
+      heading: "Third",
+      through: 0,
+    });
+  });
+
+  it.each([
+    ["the heading itself opens the page at its top", 1, 0],
+    ["an earlier heading keeps the place", 2, 1.25],
+  ])("Hide AI taking %s", async (_, from, to) => {
+    setBody(
+      "changes",
+      "# T\n\n## Stays\n\n{{ai}}\n## Gone\n{{/ai}}\n\n## Next\n\ntext\n\n## Last",
+    );
+    draw();
+    scrollTo(HEADING_AT(from + 0.25));
+    leave();
+    await setSettings({ hideAi: true });
+    openGuide();
+    expect(page()).toHaveTextContent("Changes");
+    expect(at()).toBe(to === 0 ? 0 : HEADING_AT(to));
+  });
+
+  it("a search that takes the outline, and so re-wraps the text, moves nothing", async () => {
+    width = 1280;
+    gapOf = () => (outline() ? 400 : 300);
+    const user = draw();
+    const spot = HEADING_AT(2) + 100;
+    scrollTo(spot);
+    await user.type(search(), "beta");
+    await user.keyboard("{Escape}");
+    expect(at()).toBe(spot);
+  });
+
   it("another origin opens its own page at the top, even the one last read", () => {
     draw();
     act(() => pick(HISTORY_LABEL).click());
@@ -1205,15 +1572,16 @@ describe("the place", () => {
   it("survives StrictMode's second mount", () => {
     useUiStore.setState({
       guideOrigin: "changes",
-      guidePlace: { page: "history", scrollTop: 77 },
+      guidePlace: { page: "history", heading: "Only", through: 0.375 },
     });
     draw({ strict: true });
     expect(page()).toHaveTextContent("History");
-    expect(at()).toBe(77);
+    expect(at()).toBe(HEADING_AT(0) + 150);
     leave();
     expect(useUiStore.getState().guidePlace).toEqual({
       page: "history",
-      scrollTop: 77,
+      heading: "Only",
+      through: 0.375,
     });
   });
 });
@@ -1308,7 +1676,13 @@ describe("Escape", () => {
       const user = draw();
       fireEvent.change(search(), { target: { value: text } });
       act(() => search().focus());
+      // The guide's own listener would clear it too; the field gets there first.
+      const taken: boolean[] = [];
+      const atWindow = (e: KeyboardEvent) => taken.push(e.defaultPrevented);
+      window.addEventListener("keydown", atWindow);
       await user.keyboard("{Escape}");
+      window.removeEventListener("keydown", atWindow);
+      expect(taken).toEqual([true]);
       expect(search()).toHaveValue("");
       expect(search()).toHaveFocus();
       expect(help()).toBe(true);

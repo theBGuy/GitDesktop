@@ -139,7 +139,7 @@ export function useGuideSearch({
   };
 }
 
-/** The search field. It answers the filter chord from anywhere but the text. */
+/** The search field. It answers the filter chord from outside the reading column. */
 export function GuideSearchField({ search }: { search: GuideSearch }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const findFromFilter = useFindFromFilter();

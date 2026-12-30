@@ -67,6 +67,29 @@ describe("the page list's groups", () => {
 describe("the opening page", () => {
   const origins = Object.keys(ORIGIN_PAGE) as GuideOrigin[];
 
+  it("is the one written here, for every origin", () => {
+    expect(ORIGIN_PAGE).toEqual({
+      changes: "changes",
+      history: "history",
+      compare: "branches",
+      pulls: "pull-requests",
+      issues: "issues",
+      projects: "projects",
+      discussions: "discussions",
+      actions: "actions",
+      findings: "findings",
+      tags: "releases",
+      insights: "insights",
+      "code-todos": "code-todos",
+      tasks: "tasks",
+      agent: "agent",
+      welcome: "getting-started",
+      settings: "settings",
+      explore: "explore",
+      mywork: "my-work",
+    });
+  });
+
   it.each(origins)("from %s names an existing page", (origin) => {
     const page = GUIDE_SECTIONS.find((s) => s.id === ORIGIN_PAGE[origin]);
     expect(page).toBeDefined();
@@ -75,7 +98,7 @@ describe("the opening page", () => {
   });
 
   it("is the one last left while it is visible", () => {
-    const place = { page: "ai", scrollTop: 40 };
+    const place = { page: "ai", heading: "Providers", through: 0.4 };
     expect(openingPage(GUIDE_SECTIONS, "pulls", place).id).toBe("ai");
     expect(openingPage(noAi, "pulls", place).id).toBe("pull-requests");
   });
@@ -102,7 +125,7 @@ describe("where the guide was opened from", () => {
       repoName: "alpha",
       repoTab,
     });
-  const place = { page: "branches", scrollTop: 320 };
+  const place = { page: "branches", heading: "Stash", through: 0.25 };
 
   it.each(tabs)("the %s tab", (tab) => {
     inRepo(tab);
@@ -209,9 +232,16 @@ describe("where the guide was opened from", () => {
     const before = st();
     st().setGuidePlace({ ...place });
     expect(st()).toBe(before);
-    st().setGuidePlace({ ...place, scrollTop: 0 });
-    expect(st().guidePlace).toEqual({ page: "branches", scrollTop: 0 });
-    st().setGuidePlace({ page: "history", scrollTop: 0 });
-    expect(st().guidePlace?.page).toBe("history");
+    for (const change of [
+      { through: 0 },
+      { heading: null },
+      { page: "history" },
+    ]) {
+      const next = { ...place, ...change };
+      st().setGuidePlace(next);
+      expect(st().guidePlace).toEqual(next);
+      st().setGuidePlace(place);
+      expect(st().guidePlace).toEqual(place);
+    }
   });
 });

@@ -14,7 +14,8 @@
  *   - A whole section with \`ai: true\` is dropped from the guide when AI is hidden.
  *   - An inline passage wrapped in \`{{ai}}…{{/ai}}\` is stripped when AI is hidden
  *     (and the markers alone are stripped when AI is on).
- * HelpScreen resolves all of this before rendering.
+ * HelpScreen drops the hidden sections; resolve-body.ts does the rest, for the page
+ * and for the search.
  */
 export interface GuideSection {
   id: string;
@@ -2937,20 +2938,20 @@ reason, with an **Open on GitHub** link unless the image is itself a link.
 
 ### References and link previews
 
-Those references are links once a body is rendered. On **GitHub** and **GitLab**, a
-**#123** in a description, comment, review thread,{{ai}} AI review,{{/ai}} or release note opens that
-pull request or issue right here in the app — GitHub numbers issues and pull requests in
-one sequence, so GitDesktop works out which of the two you meant and takes you to the
-matching tab (a body you're viewing under a fork's other remote opens the item on the
-forge instead, so the number always lands where it belongs); on GitLab, **#123** is an
-issue and **!123** a merge request. **@user** opens that person's profile in your
-browser. Hover a reference, or land on it with Tab, and a preview card names what you'd
-be opening: an issue, pull request, or merge request shows its state (Open, Merged,
-Closed, or Draft; **Open or draft** when GitHub could only confirm that a pull request
-is open) beside its number, then its title and author, while **@user** shows that
-person's avatar and handle. Esc dismisses the card. **Bitbucket** bodies leave
-references plain, matching Bitbucket itself, and a reference inside backticks or a fenced
-code block stays plain text everywhere.
+**#123** and **@user** references are links once a body is rendered. On **GitHub** and
+**GitLab**, a **#123** in a description, comment, review thread,{{ai}} AI review,{{/ai}}
+or release note opens that pull request or issue right here in the app — GitHub numbers
+issues and pull requests in one sequence, so GitDesktop works out which of the two you
+meant and takes you to the matching tab (a body you're viewing under a fork's other
+remote opens the item on the forge instead, so the number always lands where it
+belongs); on GitLab, **#123** is an issue and **!123** a merge request. **@user** opens
+that person's profile in your browser. Hover a reference, or land on it with Tab, and a
+preview card names what you'd be opening: an issue, pull request, or merge request shows
+its state (Open, Merged, Closed, or Draft; **Open or draft** when GitHub could only
+confirm that a pull request is open) beside its number, then its title and author, while
+**@user** shows that person's avatar and handle. Esc dismisses the card. **Bitbucket**
+bodies leave references plain, matching Bitbucket itself, and a reference inside
+backticks or a fenced code block stays plain text everywhere.
 
 Web and **mailto:** links get a card of their own. Pause the pointer on a link in
 any rendered body, or land on it with Tab, and the card names where it goes right
@@ -3404,7 +3405,7 @@ on, from the branch's own menu in the branch list when that has a **Publish as
 _origin/…_** or **Push to _origin/…_ and track it** item, and otherwise by pushing it to
 \`origin\` from a terminal; for an ordinary branch name the message gives the command.
 
-### Fill in and create
+### Describe and create
 
 On GitHub and GitLab the description takes pasted or attached images the same way the
 comment box does; if GitHub creates the pull request but an image doesn't upload, a notice
@@ -6381,18 +6382,19 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   the pane you're reading, including its comment box (a diff counts only while it shows
   a Markdown **Preview**), or a second time in the list or file filter or this guide's
   search field. In **Explore**, {{kbd:focus-filter}} opens find from anywhere. In this
-  guide, it opens find from the page you're reading and goes to the search field from
-  anywhere else; while search results are showing, find stays closed. On **Projects**, it
-  does so only while the status history is expanded and has text to search. When the
-  history is folded, the shortcut does nothing. With the sidebar collapsed on any tab
-  but **Compare**, {{kbd:focus-filter}} opens find outside file lists and **Raw** diffs
-  if there's text to search. A dialog with no filter of its own (**File history**, the
-  merge dialog, and the dialogs that create and edit a release) does the same from
-  anywhere in it but a **Raw** diff; with no text to search, the shortcut does nothing
-  there. When a file filter is on screen, pressing {{kbd:focus-filter}} in
-  the file list or a **Raw** diff focuses that filter. On **Compare**, this
-  applies across the tab while it lists files, except in a Markdown **Preview**
-  or a commit's comments with text to search, where it opens find. To search
+  guide, it opens find once you've clicked in the text, jumped to a heading or opened a
+  search result. Right after the guide opens, or from the page list, it goes to the
+  search field instead; while search results are showing, find stays closed. On
+  **Projects**, it opens find only while the status history is expanded and has text to
+  search. When the history is folded, the shortcut does nothing. With the sidebar
+  collapsed on any tab but **Compare**, {{kbd:focus-filter}} opens find outside file
+  lists and **Raw** diffs if there's text to search. A dialog with no filter of its own
+  (**File history**, the merge dialog, and the dialogs that create and edit a release)
+  does the same from anywhere in it but a **Raw** diff; with no text to search, the
+  shortcut does nothing there. When a file filter is on screen, pressing
+  {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter. On
+  **Compare**, this applies across the tab while it lists files, except in a Markdown
+  **Preview** or a commit's comments with text to search, where it opens find. To search
   a reading pane from a file list or a **Raw** diff, use {{kbd:find-in-page}}, press
   {{kbd:focus-filter}} again in the file filter, or press {{key:f3}} outside a text box.
   When the diff and another pane on the screen (the comments listed under a commit) both
@@ -6558,7 +6560,7 @@ Sections:
   already in another slot swaps the two, and **Reset** returns the pickers to Changes,
   History, and Pull Requests. *Customize sidebar tabs* in the command palette opens it.
 
-{{ai}}## AI, commands and automations
+{{ai}}## AI, MCP servers and automations
 
 - **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, whether sessions continue after a restart, whether agents may ask each

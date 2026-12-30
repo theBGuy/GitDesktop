@@ -48,12 +48,16 @@ export function GuideOutlineColumn({
     rowKey: String,
   });
 
+  // An entry in focus stays in view, since Enter acts on it. As state, so that a
+  // jump, which takes the focus along, changes both in one commit and moves the
+  // outline once, to the new entry.
+  const [focusInside, setFocusInside] = useState(false);
   useLayoutEffect(() => {
     const nav = navRef.current;
-    if (!nav) return;
+    if (!nav || focusInside) return;
     if (current === -1) nav.scrollTop = 0;
     else revealRow(nav, nav.querySelector(`[data-row="${current}"]`));
-  }, [current]);
+  }, [current, focusInside]);
 
   return (
     <nav
@@ -61,6 +65,12 @@ export function GuideOutlineColumn({
       aria-labelledby={titleId}
       className="w-54 shrink-0 overflow-y-auto py-6 pr-4 [scrollbar-width:thin]"
       onKeyDown={onRowKeyDown}
+      onFocus={() => setFocusInside(true)}
+      onBlur={(e) => {
+        // A window that is left keeps its active element.
+        const now = e.relatedTarget ?? document.activeElement;
+        if (!e.currentTarget.contains(now)) setFocusInside(false);
+      }}
     >
       <p id={titleId} className="px-2.5 pb-1.5 text-xs font-semibold">
         {TITLE}
@@ -167,7 +177,7 @@ export function GuideOutlineRow({
               {here}
             </span>
           )}
-          <CaretDownIcon className="ml-auto" />
+          <CaretDownIcon data-icon="inline-end" className="ml-auto" />
         </DropdownMenuTrigger>
         <DropdownMenuContent
           ref={revealCurrentOnOpen}

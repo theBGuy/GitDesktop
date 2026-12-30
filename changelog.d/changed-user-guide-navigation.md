@@ -3,4 +3,5 @@
   reading. **Search the guide** looks through every page and takes you to the matching
   heading or paragraph, and **On this page** lists the headings of the page you're
   reading, so you can jump to one. The page list is in groups, and the long pages have
-  more headings.
+  more headings. The filter shortcut (`Ctrl`+`F`, or `⌘`+`F` on macOS) goes to that
+  search, and opens find in the page once you've clicked in the text.
