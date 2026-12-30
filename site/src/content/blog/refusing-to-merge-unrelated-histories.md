@@ -81,12 +81,12 @@ git fetch --prune origin
 behind. If you also ran a plain `git fetch` or `git pull` against it, that
 brought its tags too; delete those with `git tag -d`.
 
-When the remote is the wrong repository, don't switch to a rebase to get
-past the refusal. `git pull --rebase` doesn't refuse when there is no shared
-commit. It replays your commits onto whatever it fetched, and when the two
-sides have no file in common it can finish without stopping. If it stopped
-on a conflict, `git rebase --abort` puts your branch back where it was. If it
-finished, run `git reset --keep ORIG_HEAD` right afterward to do the same.
+When the remote is the wrong repository, don't switch to a rebase to get past
+the refusal. `git pull --rebase` doesn't refuse when there is no shared commit.
+It replays your commits onto whatever it fetched, and when the two sides have
+no file in common it can finish without stopping. If it stopped on a conflict,
+`git rebase --abort` puts your branch and tracked files back as they were. If
+it finished, run `git reset --keep ORIG_HEAD` right afterward to do the same.
 
 ## Joining two histories on purpose
 
@@ -169,23 +169,22 @@ copies, and `config/dev.env` comes back with its password. Because the result
 contains Kofi's rewritten commits, your next push is an ordinary fast-forward,
 so a rule against force pushes doesn't stop it.
 
-If you already merged that way and haven't pushed, undo it now. If the
-merge stopped on conflicts, run `git merge --abort`. If it made a commit,
+Before you run anything else, copy `config/dev.env` somewhere outside the
+repository. The new history doesn't track that file, so the commands below
+can overwrite or delete it.
+
+If you already merged with `--allow-unrelated-histories` and haven't pushed,
+undo that now. With uncommitted edits of your own in the folder, or newer
+commits on top of the merge, use the [fresh clone][fresh] below. Otherwise,
+run `git merge --abort` if the merge stopped on conflicts. If it made a commit,
 `git reset --keep HEAD~1` puts your branch back on your own last commit.
-With newer commits on top of the merge, use the [fresh clone][fresh] below.
 Once the bad merge is pushed, the old history is back on the remote, and only
 another rewrite takes it out again.
 
-What you want is your one commit on top of the new history,
-which `git pull --rebase` gives you. If you have other branches to keep,
-or had pushed a commit that Kofi may not have fetched, start with the
+What you want is your one commit on top of the new history, which
+`git pull --rebase` gives you. If you have uncommitted edits, other branches
+to keep, or a pushed commit that Kofi may not have fetched, start with the
 [fresh clone][fresh] instead.
-
-The rebase also deletes `config/dev.env` from your folder, because the new
-history doesn't track that file, so first copy it somewhere outside the
-repository. If the pull refuses because the file has uncommitted edits,
-take the [fresh clone][fresh] instead, which leaves the old folder and those
-edits as they are.
 
 ```sh
 $ git pull --rebase
@@ -211,15 +210,16 @@ Check two things before you push:
 ```sh
 $ git log --oneline origin/main..
 6493c41 (HEAD -> main) Export invoices as CSV
-$ git log --oneline origin/main.. -- ":(top)config/dev.env"
+$ git log --full-history --oneline origin/main.. -- ":(top)config/dev.env"
 $ git push
 To …/billing-api.git
    6fb1fa0..6493c41  main -> main
 ```
 
-The first command lists what you're about to push, which should be only your
-own commits. The second should print nothing, because any commit it lists
-carries the password file again. (`:(top)` makes it look from the top of the
+The first command lists what you're about to push, which should be only
+your own commits. The second should print nothing. If it lists a commit, the
+password file is back in the history you'd push. (`--full-history` includes
+commits that a merge can hide, and `:(top)` makes it look from the top of the
 repository, whichever folder you're in.) If either looks wrong, don't push,
 and take a [fresh clone][fresh] instead.
 
@@ -241,11 +241,12 @@ has to be changed on the database.
 
 ## When your clone has more to save
 
-The rebase suits one branch with a few unpushed commits. Take a fresh clone
-instead if the rebase stopped on a conflict, if you've committed on top of a
-bad merge, if you have other branches to keep, or if you had pushed a commit
-that Kofi never fetched, which the rebase would drop. End a stopped rebase
-with `git rebase --abort`, then leave the old folder alone and clone next to it:
+The rebase suits one branch with a few unpushed commits and no uncommitted
+edits. Take a fresh clone instead if the rebase stopped on a conflict, if
+you've committed on top of a bad merge, if you have other branches to keep,
+or if you had pushed a commit that Kofi never fetched, which the rebase would
+drop. Leave the old folder as it is, even with a merge or a rebase stopped
+halfway in it, and clone next to it:
 
 ```sh
 git clone https://github.com/you/billing-api.git billing-api-new
@@ -254,23 +255,26 @@ git fetch ../billing-api main
 git cherry-pick c7b1f2e
 ```
 
-`c7b1f2e` is the old hash of the invoice export. Run `git log` in the old
+`c7b1f2e` is the old hash of the invoice export. Run `git log main` in the old
 folder to find yours. If a rebase has just finished there, `main` no longer
 holds the old commits, so run `git branch before-rebase ORIG_HEAD` in that
 folder first. Then use `git log before-rebase`, and fetch `before-rebase`
-in place of `main`. You can list several hashes, oldest first, but pick only
-your own commits, and leave out a bad merge. The rewritten ones are in the
-new clone already, and the old first commit would bring the password back. If
-a pick stops on `config/dev.env`, run `git rm --cached config/dev.env`, then
-`git cherry-pick --continue`, or `--skip` if nothing else was in that commit.
+in place of `main`. You can list several hashes, oldest first, but pick
+only your own commits. The rewritten ones are in the new clone already, and
+the old first commit would bring the password back. Leave out merge commits
+too, because a pick stops at one. If a pick stops on `config/dev.env`, run
+`git rm --cached config/dev.env`, then `git cherry-pick --continue`, or
+`--skip` if nothing else was in that commit.
 
 For another branch, run `git switch -c feature --no-track origin/main` and
 fetch `feature` in place of `main`. If that branch was on the remote too, talk
 to Kofi before you push it, because its copy there needs replacing as well.
 
-Run the same two checks before you push from the new clone. Put `config/dev.env`
-in last, from the old folder or from the copy you saved, and keep the old
-folder until you're sure nothing else in it is needed.
+A pick brings over only what its commit holds. Edits you never committed,
+or made while resolving a merge, stay in the old folder, so redo those by
+hand. Then run the same two checks before you push from the new clone. Put
+`config/dev.env` in last, from the copy you saved, and keep the old folder
+until you're sure nothing else in it is needed.
 
 ## When a shallow clone hides the shared commit
 
@@ -281,12 +285,17 @@ cut, Git can't see it. In such a clone `git rev-parse --is-shallow-repository`
 prints `true`. You're most likely to meet one in CI, since `actions/checkout`
 fetches a single commit by default (`fetch-depth: 0` fetches everything).
 
-Fetching the full history fixes it: run `git fetch --unshallow origin main`,
-with the branch you're merging in place of `main`. Right after that, and
-before you merge again, `git log --oneline FETCH_HEAD..` should list only your
-branch's own commits. If older commits from `main` are in the list, `main`
-was rewritten, and merging would bring them back. In that case, take a [fresh
-clone][fresh] without `--depth`.
+Fetching the full history fixes it. In this command and in the check after
+it, put the branch you're merging in place of every `main`:
+
+```sh
+git fetch --unshallow origin +main:refs/remotes/origin/main
+```
+
+Before you merge again, `git log --oneline origin/main..` should list only
+your branch's own commits. If older commits from `main` are in the list,
+`main` was rewritten, and merging would bring them back. In that case, take
+a [fresh clone][fresh] without `--depth`.
 
 `--allow-unrelated-histories` is the wrong fix here too. It merges against
 an empty starting point, so files the real merge combines cleanly come up as
@@ -311,11 +320,11 @@ Git doesn't refuse a rebase between unrelated histories, so **Pull with rebase**
 and **Rebase current branch…** stop to ask first. The question says how many
 commits could be replayed, and a pull's question also gives the upstream's URL.
 
-After a rewrite like Kofi's, with the old tip still in the reflog, copy
-`config/dev.env` out and use **Pull with rebase**. It replays the commits you
-hadn't pushed and doesn't ask, so run the same two checks before you push.
-If you press plain **Pull** first, its message doesn't mention a rewrite, so
-skip the `--allow-unrelated-histories` step it offers.
+After a rewrite like Kofi's, with no uncommitted edits and the old tip still
+in the reflog, copy `config/dev.env` out and use **Pull with rebase**. It
+replays the commits you hadn't pushed and doesn't ask, so run the same two
+checks before you push. If you press plain **Pull** first, its message doesn't
+mention a rewrite, so skip the `--allow-unrelated-histories` step it offers.
 
 Git will join any two histories if you insist. Read the other one's log first.
 
