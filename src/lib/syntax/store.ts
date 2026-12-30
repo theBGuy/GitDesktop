@@ -15,9 +15,11 @@ export const EMPTY_SYNTAX: SyntaxConfig = {
 
 /** The config in the file's text, or null for text that isn't a JSON object. */
 function parseSyntax(raw: string | null): SyntaxConfig | null {
-  if (!raw) return EMPTY_SYNTAX;
+  // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
+  const text = raw?.replace(/^\uFEFF/, "");
+  if (!text) return EMPTY_SYNTAX;
   try {
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(text);
     if (typeof parsed !== "object" || !parsed || Array.isArray(parsed))
       return null;
     const { syntaxMap, customLanguages } = parsed as Partial<SyntaxConfig>;

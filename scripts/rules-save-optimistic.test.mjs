@@ -7,9 +7,10 @@
 // repo-override patch folds the way the store's write does; the Automations
 // panel's save joins a write of the same draft and toasts one
 // failure per write, worded by whether the draft is still on screen; both
-// dialogs title their failures; and BranchRules reseeds a scope switch during
-// render. Each scan must pass the real source and go red under every mutation
-// listed with it, so a scan that can't fail on those edits fails here instead.
+// dialogs title their failures; and BranchRules reseeds a scope or repository
+// switch, and an untouched draft, during render. Each scan must pass the real
+// source and go red under every mutation listed with it, so a scan that can't
+// fail on those edits fails here instead.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -306,8 +307,8 @@ function joinProblems(text) {
 
 /** Problems with a dialog's failed-save toast, `[]` when pinned: doSave's
  *  catch shows one titled toast described by the submitting session still
- *  being open, and nothing bare. */
-function dialogToastProblems(text, title) {
+ *  being open, and nothing bare. `stillHere` is the open session's arm. */
+function dialogToastProblems(text, title, stillHere = `"${STILL_HERE}"`) {
   const masked = maskNonCode(text, true);
   const save = functionBody(masked, "doSave");
   if (!save) return ["doSave not found"];
@@ -319,41 +320,67 @@ function dialogToastProblems(text, title) {
     problems.push("expected one titled failure toast");
   if (!raw.includes(title)) problems.push("the failure toast lost its title");
   const description = new RegExp(
-    `description:\\s*submitted !== null && session\\.current === submitted\\s*\\?\\s*"${STILL_HERE.replace(/\./g, "\\.")}"\\s*:\\s*"${NOT_SAVED.replace(/\./g, "\\.")}"`,
+    `description:\\s*submitted !== null && session\\.current === submitted\\s*\\?\\s*${stillHere.replace(/\./g, "\\.")}\\s*:\\s*"${NOT_SAVED.replace(/\./g, "\\.")}"`,
   );
   if (!description.test(raw))
     problems.push("the failure isn't described by the submitting session");
   return problems;
 }
 
-/** Problems with BranchRules' scope reseed, `[]` when pinned: it runs during
- *  render, directly in the component body, latched by a scope held in state,
- *  and is the only place the draft takes the active scope's data. */
+/** Problems with the next step BranchRules' failed save offers an open session,
+ *  `[]` when pinned: a refusal of the shared file brings its own, and every other
+ *  failure says that the changes are still here. */
+function nextStepProblems(text) {
+  return text.includes(
+    `      const nextStep =
+        e instanceof SharedBranchRulesError
+          ? e.nextStep
+          : "${STILL_HERE}";`,
+  )
+    ? []
+    : ["the failed save's next step lost its shape"];
+}
+
+/** Problems with BranchRules' reseed, `[]` when pinned: it runs during render,
+ *  directly in the component body, latched by a scope and repository held in
+ *  state, follows the data only under an untouched draft, and is the only place
+ *  the draft, and the rules a shared save is checked against, take the active
+ *  scope's data. The session token is latched the same way. */
 function reseedProblems(text) {
   const masked = maskNonCode(text, true);
   const component = functionBody(masked, "BranchRulesDialog");
   if (!component) return ["BranchRulesDialog not found"];
   const problems = [];
   const reseed =
-    /if \(open && active\.data && seededScope !== scope\) \{\s*setSeededScope\(scope\);\s*setDraft\(active\.data\);\s*\}/.exec(
+    /if \(\s*open &&\s*active\.data &&\s*\(seededFor !== seedFor \|\| \(draft === shown && shown !== active\.data\)\)\s*\) \{\s*setSeededFor\(seedFor\);\s*setDraft\(active\.data\);\s*setShown\(active\.data\);\s*\}/.exec(
       masked,
     );
-  if (!reseed) return ["the scope reseed lost its shape"];
+  if (!reseed) return ["the reseed lost its shape"];
   let depth = 0;
   for (let i = component[0] + 1; i < reseed.index; i++) {
     if (OPEN.has(masked[i])) depth++;
     else if (CLOSE.has(masked[i])) depth--;
   }
   if (depth !== 0)
-    problems.push("the scope reseed no longer runs during render");
+    problems.push("the reseed no longer runs during render");
   if (
-    !/const \[seededScope, setSeededScope\] = useState<typeof scope \| null>\(null\);/.test(
+    !/const \[seededFor, setSeededFor\] = useState<string \| null>\(null\);/.test(
       masked,
     )
   )
-    problems.push("the reseed's scope latch isn't held in state");
+    problems.push("the reseed's latch isn't held in state");
+  if (!text.includes("  const seedFor = `${scope}:${repoPath}`;\n"))
+    problems.push("the reseed isn't latched on both scope and repository");
+  if (
+    !/if \(session\.current === null \|\| sessionFor\.current !== seededFor\) \{\s*session\.current = \{\};\s*sessionFor\.current = seededFor;\s*\}/.test(
+      masked,
+    )
+  )
+    problems.push("the session token isn't latched with the reseed");
   if ((masked.match(/\bsetDraft\(active\.data\)/g) ?? []).length !== 1)
     problems.push("the draft takes the scope's data somewhere else too");
+  if ((masked.match(/\bsetShown\(/g) ?? []).length !== 1)
+    problems.push("the shown rules move without the draft");
   return problems;
 }
 
@@ -549,39 +576,62 @@ test("both rules dialogs title their failed saves by what survived", () => {
     ),
   );
   pin(
-    (t) =>
-      dialogToastProblems(
+    (t) => [
+      ...dialogToastProblems(
         t,
         'title: `Couldn\'t save ${savedShared ? "shared branch rules" : "branch rules"}: ${presentError(e).summary}`',
+        "nextStep",
       ),
+      ...nextStepProblems(t),
+    ],
     source(RULES_DIALOG),
     once(
       'savedShared ? "shared branch rules" : "branch rules"',
       '"branch rules"',
     ),
     once(
-      '          submitted !== null && session.current === submitted\n            ? "Your changes are still here',
-      '          mounted\n            ? "Your changes are still here',
+      "          submitted !== null && session.current === submitted\n            ? nextStep",
+      "          mounted\n            ? nextStep",
+    ),
+    once("          ? e.nextStep\n", "          ? e.message\n"),
+    once(
+      '          : "Your changes are still here',
+      '          : "Your changes are gone',
     ),
   );
 });
 
-test("BranchRules reseeds a scope switch during render", () => {
+test("BranchRules reseeds a switch and an untouched draft during render", () => {
   pin(
     reseedProblems,
     source(RULES_DIALOG),
     // The effect-driven seed (one frame of the other scope's draft).
     once(
-      "  if (open && active.data && seededScope !== scope) {\n    setSeededScope(scope);\n    setDraft(active.data);\n  }\n",
-      "  useLayoutEffect(() => {\n  if (open && active.data && seededScope !== scope) {\n    setSeededScope(scope);\n    setDraft(active.data);\n  }\n  }, [open, active.data, seededScope, scope]);\n",
+      /  if \(\n    open &&\n    active\.data &&[\s\S]*?setShown\(active\.data\);\n  \}\n/,
+      "  useLayoutEffect(() => {\n  if (\n    open &&\n    active.data &&\n    (seededFor !== seedFor || (draft === shown && shown !== active.data))\n  ) {\n    setSeededFor(seedFor);\n    setDraft(active.data);\n    setShown(active.data);\n  }\n  });\n",
     ),
     once(
-      "  const [seededScope, setSeededScope] = useState<typeof scope | null>(null);",
-      "  const seededScopeRef = useRef<typeof scope | null>(null);\n  const seededScope = seededScopeRef.current;\n  const setSeededScope = (s: typeof scope) => { seededScopeRef.current = s; };",
+      "  const [seededFor, setSeededFor] = useState<string | null>(null);",
+      "  const seededForRef = useRef<string | null>(null);\n  const seededFor = seededForRef.current;\n  const setSeededFor = (s: string | null) => { seededForRef.current = s; };",
     ),
     once(
-      "      sessionScope.current = seededScope;\n",
-      "      sessionScope.current = seededScope;\n      if (active.data) setDraft(active.data);\n",
+      "      sessionFor.current = seededFor;\n",
+      "      sessionFor.current = seededFor;\n      if (active.data) setDraft(active.data);\n",
+    ),
+    // The repository out of the latch, and out of the session token's.
+    once("const seedFor = `${scope}:${repoPath}`;", "const seedFor = scope;"),
+    once(
+      "session.current === null || sessionFor.current !== seededFor",
+      "session.current === null",
+    ),
+    // An edited draft following the data, or an untouched one left behind.
+    once("(draft === shown && shown !== active.data)", "shown !== active.data"),
+    once(" || (draft === shown && shown !== active.data)", ""),
+    // The shown rules never taken, or following the query under an open draft.
+    once("    setShown(active.data);\n", ""),
+    once(
+      "      sessionFor.current = seededFor;\n",
+      "      sessionFor.current = seededFor;\n      if (active.data) setShown(active.data);\n",
     ),
   );
 });

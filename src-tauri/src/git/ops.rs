@@ -29478,6 +29478,8 @@ mod tests {
                 git(&repo, &["init", "-q", "-b", "main"]).await;
                 git(&repo, &["config", "user.email", "t@t"]).await;
                 git(&repo, &["config", "user.name", "t"]).await;
+                // A commit starts maintenance in the background, whose lock file would show below.
+                git(&repo, &["config", "maintenance.auto", "false"]).await;
                 git(&repo, &["add", "."]).await;
                 git(&repo, &["commit", "-q", "-m", "seed"]).await;
 

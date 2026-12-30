@@ -6251,8 +6251,9 @@ export const CHECKS = [
       "src/features/repository/SubmodulesDialog.tsx",
       // Seeds the draft once `automations.data` arrives, behind its own latch.
       "src/features/automations/RepoAutomationsDialog.tsx",
-      // Open/close housekeeping only; the scope reseed is render-time, latched
-      // per scope in state.
+      // One reads the shared file again, which a repeat on a re-show may do. The
+      // other clears the latches on close and mints the session token, once per
+      // scope and repository. The draft is seeded at render time.
       "src/features/branch-rules/BranchRulesDialog.tsx",
       // Seeds the applied set once memberships settle, behind `seededSettled`.
       "src/features/conversations/ProjectsPopover.tsx",

@@ -19,7 +19,12 @@ import { useAppForm } from "@/lib/form";
 import { readRepoSyntax, writeRepoSyntax } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { useSaveSharedSyntax } from "@/lib/syntax/queries";
-import type { SyntaxConfig } from "@/lib/syntax/store";
+import {
+  EMPTY_SYNTAX,
+  loadSharedSyntax,
+  type SyntaxConfig,
+  saveSharedSyntax,
+} from "@/lib/syntax/store";
 import { toastError } from "@/lib/toast";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -403,6 +408,38 @@ it.each([
 
   expect(writeRepoSyntax).not.toHaveBeenCalled();
   expect(disk).toEqual({ "/repo": text });
+});
+
+describe("a file that opens with a byte-order mark", () => {
+  // Built at runtime: an editor shows no such mark.
+  const MARK = String.fromCharCode(0xfeff);
+  const NIM = { syntaxMap: { nim: "python" }, customLanguages: [] };
+  const rows: [string, string, SyntaxConfig][] = [
+    ["its config", MARK + JSON.stringify(NIM), NIM],
+    ["an empty config when it holds nothing else", MARK, EMPTY_SYNTAX],
+  ];
+
+  it.each(rows)("loads as %s", async (_, text, config) => {
+    disk["/repo"] = text;
+    expect(await loadSharedSyntax("/repo")).toEqual(config);
+  });
+
+  it.each(rows)("saves over %s, without it", async (_, text, config) => {
+    disk["/repo"] = text;
+    const saved = saveSharedSyntax("/repo", (current) => ({
+      ...current,
+      syntaxMap: { ...current.syntaxMap, dbj: "javascript" },
+    }));
+    // The write starts once the file was read, or not at all.
+    await Promise.race([saved, waitFor(() => expect(running).toHaveLength(1))]);
+    await answer("land");
+    await saved;
+    const next = {
+      ...config,
+      syntaxMap: { ...config.syntaxMap, dbj: "javascript" },
+    };
+    expect(disk["/repo"]).toBe(`${JSON.stringify(next, null, 2)}\n`);
+  });
 });
 
 it("a held Enter doesn't open the language dialog again", async () => {

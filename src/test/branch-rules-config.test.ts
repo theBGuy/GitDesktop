@@ -6,9 +6,13 @@ import {
 import {
   loadSharedBranchRules,
   normalizeBranchRules,
+  SharedBranchRulesError,
   saveSharedBranchRules,
 } from "@/lib/branch-rules/store";
-import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
+import {
+  type BranchRulesConfig,
+  EMPTY_BRANCH_RULES,
+} from "@/lib/branch-rules/types";
 import { readRepoBranchRules, writeRepoBranchRules } from "@/lib/git/api";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -67,11 +71,15 @@ describe("deleteHeadAfterMerge in the branch-rules model", () => {
   });
 
   it("writes the shared file without the key, pretty-printed with a trailing newline", async () => {
-    await saveSharedBranchRules("C:/repo", {
-      ...EMPTY_BRANCH_RULES,
-      promotionBranches: ["staging"],
-      deleteHeadAfterMerge: true,
-    });
+    await saveSharedBranchRules(
+      "C:/repo",
+      {
+        ...EMPTY_BRANCH_RULES,
+        promotionBranches: ["staging"],
+        deleteHeadAfterMerge: true,
+      },
+      EMPTY_BRANCH_RULES,
+    );
     expect(writeRepoBranchRules).toHaveBeenCalledTimes(1);
     const written = vi.mocked(writeRepoBranchRules).mock.calls[0][1];
     expect(written).not.toContain("deleteHeadAfterMerge");
@@ -82,6 +90,132 @@ describe("deleteHeadAfterMerge in the branch-rules model", () => {
       promotionBranches: ["staging"],
     });
     expect(written).toContain('\n  "promotionBranches": [\n    "staging"\n  ]');
+  });
+});
+
+describe("saveSharedBranchRules over the file as it is now", () => {
+  const RULES = {
+    naming: { enabled: true, pattern: "feature/*", hint: "" },
+    protections: [
+      {
+        id: "a",
+        pattern: "main",
+        blockDeletion: true,
+        blockForcePush: false,
+        requirePr: true,
+        allowedMergeMethods: ["squash"],
+      },
+    ],
+    promotionBranches: ["staging"],
+  };
+  const FILE = `${JSON.stringify(RULES, null, 2)}\n`;
+  const shown = normalizeBranchRules(RULES);
+  const NEXT: BranchRulesConfig = { ...shown, promotionBranches: ["qa"] };
+  const WRITTEN = `${JSON.stringify({ ...RULES, promotionBranches: ["qa"] }, null, 2)}\n`;
+  const [rule] = RULES.protections;
+  const INVALID = ".gitdesktop/branch-rules.json isn't valid JSON";
+  const NO_RULES = ".gitdesktop/branch-rules.json doesn't hold branch rules";
+  const FIX =
+    "GitDesktop left the file as it is. Fix it, then open Branch rules again.";
+
+  it.each([
+    [
+      "conflict markers",
+      `<<<<<<< HEAD\n${FILE}=======\n${FILE}>>>>>>> topic\n`,
+      INVALID,
+    ],
+    ["cut-off JSON", FILE.slice(0, 40), INVALID],
+    ["an array", "[]", NO_RULES],
+    ["null", "null", NO_RULES],
+    ["a string", '"text"', NO_RULES],
+    ["protections of another shape", '{"protections":{}}', NO_RULES],
+    ["a null protection", '{"protections":[null]}', NO_RULES],
+  ])("refuses %s, on a load and on a save", async (_label, raw, message) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
+    // Shown as empty, which is what such a file must never be taken for.
+    for (const run of [
+      () => loadSharedBranchRules("C:/repo"),
+      () => saveSharedBranchRules("C:/repo", NEXT, EMPTY_BRANCH_RULES),
+    ]) {
+      const error = await run().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(SharedBranchRulesError);
+      expect(error).toMatchObject({ message, nextStep: FIX });
+    }
+    expect(writeRepoBranchRules).not.toHaveBeenCalled();
+  });
+
+  // Built at runtime: an editor shows no byte-order mark.
+  const MARK = String.fromCharCode(0xfeff);
+  it.each([
+    ["the rules after a byte-order mark", MARK + FILE, shown],
+    ["no rules in a file of only the mark", MARK, EMPTY_BRANCH_RULES],
+  ])("loads %s", async (_label, raw, rules) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
+    expect(await loadSharedBranchRules("C:/repo")).toEqual(rules);
+  });
+
+  it.each([
+    ["an absent file", null, EMPTY_BRANCH_RULES],
+    ["an empty file", "", EMPTY_BRANCH_RULES],
+    ["an unchanged file", FILE, shown],
+    ["a file with a byte-order mark, without it", MARK + FILE, shown],
+    ["a file of only the mark, without it", MARK, EMPTY_BRANCH_RULES],
+    [
+      "a file that only sets the personal delete choice",
+      JSON.stringify({ ...RULES, deleteHeadAfterMerge: true }),
+      shown,
+    ],
+  ])("writes over %s", async (_label, raw, before) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
+    await saveSharedBranchRules("C:/repo", NEXT, before);
+    expect(vi.mocked(writeRepoBranchRules).mock.calls).toEqual([
+      ["C:/repo", WRITTEN],
+    ]);
+  });
+
+  it("writes over a hand-written file whose protections carry no id", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: [{ pattern: "main" }] }),
+    );
+    const before = await loadSharedBranchRules("C:/repo");
+    const next = { ...before, promotionBranches: ["qa"] };
+    await saveSharedBranchRules("C:/repo", next, before);
+    const { deleteHeadAfterMerge: _personal, ...file } = next;
+    expect(vi.mocked(writeRepoBranchRules).mock.calls).toEqual([
+      ["C:/repo", `${JSON.stringify(file, null, 2)}\n`],
+    ]);
+  });
+
+  it.each([
+    ["naming.enabled", { naming: { ...RULES.naming, enabled: false } }],
+    ["naming.pattern", { naming: { ...RULES.naming, pattern: "fix/*" } }],
+    ["naming.hint", { naming: { ...RULES.naming, hint: "feature/login" } }],
+    ["pattern", { protections: [{ ...rule, pattern: "dev" }] }],
+    ["blockDeletion", { protections: [{ ...rule, blockDeletion: false }] }],
+    ["blockForcePush", { protections: [{ ...rule, blockForcePush: true }] }],
+    ["requirePr", { protections: [{ ...rule, requirePr: false }] }],
+    [
+      "allowedMergeMethods",
+      { protections: [{ ...rule, allowedMergeMethods: ["merge", "squash"] }] },
+    ],
+    [
+      "an added protection",
+      { protections: [rule, { ...rule, id: "b", pattern: "release/*" }] },
+    ],
+    ["a promotion branch", { promotionBranches: ["staging", "qa"] }],
+  ])("refuses a file that differs in %s", async (_label, change) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ ...RULES, ...change }),
+    );
+    await expect(
+      saveSharedBranchRules("C:/repo", NEXT, shown),
+    ).rejects.toMatchObject({
+      message:
+        ".gitdesktop/branch-rules.json doesn't match the rules you started from",
+      nextStep:
+        "GitDesktop left the file as it is. Open Branch rules again to make your changes to its current rules.",
+    });
+    expect(writeRepoBranchRules).not.toHaveBeenCalled();
   });
 });
 

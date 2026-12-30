@@ -1,4 +1,5 @@
 import { GithubLogoIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
@@ -21,11 +22,13 @@ import { useRetryFocusRescue } from "@/features/conversations/ConversationListPa
 import { githubProtectionsToRules } from "@/lib/branch-rules/github";
 import { matchesGlob } from "@/lib/branch-rules/match";
 import {
+  rereadSharedBranchRules,
   useBranchRules,
   useSaveBranchRules,
   useSaveSharedBranchRules,
   useSharedBranchRules,
 } from "@/lib/branch-rules/queries";
+import { SharedBranchRulesError } from "@/lib/branch-rules/store";
 import {
   ALL_MERGE_METHODS,
   type BranchRulesConfig,
@@ -68,6 +71,9 @@ export function BranchRulesDialog({
     forgeFeatureReady(gh.data, "repoActions") && gh.data?.provider === "github";
   const [importing, setImporting] = useState(false);
   const [draft, setDraft] = useState<BranchRulesConfig>(EMPTY_BRANCH_RULES);
+  // The rules the draft was seeded from. A shared save is checked against these,
+  // never the query's data, which a refetch moves under an open draft.
+  const [shown, setShown] = useState<BranchRulesConfig>(EMPTY_BRANCH_RULES);
   const [testName, setTestName] = useState("");
   const patternInputId = useId();
   const hintInputId = useId();
@@ -83,32 +89,46 @@ export function BranchRulesDialog({
   const { hostRef, retryRef } = useRetryFocusRescue(open && unread);
   const saving = scope === "shared" ? saveShared : savePersonal;
 
-  // Seed the editable draft from the active scope when the dialog opens or the
-  // scope changes (switching scopes discards any unsaved edits in the other).
-  // During render, so a scope switch never paints the other scope's draft.
-  const [seededScope, setSeededScope] = useState<typeof scope | null>(null);
-  if (open && active.data && seededScope !== scope) {
-    setSeededScope(scope);
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (open && scope === "shared")
+      rereadSharedBranchRules(queryClient, repoPath);
+  }, [open, scope, repoPath, queryClient]);
+
+  // Seed the editable draft when the dialog opens, and once the rules of another
+  // scope or repository are there (which discards unsaved edits). A draft nobody has
+  // edited is still the object it was seeded with, and follows the data. During
+  // render, so no frame paints another scope's or repository's draft.
+  const seedFor = `${scope}:${repoPath}`;
+  const [seededFor, setSeededFor] = useState<string | null>(null);
+  if (
+    open &&
+    active.data &&
+    (seededFor !== seedFor || (draft === shown && shown !== active.data))
+  ) {
+    setSeededFor(seedFor);
     setDraft(active.data);
+    setShown(active.data);
   }
-  // Open-session token, reminted on every reseed: the dialog stays mounted and
-  // Cancel is live mid-save, so a settle closes only the draft that submitted.
-  // Dropped only in `!open`, never by a cleanup: an `<Activity>` hide runs those
-  // (and replays this effect on show, which `sessionScope` keeps from reminting).
+  // Open-session token, reminted for each scope and repository: the dialog stays
+  // mounted and Cancel is live mid-save, so a settle closes only the draft that
+  // submitted. Dropped only in `!open`, never by a cleanup: an `<Activity>` hide
+  // runs those (and replays this effect on show, which `sessionFor` keeps from
+  // reminting).
   const session = useRef<object | null>(null);
-  const sessionScope = useRef<typeof scope | null>(null);
+  const sessionFor = useRef<string | null>(null);
   useEffect(() => {
     if (!open) {
-      setSeededScope(null);
+      setSeededFor(null);
       session.current = null;
-      sessionScope.current = null;
+      sessionFor.current = null;
       return;
     }
-    if (session.current === null || sessionScope.current !== seededScope) {
+    if (session.current === null || sessionFor.current !== seededFor) {
       session.current = {};
-      sessionScope.current = seededScope;
+      sessionFor.current = seededFor;
     }
-  }, [open, seededScope]);
+  }, [open, seededFor]);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(active.data ?? null);
 
@@ -208,13 +228,16 @@ export function BranchRulesDialog({
   }
 
   // Pulls GitHub's branch protection rules into the draft (deduped by pattern),
-  // for the user to review and save. Read-only against GitHub.
+  // for the user to review and save. Read-only against GitHub. An answer that
+  // comes after the user left that draft is dropped, a failure included.
   async function importFromGitHub() {
+    const asked = session.current;
     setImporting(true);
     try {
       const mapped = githubProtectionsToRules(
         await ghBranchProtections(repoPath),
       );
+      if (session.current !== asked) return;
       if (mapped.length === 0) {
         toast.info(
           "No branch protection rules found on GitHub (reading them needs repo-admin access).",
@@ -230,7 +253,7 @@ export function BranchRulesDialog({
         `Imported ${mapped.length} rule${mapped.length === 1 ? "" : "s"} from GitHub — review and save`,
       );
     } catch (e) {
-      toastError(e);
+      if (session.current === asked) toastError(e);
     } finally {
       setImporting(false);
     }
@@ -244,14 +267,20 @@ export function BranchRulesDialog({
     const submitted = session.current;
     const savedShared = scope === "shared";
     try {
-      await saving.mutateAsync(draft);
+      await (savedShared
+        ? saveShared.mutateAsync({ config: draft, shown })
+        : savePersonal.mutateAsync(draft));
     } catch (e) {
+      const nextStep =
+        e instanceof SharedBranchRulesError
+          ? e.nextStep
+          : "Your changes are still here. Save again to retry.";
       toastComposedError({
         title: `Couldn't save ${savedShared ? "shared branch rules" : "branch rules"}: ${presentError(e).summary}`,
         // Truthful at settle: a closed (or reseeded) session has dropped the draft.
         description:
           submitted !== null && session.current === submitted
-            ? "Your changes are still here. Save again to retry."
+            ? nextStep
             : "Your changes weren't saved.",
         errors: [e],
       });
