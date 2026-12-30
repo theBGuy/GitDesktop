@@ -813,7 +813,8 @@
     "turnId": "t3",
     "outcome": "failed",
     "error": "Codex exited",
-    "endedAt": 4100
+    "endedAt": 4100,
+    "withheld": "hook"
   },
   {
     "kind": "rewound",

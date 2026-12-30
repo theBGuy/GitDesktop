@@ -93,7 +93,7 @@ export interface DraftContent {
  *  - `replaced`: something else took its place in the box;
  *  - `otherWindow`: another window wrote it into the same new-session draft;
  *  - `unread`, `stopped`: the agent it was sent to ended its turn, or was stopped, before it
- *    read it. */
+ *    read it. `unread` is also one that a hook of the user's refused while the turn goes on. */
 export type UnsentWhy =
   | "failed"
   | "answerFailed"

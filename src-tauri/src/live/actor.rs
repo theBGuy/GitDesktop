@@ -38,7 +38,7 @@ use super::contract::{
     Goal, Isolation, Item, Link, Meter, NewWorkspace, NoCheckpoint, Outcome, Paused, Permission,
     Phase, PlanState, Prompt, QueueOp, Queued, RemovingBy, Replied, Reply, Request, ResearchStyle,
     Seen, Sent, SessionEvent, SessionPatch, SessionRecord, Snapshot, SteerState, SubagentStatus,
-    TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Workspace, WorkspaceMode,
+    TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Withheld, Workspace, WorkspaceMode,
 };
 use super::driver::{
     Applied, Connection, DeltaField, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest,
@@ -423,7 +423,7 @@ impl LentFolders {
 #[derive(Debug, Clone)]
 pub(crate) struct Lent {
     pub record: SessionRecord,
-    /// The first message, for a commit's subject.
+    /// The first message that wasn't held back, for a commit's subject.
     pub first_prompt: String,
     /// The last commit the session recorded, else the one it began at.
     pub head: String,
@@ -846,6 +846,7 @@ pub(crate) fn spawn<H: Host>(
         ahead: HashSet::new(),
         until_failure: HashSet::new(),
         held: Vec::new(),
+        refused: Vec::new(),
         allowed: Vec::new(),
         allowed_paths: Vec::new(),
         others: Others::default(),
@@ -1214,6 +1215,7 @@ struct End {
     held: Vec<String>,
     /// The driver says that the agent never got the message.
     unread: bool,
+    withheld: Option<Withheld>,
 }
 
 impl End {
@@ -1225,6 +1227,7 @@ impl End {
             cost_usd: None,
             held: Vec::new(),
             unread: false,
+            withheld: None,
         }
     }
 
@@ -1254,6 +1257,8 @@ struct Running {
     on_its_way: bool,
     /// The driver has it, or the CLI started it.
     sent: bool,
+    /// Its message brings instructions.
+    instructed: bool,
     /// The agent has said or done something in it, so it has read the message.
     heard: bool,
     /// What the agent had been told before this turn, once `heard` moved that on.
@@ -1270,6 +1275,8 @@ struct Running {
     declined: bool,
     limit: bool,
     quiet: bool,
+    /// Its message is told to nobody.
+    withheld: Option<Withheld>,
     /// Its driver is done with it.
     end: Option<End>,
 }
@@ -1287,6 +1294,7 @@ impl Running {
             asked: false,
             on_its_way: false,
             sent: false,
+            instructed: false,
             heard: false,
             told_before: None,
             by_goal: false,
@@ -1296,6 +1304,7 @@ impl Running {
             declined: false,
             limit: false,
             quiet: false,
+            withheld: None,
             end: None,
         }
     }
@@ -1355,6 +1364,7 @@ struct Undecided {
     prompt: Prompt,
     sent_at: Option<i64>,
     by_goal: bool,
+    instructed: bool,
     has: Has,
 }
 
@@ -1414,7 +1424,8 @@ struct Actor<H> {
     cli_has: Option<Has>,
     /// What the instructions are for that the agent goes by: those it was last handed with a start,
     /// and before the first one those of a new conversation or of what a resumed one has read
-    /// (`goes_by`). `None` = no connection, or nobody knows, as after a refused start with some.
+    /// (`goes_by`). `None` = no connection, or nobody knows, as after a message that brought some
+    /// and was refused or never read.
     handed: Option<Mode>,
     /// The changes whose `Ask::Adjust` has no answer yet, in order.
     changing: Vec<Arc<SessionPatch>>,
@@ -1471,6 +1482,9 @@ struct Actor<H> {
     until_failure: HashSet<String>,
     /// Unread steers the CLI still has between two turns. It is about to start one with them.
     held: Vec<String>,
+    /// Steers a hook of the user's refused, as a connection that was given up still had to say.
+    /// `give_back` marks them.
+    refused: Vec<String>,
     /// What the user allowed for the whole session.
     allowed: Vec<Allowed>,
     /// The paths on the cards the user allowed, each with the turn of its card.
@@ -1682,9 +1696,10 @@ impl<H: Host> Actor<H> {
         });
         let record = self.session.record.clone();
         let _ = answer.send(Ok(Box::new(Lent {
+            // An agent reads in git's log what this becomes.
             first_prompt: shown
                 .clone()
-                .next()
+                .find(|turn| turn.withheld.is_none() && turn.trigger != Trigger::Continue)
                 .map(|turn| turn.prompt.text.clone())
                 .unwrap_or_default(),
             head: head.unwrap_or_else(|| record.workspace.base.clone()),
@@ -1999,6 +2014,7 @@ impl<H: Host> Actor<H> {
                 usage: None,
                 cost_usd: None,
                 ended_at: Some(self.host.now_ms()),
+                withheld: None,
             });
         }
         if !self.session.queue.is_empty() && self.session.paused.is_none() {

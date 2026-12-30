@@ -56,7 +56,7 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
         return next ? { ...turn, items: upserted(turn.items, next) } : turn;
       });
     case "turnEnded": {
-      const { outcome, error, usage, costUsd, endedAt } = event;
+      const { outcome, error, usage, costUsd, endedAt, withheld } = event;
       return withTurn(state, event.turnId, (turn) => ({
         ...turn,
         outcome,
@@ -64,6 +64,7 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
         usage,
         costUsd,
         endedAt,
+        withheld,
       }));
     }
     case "checkpointed":

@@ -197,6 +197,10 @@ export type Outcome = Stored<
   "done" | "declined" | "failed" | "stopped" | "interrupted"
 >;
 
+/** Why no agent is told a turn's message: each is told only that it was held back. The page shows
+ *  it all the same. */
+export type Withheld = Stored<"hook">;
+
 export interface Turn {
   id: string;
   index: number;
@@ -216,6 +220,7 @@ export interface Turn {
   /** Absent = running. */
   outcome?: Outcome;
   error?: string;
+  withheld?: Withheld;
   items: Item[];
   /** This turn only, like `costUsd`. */
   usage?: Usage;
@@ -549,6 +554,7 @@ export type SessionEvent =
       usage?: Usage;
       costUsd?: number;
       endedAt?: number;
+      withheld?: Withheld;
     }
   /** May repeat for one turn; the last one wins. */
   | { kind: "checkpointed"; turnId: string; checkpoint: Checkpoint }

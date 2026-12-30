@@ -656,6 +656,10 @@ impl<H: Host> Actor<H> {
         Some(match turn.outcome? {
             Outcome::Done => First::Done(answer_in(turn)),
             Outcome::Declined => First::Declined,
+            // The hook's own words are for the user.
+            Outcome::Failed if turn.withheld.is_some() => {
+                First::Failed("a hook of the user's blocked the request".into())
+            }
             Outcome::Failed if turn.items.iter().any(is_limit) => First::Limited,
             Outcome::Failed => First::Failed(turn.error.clone().unwrap_or_default()),
             Outcome::Stopped => First::Stopped,

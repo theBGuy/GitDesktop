@@ -2,6 +2,7 @@
 
 use super::steers::{plan, question};
 use super::*;
+use crate::live::contract::GoalState;
 
 fn native(id: &str, replaces: bool) -> DriverEvent {
     let id = id.to_string();
@@ -837,6 +838,31 @@ async fn a_side_chat_beside_a_first_turn_is_told_its_message_and_holds_nothing_u
     assert_eq!(text, "[one] what is it doing?");
 }
 
+/// Neither has a memory of its own here, so each is told all that was said.
+#[tokio::test]
+async fn a_copy_behind_a_blocked_message_doesnt_tell_it_either() {
+    let expected = format!("### Turn 1\nUser: one\n\n### Turn 2\n{HELD_BACK}");
+    let rig = Rig::after_a_blocked_one(PLAN).await;
+    let forked = rig.handle.fork(None).await.unwrap();
+    let copy = input(ForkKind::Fork, ForkWorkspace::Share, None);
+    let record = forked.record(&copy, "s2".into(), 7, None).unwrap();
+    let dir = rig.root.path().join("s2");
+    forked.create(&dir, &record).await.unwrap();
+    let script = Script::register(&record.conversations[&Agent::Claude].id);
+    let copied = Rig::at(rig.root, script, "s2").await;
+
+    let rig = Rig::after_a_blocked_one(EDIT).await;
+    let forked = rig.handle.side(None).await.unwrap();
+    let chat = side_by_side(rig, &forked).await;
+    for rig in [copied, chat] {
+        rig.host.world(|world| world.real_history = true);
+        rig.started("on").await;
+        let (text, turns) = rig.history(1).await;
+        assert!(!text.contains("pineapple"), "{text}");
+        assert_eq!(turns, expected);
+    }
+}
+
 /// Every turn after the first says only that GitDesktop asked the agent to go on.
 #[tokio::test]
 async fn a_side_chat_is_told_what_its_parent_works_toward() {
@@ -855,6 +881,84 @@ async fn a_side_chat_is_told_what_its_parent_works_toward() {
     chat.page.ended(1).await;
     chat.page.phase(Phase::Idle).await;
     assert_eq!(chat.logged().turns.len(), 1, "nor does it work toward it");
+}
+
+/// Each opens while the blocked turn is being saved, and the app quits before that is over.
+#[tokio::test]
+async fn a_side_chat_beside_a_blocked_goal_isnt_told_it() {
+    for behind_the_blocked_one in [true, false] {
+        let rig = Rig::new(EDIT).await;
+        let first = rig.turned("one").await;
+        let goal = json!({ "text": "All tests pass", "state": "active" });
+        rig.configure(json!({ "goal": goal })).await.unwrap();
+        rig.asked(2).await;
+        let _gate = rig.gate_checkpoints();
+        for event in held_back(Outcome::Failed) {
+            rig.emit(event).await;
+        }
+        rig.checkpoints_begun(2).await;
+        let at = (!behind_the_blocked_one).then_some(first);
+        let forked = rig.handle.side(at).await.unwrap();
+        let host = Arc::clone(&rig.host);
+        tokio::spawn(async move { host.fire(Timer::QuitCheckpoint).await });
+        let chat = side_by_side(rig, &forked).await;
+        chat.host.world(|world| world.real_history = true);
+        chat.started("why?").await;
+        let (text, turns) = chat.history(1).await;
+        assert!(!text.contains("All tests pass"), "{text}");
+        let mut expected = "### Turn 1\nUser: one".to_string();
+        if behind_the_blocked_one {
+            expected += &format!("\n\n### Turn 2\n{HELD_BACK}");
+        }
+        assert_eq!(turns, expected);
+    }
+}
+
+/// The app was killed between the two lines, or the chat reads its parent's log just then.
+#[tokio::test]
+async fn a_blocked_goal_isnt_told_before_its_end_is_written() {
+    for is_of_the_goal in [true, false] {
+        let rig = Rig::new(EDIT).await;
+        let first = rig.turned("one").await;
+        let goal = json!({ "goal": { "text": "All tests pass", "state": "active" } });
+        let blocked = match is_of_the_goal {
+            true => {
+                rig.configure(goal).await.unwrap();
+                rig.asked(2).await
+            }
+            false => {
+                let blocked = rig.started("two").await;
+                rig.configure(goal).await.unwrap();
+                blocked
+            }
+        };
+        for event in held_back(Outcome::Failed) {
+            rig.emit(event).await;
+        }
+        rig.page.ended(2).await;
+        rig.handle.shutdown().await;
+
+        let log = std::fs::read_to_string(rig.root.path().join("s1").join("log.jsonl")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        let is_end = |line: &&str| line.contains(r#""kind":"turnEnded""#);
+        let ends: Vec<_> = (0..lines.len()).filter(|at| is_end(&lines[*at])).collect();
+        let parent = rig.root.path().join("cut");
+        std::fs::create_dir(&parent).unwrap();
+        let cut = lines[..=ends[1]].join("\n") + "\n";
+        std::fs::write(parent.join("log.jsonl"), cut).unwrap();
+        let session = load(&parent).unwrap().unwrap();
+        let state = session.record.goal.as_ref().map(|goal| goal.state);
+        assert_eq!(state, Some(GoalState::Active), "its end isn't there");
+        assert_eq!(session.turns[1].withheld, Some(Withheld::Hook));
+
+        for (at, turns) in [(&blocked, 2), (&first, 1)] {
+            let (told, _, goal) = crate::live::actor::fork::turns_until(&parent, at);
+            assert_eq!(told.len(), turns);
+            let goal = goal.map(|goal| goal.text);
+            let expected = (!is_of_the_goal).then(|| "All tests pass".to_string());
+            assert_eq!(goal, expected, "{is_of_the_goal} {turns}");
+        }
+    }
 }
 
 /// "Why does it want that?", asked over the first thing the agent wants.

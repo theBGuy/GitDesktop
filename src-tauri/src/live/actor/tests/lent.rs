@@ -69,6 +69,49 @@ async fn a_lent_session_does_nothing_until_it_is_given_back() {
     assert!(rig.handle.give_back(SessionPatch::default()).await.is_err());
 }
 
+/// The commit that a session is kept as is named after the first message that wasn't blocked.
+#[tokio::test]
+async fn a_blocked_message_names_no_commit() {
+    for (next, first_prompt, subject) in [
+        (Some("Second words"), "Second words", "Second words"),
+        (None, "", "Agent session"),
+    ] {
+        let rig = Rig::new(EDIT).await;
+        rig.ends_held_back(plain_prompt("First words"), 1).await;
+        if let Some(next) = next {
+            rig.started(next).await;
+            rig.emit(turn_done(Outcome::Done)).await;
+            rig.page.checkpointed(2).await;
+            rig.page.phase(Phase::Idle).await;
+        }
+        let lent = tokio::time::timeout(HANG_GUARD, rig.handle.lend(false));
+        let lent = lent.await.expect("an answer").unwrap();
+        assert_eq!(lent.first_prompt, first_prompt);
+        // As the manager names it.
+        let named = checkpoint::subject(&lent.first_prompt, "Agent session");
+        assert_eq!(named, subject);
+    }
+}
+
+/// The words GitDesktop sends for a turn that was cut off are nobody's message.
+#[tokio::test]
+async fn going_on_after_a_blocked_message_names_no_commit() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("First words").await;
+    for event in held_back(Outcome::Interrupted) {
+        rig.emit(event).await;
+    }
+    rig.page.ended(1).await;
+    rig.page.phase(Phase::Idle).await;
+    rig.handle.go_on().await.unwrap();
+    rig.asked(2).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.checkpointed(2).await;
+    rig.page.phase(Phase::Idle).await;
+    let lent = tokio::time::timeout(HANG_GUARD, rig.handle.lend(false));
+    assert_eq!(lent.await.expect("an answer").unwrap().first_prompt, "");
+}
+
 /// The page keeps the text when the change is refused, and drops it when it isn't.
 #[tokio::test]
 async fn a_message_that_has_left_the_queue_cant_be_changed() {

@@ -463,6 +463,7 @@ impl LoadedSession {
                 usage,
                 cost_usd,
                 ended_at,
+                withheld,
             } => {
                 if let Some(turn) = self.turn(turn_id) {
                     turn.outcome = Some(*outcome);
@@ -470,6 +471,7 @@ impl LoadedSession {
                     turn.usage = usage.clone();
                     turn.cost_usd = *cost_usd;
                     turn.ended_at = *ended_at;
+                    turn.withheld = *withheld;
                 }
             }
             SessionEvent::Checkpointed {
@@ -593,7 +595,7 @@ mod tests {
 
     use serde_json::{json, Value};
 
-    use super::super::contract::Outcome;
+    use super::super::contract::{Outcome, Withheld};
     use super::*;
 
     fn fixture_events() -> Vec<SessionEvent> {
@@ -774,6 +776,25 @@ mod tests {
         assert_eq!(session.turns[0].outcome, Some(Outcome::Stopped));
         assert_eq!(session.turns[0].ended_at, Some(5));
         assert_eq!(session.seq, 3);
+    }
+
+    /// A reason of a newer build's doesn't read as none.
+    #[test]
+    fn why_a_message_was_held_back_survives_the_log() {
+        for (written, read) in [
+            (None, None),
+            (Some("hook"), Some(Withheld::Hook)),
+            (Some("of a newer build"), Some(Withheld::Unknown)),
+        ] {
+            let mut ended = json!({ "v": 2, "seq": 3, "at": 1, "kind": "turnEnded", "turnId": "t1",
+                "outcome": "failed" });
+            if let Some(written) = written {
+                ended["withheld"] = json!(written);
+            }
+            let dir = logged(&[turn_started("t1")]);
+            append_raw(&dir, format!("{ended}\n").as_bytes());
+            assert_eq!(loaded(&dir).turns[0].withheld, read, "{written:?}");
+        }
     }
 
     #[test]

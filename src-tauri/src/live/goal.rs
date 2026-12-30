@@ -123,7 +123,7 @@ pub(super) fn is_over_already(session: &LoadedSession, now: i64) -> bool {
 }
 
 /// The end of the goal that how `turn` ended is by itself.
-fn end_of(turn: &Turn) -> Option<Next> {
+pub(super) fn end_of(turn: &Turn) -> Option<Next> {
     let why = match turn.outcome? {
         Outcome::Done => return None,
         Outcome::Stopped => GoalWhy::User,

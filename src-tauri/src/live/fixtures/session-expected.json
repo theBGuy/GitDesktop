@@ -322,6 +322,7 @@
       "outcome": "failed",
       "error": "Codex exited",
       "endedAt": 4100,
+      "withheld": "hook",
       "hidden": true
     },
     {

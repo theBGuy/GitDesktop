@@ -62,6 +62,7 @@ impl<H: Host> Actor<H> {
             research_style: record.research_style,
             outcome: None,
             error: None,
+            withheld: None,
             items: Vec::new(),
             usage: None,
             cost_usd: None,
@@ -861,6 +862,7 @@ impl<H: Host> Actor<H> {
                 self.record(SessionEvent::TurnStarted { turn })?;
             }
         }
+        let instructed = instructions.is_some();
         let input = TurnInput {
             turn_id: id.clone(),
             text: self.host.turn_text(&prompt),
@@ -869,7 +871,7 @@ impl<H: Host> Actor<H> {
             instructions,
         };
         if let Some(turn) = &mut self.turn {
-            turn.asked = true;
+            (turn.asked, turn.instructed) = (true, instructed);
         }
         self.asks.push_back(Ask::Start {
             turn_id: id,
@@ -912,6 +914,7 @@ impl<H: Host> Actor<H> {
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
+                instructed: turn.instructed,
                 has: turn.has.clone(),
             });
         }
@@ -939,6 +942,7 @@ impl<H: Host> Actor<H> {
             prompt,
             sent_at,
             by_goal,
+            instructed,
             has,
         } = undecided;
         let Some(sent) = self.turn_record(&id).cloned() else {
@@ -975,7 +979,7 @@ impl<H: Host> Actor<H> {
         }
         let mut running = Running::new(new, prompt, has);
         (running.asked, running.sent, running.by_goal) = (true, true, by_goal);
-        running.sent_at = sent_at;
+        (running.sent_at, running.instructed) = (sent_at, instructed);
         if self.turn.is_some() {
             self.behind = Some(running);
         } else {
@@ -1032,6 +1036,7 @@ impl<H: Host> Actor<H> {
             usage: end.usage,
             cost_usd: end.cost_usd,
             ended_at: Some(self.host.now_ms()),
+            withheld: end.withheld,
         })
     }
 
@@ -1061,6 +1066,7 @@ impl<H: Host> Actor<H> {
         } else if turn.declined && end.outcome == Outcome::Done {
             end.outcome = Outcome::Declined;
         }
+        end.withheld = turn.withheld;
         let outcome = end.outcome;
         self.last_end = Some(outcome);
 
@@ -1085,12 +1091,20 @@ impl<H: Host> Actor<H> {
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
         self.log_meter(&turn.id, end.cost_usd)?;
-        let unread = end.unread;
+        // However it was cut off, no agent got a message that was held back.
+        let unread = end.unread || turn.withheld.is_some();
         self.end_turn(&turn.id, end)?;
-        // A message the agent never read is told again, and what came with it, its instructions
-        // above all. A driver that can't tell leaves it at a turn that was cut short before the
-        // agent said anything.
+        if turn.withheld.is_some() {
+            self.end_goal_with(&turn.id)?;
+        }
+        // What came with a message the agent never read is told again, its instructions above
+        // all, and so are its words unless they are withheld. A driver that can't tell leaves it
+        // at a turn that was cut short before the agent said anything.
         if unread {
+            if turn.instructed {
+                // The driver may still hold them, so the next message brings its own.
+                self.handed = None;
+            }
             let before = turn.told_before.take().unwrap_or_default();
             if turn.heard {
                 self.patch_conversation(self.agent, |c| c.last_turn_id = before.last_turn_id)?;

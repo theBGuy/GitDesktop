@@ -15,7 +15,7 @@ mod saved;
 mod steers;
 
 use super::super::fake::{self, Call, Script, HANG_GUARD};
-use super::super::prompts::instructions_for;
+use super::super::prompts::{self, instructions_for};
 use super::*;
 
 /// Waits for `found`, looking again after every change.
@@ -81,6 +81,8 @@ struct World {
     settings_read: usize,
     /// The instructions are the app's own.
     real_instructions: bool,
+    /// So are the history and what a message becomes.
+    real_history: bool,
     /// What instructions were last asked for.
     instructed_for: Option<(Access, Option<ResearchStyle>)>,
     /// What the agent was last told it switched to.
@@ -196,6 +198,9 @@ impl Host for TestHost {
     }
 
     fn turn_text(&self, prompt: &Prompt) -> String {
+        if self.world.lock().unwrap().real_history {
+            return prompts::turn_text(prompt);
+        }
         let blocks = prompt.context.iter().map(|block| match block {
             ContextBlock::Digest { body, .. } => format!("[{body}] "),
             ContextBlock::Answer { body, .. } => format!("({body}) "),
@@ -210,8 +215,11 @@ impl Host for TestHost {
         record: &SessionRecord,
         turns: &[Turn],
         after: Option<&str>,
-        _asks: &[Request],
+        asks: &[Request],
     ) -> Option<ContextBlock> {
+        if self.world.lock().unwrap().real_history {
+            return crate::live::digest::build(record, turns, after, asks);
+        }
         let from = after.map_or(0, |id| turns.iter().position(|t| t.id == id).unwrap() + 1);
         let unseen = turns[from..].iter().filter(|t| !t.hidden);
         let texts: Vec<&str> = unseen.map(|t| t.prompt.text.as_str()).collect();
@@ -711,6 +719,23 @@ fn turn_done(outcome: Outcome) -> DriverEvent {
         unread: false,
     }
 }
+
+/// How a turn ends whose message a hook of the user's stopped.
+fn held_back(outcome: Outcome) -> [DriverEvent; 2] {
+    let end = DriverEvent::TurnDone {
+        outcome,
+        error: Some("blocked by hook".into()),
+        usage: None,
+        cost_usd: None,
+        held_steers: Vec::new(),
+        unread: true,
+    };
+    let why = Withheld::Hook;
+    [DriverEvent::Withheld { why }, end]
+}
+
+/// What the history says in place of such a message.
+const HELD_BACK: &str = "(a hook of the user's blocked this message before it was answered)";
 
 fn exited(stderr_tail: &str) -> DriverEvent {
     DriverEvent::Exited {

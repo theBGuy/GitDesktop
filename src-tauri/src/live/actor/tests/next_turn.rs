@@ -1888,6 +1888,8 @@ enum Message {
     Unread,
     /// Its start fails.
     Refused,
+    /// A hook of the user's stops it.
+    Blocked,
 }
 use Message::*;
 
@@ -1947,6 +1949,12 @@ impl Rig {
                 self.script.called("interrupt", stops).await;
                 self.emit(turn_done(Outcome::Stopped)).await;
                 Outcome::Stopped
+            }
+            Blocked => {
+                for event in held_back(Outcome::Failed) {
+                    self.emit(event).await;
+                }
+                Outcome::Failed
             }
             Refused => Outcome::Failed,
         };
@@ -2036,6 +2044,57 @@ async fn another_pick_after_an_unread_first_message_brings_its_instructions() {
         let brings = who_is_instructed(between, &turns).await;
         assert_eq!(brings, [false, true], "{between:?} {lost:?}");
     }
+}
+
+/// Nobody read the second one either, so no turn that was told says what the agent goes by.
+#[tokio::test]
+async fn instructions_that_came_with_a_blocked_message_come_again() {
+    let plan = || json!({ "access": "plan" });
+    let (deep, brainstorm) = (|| research("deep"), || research("brainstorm"));
+    for (first, second, third) in [
+        (deep(), brainstorm(), brainstorm()),
+        (deep(), brainstorm(), deep()),
+        (plan(), deep(), deep()),
+    ] {
+        let turns = [
+            (first, Blocked),
+            (second, Blocked),
+            (third.clone(), Read),
+            (third, Read),
+        ];
+        let brings = who_is_instructed(Nothing, &turns).await;
+        assert_eq!(brings, [false, true, true, false], "{turns:?}");
+    }
+    // The connection was opened with those of the first one.
+    let brings = who_is_instructed(Nothing, &[(deep(), Blocked), (deep(), Read)]).await;
+    assert_eq!(brings, [false, false]);
+}
+
+/// Its call is under way when the CLI begins a turn of its own, so it gets another turn later.
+#[tokio::test]
+async fn instructions_of_a_message_blocked_behind_the_clis_turn_come_again() {
+    let rig = Rig::new(PLAN).await;
+    assert!(!rig.is_instructed(&research("deep"), Blocked).await);
+    rig.script.set_applied(Applied::Now);
+    rig.configure(research("brainstorm")).await.unwrap();
+    rig.script.hold("startTurn");
+    rig.send_and_forget("two");
+    rig.asked(2).await;
+    assert!(rig.brings(2).await.0);
+    rig.emit(cli_turn(Some("woke"))).await;
+    rig.look().await;
+    rig.script.release("startTurn");
+    rig.look().await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.look().await;
+    rig.page.phase(Phase::Idle).await;
+    let last = rig.logged().turns.pop().unwrap();
+    assert_eq!(last.withheld, Some(Withheld::Hook));
+    rig.script.release("startTurn");
+    assert!(rig.is_instructed(&research("brainstorm"), Read).await);
 }
 
 /// Its agent has read nothing, so nobody knows what it holds.

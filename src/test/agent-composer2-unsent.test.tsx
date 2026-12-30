@@ -297,9 +297,13 @@ describe("what a press sends", () => {
 
 describe("a message that its agent never read", () => {
   it.each([
-    ["unread", "claude", "Claude has finished, so this wasn't sent."],
+    ["unread", "claude", "Claude didn't read this, so it came back to you."],
     ["stopped", "codex", "Codex was stopped, so this wasn't sent."],
-    ["unread", "unknown", "The agent has finished, so this wasn't sent."],
+    [
+      "unread",
+      "unknown",
+      "The agent didn't read this, so it came back to you.",
+    ],
   ] as const)("says why it came back (%s, %s)", async (why, agent, note) => {
     await drawComposer([busy()]);
     act(() =>

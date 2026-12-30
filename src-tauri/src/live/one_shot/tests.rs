@@ -240,6 +240,7 @@ fn line(event: &DriverEvent) -> String {
         DriverEvent::NativeId { id, replaces } => format!("native {id} replaces={replaces}"),
         DriverEvent::Note { code, text } => format!("note {code}: {text}"),
         DriverEvent::Fresh { reason } => format!("fresh: {reason}"),
+        DriverEvent::Withheld { why } => format!("withheld {why:?}"),
         DriverEvent::TurnDone {
             outcome,
             error,
@@ -1042,6 +1043,46 @@ async fn only_the_exact_sentence_at_the_start_means_a_lost_conversation() {
     );
 }
 
+#[tokio::test]
+async fn a_message_a_hook_stopped_is_no_answer() {
+    let blocked =
+        "UserPromptSubmit operation blocked by hook:\nNot this one\n\nOriginal prompt: hi";
+    let stopped = "Operation stopped by hook: Not this one";
+    for text in [blocked, stopped] {
+        // The conversation exists all the same.
+        let lines = one_turn(Agent::Claude, None, vec![done(text)]).await;
+        assert!(lines[0].starts_with("native "), "{lines:?}");
+        let end = format!("Failed unread: {text}");
+        assert_eq!(lines[1..], ["withheld Hook".to_string(), end], "{text}");
+
+        // An answer that quotes it was streamed, or came after a step.
+        let quoted = [delta(&text[..9]), tool("read", Some("a.txt"))];
+        for before in quoted {
+            let lines = one_turn(Agent::Claude, None, vec![before, done(text)]).await;
+            assert_eq!(lines.last().unwrap(), "Done", "{lines:?}");
+            let answers = |line: &String| line.starts_with("final ") && line.contains(&text[..9]);
+            assert!(lines.iter().any(answers), "{lines:?}");
+        }
+        let lines = one_turn(Agent::Copilot, None, vec![done(text)]).await;
+        assert_eq!(lines.last().unwrap(), "Done", "{lines:?}");
+    }
+}
+
+/// The runner reads such words as Claude's usage limit, and hands them on as an error.
+#[tokio::test]
+async fn a_hook_that_names_a_limit_is_no_limit() {
+    let text = "Operation stopped by hook: Daily limit reached, resets tomorrow";
+    let lines = one_turn(Agent::Claude, None, vec![bad(text)]).await;
+    assert!(lines[0].starts_with("native "), "{lines:?}");
+    let end = format!("Failed unread $0.5: {text}");
+    assert_eq!(lines[1..], ["withheld Hook".to_string(), end]);
+
+    // Claude had begun to answer, so it is no word of a hook's.
+    let lines = one_turn(Agent::Claude, None, vec![delta("a"), bad(text)]).await;
+    assert!(lines.contains(&format!("note limit: {text}")), "{lines:?}");
+    assert!(!lines.contains(&"withheld Hook".into()), "{lines:?}");
+}
+
 /// The runner says so in five places, each before it reads a stored cancel and starts the CLI.
 #[tokio::test]
 async fn a_conversation_the_runner_gives_up_never_starts() {
@@ -1142,10 +1183,11 @@ async fn no_event_shows_a_servers_secrets() {
     let shown = "[hidden] [hidden] [hidden] [hidden] https://x.example/[hidden] [hidden] readable";
     let mut asked = plan();
     asked.mcp = vec![ResolvedMcp(holding)];
-    let ends: [fn(String) -> RunEnd; 3] = [
+    let ends: [fn(String) -> RunEnd; 4] = [
         |text| Ok(Some(ReviewEvent::error(format!("stderr: {text}")))),
         |text| Ok(Some(bad(&text))),
         |text| Err(AppError::Command(text)),
+        |text| Ok(Some(done(&format!("Operation stopped by hook: {text}")))),
     ];
     for end in ends {
         let open = request(Agent::Claude, Some(OLD), asked.clone());
@@ -1157,6 +1199,8 @@ async fn no_event_shows_a_servers_secrets() {
         });
         let lines = rig.turn("hi", asked.clone()).await.join("\n");
         assert!(!lines.contains("MARK"), "{lines}");
+        let is_by_hook = lines.contains("stopped by hook");
+        assert_eq!(lines.contains("withheld Hook"), is_by_hook, "{lines}");
         assert_eq!(
             lines.matches(shown).count(),
             2,

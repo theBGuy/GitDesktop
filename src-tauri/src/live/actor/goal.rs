@@ -17,6 +17,10 @@ pub(super) fn subject_of(turns: &[Turn], id: &str) -> String {
     let fallback = "Agent turn";
     let mut at = turns.iter().position(|turn| turn.id == id);
     while let Some(turn) = at.map(|at| &turns[at]) {
+        // An agent reads the subject in git's log.
+        if turn.withheld.is_some() {
+            break;
+        }
         let earlier = &turns[..at.unwrap_or_default()];
         let goal = turn.prompt.context.iter().find_map(|block| match block {
             ContextBlock::Goal { body, .. } if turn.trigger == Trigger::Goal => Some(body),
@@ -132,6 +136,18 @@ impl<H: Host> Actor<H> {
         match goal::ended(&self.session, state, why, said) {
             Some(goal) => self.set_goal(Some(goal)),
             None => Ok(()),
+        }
+    }
+
+    /// Together with a turn whose message was held back. The goal is most often that message, so
+    /// nobody may be told it while the turn is saved, or while a request stays open.
+    pub(super) fn end_goal_with(&mut self, turn_id: &str) -> AppResult<()> {
+        if self.goal_block(turn_id).is_none() {
+            return Ok(());
+        }
+        match self.turn_record(turn_id).and_then(goal::end_of) {
+            Some(Next::End(state, why, said)) => self.end_goal(state, why, said),
+            _ => Ok(()),
         }
     }
 

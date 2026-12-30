@@ -658,6 +658,17 @@ pub enum Outcome {
     Unknown,
 }
 
+/// Why no agent is told a turn's message: each is told only that it was held back. The page shows
+/// it all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Withheld {
+    /// A hook of the user's own stopped it.
+    Hook,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
@@ -685,6 +696,8 @@ pub struct Turn {
     pub outcome: Option<Outcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
     #[serde(deserialize_with = "known_items")]
     pub items: Vec<Item>,
     /// This turn only, like `cost_usd`.
@@ -1402,6 +1415,8 @@ pub enum SessionEvent {
         cost_usd: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         ended_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        withheld: Option<Withheld>,
     },
     /// May repeat for one turn; the last one wins.
     Checkpointed {
@@ -2139,6 +2154,7 @@ mod tests {
             Done = "done", Declined = "declined", Failed = "failed", Stopped = "stopped",
             Interrupted = "interrupted",
         }
+        Withheld { Hook = "hook" }
         LineSide { Old = "old", New = "new" }
         NoCheckpoint { NoChanges = "noChanges", Refused = "refused" }
         ToolKind {
@@ -2352,7 +2368,8 @@ mod tests {
             "id": "t", "index": 1, "startedAt": 1, "endedAt": 2, "trigger": "queue",
             "nativeId": "n", "prompt": prompt(), "agent": "codex", "model": "m",
             "effort": "high", "access": "research", "permission": "full",
-            "researchStyle": "brainstorm", "outcome": "failed", "error": "e", "items": items(),
+            "researchStyle": "brainstorm", "outcome": "failed", "error": "e",
+            "withheld": "hook", "items": items(),
             "usage": usage(), "costUsd": 0.5, "before": "b", "checkpoint": checkpoints()[0],
             "hidden": true,
         })
@@ -2392,7 +2409,7 @@ mod tests {
             }),
             json!({
                 "kind": "turnEnded", "turnId": "t", "outcome": "done", "error": "e",
-                "usage": usage(), "costUsd": 0.5, "endedAt": 2,
+                "usage": usage(), "costUsd": 0.5, "endedAt": 2, "withheld": "hook",
             }),
             json!({ "kind": "checkpointed", "turnId": "t", "checkpoint": checkpoints()[2] }),
             json!({ "kind": "requestOpened", "request": requests()[0] }),

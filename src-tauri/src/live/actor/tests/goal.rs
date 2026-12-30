@@ -209,6 +209,8 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
             turn["prompt"]["context"] = json!([more]);
         } else if more == "hidden" {
             turn["hidden"] = json!(true);
+        } else if more == "withheld" {
+            turn["withheld"] = json!("hook");
         }
         serde_json::from_value(turn).unwrap()
     };
@@ -222,6 +224,7 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
     let first = |title: &str| turn("a", user, "Plan this:\nadd x", plan(title));
     let none = || Value::Null;
     let hidden = || json!("hidden");
+    let withheld = || json!("withheld");
     for (turns, subject) in [
         (vec![turn("a", user, "Fix it\nnow", none())], "Fix it"),
         (
@@ -280,6 +283,15 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
         (
             vec![turn("a", cont, "It was cut off.", none())],
             "It was cut off.",
+        ),
+        // An agent reads these in git's log, so none has the words that were held back.
+        (vec![turn("a", user, "Fix it", withheld())], "Agent turn"),
+        (
+            vec![
+                turn("a", user, "Fix it", withheld()),
+                turn("b", cont, "It was cut off.", none()),
+            ],
+            "Agent turn",
         ),
     ] {
         let last = turns.last().unwrap().id.clone();
@@ -944,6 +956,76 @@ async fn a_turn_that_fails_ends_the_goal() {
     assert_eq!(rig.goal_ends().await, stopped(GoalWhy::Failed));
     assert_eq!(rig.logged().turns.len(), 1);
     assert!(rig.script.names().is_empty());
+}
+
+/// Its message holds the goal's own words.
+#[tokio::test]
+async fn a_blocked_goal_ends_and_isnt_told_again() {
+    let rig = Rig::at_the_goal().await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    assert_eq!(rig.goal_ends().await, stopped(GoalWhy::Failed));
+    rig.host.world(|world| world.real_history = true);
+    rig.started("two").await;
+    let text = rig.asks(2).await;
+    assert!(
+        text.ends_with(&format!("### Turn 1\n{HELD_BACK}")),
+        "{text}"
+    );
+    assert!(!text.contains(GOAL), "{text}");
+}
+
+/// The request keeps the goal from its next step, not the user from their next message.
+#[tokio::test]
+async fn a_blocked_goal_isnt_told_while_a_subagent_asks() {
+    let rig = Rig::new(EDIT).await;
+    let first = rig.started("one").await;
+    rig.has_a_memory().await;
+    let kid = json!({ "type": "subagent", "id": "kid", "name": "kid", "status": "running" });
+    let item = serde_json::from_value(kid).unwrap();
+    rig.emit(DriverEvent::Item { item }).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.checkpointed(1).await;
+    rig.page.phase(Phase::Idle).await;
+    rig.goal_is(GOAL, "active").await.unwrap();
+    rig.asked(2).await;
+    rig.emit(approval("r", Some("kid"))).await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.page.checkpointed(2).await;
+    rig.page.phase(Phase::Idle).await;
+    let asks = rig.look().await.requests;
+    let asks: Vec<_> = asks.iter().filter_map(|request| request.id()).collect();
+    assert_eq!(asks, [format!("{first}/r")]);
+
+    rig.host.world(|world| world.real_history = true);
+    rig.started("two").await;
+    let text = rig.asks(3).await;
+    assert!(!text.contains(GOAL), "{text}");
+    assert!(
+        text.ends_with(&format!("### Turn 2\n{HELD_BACK}")),
+        "{text}"
+    );
+    let logged = rig.logged();
+    let mut context = logged.turns[2].prompt.context.iter();
+    assert!(!context.any(|block| matches!(block, ContextBlock::Goal { .. })));
+    assert_eq!(logged.record.goal, None, "the message left it");
+}
+
+#[tokio::test]
+async fn a_blocked_message_from_before_the_goal_leaves_it() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.has_a_memory().await;
+    rig.goal_is(GOAL, "active").await.unwrap();
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.page.ended(1).await;
+    assert!(rig.asks(2).await.ends_with(FIRST));
+    assert_eq!(rig.how(), (GoalState::Active, None));
 }
 
 #[tokio::test]
