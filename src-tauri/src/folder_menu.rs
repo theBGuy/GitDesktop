@@ -586,8 +586,8 @@ mod platform {
     /// As with the icon, this and the rest of both entries.
     const TEXT: &str = "Open in GitDesktop";
     const TRY_EXEC: &str = "TryExec=";
-    /// How much of a file is read. Every file of ours is far smaller, so one that is cut off here
-    /// can't equal ours and reads as changed.
+    /// The longest file that is read. Every file of ours is far smaller. A longer one reads as
+    /// empty, since its first part could name a program that the whole of it doesn't.
     const READS_AT_MOST: u64 = 1 << 20;
 
     pub(super) const CANT_HOLD: &str =
@@ -914,8 +914,9 @@ mod platform {
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
-            .and_then(|file| file.take(READS_AT_MOST).read_to_end(&mut bytes));
+            .and_then(|file| file.take(READS_AT_MOST + 1).read_to_end(&mut bytes));
         match read {
+            Ok(length) if length as u64 > READS_AT_MOST => Ok(Some(Vec::new())),
             Ok(_) => Ok(Some(bytes)),
             Err(e) if is_missing(&e) => Ok(None),
             Err(e) => Err(unanswered(e.kind() == ErrorKind::PermissionDenied)),
@@ -3239,12 +3240,46 @@ Exec="/opt/my apps/gitdesktop" --from-folder-menu %F
     ];
 
     #[test]
-    fn a_file_is_read_up_to_a_limit() {
+    fn a_file_longer_than_the_limit_reads_as_empty() {
         let place = fresh_place();
-        for (size, reads) in [(0, 0), (1 << 20, 1 << 20), ((1 << 20) + 1, 1 << 20)] {
+        for (size, reads) in [(0, 0), (1 << 20, 1 << 20), ((1 << 20) + 1, 0)] {
             place.put(ICON, vec![b'x'; size]);
             let bytes = read(&place.at(ICON)).unwrap().unwrap();
             assert_eq!(bytes.len(), reads, "of {size}");
+        }
+    }
+
+    #[test]
+    fn an_entry_longer_than_the_limit_names_no_program() {
+        for (name, at, other) in [(DOLPHIN, 1, THUNAR), (THUNAR, 2, DOLPHIN)] {
+            let place = place().turned_on();
+            let shorter = place.gone();
+            let named = shorter.with_file_name("gitdesktop2");
+            std::fs::write(&named, "app").unwrap();
+            assert!(is_gone(&shorter) && !is_gone(&named));
+
+            // A comment ahead of it moves the limit to the end of the shorter path.
+            let entry = place.setup.files(&named).unwrap()[at].bytes.clone();
+            let entry = String::from_utf8(entry).unwrap();
+            let shorter_ends = entry.find("gitdesktop2\n").unwrap() + "gitdesktop".len();
+            let comment = "x".repeat((1 << 20) - shorter_ends - "#\n".len());
+            let entry = format!("#{comment}\n{entry}");
+            let cut_off = &entry.as_bytes()[..1 << 20];
+            assert_eq!(own_program(entry.as_bytes()), Some(named), "{name}");
+            assert_eq!(own_program(cut_off), Some(shorter), "{name}");
+
+            place.put(name, &entry);
+            for with_the_other in [true, false] {
+                if !with_the_other {
+                    place.remove(other);
+                }
+                let before = place.dump();
+                place.setup.refresh();
+                assert!(place.setup.watch.seen().is_empty(), "{name}");
+                assert!(place.dump() == before, "{name}");
+            }
+            let read = read(&place.at(name)).unwrap().unwrap();
+            assert_eq!(own_program(&read), None, "{name}");
         }
     }
 

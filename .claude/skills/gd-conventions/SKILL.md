@@ -1503,8 +1503,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Two answers each drop every segment of that repository and toast once: gone
   (the backend answers not a directory or not a repository, or answers another
   root) and refused (git answers and the folder cannot be opened: its fatal exit,
-  or a working tree it names that is not a directory). A check that fails any
-  other way, or passes the 10 s, drops nothing, lands nothing and toasts once.
+  or a working tree it names that is not a directory, whose name ends in a line
+  break, or whose path isn't valid Unicode). A check that fails any other way, or
+  passes the 10 s, drops nothing, lands nothing and toasts once.
   All three act only while their press is still the current one. When the
   repository's cached remotes list no longer holds `upstream`, a landing on a
   segment stamped upstream applies no lens, drops the restored remote pull

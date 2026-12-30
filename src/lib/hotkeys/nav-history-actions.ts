@@ -72,7 +72,8 @@ const targetName = (target: NavSegmentTarget) =>
  *  root. "gone" when the backend answered not a directory or not a repository
  *  (`notARepo`), or another root. "refused" when git answered and the folder cannot
  *  be opened: kind `git` with git's fatal exit 128, or kind `command`, which this
- *  check returns only for a working tree git names that is not a directory.
+ *  check returns only for a working tree git names that is not a directory, whose
+ *  name ends in a line break, or whose path isn't valid Unicode.
  *  "unknown" for every other rejection, a killed or crashed git included.
  *  Never rejects. */
 async function classifyTarget(repoPath: string): Promise<NavTargetCheck> {
