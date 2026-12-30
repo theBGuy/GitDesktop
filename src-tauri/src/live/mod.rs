@@ -5,7 +5,7 @@ mod acp;
 mod actor;
 mod artifacts;
 pub(crate) mod asks_text;
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod claude;
 mod codex;
 pub(crate) mod commands;

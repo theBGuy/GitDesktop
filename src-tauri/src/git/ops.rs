@@ -12,11 +12,15 @@ use crate::git::commit::{
 };
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
+use crate::git::junction_guard::{
+    self, refuse_paused, refuse_stashing, Ff, OwnStash, Paused, Writes,
+};
+use crate::git::junctions::TakenOut;
 use crate::git::runner::{
-    acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_mutating,
-    run_git_mutating_raw, run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input,
-    subcommand_of, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY,
-    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_mutating, run_git_raw,
+    run_git_raw_env, run_git_raw_index_retry, run_git_raw_input, subcommand_of,
+    with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT,
+    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{
     CommitDate, FileDiff, RebaseStop, RepoOpState, RewriteStep, StashEntry, TagInfo,
@@ -1551,8 +1555,12 @@ pub async fn git_op_abort(
 /// tests can drive it.
 pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
     validate_op(op)?;
-    let out =
-        run_git_mutating_raw(state, repo_path, &[op, "--abort"], op_abort_timeout(op)).await?;
+    let out = {
+        let domain = state.working_tree_lock(repo_path).await;
+        let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label(op)).await?;
+        refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
+        run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
+    };
     if out.code != 0 {
         return Err(AppError::Git {
             code: out.code,
@@ -1675,6 +1683,7 @@ pub(crate) async fn op_continue(
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    refuse_paused(repo_path, "Continue", op, Paused::Continue).await?;
     // Ahead of the continue: the question belongs to the press, and the user's `pre-commit`,
     // which git runs before it finds the commit empty, can take minutes.
     let empty = match op {
@@ -2371,6 +2380,14 @@ pub(crate) async fn git_reset_core_expecting_upstream(
             RESET_UPSTREAM_PIN_MISUSED.to_string(),
         ));
     }
+    // Ahead of the collision check, whose advice for a path behind a junction would delete the
+    // file that the junction leads to.
+    let reset = Writes::Reset {
+        to: &peeled,
+        only: &[],
+        recurses: true,
+    };
+    junction_guard::refuse(&repo_path, "Reset", &[reset]).await?;
     refuse_untracked_reset_collisions(&repo_path, &peeled).await?;
     let cas = expected_ref.cas_ref(&repo_path).await?;
     // The swapped ref's own value, never HEAD's dereferenced one. `None` is an unborn
@@ -2532,14 +2549,26 @@ pub async fn git_checkout_commit(
     repo_path: String,
     hash: String,
 ) -> AppResult<()> {
+    git_checkout_commit_core(&state, repo_path, hash).await
+}
+
+pub(crate) async fn git_checkout_commit_core(
+    state: &AppState,
+    repo_path: String,
+    hash: String,
+) -> AppResult<()> {
     validate_hash(&hash)?;
-    run_git_mutating(
-        &state,
-        &repo_path,
-        &["switch", "--detach", &hash],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
+    let domain = state.working_tree_lock(&repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("switch")).await?;
+    let to = Writes::Move {
+        to: &hash,
+        recurses: true,
+    };
+    junction_guard::refuse(&repo_path, "Checkout", &[to]).await?;
+    let args = ["switch", "--detach", &hash];
+    run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
     Ok(())
 }
 
@@ -2608,6 +2637,12 @@ pub(crate) async fn git_revert_core(
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    let picks = Writes::Picks {
+        commits: std::slice::from_ref(&hash),
+        is_revert: true,
+        mainline: mainline.as_deref().and_then(|n| n.parse().ok()),
+    };
+    junction_guard::refuse(&repo_path, "Revert", &[picks]).await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
     let of = commit_named(&repo_path, &hash).await;
     let landing = match &of {
@@ -2676,6 +2711,12 @@ pub(crate) async fn git_cherry_pick_core(
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    let picks = Writes::Picks {
+        commits: std::slice::from_ref(&hash),
+        is_revert: false,
+        mainline: mainline.as_deref().and_then(|n| n.parse().ok()),
+    };
+    junction_guard::refuse(&repo_path, "Cherry-pick", &[picks]).await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
     let of = commit_named(&repo_path, &hash).await;
     let landing = match &of {
@@ -2762,6 +2803,24 @@ pub struct CherryPickRangeResult {
 enum FailedStep {
     Pick,
     Skip,
+}
+
+/// What a user reads of a rollback that the look for links stopped, `said` being the look's own
+/// error. That one ends as for a step that changed nothing and can be tried again.
+fn what_stopped_the_rollback(said: &str) -> String {
+    let over_a_link = " Nothing was changed. Delete the link itself, not the folder it leads to, \
+                       then try again.";
+    if let Some(link) = said.strip_suffix(over_a_link) {
+        let which = match link.contains(" Also in the way: ") {
+            true => "each link",
+            false => "the link",
+        };
+        return format!("{link}\nDelete {which} itself, not the folder it leads to.");
+    }
+    match said.split_once(", so nothing was changed. Try again in a moment.\n") {
+        Some((look, why)) => format!("{look}.\n{why}"),
+        None => said.to_string(),
+    }
 }
 
 /// Shapes range failures while preserving the existing pick-failure shapes.
@@ -3018,6 +3077,19 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
         )));
     };
 
+    let writes = [
+        Writes::Move {
+            to: &target_tip,
+            recurses: true,
+        },
+        Writes::Picks {
+            commits: hashes,
+            is_revert: false,
+            mainline: mainline.as_deref().and_then(|n| n.parse().ok()),
+        },
+    ];
+    junction_guard::refuse(repo_path, "Cherry-pick", &writes).await?;
+
     // Journal a pending entry AFTER the guards + state capture, BEFORE the first
     // mutation. Best-effort: a journal failure returns None and the op proceeds.
     // Runs under the lock (app-data I/O, not git) because the anchors it records
@@ -3190,7 +3262,19 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
             // unsaved, neither the reset nor the switch runs over them.
             let edits = set_aside_edits(repo_path, aborted).await;
             let unsaved = edits == MeanwhileEdits::Unsaved;
-            let reset_ok = if unsaved {
+            // The reset also writes files marked assume-unchanged, which no pick asks about.
+            let back = Writes::Reset {
+                to: &target_tip,
+                only: &[],
+                recurses: true,
+            };
+            let over_link = match switched && !unsaved {
+                true => junction_guard::refuse(repo_path, "Rollback", &[back])
+                    .await
+                    .err(),
+                false => None,
+            };
+            let reset_ok = if unsaved || over_link.is_some() {
                 false
             } else if switched {
                 run_git(
@@ -3238,6 +3322,11 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
             } else if unsaved {
                 format!(
                     "The cherry-pick failed and its automatic rollback also failed.\n{target_branch} may still carry the commits applied so far; its tip before this run was {target_tip}.\nThe working tree has uncommitted changes that may be yours, so the rollback stopped and you are still on {target_branch}. Save or stash them first, then run git cherry-pick --abort if a pick is still in progress, or git reset --hard {target_tip} on {target_branch} to restore it."
+                )
+            } else if let Some(over_link) = &over_link {
+                let stopped = what_stopped_the_rollback(&over_link.to_string());
+                format!(
+                    "The cherry-pick failed and its automatic rollback also failed.\n{target_branch} may still carry the commits applied so far; its tip before this run was {target_tip}.\n{stopped}\nOnly when no link is in the way, run git cherry-pick --abort if a pick is still in progress, or git reset --hard {target_tip} on {target_branch} to restore it."
                 )
             } else {
                 format!(
@@ -3325,40 +3414,90 @@ pub(crate) async fn git_discard_all_core(state: &AppState, repo_path: String) ->
     )
     .await?;
     let untracked = discard_all_untracked(&status_out.stdout)?;
+    let mut entries: Vec<_> = untracked
+        .into_iter()
+        .map(|path| {
+            let rel = discard_rel_path(&path).map_err(|why| discard_refusal(&path, why))?;
+            Ok((path, rel))
+        })
+        .collect::<AppResult<_>>()?;
 
-    if !untracked.is_empty() {
-        let top = top.clone();
-        let entries: Vec<_> = untracked
-            .into_iter()
-            .map(|path| {
-                let rel = discard_rel_path(&path).map_err(|why| discard_refusal(&path, why))?;
-                Ok((path, rel))
-            })
-            .collect::<AppResult<_>>()?;
-        tauri::async_runtime::spawn_blocking(move || trash_entries(&top, &entries))
-            .await
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
-    }
+    let behind = entries_behind_links(&top, &entries).await?;
+    let writes = [
+        Writes::Reset {
+            to: "HEAD",
+            only: &[],
+            recurses: false,
+        },
+        Writes::Files(&behind),
+    ];
+    let taken = junction_guard::take_out(&top, "Discard", &writes).await?;
+    // The link was the change there: what it leads to is none of this checkout's.
+    entries.retain(|(_, rel)| !taken.took(&Path::new(&top).join(rel)));
 
-    let head_exists = run_git_raw(
-        Some(&top),
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?
-    .code
-        == 0;
-    if head_exists {
-        // The confirm promises registered submodules keep their inner files; `submodule.recurse`
-        // would make the reset wipe them.
-        run_git(
+    // From here on every error leaves through `end_discard`.
+    let discarded = async {
+        if !entries.is_empty() {
+            let top = top.clone();
+            tauri::async_runtime::spawn_blocking(move || trash_entries(&top, &entries))
+                .await
+                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
+        }
+
+        let head_exists = run_git_raw(
             Some(&top),
-            &["reset", "--hard", "--no-recurse-submodules", "HEAD"],
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
             DEFAULT_TIMEOUT,
         )
-        .await?;
+        .await?
+        .code
+            == 0;
+        if head_exists {
+            // The confirm promises registered submodules keep their inner files;
+            // `submodule.recurse` would make the reset wipe them.
+            run_git(
+                Some(&top),
+                &["reset", "--hard", "--no-recurse-submodules", "HEAD"],
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
+        }
+        Ok(())
+    };
+    let discarded = discarded.await;
+    end_discard(taken, discarded).await
+}
+
+/// The untracked entries that are reached through a link, without a slash at their end. Only
+/// Windows has a link that git lists files behind.
+async fn entries_behind_links(top: &str, entries: &[(String, String)]) -> AppResult<Vec<String>> {
+    if cfg!(not(windows)) || entries.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let top = top.to_string();
+    let rels: Vec<_> = entries.iter().map(|(_, rel)| rel.clone()).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut behind = Vec::new();
+        for rel in rels {
+            if linked_component(&top, &rel, false)? {
+                behind.push(rel.trim_end_matches('/').to_string());
+            }
+        }
+        Ok(behind)
+    })
+    .await
+    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
+}
+
+/// The links that a discard took out stay gone when it worked, and are made again when it didn't.
+async fn end_discard(taken: TakenOut, discarded: AppResult<()>) -> AppResult<()> {
+    match discarded {
+        Ok(()) => {
+            taken.done();
+            Ok(())
+        }
+        Err(e) => Err(junction_guard::put_back_into(taken, e).await),
+    }
 }
 
 #[tauri::command]
@@ -3376,6 +3515,14 @@ pub(crate) async fn git_stash_all_core(state: &AppState, repo_path: String) -> A
     refuse_mid_op(&repo_path).await?;
 
     let excludes = reserved_stash_excludes(&repo_path).await?;
+    let mut writes = vec![Writes::STASH_PUSH];
+    if !excludes.is_empty() {
+        writes.push(Writes::Untracked {
+            only: &[],
+            except: &excludes,
+        });
+    }
+    junction_guard::refuse(&repo_path, "Stash", &writes).await?;
     // The common path keeps the exact argv it always had, on every platform.
     if excludes.is_empty() {
         run_git(
@@ -3695,6 +3842,7 @@ pub(crate) async fn git_discard_paths_core(
     let mut seen = std::collections::HashSet::new();
     let mut trash = Vec::new();
     let mut tracked = Vec::new();
+    let mut restored = Vec::new();
     for (p, rel) in paths.into_iter().zip(relative) {
         if !seen.insert(rel.clone()) {
             continue;
@@ -3705,6 +3853,7 @@ pub(crate) async fn git_discard_paths_core(
             // Literal pathspecs: a `[slug]`-style path would otherwise also restore its
             // glob-siblings. Trash entries instead use normalized filesystem names.
             tracked.push(crate::git::pathspec::literal(&rel));
+            restored.push(rel);
         }
     }
 
@@ -3727,22 +3876,35 @@ pub(crate) async fn git_discard_paths_core(
         }
     }
 
-    if !trash.is_empty() {
-        let top = top.clone();
-        tauri::async_runtime::spawn_blocking(move || trash_entries(&top, &trash))
-            .await
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
-    }
+    let writes = [Writes::Indexed {
+        paths: &restored,
+        recurses: true,
+    }];
+    let taken = junction_guard::take_out(&top, "Discard", &writes).await?;
+    // The link was the change there: what it leads to is none of this checkout's.
+    trash.retain(|(_, rel)| !taken.took(&Path::new(&top).join(rel)));
 
-    // Chunked to stay under the Windows ~32K command-line limit on big selections.
-    for batch in tracked.chunks(100) {
-        let mut args = vec!["restore", "--"];
-        args.extend(batch.iter().map(String::as_str));
-        run_git_raw_index_retry(&top, &args, DEFAULT_TIMEOUT)
-            .await?
-            .exit_verdict()?;
-    }
-    Ok(())
+    // From here on every error leaves through `end_discard`.
+    let discarded = async {
+        if !trash.is_empty() {
+            let top = top.clone();
+            tauri::async_runtime::spawn_blocking(move || trash_entries(&top, &trash))
+                .await
+                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
+        }
+
+        // Chunked to stay under the Windows ~32K command-line limit on big selections.
+        for batch in tracked.chunks(100) {
+            let mut args = vec!["restore", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            run_git_raw_index_retry(&top, &args, DEFAULT_TIMEOUT)
+                .await?
+                .exit_verdict()?;
+        }
+        Ok(())
+    };
+    let discarded = discarded.await;
+    end_discard(taken, discarded).await
 }
 
 /// Stashes only the selected files (their tracked changes plus any untracked
@@ -3806,6 +3968,16 @@ pub(crate) async fn git_stash_paths_core(
     if paths.is_empty() {
         return Ok(false);
     }
+    let selected = Writes::Reset {
+        to: "HEAD",
+        only: &paths,
+        recurses: false,
+    };
+    let untracked = Writes::Untracked {
+        only: &paths,
+        except: &excludes,
+    };
+    junction_guard::refuse(&repo_path, "Stash", &[selected, untracked]).await?;
 
     // Enumerate EVERY path staged vs HEAD, NUL-safe. `--no-renames` decomposes a
     // staged rename into delete+add so the subtraction sees stable per-path names
@@ -3968,6 +4140,12 @@ pub(crate) async fn git_stash_pop_core(state: &AppState, repo_path: String) -> A
         &domain,
         LOCK_WAIT_TIMEOUT,
         holder_label(subcommand_of(&args)),
+    )
+    .await?;
+    junction_guard::refuse(
+        &repo_path,
+        "Stash pop",
+        &[Writes::Stash { entry: "stash@{0}" }],
     )
     .await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
@@ -4829,6 +5007,12 @@ pub(crate) async fn git_restore_orphaned_core(
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    junction_guard::refuse(
+        &repo_path,
+        "Stash restore",
+        &[Writes::Stash { entry: &sha }],
+    )
+    .await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
     // Raw, for the same stdout-only conflict report as `git_stash_pop_core`.
     let out = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
@@ -4871,6 +5055,8 @@ pub(crate) async fn git_stash_apply_core(
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    let word = if pop { "Stash pop" } else { "Stash apply" };
+    junction_guard::refuse(&repo_path, word, &[Writes::Stash { entry: &spec }]).await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
     // Raw, for the same stdout-only conflict report as `git_stash_pop_core`.
     let out = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
@@ -4990,6 +5176,17 @@ pub(crate) async fn git_merge_core(
             {
                 return Err(ignored_guard::subtree_refusal("Merge"));
             }
+            let ff = match (squash, no_ff) {
+                (true, _) => Ff::Can,
+                (false, true) => Ff::Never,
+                (false, false) => Ff::Unsaid,
+            };
+            let merge = Writes::Merge {
+                from: &incoming_sha,
+                ff,
+                recurses: false,
+            };
+            refuse_stashing(&repo_path, "Merge", &[merge], OwnStash::Merge).await?;
             let paths = ignored_files_in_the_way(&repo_path, &incoming_sha, DEFAULT_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Merge", e))?;
@@ -5426,11 +5623,17 @@ pub(crate) async fn git_rebase_core(
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a rebase").await?;
     let already_unmerged;
+    let onto = |rev| Writes::Rebase {
+        onto: rev,
+        upstream: rev,
+        recurses: false,
+    };
     // Raw: a conflicted rebase splits its report — `could not apply` plus the
     // resolve hints on stderr, the `CONFLICT (…` file list on stdout.
     let out = match pin {
         None => {
             let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
+            refuse_stashing(&repo_path, "Rebase", &[onto(&rev)], OwnStash::Rebase).await?;
             already_unmerged = unmerged_paths(&repo_path).await;
             run_git_raw_index_retry(
                 &repo_path,
@@ -5449,6 +5652,7 @@ pub(crate) async fn git_rebase_core(
                 None
             };
             let onto_tip = pin.onto_tip;
+            refuse_stashing(&repo_path, "Rebase", &[onto(&onto_tip)], OwnStash::Rebase).await?;
             already_unmerged = unmerged_paths(&repo_path).await;
             match flag {
                 Some(flag) => {
@@ -5489,7 +5693,7 @@ pub(crate) async fn git_rebase_core(
 /// own commits, whereas a plain `git rebase <new_base>` would drag them along.
 /// Conflicts leave the rebase in progress — the changes panel's conflict banner
 /// (driven by `git_op_state`) takes it from there via continue/abort.
-async fn rebase_onto(
+pub(crate) async fn rebase_onto(
     state: &AppState,
     repo_path: &str,
     new_base: &str,
@@ -5501,6 +5705,12 @@ async fn rebase_onto(
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a rebase").await?;
     let new_base = &crate::git::branches::branch_first_rev(repo_path, new_base).await;
     let old_base = &crate::git::branches::branch_first_rev(repo_path, old_base).await;
+    let moved = Writes::Rebase {
+        onto: new_base,
+        upstream: old_base,
+        recurses: false,
+    };
+    refuse_stashing(repo_path, "Rebase", &[moved], OwnStash::Rebase).await?;
     let already_unmerged = unmerged_paths(repo_path).await;
     // Raw, for the same split report as `git_rebase_core`.
     let out = run_git_raw_index_retry(
@@ -6421,6 +6631,12 @@ async fn finalize_branch(
             {
                 return Err(ignored_guard::subtree_refusal("Fast-forward"));
             }
+            let merge = Writes::Merge {
+                from: new_sha,
+                ff: Ff::Can,
+                recurses: false,
+            };
+            refuse_stashing(repo_path, "Fast-forward", &[merge], OwnStash::Merge).await?;
             let paths = ignored_files_in_the_way(repo_path, new_sha, DEFAULT_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
@@ -6557,6 +6773,14 @@ async fn finalize_branch(
             {
                 return Err(ignored_guard::subtree_refusal("Fast-forward"));
             }
+            let merge = Writes::Merge {
+                from: new_sha,
+                ff: Ff::Can,
+                recurses: false,
+            };
+            let own = OwnStash::Merge;
+            junction_guard::refuse_stashing_elsewhere(&worktree, "Fast-forward", &[merge], own)
+                .await?;
             let paths = ignored_files_in_the_way(&worktree, new_sha, DEFAULT_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Fast-forward", e))?;
@@ -10477,6 +10701,20 @@ pub(crate) async fn rewrite_commits_with_timeouts(
     check_plan_covers_range(&in_range, steps, dropped)?;
     let hook_free = dates_only_plan(steps, dropped, &range_oldest_first);
 
+    let kept: Vec<_> = steps.iter().flat_map(|step| step.hashes.clone()).collect();
+    let writes = [
+        Writes::Move {
+            to: base,
+            recurses: false,
+        },
+        Writes::Picks {
+            commits: &kept,
+            is_revert: false,
+            mainline: None,
+        },
+    ];
+    junction_guard::refuse(repo_path, "Rewrite", &writes).await?;
+
     // Journal a pending entry AFTER the guards + `orig` capture, BEFORE the first
     // mutation (the rebase). Best-effort: a journal failure returns None and
     // the op proceeds unchanged. Runs under the lock (app-data I/O, not git) because
@@ -10714,6 +10952,20 @@ pub(crate) async fn rebase_edit_with_timeout(
     let in_range: std::collections::HashSet<String> = range_oldest_first.iter().cloned().collect();
     check_plan_covers_range(&in_range, &steps, &dropped)?;
     let hook_free = dates_only_plan(&steps, &dropped, &range_oldest_first);
+
+    let kept: Vec<_> = steps.iter().flat_map(|step| step.hashes.clone()).collect();
+    let writes = [
+        Writes::Move {
+            to: &base,
+            recurses: false,
+        },
+        Writes::Picks {
+            commits: &kept,
+            is_revert: false,
+            mainline: None,
+        },
+    ];
+    junction_guard::refuse(&repo_path, "Rebase", &writes).await?;
 
     // Journal a pending entry AFTER the guards, BEFORE the first side effect
     // (scratch-dir setup / the rebase itself). Best-effort: a journal failure
@@ -11416,12 +11668,15 @@ async fn has_unmerged_paths(repo: &str) -> bool {
 }
 
 /// Aborts the rebase this rewrite started. `Err` carries why it didn't take: the
-/// failed abort's own report, or a note that a rebase is still in progress after it.
+/// failed abort's own report, a note that a rebase is still in progress after it, or
+/// the link that kept it from running: it also resets files marked assume-unchanged.
 async fn abort_planned_rebase(
     repo: &str,
     git_dir: &Path,
     timeout: std::time::Duration,
 ) -> Result<(), String> {
+    let looked = refuse_paused(repo, "Rollback", "rebase", Paused::Abort).await;
+    looked.map_err(|e| what_stopped_the_rollback(&e.to_string()))?;
     let aborted = run_git_raw(
         Some(repo),
         &[
@@ -12066,6 +12321,9 @@ pub(crate) async fn amend_commit_dates_core(
     if has_unmerged(repo_path).await? {
         return Err(refused(DATES_UNRESOLVED));
     }
+    // Git ends this too with the stash that a merge made itself. Ahead of the checks of HEAD,
+    // which nothing slow may part from the spawn.
+    refuse_paused(repo_path, "Commit", "merge", Paused::Continue).await?;
     if expected_ref.moved(repo_path).await? {
         return Err(refused(DATES_BRANCH_SWITCHED));
     }
@@ -12436,6 +12694,11 @@ pub(crate) async fn replay_count(dir: &str, head_sha: &str) -> Option<usize> {
 /// the full ref, and `HEAD` itself when detached.
 async fn merge_options_key_name(dir: &str) -> AppResult<String> {
     let out = run_git_raw(Some(dir), &["symbolic-ref", "-q", "HEAD"], DEFAULT_TIMEOUT).await?;
+    head_name_in(&out)
+}
+
+/// [`merge_options_key_name`] in what `symbolic-ref -q HEAD` answered.
+fn head_name_in(out: &crate::git::runner::GitOutput) -> AppResult<String> {
     match out.code {
         0 => {
             let full = out.stdout_lossy();
@@ -12443,7 +12706,7 @@ async fn merge_options_key_name(dir: &str) -> AppResult<String> {
             Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
         }
         1 => Ok("HEAD".to_string()),
-        _ => Err(git_read_failure(&out)),
+        _ => Err(git_read_failure(out)),
     }
 }
 
@@ -12466,16 +12729,21 @@ async fn merge_options_read(dir: &str) -> AppResult<Option<String>> {
 /// One config key's last value, `None` when unset; any other exit is an error.
 async fn config_value_read(dir: &str, key: &str) -> AppResult<Option<String>> {
     let out = run_git_raw(Some(dir), &["config", "-z", "--get", key], DEFAULT_TIMEOUT).await?;
+    config_value_in(&out)
+}
+
+/// [`config_value_read`] in what `config -z --get` answered.
+fn config_value_in(out: &crate::git::runner::GitOutput) -> AppResult<Option<String>> {
     match out.code {
         0 => {
             let value = out.stdout_lossy();
             match value.strip_suffix('\0') {
                 Some(value) => Ok(Some(value.to_string())),
-                None => Err(git_read_failure(&out)),
+                None => Err(git_read_failure(out)),
             }
         }
         1 => Ok(None),
-        _ => Err(git_read_failure(&out)),
+        _ => Err(git_read_failure(out)),
     }
 }
 
@@ -12492,6 +12760,15 @@ pub(crate) enum MayJoin {
     Yes,
     No,
     Unread,
+}
+
+/// Whether HEAD's mergeoptions make git stash around a merge, whatever the setting says. `None`
+/// when they don't say, and for a value that git can't read either: it dies over that one.
+pub(crate) async fn merge_options_autostash(dir: &str) -> AppResult<Option<bool>> {
+    let value = merge_options_read(dir).await?.unwrap_or_default();
+    let words = split_merge_options(&value);
+    let parsed = words.and_then(|words| parse_merge_options(&words));
+    Ok(parsed.and_then(|options| options.autostash))
 }
 
 /// HEAD's mergeoptions verdict. Wider than [`merge_config`] on purpose: any word starting
@@ -12720,31 +12997,12 @@ async fn merge_config(dir: &str) -> MergeConfig {
     // git's own reading of each value (`git_parse_maybe_bool`, else the string), so no
     // boolean spelling is re-derived here; `--type=bool-or-str` is git 2.29.0+, and an
     // older git fails the read and holds.
-    let ff_values = match run_git_raw(
-        Some(dir),
-        &[
-            "config",
-            "-z",
-            "--type=bool-or-str",
-            "--get-all",
-            "merge.ff",
-        ],
-        DEFAULT_TIMEOUT,
-    )
-    .await
-    {
+    let ff_values = match run_git_raw(Some(dir), &MERGE_FF, DEFAULT_TIMEOUT).await {
         Ok(out) if out.code == 0 => out.stdout_lossy().to_string(),
         Ok(out) if out.code == 1 => String::new(),
         _ => return UNREAD,
     };
-    let mut ff_only = false;
-    for value in ff_values.split_terminator('\0') {
-        match value {
-            "only" => ff_only = true,
-            "true" | "false" => ff_only = false,
-            _ => {}
-        }
-    }
+    let mut ff_only = merge_ff_in(&ff_values) == Some(FastForward::Only);
     let parsed = match value {
         Some(value) => split_merge_options(&value).and_then(|words| parse_merge_options(&words)),
         None => Some(MergeOptions::default()),
@@ -12757,6 +13015,53 @@ async fn merge_config(dir: &str) -> MergeConfig {
             parsed.is_some_and(|parsed| parsed.allow_unrelated && !parsed.empty_message()),
         ),
         ff_only,
+    }
+}
+
+/// The read of `merge.ff`, whose answer [`merge_ff_in`] takes.
+const MERGE_FF: [&str; 5] = [
+    "config",
+    "-z",
+    "--type=bool-or-str",
+    "--get-all",
+    "merge.ff",
+];
+
+/// The last of the `merge.ff` values that git takes.
+fn merge_ff_in(values: &str) -> Option<FastForward> {
+    let mut taken = values
+        .split_terminator('\0')
+        .filter_map(|value| match value {
+            "only" => Some(FastForward::Only),
+            "true" => Some(FastForward::Allow),
+            "false" => Some(FastForward::No),
+            _ => None,
+        });
+    taken.next_back()
+}
+
+/// Whether HEAD's mergeoptions, else `merge.ff`, make a `git merge` without a word on it merge
+/// where it could fast-forward. Not over mergeoptions that git can't read: it dies over those.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only the look at junctions asks")
+)]
+pub(crate) async fn merge_never_forwards(git: &impl junction_guard::Git) -> AppResult<bool> {
+    let name = head_name_in(&git.run(&["symbolic-ref", "-q", "HEAD"], None).await?)?;
+    let key = format!("branch.{name}.mergeoptions");
+    let value = config_value_in(&git.run(&["config", "-z", "--get", &key], None).await?)?;
+    let words = split_merge_options(&value.unwrap_or_default());
+    let Some(options) = words.and_then(|words| parse_merge_options(&words)) else {
+        return Ok(false);
+    };
+    if let Some(ff) = options.ff {
+        return Ok(ff == FastForward::No);
+    }
+    let set = git.run(&MERGE_FF, None).await?;
+    match set.code {
+        0 => Ok(merge_ff_in(&set.stdout_lossy()) == Some(FastForward::No)),
+        1 => Ok(false),
+        _ => Err(git_read_failure(&set)),
     }
 }
 
@@ -12854,6 +13159,8 @@ struct MergeOptions {
     log: Option<String>,
     /// The last `--into-name` name; `--no-into-name` clears it.
     into_name: Option<String>,
+    /// The last of `--autostash` and `--no-autostash`.
+    autostash: Option<bool>,
 }
 
 impl MergeOptions {
@@ -12888,6 +13195,7 @@ impl MergeOptions {
             }
             ("into-name", true) => self.into_name = None,
             ("into-name", false) => self.into_name = value.map(str::to_string),
+            ("autostash", _) => self.autostash = Some(!unset),
             _ => {}
         }
     }
@@ -23570,6 +23878,32 @@ mod tests {
         }
     }
 
+    /// Over one link, a test in `junction_guard/tests.rs` reads the whole message.
+    #[cfg(windows)]
+    #[test]
+    fn cherry_pick_rollback_names_every_link_and_a_look_without_an_answer() {
+        let links = "Rollback stopped: x is a link to C:/away, and Git would delete files in \
+                     that folder. Also in the way: y, z.";
+        let said = format!(
+            "{links} Nothing was changed. Delete the link itself, not the folder it leads to, \
+             then try again."
+        );
+        assert_eq!(
+            what_stopped_the_rollback(&said),
+            format!("{links}\nDelete each link itself, not the folder it leads to.")
+        );
+        let why = AppError::Command("the disk is busy".into());
+        let said = junction_guard::unanswered("Rollback", why).to_string();
+        assert_eq!(
+            what_stopped_the_rollback(&said),
+            "Rollback stopped: couldn't check for links that Git would write through.\nthe disk \
+             is busy"
+        );
+        // One that isn't about the look.
+        let said = "git is not installed";
+        assert_eq!(what_stopped_the_rollback(said), said);
+    }
+
     /// A rollback that fails can leave the batch's commits on the target, so the
     /// error has to name its prior tip and both remedies.
     #[tokio::test]
@@ -26501,6 +26835,25 @@ mod tests {
             .expect("the allowing mergeoptions join the histories");
     }
 
+    /// The last word on `--autostash` counts, and options that git refuses say nothing.
+    #[test]
+    fn merge_options_tell_of_gits_own_stash() {
+        for (value, expected) in [
+            ("", None),
+            ("--no-ff", None),
+            ("--autostash", Some(true)),
+            ("--no-ff --autos", Some(true)),
+            ("--autostash --no-autostash", Some(false)),
+            ("-m --autostash", None),
+            ("--autostash --bogus", None),
+        ] {
+            let words = split_merge_options(value);
+            let parsed = words.and_then(|words| parse_merge_options(&words));
+            let told = parsed.and_then(|options| options.autostash);
+            assert_eq!(told, expected, "{value}");
+        }
+    }
+
     /// The mergeoptions tokens, split and parsed as `git merge` does (measured, git 2.51.1).
     #[test]
     fn merge_options_follow_gits_own_parse() {
@@ -27259,7 +27612,7 @@ mod tests {
         ),
         (
             "op_abort",
-            "run_git_mutating_raw",
+            "run_git_raw_index_retry",
             None,
             &["op_abort_timeout(op)"],
         ),
@@ -27850,7 +28203,7 @@ mod tests {
                 "ops.rs",
                 "op_abort_timeout(op)).await",
                 "DEFAULT_TIMEOUT).await",
-                "op_abort: `run_git_mutating_raw` budgets [DEFAULT_TIMEOUT], expected \
+                "op_abort: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT], expected \
                  [op_abort_timeout(op)]",
             ),
             (
@@ -41147,7 +41500,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn discard_all_refuses_an_entry_beyond_a_link_before_trashing_or_resetting() {
+    async fn discard_all_takes_a_link_out_and_nothing_that_is_beyond_it() {
         let (dir, repo) = setup_repo("discard-all-link").await;
         discard_pin_excludes(&repo, dir.path()).await;
         let outside = tempfile::tempdir().unwrap();
@@ -41155,18 +41508,23 @@ mod tests {
         std::fs::write(&victim, b"precious\r\nsecond line").unwrap();
         std::fs::write(dir.path().join("keep.txt"), b"keep\n").unwrap();
         std::fs::write(dir.path().join("a.txt"), b"dirty\n").unwrap();
-        discard_directory_link(&dir.path().join("link"), outside.path());
+        let link = dir.path().join("link");
+        discard_directory_link(&link, outside.path());
 
-        let error = git_discard_all_core(&AppState::default(), repo)
+        git_discard_all_core(&AppState::default(), repo)
             .await
-            .unwrap_err();
-        assert_eq!(discard_message(error), "Can't discard link/victim.txt — it's reached through a symbolic link or junction. Nothing was discarded.");
+            .unwrap();
+        assert!(link.symlink_metadata().is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious\r\nsecond line");
+        assert!(!dir.path().join("keep.txt").exists());
+        let place = dir.path().canonicalize().unwrap();
+        let bin = trash::os_limited::list().unwrap().into_iter();
+        let mut here = bin.filter(|item| item.original_parent == dunce::simplified(&place));
+        assert!(here.any(|item| item.name == "keep.txt"));
         assert_eq!(
-            std::fs::read(dir.path().join("keep.txt")).unwrap(),
-            b"keep\n"
+            nlf(std::fs::read_to_string(dir.path().join("a.txt")).unwrap()),
+            "v0\n"
         );
-        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), b"dirty\n");
     }
 
     #[test]

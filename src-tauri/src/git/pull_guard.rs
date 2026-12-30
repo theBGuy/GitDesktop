@@ -24,12 +24,14 @@ use crate::error::{AppError, AppResult};
 use crate::git::autostash::{lost_stash_text, stashed_compound, AutostashOutcome};
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
+use crate::git::junction_guard::{self, refuse_stashing, Ff, OwnStash, Writes};
 use crate::git::ops::MergeMessageFile;
 use crate::git::remote::run_git_with_creds_once;
 use crate::git::runner::{
     acquire_repo_lock, run_git, run_git_raw, RepoLockGuard, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
     NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
+use crate::git::submodule::{refuse_update_over_links, SubmoduleUpdate};
 use crate::state::AppState;
 
 /// One commit the fork-point verdict would rewrite away, as the decision UI names
@@ -323,7 +325,7 @@ const COMPOUND_AUTOSTASH: Option<&str> = Some("--no-autostash");
 /// resolution, so system/global/local precedence and every spelling of true stay
 /// git's verdict rather than ours; absent, unreadable or non-boolean reads as false,
 /// which is the key's documented default ("Defaults to false", git-config).
-async fn submodule_recurse(repo: &str) -> bool {
+pub(crate) async fn submodule_recurse(repo: &str) -> bool {
     let Ok(out) = run_git_raw(
         Some(repo),
         &["config", "--bool", "submodule.recurse"],
@@ -369,6 +371,18 @@ async fn update_submodules(repo: &str, step: &str, recurse: bool) -> AppResult<(
     if !recurse {
         return Ok(());
     }
+    // Every submodule is set here, one that the pull didn't touch as well.
+    let update = SubmoduleUpdate {
+        spec: None,
+        inits: false,
+        is_remote: false,
+        mode: step.strip_prefix("--"),
+    };
+    let looked = refuse_update_over_links(repo, &update).await;
+    looked.map_err(|refusal| {
+        let landed = "The pull is done, but its submodules weren't updated.";
+        AppError::Command(format!("{landed}\n{refusal}"))
+    })?;
     let out = run_git_raw(
         Some(repo),
         &["submodule", "update", "--recursive", step],
@@ -2343,6 +2357,40 @@ async fn run_rebase(repo: &str, argv: &[&str]) -> AppResult<crate::git::runner::
     run_git_raw(Some(repo), argv, WORKTREE_OP_TIMEOUT).await
 }
 
+/// Refuses a pull over a junction that its merge of `tip` would write through, or the stash
+/// around it: the caller's own when `stashes`, else the one that git's settings ask for. None =
+/// nothing is incoming.
+async fn refuse_over_links(repo: &str, tip: Option<(&str, Ff)>, stashes: bool) -> AppResult<()> {
+    let merge = tip.map(|(from, ff)| Writes::Merge {
+        from,
+        ff,
+        recurses: true,
+    });
+    if !stashes {
+        return refuse_stashing(repo, "Pull", merge.as_slice(), OwnStash::PullMerge).await;
+    }
+    let writes: Vec<_> = [Writes::STASH_PUSH].into_iter().chain(merge).collect();
+    junction_guard::refuse(repo, "Pull", &writes).await
+}
+
+/// What the merge of `plain` says of fast-forwarding, with `word` as its `[ff]` one.
+fn ff_of(plain: &PlainPull, word: Option<&str>) -> Ff {
+    match word {
+        Some("--no-ff") => Ff::Never,
+        None if !plain.ff_only => Ff::Unsaid,
+        _ => Ff::Can,
+    }
+}
+
+/// What a pull's rebase onto `new_tip` of the commits after `base` writes.
+fn replay<'a>(new_tip: &'a str, base: &'a str) -> Writes<'a> {
+    Writes::Rebase {
+        onto: new_tip,
+        upstream: base,
+        recurses: true,
+    }
+}
+
 /// The local half of a plain pull for the non-autostash core: the first point at
 /// which a pull touches the working tree at all.
 pub(crate) async fn merge_pinned(state: &AppState, repo: &str, plain: &PlainPull) -> AppResult<()> {
@@ -2351,6 +2399,8 @@ pub(crate) async fn merge_pinned(state: &AppState, repo: &str, plain: &PlainPull
     ensure_branch_current(repo, &plain.target.branch).await?;
     match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
+            let tip = (plain.pinned.new_tip.as_str(), ff_of(plain, None));
+            refuse_over_links(repo, Some(tip), false).await?;
             let paths = ignored_files_in_the_way(repo, &plain.pinned.new_tip, WORKTREE_OP_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Pull", e))?;
@@ -2454,6 +2504,8 @@ pub(crate) async fn merge_pinned_autostash(
     ensure_branch_current(repo, &plain.target.branch).await?;
     match ignored_guard::pull_can_merge(repo, &plain.pinned.new_tip, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
+            let tip = (plain.pinned.new_tip.as_str(), ff_of(plain, None));
+            refuse_over_links(repo, Some(tip), true).await?;
             let paths = ignored_files_in_the_way(repo, &plain.pinned.new_tip, WORKTREE_OP_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Pull", e))?;
@@ -2461,7 +2513,7 @@ pub(crate) async fn merge_pinned_autostash(
                 return Err(ignored_guard::pull_refusal(&paths));
             }
         }
-        ignored_guard::PullMerge::UpToDate => {}
+        ignored_guard::PullMerge::UpToDate => refuse_over_links(repo, None, true).await?,
         ignored_guard::PullMerge::Diverged => return Err(diverged_pull_refusal(repo, plain).await),
         ignored_guard::PullMerge::Subtree => return Err(ignored_guard::subtree_refusal("Pull")),
     }
@@ -2673,14 +2725,19 @@ async fn merge_fetched(
     recurse: bool,
 ) -> AppResult<AutostashOutcome> {
     let sha = plain.pinned.new_tip.as_str();
+    let stashes = matches!(route, FallbackRoute::Autostash);
     match ignored_guard::pull_can_merge(repo, sha, plain.ff_only).await? {
         ignored_guard::PullMerge::Check => {
+            refuse_over_links(repo, Some((sha, ff_of(plain, ff))), stashes).await?;
             let paths = ignored_files_in_the_way(repo, sha, WORKTREE_OP_TIMEOUT)
                 .await
                 .map_err(|e| ignored_guard::check_failed("Pull", e))?;
             if !paths.is_empty() {
                 return Err(ignored_guard::pull_refusal(&paths));
             }
+        }
+        ignored_guard::PullMerge::UpToDate if stashes => {
+            refuse_over_links(repo, None, true).await?;
         }
         ignored_guard::PullMerge::UpToDate => {}
         ignored_guard::PullMerge::Diverged => return Err(diverged_pull_refusal(repo, plain).await),
@@ -2754,6 +2811,8 @@ pub(crate) async fn guarded_pull(state: &AppState, repo: &str) -> AppResult<Guar
         return Ok(Guarded::StoodDown(Examined(None)));
     }
     ensure_pin_current(repo, &target.branch, &plan.branch_tip).await?;
+    let rebase = replay(&plan.new_tip, &plan.base);
+    refuse_stashing(repo, "Pull", &[rebase], OwnStash::PullRebase).await?;
     let autostash = plain_autostash_flag(repo).await;
     let already_unmerged = crate::git::ops::unmerged_paths(repo).await;
     let out = run_rebase(
@@ -2800,6 +2859,8 @@ pub(crate) async fn guarded_pull_autostash(
     // Both gates run BEFORE the stash, so a refused pull leaves the dirty tree
     // exactly as it found it.
     ensure_pin_current(repo, &target.branch, &plan.branch_tip).await?;
+    let rebase = replay(&plan.new_tip, &plan.base);
+    junction_guard::refuse(repo, "Pull", &[Writes::STASH_PUSH, rebase]).await?;
     let result = stashed_compound(repo, "rebase", "pull", || async {
         run_rebase(
             repo,
@@ -3051,6 +3112,8 @@ pub(crate) async fn git_pull_rebase_decided_core(
     // "Can't stash …" would describe an operation that isn't happening.
     crate::git::ops::refuse_mid_op_for(&repo_path, "pull").await?;
     ensure_on_expected_commit(&repo_path, &decided.branch, &expected_tip).await?;
+    let rebase = replay(&decided.new_tip, &decided.base);
+    refuse_stashing(&repo_path, "Pull", &[rebase], OwnStash::PullRebase).await?;
 
     let op_id =
         begin_drop_journal(&repo_path, &decided, &keep_base, &drop_base, &expected_tip).await;
@@ -3152,6 +3215,8 @@ pub(crate) async fn git_pull_rebase_decided_autostash_core(
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a pull").await?;
     crate::git::ops::refuse_mid_op(&repo_path).await?;
     ensure_on_expected_commit(&repo_path, &decided.branch, &expected_tip).await?;
+    let rebase = replay(&decided.new_tip, &decided.base);
+    junction_guard::refuse(&repo_path, "Pull", &[Writes::STASH_PUSH, rebase]).await?;
 
     let op_id =
         begin_drop_journal(&repo_path, &decided, &keep_base, &drop_base, &expected_tip).await;
