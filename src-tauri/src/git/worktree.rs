@@ -1047,21 +1047,23 @@ pub(crate) fn strip_verbatim(resolved: &str) -> String {
         .to_string()
 }
 
-/// Whether git, run in `folder`, answers for a checkout with its top there. `None` when git fails
-/// or says something else. Not only a missing `.git` sends git on to a repository around the
-/// folder: an empty folder, a dangling link or a pipe does too. Over a file that is no pointer git
-/// fails, which is `None`. A repository around it that is bare or has its files elsewhere gives an
-/// empty prefix too, but the folder is in no work tree of it.
-pub(crate) async fn is_top_for_git(folder: &str) -> Option<bool> {
+/// Whether git, run in `folder`, answers for a checkout with its top there. An `Err`, when git
+/// fails or its answer can't be read, says nothing of the folder, so no caller may work in it then.
+/// Not only a missing `.git` sends git on to a repository around the folder: an empty folder, a
+/// dangling link or a pipe does too. Over a file that is no pointer git fails. A repository around
+/// it that is bare or has its files elsewhere gives an empty prefix too, but the folder is in no
+/// work tree of it.
+pub(crate) async fn is_top_for_git(folder: &str) -> AppResult<bool> {
     let args = ["rev-parse", "--show-prefix", "--is-inside-work-tree"];
-    let out = run_git(Some(folder), &args, DEFAULT_TIMEOUT).await.ok()?;
+    let out = run_git(Some(folder), &args, DEFAULT_TIMEOUT).await?;
     let out = out.stdout_lossy();
     // From the end, since a folder's name can hold a line break.
-    let (prefix, is_inside) = out.trim_end().rsplit_once('\n')?;
-    match is_inside {
-        "true" => Some(prefix.trim_end_matches('\r').is_empty()),
-        "false" => Some(false),
-        _ => None,
+    match out.trim_end().rsplit_once('\n') {
+        Some((prefix, "true")) => Ok(prefix.trim_end_matches('\r').is_empty()),
+        Some((_, "false")) => Ok(false),
+        _ => Err(AppError::Command(format!(
+            "Git gave no clear answer about the checkout at {folder}."
+        ))),
     }
 }
 
@@ -1650,7 +1652,7 @@ pub struct WorktreeRemoveRefusal {
     /// `.git` that resolves.
     pub submodules: Option<bool>,
     /// `Some` (every axis then `None`) when no worktree is left at the path, only the
-    /// folder; the key is absent otherwise.
+    /// folder, one whose record lost its `gitdir` included; the key is absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leftover: Option<Leftover>,
 }
@@ -1743,7 +1745,7 @@ pub enum Leftover {
 /// can't be read counts as there. The one of a worktree that git took off its list is gone, or in
 /// part when that delete failed. Never for a container session's folder: the agent writes its
 /// `.git`, and looking up a network path signs this computer in to its server.
-fn holds_checkout(folder: &Path) -> bool {
+pub(crate) fn holds_checkout(folder: &Path) -> bool {
     use crate::git::submodule::{absent, gitfile_place, MAX_GITFILE};
     let is_link = || folder.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
     if crate::git::container_worktree::is_container(folder) || is_link() {
@@ -1766,10 +1768,16 @@ fn holds_checkout(folder: &Path) -> bool {
 }
 
 /// Whether `place` has what git asks of a Git folder: `HEAD`, and its own objects or the way to
-/// the repository's. A delete of a worktree's that stopped halfway can leave the folder itself.
+/// the repository's. A worktree's holds a `gitdir` that names its place beside that: over a missing
+/// or an empty one, as a delete that stopped halfway can leave it, git neither lists nor removes
+/// the worktree.
 fn is_git_folder(place: &Path) -> bool {
     let has = |name: &str| !crate::git::container_worktree::is_gone(&place.join(name));
-    has("HEAD") && (has("commondir") || has("objects"))
+    let names_its_place = || match recorded_path(place) {
+        Ok(named) => named.is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    has("HEAD") && (has("objects") || has("commondir") && names_its_place())
 }
 
 /// The [`Leftover`] at `path`: a real folder holding no live `.git`, which git lists as
@@ -11373,6 +11381,26 @@ detached
         }
     }
 
+    /// Git neither lists nor removes a worktree whose record has no `gitdir` or an empty one, so
+    /// force has to.
+    #[tokio::test]
+    async fn a_removal_finishes_a_worktree_whose_record_lost_its_gitdir() {
+        for is_emptied in [false, true] {
+            let (_base, repo, wt) = refusal_fixture("no-gitdir").await;
+            let gitdir = admin_dir(&wt).await.join("gitdir");
+            match is_emptied {
+                true => std::fs::write(&gitdir, "").unwrap(),
+                false => std::fs::remove_file(&gitdir).unwrap(),
+            }
+            std::fs::write(Path::new(&wt).join("unsaved.txt"), "u\n").unwrap();
+            assert_asks(&repo, &wt, "unsaved.txt").await;
+            let state = AppState::default();
+            let forced = remove_worktree(&state, &repo, &wt, None, true, None).await;
+            assert!(forced.is_ok(), "emptied: {is_emptied}, {forced:?}");
+            assert!(!Path::new(&wt).exists());
+        }
+    }
+
     /// What is in a folder that can't be opened is nobody's guess, so the plain call asks.
     #[cfg(unix)]
     #[tokio::test]
@@ -11388,7 +11416,7 @@ detached
         let shut = Path::new(&wt).join("shut");
         std::fs::create_dir_all(&shut).unwrap();
         let open = shut.metadata().unwrap().permissions();
-        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
         assert_asks(&repo, &wt, "shut").await;
         std::fs::set_permissions(&shut, open).unwrap();
     }
@@ -12028,12 +12056,17 @@ detached
         assert_eq!(got, refusal(F, T, F));
     }
 
-    /// Without `gitdir` git finds no worktree at the path; every axis is doubt.
+    /// Without `gitdir` git finds no worktree at the path: every axis is doubt, and the folder a
+    /// leftover, over whose files the removal asks.
     #[tokio::test]
     async fn refusal_unreadable_gitdir_reads_doubt() {
         let (_base, repo, wt) = refusal_fixture("refusal-no-gitdir").await;
         std::fs::remove_file(admin_dir(&wt).await.join("gitdir")).unwrap();
-        let code = assert_refusal(&repo, &wt, refusal(None, None, None)).await;
+        let want = WorktreeRemoveRefusal {
+            leftover: Some(Leftover::Files),
+            ..refusal(None, None, None)
+        };
+        let code = assert_refusal(&repo, &wt, want).await;
         assert_ne!(code, 0, "git finds no worktree to remove");
     }
 

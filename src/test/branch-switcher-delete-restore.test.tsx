@@ -1150,6 +1150,72 @@ describe("deleting a branch from the branch menu", () => {
     expect(gitDeleteBranch).not.toHaveBeenCalled();
   });
 
+  it.each<[string, (queryClient: QueryClient) => void, string]>([
+    [
+      "a protection that lands",
+      (queryClient) =>
+        queryClient.setQueryData<BranchRulesConfig>(
+          branchRulesOptions(REPO).queryKey,
+          {
+            ...EMPTY_BRANCH_RULES,
+            protections: [
+              {
+                id: "p1",
+                pattern: "feat",
+                blockDeletion: true,
+                blockForcePush: false,
+                requirePr: false,
+                allowedMergeMethods: [],
+              },
+            ],
+          },
+        ),
+      "feat is protected from deletion by a branch rule",
+    ],
+    [
+      "rules still on their first read",
+      (queryClient) =>
+        queryClient.removeQueries({
+          queryKey: branchRulesOptions(REPO).queryKey,
+        }),
+      "Branch rules are still loading — try again in a moment",
+    ],
+  ])(
+    "says where HEAD went when %s during its switch stops a current-branch delete",
+    async (_name, change, words) => {
+      reads.head = headOn("feat");
+      reads.branches = [
+        trackedRow("feat", { isCurrent: true }),
+        trackedRow("main"),
+      ];
+      const error = vi.spyOn(toast, "error");
+      onTestFinished(() => error.mockRestore());
+      const { user, queryClient } = renderSwitcher();
+      const confirm = await openDeleteConfirm(user, "feat", "feat");
+      const held = deferred<void>();
+      vi.mocked(gitCheckoutBranch).mockImplementation(() => held.promise);
+      await pressDelete(user, confirm);
+      await waitFor(() =>
+        expect(gitCheckoutBranch).toHaveBeenCalledWith(REPO, "main"),
+      );
+      // One turn, so no render shows the change before the switch ends.
+      await act(async () => {
+        change(queryClient);
+        held.resolve();
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Delete branch?" })).toBe(
+          null,
+        ),
+      );
+      expect(gitDeleteBranch).not.toHaveBeenCalled();
+      expect(recordDeletedBranches).not.toHaveBeenCalled();
+      expect(error.mock.calls).toEqual([
+        [words, { description: "Switched to main; feat was kept." }],
+      ]);
+    },
+  );
+
   it("keeps a branch that moved since its confirm opened and records nothing", async () => {
     vi.mocked(gitDeleteBranch).mockResolvedValue({
       status: "tipMoved",

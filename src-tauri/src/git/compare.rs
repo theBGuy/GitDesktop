@@ -1654,9 +1654,9 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 }
 
 /// Re-points an existing persistent review worktree at `sha`. `false` when it is
-/// absent, is no longer a worktree, git answers for a checkout around it, it holds a
-/// junction that leads out of it, the forcing checkout failed, or the tree could not be
-/// cleaned — the caller then rebuilds it.
+/// absent, is no longer a worktree, git answers for a checkout around it or can't tell, it
+/// holds a junction that leads out of it, the forcing checkout failed, or the tree could not
+/// be cleaned — the caller then rebuilds it.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1670,7 +1670,8 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
     }
     // In a checkout around the folder, the forcing checkout below would overwrite the
     // user's files.
-    if crate::git::worktree::is_top_for_git(path_str).await != Some(true) {
+    let is_top = crate::git::worktree::is_top_for_git(path_str).await;
+    if !matches!(is_top, Ok(true)) {
         return false;
     }
     // The checkout would delete through such a junction (measured, 2.51.1 and 2.56.0).
@@ -4021,7 +4022,10 @@ mod tests {
             }
             let kind = format!("{kind}, files elsewhere: {is_elsewhere}");
             let answers = crate::git::worktree::is_top_for_git(&first).await;
-            assert_eq!(answers, Some(false), "the premise, {kind}");
+            assert!(
+                matches!(answers, Ok(false)),
+                "the premise, {kind}: {answers:?}"
+            );
             std::fs::write(files.join("seed.txt"), "the user's\n").unwrap();
             std::fs::write(files.join("new.txt"), "the user's\n").unwrap();
             let head = ["log", "-1", "--format=%H %D"];

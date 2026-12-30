@@ -2036,15 +2036,19 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // The menu items are already disabled for protected branches, but a rule can
     // change under an open dialog. While the rules still load, the stand-in config
     // reads not-blocked, so that refuses as well.
-    const refusedByRules = () => {
+    const refusedByRules = (...note: [{ description: string }?]) => {
       const rules = effectiveBranchRulesNow(queryClient, repoPath);
       if (rules.isSettling) {
-        toast.error("Branch rules are still loading — try again in a moment");
+        toast.error(
+          "Branch rules are still loading — try again in a moment",
+          ...note,
+        );
         return true;
       }
       if (isDeletionBlocked(rules.config, deleteTarget)) {
         toast.error(
           `${deleteTarget} is protected from deletion by a branch rule`,
+          ...note,
         );
         return true;
       }
@@ -2160,6 +2164,14 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
             else toast.info(deleteDismissed(deleteTarget, fallback));
             return;
           }
+          // The backend's delete knows no branch rules, so one that landed during
+          // the checkout is caught only here.
+          if (
+            refusedByRules({
+              description: switchedAndKept(fallback, deleteTarget),
+            })
+          )
+            return;
           if (
             refuseWhileRowPushes(
               deleteTarget,

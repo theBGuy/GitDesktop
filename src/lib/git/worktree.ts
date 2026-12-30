@@ -172,9 +172,9 @@ export interface WorktreeRemoveRefusal {
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
  *  refuse the linked worktree at `path` (its own folder). A folder there without a
- *  record answers with `leftover`, and a copied worktree folder, whose `.git` names
- *  this repository's record, with every axis null. Anything else that is no linked
- *  worktree of this repository rejects. */
+ *  record, or whose record lost its `gitdir`, answers with `leftover`, and a copied
+ *  worktree folder, whose `.git` names this repository's record, with every axis null.
+ *  Anything else that is no linked worktree of this repository rejects. */
 export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
   invoke<WorktreeRemoveRefusal>("git_worktree_remove_refusal", {
     repoPath,
