@@ -1032,12 +1032,15 @@ the last list up, with a line above it saying it couldn't refresh.
   changes list's own {{secondaryclick}} menu (over the header or the empty space below
   the files), in the branch ⋮ menu beside **Stash all changes…**, and in the command
   palette ({{kbd:command-palette}}). Tracked files go back to the last commit, and untracked
-  files move to the **recycle bin**, so they stay recoverable. It runs as one operation
-  on the snapshot it took when you confirmed, so nothing staged or written midway is
-  swept away without a recycle-bin copy. Two things get no copy: a new file with a
-  Windows-reserved device name (below), and a repository that replaced a tracked file,
-  which Git deletes outright, commits included — the confirm says so whenever one is
-  present. On a large working tree that can take a while,
+  files move to the **recycle bin**, so they stay recoverable. While a merge, rebase,
+  cherry-pick or revert is in progress, both menus hold it and the command palette answers
+  with the reason: finish or abort that operation first, for example with **Abort** in the
+  banner over the changes list. A stopped \`git am\` holds it too, and ends only in a
+  terminal. A discard runs as one operation on the snapshot it took when you confirmed, so
+  nothing staged or written midway is swept away without a recycle-bin copy. Two things
+  get no copy: a new file with a Windows-reserved device name (below), and a repository
+  that replaced a tracked file, which Git deletes outright, commits included — the confirm
+  says so whenever one is present. On a large working tree that can take a while,
   and another GitDesktop action started meanwhile waits for it: if the discard is still
   going after ten seconds, that action stops with *A discard is still running — try
   again when it finishes.* rather than landing partway through. On Windows, a junction (a
@@ -2457,7 +2460,9 @@ During a **merge**, **rebase**, **cherry-pick**, or **revert**, a slim banner ap
 remain (a rebase paused for an edit or a break, or stopped after an exec step or for
 another reason, says so instead), with **Abort** and a finish control named for the
 operation (**Finish merge**, **Continue rebase**, **Continue cherry-pick**,
-**Continue revert**). Conflicts from reapplying your stashed changes get the same banner
+**Continue revert**). If Git can't abort a merge, cherry-pick or revert because of a
+staged file, the message names it. Where it says so, unstage it and abort again: the file
+on disk stays as it is. Conflicts from reapplying your stashed changes get the same banner
 without **Abort** or a finish control, since nothing is left in progress: resolve the
 files, and after a **Stash and reapply** the banner then usually offers to drop or keep
 the backup stash. Select a conflicted file (the \`!\` badge) to open the **conflict

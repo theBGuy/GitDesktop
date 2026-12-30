@@ -106,6 +106,7 @@ import {
   isWorktreeCleanupDue,
   type ListedBranchTips,
   nextPushLatch,
+  opStateOptions,
   publishHoldsBranch,
   publishHoldsBranchNow,
   REMOTE_BRANCHES_STALE_TIME,
@@ -130,6 +131,7 @@ import {
   useKeepLocalHookStatus,
   useListedBranchTips,
   useMergeBranch,
+  useOpState,
   usePendingBranchPushes,
   usePendingBranchPushIds,
   usePendingLocalPrWrites,
@@ -162,10 +164,12 @@ import type {
   ForkPrMatch,
   RebasePin,
   RemoteBranch,
+  RepoOpState,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { secondaryClickLabel } from "@/lib/hotkeys/binding";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
   OFFLINE_ITEM_REASON,
@@ -275,6 +279,7 @@ import {
   committedNameSource,
 } from "./committed-name-source";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
+import { discardAllHold } from "./discard-all-hold";
 import { ForkPrPublishGuard } from "./ForkPrPublishGuard";
 import { KeepLocalHookDialog } from "./KeepLocalHookDialog";
 import { KeptLocalChip } from "./KeptLocalChip";
@@ -730,6 +735,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const deleteBranch = useDeleteBranch(repoPath);
   const deleteRemoteBranch = useDeleteRemoteBranch(repoPath);
   const discardAll = useDiscardAll(repoPath);
+  const opState = useOpState(repoPath);
+  const discardHold = discardAllHold(opState.data);
   const stashAll = useStashAll(repoPath);
   const stashPop = useStashPop(repoPath);
   const switchAutostash = useSwitchAutostash(repoPath);
@@ -1660,6 +1667,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // returns — so a later attempt must be able to retire an earlier one rather
   // than both acting.
   const switchRequestRef = useRef(0);
+  // The same for `requestDiscardAll`, which can suspend on its re-read.
+  const discardRequestRef = useRef(0);
   // The live answer, readable AFTER an await — same pattern as `currentNameRef`.
   // `switchTo` can resume on a worktree lookup that outlived the render it
   // started in, and a tree that turned dirty meanwhile must still get the
@@ -2293,6 +2302,53 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       // hands a fresh row object, so identity already marks the session.
       setRemoteDeleteTarget((cur) => (cur === target ? null : cur));
     });
+  }
+
+  // An operation that ends in a terminal can leave the cached state behind, so
+  // each open of the menu re-reads it and a held row comes free once it lands.
+  function rereadOpState() {
+    void queryClient.invalidateQueries({
+      queryKey: repoKeys.opState(repoPath),
+    });
+  }
+
+  /** The shortcut's and the palette's way to the confirm. Both stay offered
+   *  while held, so a press says why; a refusal re-reads the state first (a
+   *  rejected read keeps the cached answer). */
+  async function requestDiscardAll() {
+    const askedIn = repoPath;
+    const request = ++discardRequestRef.current;
+    if (discardHold) {
+      const { repoVisit } = useUiStore.getState();
+      let fresh: RepoOpState | undefined;
+      try {
+        fresh = await queryClient.fetchQuery({
+          ...opStateOptions(askedIn),
+          staleTime: 0,
+        });
+      } catch {
+        fresh = undefined;
+      }
+      // A later press answers for itself.
+      if (request !== discardRequestRef.current) return;
+      const outcome = "nothing was discarded";
+      const when = "before the discard started";
+      if (refuseIfSwitched(askedIn, outcome, when)) return;
+      // Away and back: the same path, but the user has left the press behind.
+      if (useUiStore.getState().repoVisit !== repoVisit) {
+        notifyRepoChanged(askedIn, outcome, when);
+        return;
+      }
+      const hold = fresh ? discardAllHold(fresh) : discardHold;
+      if (hold) {
+        toast.info(hold.reason);
+        return;
+      }
+      // Never over a dialog or question opened while the read was out: the next
+      // Enter or click was meant for that one.
+      if (useConfirm.getState().request !== null || anyOpenModal()) return;
+    }
+    setDiscardAllIn(askedIn);
   }
 
   async function doDiscardAll() {
@@ -3634,7 +3690,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   useHotkeyAction(
     "show-branches",
     () => {
-      if (!open) snapshotOrder();
+      if (!open) {
+        snapshotOrder();
+        rereadOpState();
+      }
       setOpen(true);
     },
     !amending,
@@ -4119,7 +4178,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     setStashesOpen(true);
   });
   useHotkeyAction("operation-history", () => setOpHistoryOpen(true));
-  useHotkeyAction("discard-all", () => setDiscardAllIn(repoPath), hasChanges);
+  useHotkeyAction("discard-all", () => void requestDiscardAll(), hasChanges);
   // Cross-worktree navigation (palette-only). They can fire while the popover is
   // closed, so they fetch the worktree list fresh (without the cleanup, since
   // they only look) rather than read the open-gated `userWorktrees` cache, then
@@ -5286,7 +5345,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       <Popover.Root
         open={open}
         onOpenChange={(o) => {
-          if (o && !open) snapshotOrder();
+          if (o && !open) {
+            snapshotOrder();
+            rereadOpState();
+          }
           setOpen(o);
           if (!o) {
             setBranchFilter("");
@@ -5629,14 +5691,18 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               </div>
               <div className="border-t py-1">
                 <MenuRow
-                  disabled={!hasChanges}
-                  reason={noChangesBlockedReason}
+                  disabled={!hasChanges || discardHold !== null}
+                  reason={
+                    hasChanges ? discardHold?.reason : noChangesBlockedReason
+                  }
                   onClick={() => {
                     setOpen(false);
                     setDiscardAllIn(repoPath);
                   }}
                 >
-                  Discard all changes…
+                  {hasChanges && discardHold
+                    ? `Discard all changes…${discardHold.hint}`
+                    : "Discard all changes…"}
                 </MenuRow>
                 <MenuRow
                   disabled={!hasChanges}

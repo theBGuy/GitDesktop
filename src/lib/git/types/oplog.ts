@@ -6,9 +6,18 @@ export interface RepoOpState {
   /** An interactive rebase is paused at an `edit` (vs a conflict). */
   editPaused: boolean;
   /** Why an in-progress rebase is stopped: "edit" | "pick" | "exec" |
-   *  "break" | "merge" | "other"; null when no rebase is in progress. Render
-   *  any value this build doesn't know as "other". */
-  rebaseStop: "edit" | "pick" | "exec" | "break" | "merge" | "other" | null;
+   *  "break" | "merge" | "am" | "other"; null when no rebase is in progress.
+   *  "am" is a stopped `git am`, which reports `rebasing` too. Render any value
+   *  this build doesn't know as "other". */
+  rebaseStop:
+    | "edit"
+    | "pick"
+    | "exec"
+    | "break"
+    | "merge"
+    | "am"
+    | "other"
+    | null;
 }
 
 export type RepoOp = "merge" | "rebase" | "cherry-pick" | "revert";

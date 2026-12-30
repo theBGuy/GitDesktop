@@ -181,6 +181,7 @@ export function ChangesContextMenuItems({
   trackedPathCount,
   discardableCount,
   anyConflicted,
+  discardAllHint,
   folderCounts,
   actions,
 }: {
@@ -216,6 +217,8 @@ export function ChangesContextMenuItems({
   /** Whether any file in the repository is conflicted; every Stash item
    *  disables while one is. */
   anyConflicted: boolean;
+  /** Why Discard all is held, as its label's hint; empty while it is free. */
+  discardAllHint: string;
   /** The folder target's counts; null for any other target. */
   folderCounts: FolderMenuCounts | null;
   actions: ChangesMenuActions;
@@ -329,8 +332,13 @@ export function ChangesContextMenuItems({
   if (target.kind === "global") {
     return (
       <>
-        <ContextMenuItem onClick={actions.discardAll}>
+        <ContextMenuItem
+          className={MENU_HELD_ROW_CLASS}
+          disabled={discardAllHint !== ""}
+          onClick={actions.discardAll}
+        >
           Discard all changes…
+          {discardAllHint}
         </ContextMenuItem>
         <ContextMenuItem
           className={MENU_HELD_ROW_CLASS}
