@@ -1,0 +1,217 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { GUIDE_SECTIONS } from "@/features/help/content";
+import { guideNav } from "@/features/help/guide-groups";
+import { ORIGIN_PAGE, openingPage } from "@/features/help/guide-origin";
+import { type GuideOrigin, type RepoTab, useUiStore } from "@/lib/stores/ui";
+import { unmockedCommands } from "./setup";
+
+const st = () => useUiStore.getState();
+const noAi = GUIDE_SECTIONS.filter((s) => !s.ai);
+
+beforeEach(() => useUiStore.setState(useUiStore.getInitialState(), true));
+afterEach(() => useUiStore.setState(useUiStore.getInitialState(), true));
+afterAll(() => expect(unmockedCommands).toEqual([]));
+
+describe("the page list's groups", () => {
+  it("list every page once, in reading order", () => {
+    const groups = guideNav(GUIDE_SECTIONS);
+    expect(
+      groups.map((g) => [g.id, g.label, g.sections.map((s) => s.id).join(" ")]),
+    ).toEqual([
+      [
+        "start",
+        "Start here",
+        "getting-started repositories explore my-work keyboard",
+      ],
+      [
+        "git",
+        "Everyday Git",
+        "changes history branches syncing hooks code-todos",
+      ],
+      [
+        "hosting",
+        "Pull requests and hosting",
+        "pull-requests issues projects discussions actions releases findings insights bitbucket repo-settings",
+      ],
+      ["ai", "AI", "agent ai"],
+      ["app", "App", "tasks settings"],
+    ]);
+    expect(
+      groups.flatMap((g) => g.sections.map((s) => s.id)).toSorted(),
+    ).toEqual(GUIDE_SECTIONS.map((s) => s.id).toSorted());
+  });
+
+  it("drop the AI group, header included, when its pages are hidden", () => {
+    expect(guideNav(noAi).map((g) => g.id)).toEqual([
+      "start",
+      "git",
+      "hosting",
+      "app",
+    ]);
+  });
+
+  it("put a page the table doesn't list last in its group", () => {
+    const extra = { ...GUIDE_SECTIONS[0], id: "brand-new" };
+    const start = guideNav([extra, ...GUIDE_SECTIONS])[0];
+    expect(start.sections.map((s) => s.id)).toEqual([
+      "getting-started",
+      "repositories",
+      "explore",
+      "my-work",
+      "keyboard",
+      "brand-new",
+    ]);
+  });
+});
+
+describe("the opening page", () => {
+  const origins = Object.keys(ORIGIN_PAGE) as GuideOrigin[];
+
+  it.each(origins)("from %s names an existing page", (origin) => {
+    const page = GUIDE_SECTIONS.find((s) => s.id === ORIGIN_PAGE[origin]);
+    expect(page).toBeDefined();
+    expect(page?.ai ?? false).toBe(origin === "agent");
+    expect(openingPage(GUIDE_SECTIONS, origin, null)).toBe(page);
+  });
+
+  it("is the one last left while it is visible", () => {
+    const place = { page: "ai", scrollTop: 40 };
+    expect(openingPage(GUIDE_SECTIONS, "pulls", place).id).toBe("ai");
+    expect(openingPage(noAi, "pulls", place).id).toBe("pull-requests");
+  });
+
+  it("is the first page when the origin's own is hidden too", () => {
+    expect(openingPage(noAi, "agent", null)).toBe(noAi[0]);
+  });
+});
+
+describe("where the guide was opened from", () => {
+  const SCREENS: Record<Exclude<GuideOrigin, RepoTab>, () => void> = {
+    welcome: () => undefined,
+    settings: () => st().openSettings(),
+    explore: () => st().openExplore(),
+    mywork: () => st().openMyWork(),
+  };
+  const tabs = Object.keys(ORIGIN_PAGE).filter(
+    (o): o is RepoTab => !(o in SCREENS),
+  );
+  const inRepo = (repoTab: RepoTab) =>
+    useUiStore.setState({
+      view: "repo",
+      repoPath: "C:/repos/alpha",
+      repoName: "alpha",
+      repoTab,
+    });
+  const place = { page: "branches", scrollTop: 320 };
+
+  it.each(tabs)("the %s tab", (tab) => {
+    inRepo(tab);
+    st().openHelp();
+    expect(st().view).toBe("help");
+    expect(st().guideOrigin).toBe(tab);
+    expect(st().previousView).toBe("repo");
+  });
+
+  it.each(Object.entries(SCREENS))("the %s screen", (origin, show) => {
+    show();
+    st().openHelp();
+    expect(st().guideOrigin).toBe(origin);
+    expect(st().previousView).toBe("welcome");
+  });
+
+  it("a screen that was itself opened over a repository", () => {
+    inRepo("issues");
+    st().openSettings();
+    st().openHelp();
+    expect(st().guideOrigin).toBe("settings");
+    expect(st().previousView).toBe("repo");
+  });
+
+  it("the same origin keeps the place, another drops it", () => {
+    inRepo("history");
+    st().openHelp();
+    st().setGuidePlace(place);
+    st().closeHelp();
+    st().openHelp();
+    expect(st().guidePlace).toEqual(place);
+    st().closeHelp();
+    st().setRepoTab("pulls");
+    st().openHelp();
+    expect(st().guidePlace).toBeNull();
+  });
+
+  it("asking for the guide while it shows moves nothing but the epoch", () => {
+    inRepo("history");
+    st().openHelp();
+    st().setGuidePlace(place);
+    const { interactionEpoch, ...before } = st();
+    st().openHelp();
+    const { interactionEpoch: after, ...rest } = st();
+    expect(rest).toEqual(before);
+    expect(after).toBe(interactionEpoch + 1);
+  });
+
+  it("a press while a close is pending opens the guide again", () => {
+    inRepo("history");
+    st().openHelp();
+    st().setGuidePlace(place);
+    const pending: (() => void)[] = [];
+    Object.assign(document, {
+      startViewTransition: (update: () => void) => {
+        pending.push(update);
+        const settled = Promise.resolve();
+        return { ready: settled, finished: settled };
+      },
+    });
+    try {
+      st().closeHelp();
+      st().openHelp();
+      expect(pending).toHaveLength(2);
+      for (const update of pending) update();
+    } finally {
+      Reflect.deleteProperty(document, "startViewTransition");
+    }
+    expect(st().view).toBe("help");
+    expect(st().guidePlace).toEqual(place);
+  });
+
+  it("opening another repository keeps the origin and the place", () => {
+    inRepo("history");
+    st().openHelp();
+    st().setGuidePlace(place);
+    st().closeHelp();
+    st().openRepo({ root: "C:/repos/beta", name: "beta" });
+    expect(st().repoPath).toBe("C:/repos/beta");
+    expect(st().guideOrigin).toBe("history");
+    expect(st().guidePlace).toEqual(place);
+  });
+
+  it("a press Settings held is recorded as from Settings once it resumes", () => {
+    inRepo("history");
+    st().openSettings();
+    const held: (() => void)[] = [];
+    st().setSettingsLeaveGuard((resume) => held.push(resume));
+    st().openHelp();
+    expect(st().view).toBe("settings");
+    expect(st().guideOrigin).toBe("welcome");
+    st().setSettingsLeaveGuard(null);
+    expect(held).toHaveLength(1);
+    held[0]();
+    expect(st().view).toBe("help");
+    expect(st().guideOrigin).toBe("settings");
+  });
+
+  it("recording a place is no interaction, and an equal one sets nothing", () => {
+    const { interactionEpoch } = st();
+    st().setGuidePlace(place);
+    expect(st().guidePlace).toEqual(place);
+    expect(st().interactionEpoch).toBe(interactionEpoch);
+    const before = st();
+    st().setGuidePlace({ ...place });
+    expect(st()).toBe(before);
+    st().setGuidePlace({ ...place, scrollTop: 0 });
+    expect(st().guidePlace).toEqual({ page: "branches", scrollTop: 0 });
+    st().setGuidePlace({ page: "history", scrollTop: 0 });
+    expect(st().guidePlace?.page).toBe("history");
+  });
+});

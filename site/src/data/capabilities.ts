@@ -928,6 +928,11 @@ export const capabilities: Capability[] = [
     label:
       "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
   },
+  {
+    group: "Keyboard & Markdown",
+    label:
+      "In-app user guide — opens on the page about the screen you're on, searches every page, and lists the headings of the one you're reading",
+  },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },
   {

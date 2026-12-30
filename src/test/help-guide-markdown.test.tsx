@@ -64,27 +64,28 @@ describe("the user guide's code fences", () => {
   );
 });
 
-describe("the Help screen's Pull requests section", () => {
-  async function openPullRequests() {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={client}>
-        <HelpScreen />
-      </QueryClientProvider>,
-    );
-    const user = userEvent.setup();
-    await user.click(
-      within(
-        screen.getByRole("navigation", { name: "Guide sections" }),
-      ).getByRole("button", { name: "Pull requests" }),
-    );
-    return screen.findByRole("heading", { name: "Local PRs" });
-  }
+/** Opens the guide on a page and waits for one of its headings. */
+async function openPage(label: string, heading: string) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <HelpScreen />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup();
+  await user.click(
+    within(
+      screen.getByRole("navigation", { name: "Guide sections" }),
+    ).getByRole("button", { name: label }),
+  );
+  await screen.findByRole("heading", { name: heading });
+}
 
+describe("the Help screen's Pull requests section", () => {
   it("renders its headings and emphasis to the end, outside any code block", async () => {
-    await openPullRequests();
+    await openPage("Pull requests", "Local PRs");
     const main = screen.getByRole("main");
     for (const el of main.querySelectorAll("pre, code")) {
       expect(el.textContent).not.toContain("## ");
@@ -101,6 +102,20 @@ describe("the Help screen's Pull requests section", () => {
     ).toBeTruthy();
     expect(
       within(main).getByText("suggestion", { selector: "code" }),
+    ).toBeTruthy();
+  });
+});
+
+describe("the Help screen's Issues section", () => {
+  // Unescaped, the sanitizer drops `<parent>` as an unknown tag.
+  it("draws the parent's place in both create labels", async () => {
+    await openPage("Issues", "Fork · Upstream lens");
+    const main = within(screen.getByRole("main"));
+    expect(
+      main.getByText("New issue in <parent>", { selector: "em" }),
+    ).toBeTruthy();
+    expect(
+      main.getByText("Create in <parent>", { selector: "strong" }),
     ).toBeTruthy();
   });
 });

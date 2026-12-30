@@ -432,9 +432,9 @@ test("each list filter input passes the find handler as its onKeyDown", {
   skip,
 }, () => {
   const files = roster("FILTER_INPUTS");
-  assert.equal(files.length, 8);
+  assert.equal(files.length, 9);
   const counts = files.map((file) => pinFilterInput(readSource(file), file));
-  assert.equal(counts.length, 8, "filter files visited");
+  assert.equal(counts.length, 9, "filter files visited");
   for (const n of counts) assert.ok(n > 0);
 });
 

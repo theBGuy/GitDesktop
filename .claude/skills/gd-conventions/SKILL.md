@@ -4052,7 +4052,15 @@ gated with `ai: true` + `{{ai}}…{{/ai}}`. Verify every claim against code; swe
 stale "coming soon" mentions when a feature ships. A guide line never STARTS
 with three backticks (or tildes) unless it opens a real fence that a later
 line closes: an unclosed fence turns the rest of its section into one raw code
-block (`src/test/help-guide-markdown.test.tsx` fails on one).
+block (`src/test/help-guide-markdown.test.tsx` fails on one). Every page sets a
+`group` and has its place in `GUIDE_GROUPS`
+(`src/features/help/guide-groups.ts`). Its `##` and `###` headings feed the
+guide's **On this page** outline and its search, so a heading says in two to
+five words what the reader wants to do or know, and covers everything down to
+the next one. Keep each stretch under one heading to about 800 words (a single
+longer list item is the exception). A heading over AI-only text sits inside the
+`{{ai}}` block, and a heading or the end of the page follows that block's
+`{{/ai}}`.
 
 ## Prevention standing rules (owner-adopted 2026-08-15)
 
