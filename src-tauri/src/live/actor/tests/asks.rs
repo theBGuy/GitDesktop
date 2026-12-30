@@ -380,6 +380,20 @@ async fn another_agent_gets_no_yes_that_was_given_to_the_first() {
     assert!(refused.starts_with("Codex didn't ask"), "{refused}");
 }
 
+#[tokio::test]
+async fn an_agent_picked_in_another_window_gets_no_yes_that_was_given_to_the_first() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.answer("r1", "X", "always").await.unwrap();
+    rig.finish(1).await;
+    let id = new_id();
+    let codex = Script::register(&id);
+    rig.had_elsewhere(&id, &[Agent::Codex]).await;
+    rig.send("more").await;
+    codex.called("startTurn", 1).await;
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.starts_with("Codex didn't ask"), "{refused}");
+}
+
 /// The level counts as the agent has it now, not as the next turn will.
 #[tokio::test]
 async fn a_change_of_the_level_counts_from_when_it_holds() {
@@ -436,16 +450,26 @@ async fn a_stricter_level_that_isnt_confirmed_needs_a_yes() {
         if fails {
             rig.script.fail("configure", "no answer");
         }
-        // Which model it has says nothing of the level.
-        let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
-        assert!(told.unsure);
+        // At Never asks, unlike at Auto, the model says nothing of the level. Nobody knows which one
+        // it has, so the mark stays when the first one is picked again.
+        for model in ["m2", "m"] {
+            rig.configure(json!({ "model": model })).await.unwrap();
+            rig.marks(&["model"]).await;
+        }
         assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{fails}");
-        let told = rig.configure(json!({ "permission": "askAll" })).await;
-        assert!(told.unwrap().unsure);
+        rig.configure(json!({ "permission": "askAll" }))
+            .await
+            .unwrap();
+        rig.marks(&["model", "permission"]).await;
         let refused = rig.refused(Agent::Codex, "Y").await;
         assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
         rig.answer("r1", "Y", "yes").await.unwrap();
         assert!(rig.call(Agent::Codex, "Y").await.is_ok(), "{fails}");
+        // Nor which level.
+        rig.configure(json!({ "permission": "full" }))
+            .await
+            .unwrap();
+        rig.marks(&["model", "permission"]).await;
     }
 }
 
@@ -463,15 +487,20 @@ async fn a_level_that_isnt_confirmed_needs_a_yes_in_the_clis_own_turn_too() {
         .await
         .unwrap();
     rig.script.fail("configure", "no answer");
-    let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
-    assert!(told.unsure);
+    // Nobody knows which model it has, so the mark stays when the first one is picked again.
+    for model in ["m2", "m"] {
+        rig.configure(json!({ "model": model })).await.unwrap();
+        rig.marks(&["model"]).await;
+    }
     clis_own().await;
     assert!(rig.call(Agent::Codex, "X").await.is_ok());
 
     rig.script.mend("configure");
     rig.script.set_applied(Applied::InPart);
-    let told = rig.configure(json!({ "permission": "askAll" })).await;
-    assert!(told.unwrap().unsure);
+    rig.configure(json!({ "permission": "askAll" }))
+        .await
+        .unwrap();
+    rig.marks(&["model", "permission"]).await;
     clis_own().await;
     let refused = rig.refused(Agent::Codex, "Y").await;
     assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
@@ -479,6 +508,11 @@ async fn a_level_that_isnt_confirmed_needs_a_yes_in_the_clis_own_turn_too() {
     for task in ["Y", "Z"] {
         assert!(rig.call(Agent::Codex, task).await.is_ok(), "{task}");
     }
+    // Nor which level.
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.marks(&["model", "permission"]).await;
 }
 
 /// A yes that wasn't needed is no second one once it is again.
@@ -933,6 +967,873 @@ async fn a_change_in_one_turn_ends_with_it_before_the_clis_own_too() {
     rig.emit(cli_turn(None)).await;
     rig.page.phase(Phase::Running).await;
     assert!(rig.call(Agent::Codex, "X").await.is_err());
+}
+
+/// It is prepared with what the user set for it, whatever becomes of a change from before it.
+#[tokio::test]
+async fn a_change_from_before_a_turn_isnt_its_level() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.finish(1).await;
+    rig.script.hold("configure");
+    let first = rig.change(json!({ "permission": "full" }));
+    rig.configured(1).await;
+    let second = rig.change(json!({ "permission": "askAll" }));
+    rig.changed(2, |patch| patch.permission).await;
+    rig.send_and_forget("more");
+    rig.page.phase(Phase::Starting).await;
+    rig.script.release("configure");
+    rig.configured(2).await;
+    assert_eq!(first.await.unwrap().now, ["permission"]);
+    rig.script.fail("configure", "refused");
+    rig.script.release("configure");
+    assert_eq!(second.await.unwrap().next_turn, ["permission"]);
+    assert_eq!(rig.configured(3).await.permission, Permission::AskAll);
+    rig.script.mend("configure");
+    rig.script.release("configure");
+    rig.asked(2).await;
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+/// Nobody asked for such a turn, so a level that waits can only make it stricter.
+#[tokio::test]
+async fn a_level_that_waits_loosens_no_turn_of_the_clis_own() {
+    let to = |level: &str| json!({ "permission": level });
+    for (runs, waits) in [("askAll", "full"), ("full", "askAll")] {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(to(runs)).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(to(waits)).await.unwrap();
+        let started = rig.call(Agent::Codex, "X").await;
+        assert_eq!(started.is_ok(), runs == "full");
+        rig.finish(1).await;
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+        let refused = rig.refused(Agent::Codex, "X").await;
+        assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+        // It is shown at what it has all the same.
+        let turn = rig.look().await.turns.pop().unwrap();
+        assert_eq!(json!(turn.permission), runs);
+        rig.marks(&["permission"]).await;
+        rig.finish(2).await;
+        rig.started("more").await;
+        let started = rig.call(Agent::Codex, "X").await;
+        assert_eq!(started.is_ok(), waits == "full", "the user's own");
+    }
+}
+
+/// A message's settings can reach the agent after the CLI's own turn has taken its place, and that
+/// turn's record goes on saying the level it began with.
+#[tokio::test]
+async fn a_stricter_level_that_arrives_in_a_turn_of_the_clis_own_counts_there() {
+    let to = |level: &str| json!({ "permission": level });
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(to("full")).await.unwrap();
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    rig.finish(1).await;
+    rig.script.set_applied(Applied::Reopen);
+    rig.configure(to("askAll")).await.unwrap();
+    rig.script.hold("configure");
+    rig.send_and_forget("more");
+    rig.configured(3).await;
+    rig.emit(cli_turn(None)).await;
+    rig.marks(&["permission"]).await;
+    rig.script.set_applied(Applied::Now);
+    rig.script.release("configure");
+    rig.told_last(&[]).await;
+    let turn = rig.look().await.turns.pop().unwrap();
+    let has = (turn.trigger, turn.permission);
+    assert_eq!(has, (Trigger::Agent, Permission::Full));
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+impl Rig {
+    /// The connection has `had`, and a turn of the CLI's own begins while `sent`, which came with
+    /// a message, is still on its way to it.
+    async fn before_it_arrives(had: &str, sent: &str) -> Self {
+        let to = |level: &str| json!({ "permission": level });
+        let (rig, _) = Self::with_ours(EDIT).await;
+        rig.configure(to(had)).await.unwrap();
+        rig.finish(1).await;
+        rig.script.set_applied(Applied::Reopen);
+        rig.configure(to(sent)).await.unwrap();
+        rig.script.hold("configure");
+        rig.send_and_forget("more");
+        rig.configured(3).await;
+        rig.emit(cli_turn(None)).await;
+        rig.marks(&["permission"]).await;
+        rig
+    }
+
+    /// The driver says that the running turn has it now.
+    async fn arrives(&self) {
+        self.script.set_applied(Applied::Now);
+        self.script.release("configure");
+        self.told_last(&[]).await;
+    }
+
+    /// The connection has `had`, and a turn of the CLI's own begins while the message that brings
+    /// `sent` is still on its way to it.
+    async fn sent_meanwhile(shape: Shape, had: Value, sent: Value) -> Self {
+        let (rig, _) = Self::with_ours(shape).await;
+        rig.configure(had).await.unwrap();
+        rig.finish(1).await;
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(sent).await.unwrap();
+        rig.script.hold("startTurn");
+        rig.send_and_forget("more");
+        rig.asked(2).await;
+        rig.emit(cli_turn(None)).await;
+        rig.look().await;
+        rig
+    }
+
+    /// The driver has taken the message, so the running turn can have either level.
+    async fn is_taken(&self) {
+        self.script.release("startTurn");
+        let is_behind = |event: &SessionEvent| match event {
+            SessionEvent::TurnStarted { turn } => (turn.prompt.text == "more").then_some(()),
+            _ => None,
+        };
+        self.page.see("ours behind it", 2, is_behind).await;
+    }
+
+    /// Both, and then the user picks `had` again, which waits.
+    async fn taken_meanwhile(shape: Shape, had: Value, sent: Value) -> Self {
+        let rig = Self::sent_meanwhile(shape, had.clone(), sent).await;
+        rig.is_taken().await;
+        rig.configure(had).await.unwrap();
+        rig
+    }
+
+    fn sending(&self, text: &str) -> tokio::task::JoinHandle<Sent> {
+        let (handle, prompt) = (self.handle.clone(), plain_prompt(text));
+        tokio::spawn(async move { handle.send(prompt, Delivery::Auto, None).await.unwrap() })
+    }
+
+    /// Makes a change, the `times`th that the driver is told, and keeps its answer back until a
+    /// `release`.
+    async fn change_on_its_way(
+        &self,
+        times: usize,
+        patch: Value,
+    ) -> tokio::task::JoinHandle<ConfigureResult> {
+        self.script.hold("configure");
+        let change = self.change(patch);
+        self.configured(times).await;
+        change
+    }
+}
+
+/// The turn has it and the user picked it, whatever its record says.
+#[tokio::test]
+async fn a_looser_level_that_arrives_in_a_turn_of_the_clis_own_counts_there() {
+    let rig = Rig::before_it_arrives("askAll", "full").await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+    rig.arrives().await;
+    let turn = rig.look().await.turns.pop().unwrap();
+    let has = (turn.trigger, turn.permission);
+    assert_eq!(has, (Trigger::Agent, Permission::AskAll));
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+}
+
+/// The turn keeps the stricter one, although it began at the level that is picked again.
+#[tokio::test]
+async fn a_stricter_level_that_arrived_stays_when_the_looser_one_waits() {
+    for waits in [Applied::NextTurn, Applied::Reopen] {
+        let rig = Rig::before_it_arrives("full", "askAll").await;
+        rig.arrives().await;
+        rig.script.set_applied(waits);
+        rig.script.release("configure");
+        let told = rig.configure(json!({ "permission": "full" })).await;
+        assert_eq!(told.unwrap().next_turn, ["permission"], "{waits:?}");
+        let refused = rig.refused(Agent::Codex, "X").await;
+        assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+    }
+}
+
+/// The level is that other agent's then, so the connection never hears of it.
+#[tokio::test]
+async fn a_stricter_level_that_arrived_stays_when_another_agent_is_picked() {
+    let rig = Rig::before_it_arrives("full", "askAll").await;
+    rig.arrives().await;
+    for patch in [json!({ "agent": "codex" }), json!({ "permission": "full" })] {
+        rig.configure(patch).await.unwrap();
+    }
+    let told = rig.script.names();
+    assert_eq!(told.iter().filter(|name| **name == "configure").count(), 3);
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+/// Nobody hears from when on the message's settings count.
+#[tokio::test]
+async fn a_turn_that_may_have_a_stricter_level_needs_a_yes() {
+    let to = |level: &str| json!({ "permission": level });
+    let rig = Rig::taken_meanwhile(EDIT, to("full"), to("askAll")).await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+}
+
+#[tokio::test]
+async fn whoever_a_turn_that_may_only_plan_asks_has_no_web() {
+    let to = |access: &str| json!({ "access": access });
+    let rig = Rig::taken_meanwhile(PLAN, to("research"), to("plan")).await;
+    let shown = rig.show(card("r1", ASK, &input("codex", "X"))).await;
+    assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), false));
+    rig.press(&shown, "yes").await.unwrap();
+    let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+    assert_eq!(start.access, Access::Plan);
+}
+
+/// The driver is sure of its settings again, but the turn may have the ones that failed.
+#[tokio::test]
+async fn a_stricter_level_that_failed_needs_a_yes_until_the_turn_ends() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    let stricter = json!({ "permission": "askAll" });
+    rig.script.fail("configure", "no answer");
+    rig.configure(stricter.clone()).await.unwrap();
+    rig.script.mend("configure");
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(stricter).await.unwrap();
+    rig.configured(3).await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+}
+
+/// The driver may have taken the stricter level with the message all the same.
+#[tokio::test]
+async fn a_start_that_failed_leaves_the_clis_own_turn_with_an_unsure_level() {
+    let to = |level: &str| json!({ "permission": level });
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(to("full")).await.unwrap();
+    rig.finish(1).await;
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(to("askAll")).await.unwrap();
+    rig.script.fail("startTurn", "no answer");
+    rig.send_and_forget("more");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.configure(to("full")).await.unwrap();
+    rig.emit(cli_turn(None)).await;
+    rig.page.phase(Phase::Running).await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+    assert!(!rig.script.names().contains(&"close"));
+}
+
+/// The agent may go by the message's level from the moment it is sent, whatever is picked since.
+#[tokio::test]
+async fn a_stricter_level_on_its_way_with_a_message_needs_a_yes() {
+    let to = |level: &str| json!({ "permission": level });
+    let no = asks_text::NOT_ALLOWED;
+    let rig = Rig::sent_meanwhile(EDIT, to("full"), to("askAll")).await;
+    let again = rig.change(to("full"));
+    rig.changed(3, |patch| patch.permission).await;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+    rig.is_taken().await;
+    again.await.unwrap();
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+}
+
+#[tokio::test]
+async fn a_stricter_level_on_its_way_before_a_message_needs_a_yes() {
+    let rig = Rig::before_it_arrives("full", "askAll").await;
+    rig.change(json!({ "permission": "full" }));
+    rig.changed(3, |patch| patch.permission).await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+}
+
+/// The answer decides whether the turn goes on at the level it had.
+#[tokio::test]
+async fn a_stricter_level_on_its_way_needs_a_yes_until_it_is_said_to_wait() {
+    let to = |level: &str| json!({ "permission": level });
+    for (answer, starts) in [(Applied::NextTurn, true), (Applied::Now, false)] {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(to("full")).await.unwrap();
+        let change = rig.change_on_its_way(2, to("askAll")).await;
+        let no = asks_text::NOT_ALLOWED;
+        assert_eq!(rig.refused(Agent::Codex, "X").await, no, "{answer:?}");
+        rig.script.set_applied(answer);
+        rig.script.release("configure");
+        change.await.unwrap();
+        let started = rig.call(Agent::Codex, "X").await;
+        assert_eq!(started.is_ok(), starts, "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_looser_level_on_its_way_counts_once_it_is_in_force() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    let change = rig
+        .change_on_its_way(1, json!({ "permission": "full" }))
+        .await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+    rig.script.release("configure");
+    assert_eq!(change.await.unwrap().now, ["permission"]);
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+}
+
+/// Its request doesn't mention the web either, also when the turn keeps it after all.
+#[tokio::test]
+async fn whoever_is_asked_while_a_plan_is_on_its_way_has_no_web() {
+    let to = |access: &str| json!({ "access": access });
+    let (rig, _) = Rig::with_ours(PLAN).await;
+    rig.configure(to("research")).await.unwrap();
+    rig.change_on_its_way(2, to("plan")).await;
+    let shown = rig.show(card("r1", ASK, &input("codex", "X"))).await;
+    assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), false));
+    rig.script.set_applied(Applied::NextTurn);
+    // The answer to the request goes out behind the change.
+    let released = async { rig.script.release("configure") };
+    let (pressed, ()) = tokio::join!(rig.press(&shown, "yes"), released);
+    pressed.unwrap();
+    let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+    assert_eq!(start.access, Access::Plan);
+
+    // One that was asked for before it was sent.
+    let (rig, _) = Rig::with_ours(PLAN).await;
+    rig.configure(to("research")).await.unwrap();
+    rig.answer("r1", "X", "yes").await.unwrap();
+    rig.change_on_its_way(2, to("plan")).await;
+    let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+    assert_eq!(start.access, Access::Plan);
+}
+
+/// A message whose start has no answer yet.
+struct Unanswered {
+    name: &'static str,
+    /// Permissions: in force since the turn before, picked behind it, and picked meanwhile.
+    had: &'static str,
+    picked: Option<&'static str>,
+    meanwhile: Option<&'static str>,
+    /// What the user presses, and the task that is asked for then.
+    yes: (&'static str, &'static str),
+    /// What the message's own turn has, and whether that starts another agent.
+    own: Permission,
+    starts: bool,
+}
+
+const UNANSWERED: [Unanswered; 5] = [
+    Unanswered {
+        name: "a looser pick",
+        had: "askAll",
+        picked: Some("full"),
+        meanwhile: None,
+        yes: ("yes", "X"),
+        own: Permission::Full,
+        starts: true,
+    },
+    Unanswered {
+        name: "a looser pick meanwhile",
+        had: "askAll",
+        picked: None,
+        meanwhile: Some("full"),
+        yes: ("yes", "X"),
+        own: Permission::AskAll,
+        starts: false,
+    },
+    Unanswered {
+        name: "a stricter pick meanwhile",
+        had: "full",
+        picked: None,
+        meanwhile: Some("askAll"),
+        yes: ("yes", "X"),
+        own: Permission::Full,
+        starts: true,
+    },
+    Unanswered {
+        name: "no pick",
+        had: "full",
+        picked: None,
+        meanwhile: None,
+        yes: ("yes", "X"),
+        own: Permission::Full,
+        starts: true,
+    },
+    Unanswered {
+        name: "a yes for the session",
+        had: "askAll",
+        picked: None,
+        meanwhile: None,
+        yes: ("always", "another"),
+        own: Permission::AskAll,
+        starts: true,
+    },
+];
+
+impl Rig {
+    /// Nothing but a yes starts another agent. The driver gets the user's answer behind the start.
+    async fn only_a_yes_starts(&self, case: &Unanswered) -> tokio::task::JoinHandle<Replied> {
+        let Unanswered { name, yes, .. } = case;
+        let started = self
+            .call(Agent::Codex, "X")
+            .await
+            .map(|start| start.item_id);
+        assert_eq!(started, Err(asks_text::NOT_ALLOWED.to_string()), "{name}");
+        let shown = self.show(card("r1", ASK, &input("codex", "X"))).await;
+        let (handle, option_id) = (self.handle.clone(), yes.0.to_string());
+        let pressed = tokio::spawn(async move {
+            let reply = Reply::Approve { option_id };
+            handle.reply(shown.id, reply).await.unwrap()
+        });
+        let closed = |event: &SessionEvent| {
+            matches!(event, SessionEvent::RequestClosed { .. }).then_some(())
+        };
+        self.page.see("the answer", 1, closed).await;
+        assert!(self.call(Agent::Codex, yes.1).await.is_ok(), "{name}");
+        pressed
+    }
+
+    /// The start is answered, so the message's own turn is the one that asks.
+    async fn goes_by_its_own_level(&self, case: &Unanswered) {
+        let turn = self.look().await.turns.pop().unwrap();
+        let has = (turn.trigger, turn.permission);
+        assert_eq!(has, (Trigger::User, case.own), "{}", case.name);
+        let started = self.call(Agent::Codex, "Y").await;
+        assert_eq!(started.is_ok(), case.starts, "{}", case.name);
+    }
+}
+
+/// Until the start is answered, the turn that asks may be one that the CLI began.
+#[tokio::test]
+async fn only_a_yes_counts_while_the_message_is_on_its_way() {
+    let to = |level: &str| json!({ "permission": level });
+    for case in &UNANSWERED {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(to(case.had)).await.unwrap();
+        rig.finish(1).await;
+        rig.script.set_applied(Applied::NextTurn);
+        if let Some(picked) = case.picked {
+            rig.configure(to(picked)).await.unwrap();
+        }
+        let gate = Arc::new(Semaphore::new(0));
+        rig.host
+            .world(|world| world.prepare_gate = Some(Arc::clone(&gate)));
+        rig.script.hold("startTurn");
+        let sending = rig.sending("more");
+        rig.page.phase(Phase::Starting).await;
+        if let Some(meanwhile) = case.meanwhile {
+            rig.configure(to(meanwhile)).await.unwrap();
+        }
+        gate.add_permits(9);
+        rig.asked(2).await;
+        let pressed = rig.only_a_yes_starts(case).await;
+        rig.script.release("startTurn");
+        assert_eq!(sending.await.unwrap(), Sent::Started);
+        pressed.await.unwrap();
+        rig.goes_by_its_own_level(case).await;
+    }
+}
+
+/// The start waits behind a call that has no answer yet, so the driver hasn't heard of it.
+#[tokio::test]
+async fn only_a_yes_counts_while_the_start_waits_for_another_call() {
+    let to = |level: &str| json!({ "permission": level });
+    for case in &UNANSWERED {
+        let (rig, turn) = Rig::with_ours(EDIT).await;
+        rig.configure(to(case.had)).await.unwrap();
+        // So the message brings its settings again, and the other call comes between them and it.
+        rig.script.set_applied(Applied::InPart);
+        let mut patch = case.picked.map_or(json!({}), to);
+        patch["model"] = json!("m2");
+        rig.configure(patch).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.emit(tool("bg", "running")).await;
+        rig.finish(1).await;
+        rig.script.hold("configure");
+        rig.script.hold("stopItem");
+        let sending = rig.sending("more");
+        rig.configured(3).await;
+        let (handle, item) = (rig.handle.clone(), format!("{turn}/bg"));
+        let stopping = tokio::spawn(async move { handle.stop_item(item).await });
+        rig.look().await;
+        rig.script.release("configure");
+        rig.script.called("stopItem", 1).await;
+        rig.page.phase(Phase::Running).await;
+        let change = case.meanwhile.map(|level| rig.change(to(level)));
+        if change.is_some() {
+            rig.changed(2, |patch| patch.permission).await;
+        }
+        let pressed = rig.only_a_yes_starts(case).await;
+        let starts = |name: &&&str| **name == "startTurn";
+        assert_eq!(rig.script.names().iter().filter(starts).count(), 1);
+        rig.script.release("stopItem");
+        stopping.await.unwrap().unwrap();
+        assert_eq!(sending.await.unwrap(), Sent::Started);
+        if let Some(change) = change {
+            rig.script.release("configure");
+            assert_eq!(change.await.unwrap().next_turn, ["permission"]);
+        }
+        pressed.await.unwrap();
+        rig.goes_by_its_own_level(case).await;
+    }
+}
+
+/// At Auto it doesn't: Claude can leave that with its model.
+#[tokio::test]
+async fn a_model_on_its_way_leaves_never_asks_sure() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.change_on_its_way(2, json!({ "model": "m2" })).await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+}
+
+impl Rig {
+    /// The running turn is at Auto, by the first change that its driver was told.
+    async fn at_auto(agent: Agent) -> Self {
+        let rig = Self::of(agent, EDIT).await;
+        rig.host.world(|world| world.mcp = vec![server(AGENTS_ID)]);
+        rig.started("go").await;
+        rig.heard().await;
+        let capabilities = full();
+        rig.emit(DriverEvent::Capabilities { capabilities }).await;
+        let can = |event: &SessionEvent| match event {
+            SessionEvent::ConnectionChanged { capabilities, .. } => {
+                (*capabilities == full()).then_some(())
+            }
+            _ => None,
+        };
+        rig.page.see("Auto", 1, can).await;
+        let told = rig.configure(json!({ "permission": "auto" })).await;
+        assert_eq!(told.unwrap().now, ["permission"]);
+        rig
+    }
+
+    /// A session at Never asks whose agent has read a message. It has no open connection.
+    async fn resting(agent: Agent) -> Self {
+        let rig = Self::of(agent, EDIT).await;
+        rig.host.world(|world| world.mcp = vec![server(AGENTS_ID)]);
+        let level = json!({ "permission": "full" });
+        rig.configure(level).await.unwrap();
+        rig.reads_one_and_closes().await;
+        rig
+    }
+}
+
+/// Claude can leave Auto with its model, and its driver says whether it may have.
+#[tokio::test]
+async fn a_failed_model_change_that_may_have_ended_auto_needs_a_yes() {
+    for is_unsure in [true, false] {
+        let rig = Rig::at_auto(Agent::Claude).await;
+        rig.script.set_unsure_of_permission(is_unsure);
+        rig.script.fail("configure", "no answer");
+        let marks: &[&str] = match is_unsure {
+            true => &["model", "permission"],
+            false => &["model"],
+        };
+        for model in ["m2", "m"] {
+            rig.configure(json!({ "model": model })).await.unwrap();
+            rig.marks(marks).await;
+        }
+        for turn in ["ours", "own"] {
+            if is_unsure {
+                let no = asks_text::NOT_ALLOWED;
+                assert_eq!(rig.refused(Agent::Codex, "X").await, no, "{turn}");
+                rig.answer(turn, "X", "yes").await.unwrap();
+            }
+            assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{turn}");
+            if turn == "ours" {
+                rig.finish(1).await;
+                rig.marks(marks).await;
+                rig.emit(cli_turn(None)).await;
+                rig.marks(marks).await;
+            }
+        }
+        rig.script.mend("configure");
+        rig.script.set_unsure_of_permission(false);
+        let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
+        assert_eq!(told.now, ["model"]);
+        rig.marks(&[]).await;
+        assert!(rig.call(Agent::Codex, "Y").await.is_ok());
+    }
+}
+
+/// Until its answer nobody knows whether Claude is still there.
+#[tokio::test]
+async fn a_model_on_its_way_to_claude_leaves_auto_unsure() {
+    let model = || json!({ "model": "m2" });
+    let rig = Rig::at_auto(Agent::Claude).await;
+    let change = rig.change_on_its_way(2, model()).await;
+    let wait = "The user is changing this session's model. Try again in a moment.";
+    assert_eq!(rig.refused(Agent::Codex, "X").await, wait);
+    rig.marks(&[]).await;
+    rig.script.release("configure");
+    assert_eq!(change.await.unwrap().now, ["model"]);
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    assert_eq!(rig.page.count("nextTurnChanged"), 0, "no mark ever came");
+
+    for (agent, patch, expected) in [
+        (Agent::Claude, json!({ "effort": "low" }), None),
+        (Agent::Codex, model(), None),
+        (
+            Agent::Claude,
+            json!({ "model": "m2", "permission": "askAll" }),
+            Some(asks_text::NOT_ALLOWED),
+        ),
+    ] {
+        let rig = Rig::at_auto(agent).await;
+        rig.change_on_its_way(2, patch.clone()).await;
+        let started = rig.call(Agent::Codex, "X").await;
+        let refused = started.err();
+        assert_eq!(refused.as_deref(), expected, "{agent:?} {patch}");
+    }
+}
+
+/// Codex opens every conversation read-only and gets Edit with the first message. Claude is
+/// started with it.
+#[tokio::test]
+async fn a_turn_codex_begins_before_the_first_message_needs_a_yes() {
+    for agent in [Agent::Claude, Agent::Codex] {
+        let rig = Rig::resting(agent).await;
+        rig.overtaken_while_it_opens().await;
+        rig.opens_at_last().await;
+        if agent == Agent::Codex {
+            rig.marks(&["effort", "access"]).await;
+            let no = asks_text::NOT_ALLOWED;
+            assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+            rig.answer("r1", "X", "yes").await.unwrap();
+        } else {
+            rig.marks(&[]).await;
+        }
+        assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{agent:?}");
+        let again = rig.configure(json!({ "access": "edit" })).await.unwrap();
+        assert_eq!(again.now.is_empty(), agent == Agent::Codex, "{again:?}");
+        rig.emit(turn_done(Outcome::Done)).await;
+        rig.asked(2).await;
+        rig.heard().await;
+        rig.marks(&[]).await;
+        assert!(rig.call(Agent::Codex, "Y").await.is_ok(), "{agent:?}");
+        rig.finish(4).await;
+        rig.emit(cli_turn(None)).await;
+        rig.marks(&[]).await;
+        assert!(rig.call(Agent::Codex, "Z").await.is_ok(), "{agent:?}");
+    }
+}
+
+/// The one-shot runner finds out only when it has the message, which has brought the level by then.
+#[tokio::test]
+async fn a_conversation_that_starts_over_under_a_message_needs_no_yes() {
+    let rig = Rig::resting(Agent::Codex).await;
+    rig.started("two").await;
+    rig.heard().await;
+    let reason = "gone".to_string();
+    rig.emit(DriverEvent::Fresh { reason }).await;
+    rig.asked(3).await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+}
+
+/// Whatever becomes of the message that Codex gets meanwhile.
+#[tokio::test]
+async fn a_turn_codex_began_read_only_stays_so_to_its_end() {
+    for is_taken in [true, false] {
+        let rig = Rig::resting(Agent::Codex).await;
+        rig.script.hold("startTurn");
+        if !is_taken {
+            rig.script.fail("startTurn", "no");
+        }
+        rig.send_and_forget("two");
+        rig.asked(2).await;
+        rig.emit(cli_turn(None)).await;
+        rig.marks(&["effort", "access"]).await;
+        rig.script.release("startTurn");
+        if is_taken {
+            let is_behind = |event: &SessionEvent| match event {
+                SessionEvent::TurnStarted { turn } => (turn.prompt.text == "two").then_some(()),
+                _ => None,
+            };
+            rig.page.see("ours behind it", 2, is_behind).await;
+        }
+        rig.marks(&["effort", "access"]).await;
+        let no = asks_text::NOT_ALLOWED;
+        assert_eq!(rig.refused(Agent::Codex, "X").await, no, "{is_taken}");
+        if !is_taken {
+            // The message comes again and is refused again, so Codex still has less.
+            rig.script.release("startTurn");
+            rig.emit(turn_done(Outcome::Done)).await;
+            assert_eq!(rig.page.ended(4).await.0, Outcome::Failed);
+            rig.page.phase(Phase::Idle).await;
+            rig.marks(&["effort", "access"]).await;
+            rig.emit(cli_turn(None)).await;
+            rig.marks(&["effort", "access"]).await;
+            assert_eq!(rig.refused(Agent::Codex, "Y").await, no);
+        }
+    }
+}
+
+/// Codex's driver holds the report of such a turn back until our start is answered, so it can come
+/// after that, and a call from the turn before it.
+#[tokio::test]
+async fn a_turn_codex_began_read_only_is_marked_when_it_is_named_late() {
+    let rig = Rig::resting(Agent::Codex).await;
+    rig.started("two").await;
+    rig.page.phase(Phase::Running).await;
+    rig.marks(&[]).await;
+    let no = asks_text::NOT_ALLOWED;
+    assert_eq!(rig.refused(Agent::Codex, "W").await, no);
+    rig.emit(cli_turn(None)).await;
+    rig.marks(&["effort", "access"]).await;
+    rig.heard().await;
+    rig.marks(&["effort", "access"]).await;
+    assert_eq!(rig.refused(Agent::Codex, "X").await, no);
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(3).await;
+    rig.heard().await;
+    rig.marks(&[]).await;
+    assert!(rig.call(Agent::Codex, "Y").await.is_ok());
+    rig.finish(4).await;
+    rig.emit(cli_turn(None)).await;
+    rig.marks(&[]).await;
+    assert!(rig.call(Agent::Codex, "Z").await.is_ok());
+}
+
+/// Codex has the access from the message it took, also when nobody read that.
+#[tokio::test]
+async fn the_message_that_brings_codex_its_access_leaves_no_mark() {
+    for is_resumed in [true, false] {
+        let rig = match is_resumed {
+            true => Rig::resting(Agent::Codex).await,
+            false => Rig::of(Agent::Codex, EDIT).await,
+        };
+        let nth = usize::from(is_resumed) + 1;
+        rig.script.hold("open");
+        rig.script.hold("startTurn");
+        rig.send_and_forget("on");
+        rig.script.called("open", nth).await;
+        rig.marks(&[]).await;
+        rig.opens_at_last().await;
+        rig.asked(nth).await;
+        rig.marks(&[]).await;
+        rig.script.release("startTurn");
+        rig.page.phase(Phase::Running).await;
+        rig.marks(&[]).await;
+        rig.stops_unread(nth).await;
+        rig.marks(&[]).await;
+        rig.emit(cli_turn(None)).await;
+        rig.marks(&[]).await;
+    }
+}
+
+/// The driver had taken the stricter level for the next turn, so it may have that one by now.
+#[tokio::test]
+async fn a_level_picked_again_that_nobody_confirmed_needs_a_yes() {
+    let to = |level: &str| json!({ "permission": level });
+    for fails in [true, false] {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(to("full")).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(to("askAll")).await.unwrap();
+        assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{fails}");
+        rig.script.set_applied(Applied::InPart);
+        if fails {
+            rig.script.fail("configure", "no answer");
+        }
+        rig.configure(to("full")).await.unwrap();
+        let no = asks_text::NOT_ALLOWED;
+        assert_eq!(rig.refused(Agent::Codex, "Y").await, no, "{fails}");
+        rig.answer("r1", "Y", "yes").await.unwrap();
+        assert!(rig.call(Agent::Codex, "Y").await.is_ok(), "{fails}");
+    }
+}
+
+/// It was sent at the looser level, and its record goes on saying so.
+#[tokio::test]
+async fn a_stricter_level_reaches_the_message_behind_the_clis_own_turn() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.finish(1).await;
+    rig.started("more").await;
+    rig.emit(cli_turn(None)).await;
+    rig.look().await;
+    let told = rig.configure(json!({ "permission": "askAll" })).await;
+    assert_eq!(told.unwrap().now, ["permission"]);
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(2).await;
+    let turn = rig.look().await.turns.pop().unwrap();
+    let has = (turn.trigger, turn.permission, turn.outcome);
+    assert_eq!(has, (Trigger::User, Permission::Full, None));
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+/// Where both let it decide itself, it does.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_asks_others_where_nothing_stricter_waits() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.finish(1).await;
+    rig.emit(cli_turn(None)).await;
+    rig.page.phase(Phase::Running).await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(json!({ "access": "plan" })).await.unwrap();
+    assert!(rig.call(Agent::Codex, "Y").await.is_err());
+}
+
+#[tokio::test]
+async fn whoever_a_turn_of_the_clis_own_asks_has_no_web_that_waits() {
+    for (runs, waits) in [("research", "plan"), ("plan", "research")] {
+        let (rig, _) = Rig::with_ours(PLAN).await;
+        rig.configure(json!({ "access": runs })).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(json!({ "access": waits })).await.unwrap();
+        rig.finish(1).await;
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+        let shown = rig.show(card("r1", ASK, &input("codex", "X"))).await;
+        assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), false));
+        rig.press(&shown, "yes").await.unwrap();
+        let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+        assert_eq!(start.access, Access::Plan, "{runs} runs");
+    }
+}
+
+/// The turn has the web again by the time of the yes, and the request didn't say so.
+#[tokio::test]
+async fn a_yes_brings_no_web_that_its_request_didnt_mention() {
+    let to = |access: &str| json!({ "access": access });
+    let (rig, _) = Rig::with_ours(PLAN).await;
+    rig.configure(to("research")).await.unwrap();
+    rig.finish(1).await;
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(to("plan")).await.unwrap();
+    rig.emit(cli_turn(None)).await;
+    rig.page.phase(Phase::Running).await;
+    let shown = rig.show(card("r1", ASK, &input("codex", "X"))).await;
+    assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), false));
+    rig.configure(to("research")).await.unwrap();
+    rig.press(&shown, "yes").await.unwrap();
+    let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+    assert_eq!(start.access, Access::Plan);
+
+    rig.ends(&start).await;
+
+    // The next request says so, and its yes counts no further than the level by then.
+    for (id, task, by_then, expected) in [
+        ("r2", "Y", "research", Access::Research),
+        ("r3", "Z", "plan", Access::Plan),
+    ] {
+        let shown = rig.show(card(id, ASK, &input("codex", task))).await;
+        assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), true));
+        rig.configure(to(by_then)).await.unwrap();
+        rig.press(&shown, "yes").await.unwrap();
+        let start = rig.call(Agent::Codex, task).await.ok().unwrap();
+        assert_eq!(start.access, expected, "{task}");
+    }
 }
 
 /// The CLI starts a turn of its own first, so ours never ran.

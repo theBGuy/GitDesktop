@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { claimFileDrop, setFilesOver } from "@/features/agent/store/drop";
 import {
   claimRepoOpen,
+  openOrOfferInit,
   reserveRepoOpen,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
@@ -30,10 +31,11 @@ const view = () => ({
 });
 
 /**
- * Opens a git repository by dropping its folder onto the window; on the Agent
- * screen, anything else goes to the message box as attached files. Subscribes
- * once; reads the latest open tail via a ref so the native drag-drop handler
- * isn't re-registered on every render.
+ * Opens a git repository by dropping its folder onto the window, and offers to make
+ * one of a folder that isn't; the Agent screen hands anything but a repository to the
+ * message box, which takes files and refuses a folder. Subscribes once; reads the latest
+ * open tail via a ref so the native drag-drop handler isn't re-registered on every
+ * render.
  */
 export function useRepoDrop() {
   const openRecorded = useOpenRecordedRepo();
@@ -92,8 +94,12 @@ export function useRepoDrop() {
         const info = await validateRepo(path);
         await openRecordedRef.current(info, stillCurrent);
       } catch (e) {
-        // Not a git repo (or a file, not a folder) — surface why.
-        toastError(e);
+        if (!isAppError(e) || e.kind !== "notARepo") {
+          toastError(e);
+          return;
+        }
+        const open = openRecordedRef.current;
+        await openOrOfferInit(path, stillCurrent, open, open);
       }
     });
     return () => {

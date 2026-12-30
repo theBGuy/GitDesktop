@@ -1,22 +1,25 @@
 name: rust-tests
 
-# Cross-platform Rust CI: runs the tests + `cargo clippy` on Windows, Linux, and
-# macOS for every change to the Tauri backend (`cargo test` on Linux, doctests
-# included; two nextest shards each on Windows and macOS), and a `cargo fmt`
-# check of the whole crate. This is the only place the `#[cfg(unix)]` modules
-# and other cfg-gated behavior get compiled and exercised off Windows — local
-# verification is Windows-only. Deliberately bare-bones: no frontend test
-# runner, no e2e, no release logic (that lives in release.yml).
+# Cross-platform Rust CI: runs the tests on Windows, Linux, and macOS for every
+# change to the Tauri backend (`cargo test` on Linux, doctests included; four
+# nextest shards on Windows and two on macOS), `cargo clippy` for all three, and
+# a `cargo fmt` check of the whole crate. This is the only place the
+# `#[cfg(unix)]` modules and other cfg-gated behavior get compiled and exercised
+# off Windows — local verification is Windows-only. Deliberately bare-bones: no
+# frontend test runner, no e2e, no release logic (that lives in release.yml).
 #
-# A cheap `gate` job runs first and skips the (billed 2×/10× on Windows/macOS)
-# matrix whenever the exact Rust content was ALREADY proven green — see the job
-# comment below. This kills two redundancies: the post-merge `push: master`
-# re-run of a PR that just passed (the squash commit's identity equals the
-# PR's last tested merge commit's when base did not move `src-tauri` or any
-# other identity member since), and a non-Rust follow-up commit
-# on a PR re-triggering the whole matrix (the `pull_request` `paths` filter
-# matches the cumulative base…head diff, so one earlier Rust commit keeps
-# re-arming it).
+# The slowest job is the wait, so clippy runs apart from the Windows and macOS
+# shards. macOS is linted from a Linux runner: GitHub runs at most five macOS
+# jobs at once for this account, and with two a push they already queue.
+#
+# A cheap `gate` job runs first and skips the matrix whenever the exact Rust
+# content was ALREADY proven green — see the job comment below. This kills two
+# redundancies: the post-merge `push: master` re-run of a PR that just passed
+# (the squash commit's identity equals the PR's last tested merge commit's when
+# base did not move `src-tauri` or any other identity member since), and a
+# non-Rust follow-up commit on a PR re-triggering the whole matrix (the
+# `pull_request` `paths` filter matches the cumulative base…head diff, so one
+# earlier Rust commit keeps re-arming it).
 #
 # Only an exact identity may skip: source-reading `include_str!` tests see
 # comments and whitespace, so even a comment-only `.rs` edit runs the matrix.
@@ -153,36 +156,59 @@ jobs:
   test:
     needs: gate
     if: ${{ !cancelled() && (needs.gate.result != 'success' || needs.gate.outputs.decided != 'success' || needs.gate.outputs.run != 'false') }}
-    name: test (${{ matrix.platform }}${{ matrix.shard && format(' {0}/2', matrix.shard) || '' }})
+    name: ${{ matrix.name || format('test ({0}{1})', matrix.platform, matrix.shard && format(' {0}/{1}', matrix.shard, matrix.shards) || '') }}
     strategy:
       # Each platform is independent signal — one leg failing shouldn't cancel
       # the others; that cross-platform coverage is the whole point.
       fail-fast: false
-      # Windows and macOS split their tests into two nextest shards (their legs
-      # dominate wall time); both Linux legs keep plain `cargo test`, the only
-      # run of the doctests. One leg per platform runs clippy.
+      # `shards` is the system's total, on each of its shard rows: a total
+      # above the rows present would drop tests without a red. Two images for
+      # one system's shards could too, since nextest deals each shard out of
+      # its own build's list of tests. The unsharded Linux rows run plain
+      # `cargo test`, the only run of the doctests.
+      # `cache` marks the one row per platform that saves its build cache.
       matrix:
         include:
           - platform: windows-2025
             shard: 1
-            clippy: true
+            shards: 4
           - platform: windows-2025
             shard: 2
-            clippy: false
+            shards: 4
+          - platform: windows-2025
+            shard: 3
+            shards: 4
+          - platform: windows-2025
+            shard: 4
+            shards: 4
+          - platform: windows-2025
+            name: lint (windows-2025, and git's launcher)
+            launcher: true
+            clippy: true
+            cache: true
           - platform: macos-26
             shard: 1
-            clippy: true
+            shards: 2
+            cache: true
           - platform: macos-26
             shard: 2
-            clippy: false
+            shards: 2
           - platform: ubuntu-24.04
+            unsharded: true
             clippy: true
+            cache: true
           - platform: ubuntu-26.04
+            unsharded: true
             clippy: true
+            cache: true
             fmt: true
+          - platform: ubuntu-26.04
+            name: lint (macOS code, on ubuntu-26.04)
+            target: aarch64-apple-darwin
+            clippy: true
     runs-on: ${{ matrix.platform }}
-    # Room for the macOS leg with clippy on a slow runner: up to 26 minutes of
-    # building, 13 of tests and 11 of linting (runs of 2026-12-23 and 24).
+    # Room for a macOS shard on a slow runner: up to 47 minutes of building and
+    # 17 of tests (runs of 2026-12-26 to 29).
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -216,20 +242,26 @@ jobs:
           echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
           echo "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
 
+      # The macOS lint runs without a cache: it took 5.5 minutes that way (run
+      # 52475706356), and its 895 MB would push the test builds out of the 10 GB
+      # GitHub keeps.
       - name: Cache Rust build
+        if: ${{ !matrix.target }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
           # rust-cache keys on the OS family, not the runner image: without the
           # image in the key, Linux legs share one cache and an image bump
-          # restores the previous image's build. Shards share the platform key,
-          # so only the clippy leg saves: an exact-key hit never re-saves, and
-          # the saved cache must include the dependency builds clippy needs.
+          # restores the previous image's build. A platform's rows share its key,
+          # so one row saves: an exact-key hit never re-saves. On Windows that is
+          # the lint row, the only one building what tests and clippy both need.
+          # `== true` because rust-cache reads an empty save-if as true.
           key: ${{ matrix.platform }}
-          save-if: ${{ matrix.clippy }}
+          save-if: ${{ matrix.cache == true }}
 
+      # Linting for macOS builds nothing that needs them.
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !matrix.target
         timeout-minutes: 10
         run: |
           bash .github/scripts/apt-prefer-canonical-mirror.sh
@@ -254,7 +286,7 @@ jobs:
           mkdir -p dist && echo '<!doctype html>' > dist/index.html
 
       - name: Install nextest
-        if: matrix.shard
+        if: matrix.shard || matrix.launcher
         uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest@0.9.151
@@ -262,22 +294,69 @@ jobs:
           # passes github.token into the action on every run.
           fallback: none
 
+      # Git for Windows puts a launcher on PATH (cmd\git.exe, bin\git.exe) that
+      # starts the real git as a second process. The shards skip it, since most of
+      # their time is in tests that run git; the launcher row keeps what users run.
+      - name: Choose the git the tests start
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LAUNCHER: ${{ matrix.launcher }}
+        run: |
+          $prefix = [IO.Path]::GetFullPath("$(git --exec-path)/../..")
+          $dir = if ($env:LAUNCHER -eq 'true') { "$(Split-Path $prefix)\cmd" } else { "$prefix\bin" }
+          if (-not (Test-Path "$dir\git.exe")) { throw "no git.exe in $dir" }
+          Write-Host "git for the tests: $dir\git.exe"
+          Add-Content $env:GITHUB_PATH $dir
+
       # nextest runs no doctests; the Linux legs' `cargo test` covers them.
       - name: Run tests (nextest shard)
         if: matrix.shard
-        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --partition slice:${{ matrix.shard }}/2 --no-fail-fast
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --partition slice:${{ matrix.shard }}/${{ matrix.shards }} --no-fail-fast
+
+      # The tests around starting and stopping git. One step per module: nextest
+      # fails a run that selects no test, and a filter for both would hide either
+      # one coming up empty.
+      - name: Run the proc_tree tests through git's launcher
+        if: matrix.launcher
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast -E 'test(/^proc_tree::/)'
+
+      - name: Run the git runner's tests through git's launcher
+        if: matrix.launcher
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --no-fail-fast -E 'test(/^git::runner::/)'
 
       - name: Run tests
-        if: ${{ !matrix.shard }}
+        if: matrix.unsharded
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      # Clippy never links the app, so the C and Objective-C that three crates
+      # compile for Apple targets while building (mac-notification-sys,
+      # objc2-exception-helper, ring) can be empty objects. The stand-in answers
+      # compiles only: cc-rs asks its compiler other things first, and the real cc
+      # answers those. Build scripts and proc macros run as on Linux here; only the
+      # macOS shards run them on a Mac.
+      - name: Prepare linting macOS code on Linux
+        if: matrix.target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          standin="$RUNNER_TEMP/empty-object-cc"
+          cat > "$standin" <<'EOF'
+          #!/bin/sh
+          case " $* " in *" -c "*) ;; *) exec cc "$@" ;; esac
+          while [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done
+          EOF
+          chmod +x "$standin"
+          echo "CC_${TARGET//-/_}=$standin" >> "$GITHUB_ENV"
 
       - name: Run clippy
         if: matrix.clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features terminal-launcher -- -D warnings
+        run: cargo clippy ${{ matrix.target && format('--target {0} ', matrix.target) || '' }}--manifest-path src-tauri/Cargo.toml --all-targets --features terminal-launcher -- -D warnings
 
       # Release-only code (`cfg(not(debug_assertions))`: the single-instance
       # lock, the managed MCP launcher copy) never compiles in the debug-profile
       # steps above — lint it in release profile so it can't silently rot.
       - name: Run clippy (release-gated code)
         if: matrix.clippy
-        run: cargo clippy --release --manifest-path src-tauri/Cargo.toml --features terminal-launcher -- -D warnings
+        run: cargo clippy --release ${{ matrix.target && format('--target {0} ', matrix.target) || '' }}--manifest-path src-tauri/Cargo.toml --features terminal-launcher -- -D warnings

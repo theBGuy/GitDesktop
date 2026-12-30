@@ -1012,9 +1012,9 @@ describe("Edit dates from History", () => {
       rowOf(h).classList.contains("bg-accent"),
     );
 
-  // Controls: drop HistoryPanel's prune on a new log answer, and no row is
-  // highlighted; drop the fallback's anchor pin, and the second Shift+click
-  // collapses the range to one row.
+  // Controls: the landing's rename and HistoryPanel's prune on a new log answer cover
+  // each other, so drop both, and no row is highlighted; have the landing leave the
+  // anchor on the old id, and the first Shift+click picks one row alone.
   it("a HEAD date change from the commit detail pane highlights the new row and ranges from it", async () => {
     const rowOf = await rewriteFromDetailPane();
     fireEvent.click(rowOf(HASH_PARENT), { shiftKey: true });
@@ -1023,8 +1023,8 @@ describe("Edit dates from History", () => {
     expect(highlighted(rowOf)).toEqual([true, true, true]);
   });
 
-  // Control: drop the fallback's anchor pin; the second Shift+Down collapses
-  // the range to one row.
+  // Control: have the landing leave the anchor on the old id; the first Shift+Down
+  // moves to one row.
   it("a HEAD date change from the commit detail pane keeps growing a Shift+arrow range", async () => {
     // jsdom has no scrollIntoView; arrow nav scrolls the row it focuses.
     Element.prototype.scrollIntoView = vi.fn();

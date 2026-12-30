@@ -4,6 +4,7 @@
 /** Why the pick-onto rows are held, in display precedence order. */
 export type PickOntoHold =
   | "op" // an operation is in progress (checked FIRST)
+  | "not-loaded" // a picked commit isn't in the loaded log
   | "loading" // the branch list hasn't answered yet
   | "unreadable" // the branch list failed with nothing loaded
   | "all-archived" // every other branch is archived
@@ -14,6 +15,8 @@ export type PickOntoHold =
  *  data arms, so only a successful read may claim there are no branches. */
 export function pickOntoHold(input: {
   opInProgress: boolean;
+  /** One of several picked commits isn't in the loaded log. */
+  notLoaded: boolean;
   hasData: boolean;
   isPending: boolean;
   isError: boolean;
@@ -23,6 +26,7 @@ export function pickOntoHold(input: {
   candidateCount: number;
 }): PickOntoHold | null {
   if (input.opInProgress) return "op";
+  if (input.notLoaded) return "not-loaded";
   if (!input.hasData && input.isPending) return "loading";
   if (!input.hasData && input.isError) return "unreadable";
   if (input.targetCount > 0) return null;

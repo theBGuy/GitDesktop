@@ -15,6 +15,38 @@ export interface CommitSummary {
   isMerge: boolean;
 }
 
+/** Commits of one kind in a selection's diff: how many, and the newest ones. */
+export interface CommitGroup {
+  total: number;
+  /** Newest first; shorter than `total` for a very long run. */
+  commits: CommitSummary[];
+}
+
+/** What selected commits come to as one diff (`gitCommitRange`). */
+export type CommitRange =
+  /** The newest commit doesn't contain the oldest, so no two trees stand for them. */
+  | { kind: "unrelated" }
+  | {
+      kind: "range";
+      /** The oldest commit's first parent, or "" when it has none: `gitRangeFiles`' `from`. */
+      from: string;
+      /** The newest commit: `gitRangeFiles`' `to`. */
+      to: string;
+      newest: CommitSummary;
+      oldest: CommitSummary;
+      /** Selected, and in the diff. */
+      selected: CommitGroup;
+      /** In the diff without being selected: a merge brought them in, or a filter hid them. */
+      notSelected: CommitGroup;
+      /** Selected, but not in the diff: the newest doesn't contain it, or `from`
+       *  already does. */
+      leftOut: CommitGroup;
+      /** The first few authors of the commits in the diff, newest commit's first. */
+      authors: { name: string; email: string }[];
+      /** Every distinct author in the diff. */
+      authorTotal: number;
+    };
+
 /** A commit whose id starts with a searched prefix. */
 export interface CommitPrefixMatch {
   commit: CommitSummary;

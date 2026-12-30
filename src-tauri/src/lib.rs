@@ -169,6 +169,14 @@ pub fn run() {
                         github_links::refresh_if_on(&app);
                     });
                 }
+                // Delete the npm cache that containers no longer mount. Fire-and-forget: it can
+                // hold hundreds of megabytes.
+                {
+                    let app = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        agent_sandbox::forget_shared_npm_cache(&app).await;
+                    });
+                }
                 // Sweep leaked empty `gd-review-*` worktree husks from %TEMP%
                 // (a Windows handle race can leave one behind; see
                 // `git::compare::sweep_review_worktree_husks`). Plain fs op —
@@ -263,6 +271,10 @@ pub fn run() {
             git::repo::path_is_dir,
             git::repo::clone_repo,
             git::repo::create_repo,
+            git::repo::check_new_repository,
+            git::init_folder::git_check_folder,
+            git::init_folder::git_init_folder,
+            git::init_folder::git_commit_identity,
             git::repo::git_repo_owners,
             git::repo::repo_origin_path,
             git::repo::git_repo_identity,
@@ -407,6 +419,7 @@ pub fn run() {
             store_lock_commands::app_store_lock_acquire,
             store_lock_commands::app_store_lock_release,
             app_data_stores::app_store_set_aside,
+            app_data_stores::app_store_save,
             automation_claims::claim_automation_run,
             automation_claims::release_automation_claim,
             automation_claims::touch_automation_claim,
@@ -455,6 +468,7 @@ pub fn run() {
             git::compare::git_merge_base,
             git::compare::git_range_files,
             git::compare::git_range_file_diff,
+            git::commit_range::git_commit_range,
             git::compare::git_objects_present,
             git::compare::git_branch_diff,
             git::compare::git_diff_between_refs,

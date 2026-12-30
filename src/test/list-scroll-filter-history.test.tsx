@@ -298,7 +298,11 @@ const type = (value: string) => fireEvent.change(box(), { target: { value } });
 const press = (name: RegExp) =>
   fireEvent.click(screen.getByRole("button", { name }));
 const searchAll = () => press(/^Search all history/);
-const select = (hash: string) => act(() => st().selectCommit(hash));
+/** Sets the store's commit as a restored place does: no pick, and no reveal armed. */
+const select = (hash: string) =>
+  act(() =>
+    useUiStore.setState({ selectedCommitHash: hash, commitPicks: null }),
+  );
 function clickRow(hash: string) {
   const el = row(hash);
   if (!el) throw new Error(`${hash} is not drawn`);
@@ -373,9 +377,10 @@ describe("filtering the loaded commits", () => {
     expect(port().scrollTop).toBe(footOf(75));
   });
 
-  it("keeps the one highlighted commit in view after another was picked and dropped", async () => {
+  it("keeps the first highlighted commit in view after another was picked and dropped", async () => {
     await scrolledTo(300);
     clickRow(hashOf(10));
+    await addPick(hashOf(14));
     await addPick(hashOf(12));
     await addPick(hashOf(12));
     // The diff still shows the dropped commit.
@@ -460,8 +465,10 @@ describe("a commit set from outside the panel", () => {
   it("is highlighted when it was picked and dropped before", async () => {
     await scrolledTo(300);
     clickRow(hashOf(10));
+    await addPick(hashOf(14));
     await addPick(hashOf(12));
     await addPick(hashOf(12));
+    expect(st().selectedCommitHash).toBe(hashOf(12));
     expect(highlighted(12)).toBe(false);
     open(12);
     await rest();
@@ -469,13 +476,13 @@ describe("a commit set from outside the panel", () => {
     expect(highlighted(10)).toBe(false);
   });
 
-  it("keeps the picks that hold it", async () => {
+  it("takes the highlight alone when it is one of several picks", async () => {
     await scrolledTo(300);
     clickRow(hashOf(10));
     await addPick(hashOf(12));
     open(10);
     await rest();
-    expect([highlighted(10), highlighted(12)]).toEqual([true, true]);
+    expect([highlighted(10), highlighted(12)]).toEqual([true, false]);
   });
 
   it("isn't what a commit dropped from the picks is: the others stay", async () => {
@@ -529,6 +536,7 @@ describe("a rewrite that moves the selected commit to a new id", () => {
   it("leaves another commit's highlight where it is", async () => {
     const client = await scrolledTo(300);
     clickRow(hashOf(10));
+    await addPick(hashOf(14));
     await addPick(hashOf(12));
     await addPick(hashOf(12));
     await rewrite(client, 12);
@@ -572,6 +580,7 @@ describe("a filter nothing matches", () => {
   it("then no filter shows the highlighted commit, not one picked and dropped", async () => {
     await scrolledTo(footOf(150));
     clickRow(hashOf(150));
+    await addPick(hashOf(151));
     await rest();
     userScroll(0);
     await rest();
@@ -840,6 +849,67 @@ describe("with the filter unchanged", () => {
     shims.calls.length = 0;
     return client;
   }
+
+  describe("a far commit taken out of the picks, with one left", () => {
+    beforeEach(async () => {
+      await scrolledTo(0);
+      clickRow(hashOf(1));
+      await rest();
+      userScroll(5200);
+      await rest();
+      await addPick(hashOf(102));
+      await rest();
+      shims.calls.length = 0;
+      await addPick(hashOf(102));
+      expect(st().selectedCommitHash).toBe(hashOf(1));
+      expect(st().commitPicks?.hashes).toEqual([hashOf(1)]);
+    });
+    const arrow = (key: "ArrowDown" | "ArrowUp", shiftKey = false) =>
+      fireEvent.keyDown(document.activeElement ?? port(), { key, shiftKey });
+
+    it("moves neither the list nor focus to the one left", async () => {
+      await expectUnmoved(5200);
+      expect(row(hashOf(102))).toHaveFocus();
+    });
+
+    it.each([
+      ["ArrowDown", 103],
+      ["ArrowUp", 101],
+    ] as const)("%s goes on from the clicked row", async (key, to) => {
+      arrow(key);
+      expect(st().selectedCommitHash).toBe(hashOf(to));
+      expect(st().commitPicks?.hashes).toEqual([hashOf(to)]);
+      await rest();
+      expect(row(hashOf(to))).toHaveFocus();
+      // Row 101 is just above the viewport.
+      expectAt(Math.min(5200, to * ROW));
+    });
+
+    it("a Shift+arrow picks the clicked row and its neighbor", () => {
+      arrow("ArrowDown", true);
+      expect(st().commitPicks?.hashes).toEqual([hashOf(102), hashOf(103)]);
+      expect(st().selectedCommitHash).toBe(hashOf(103));
+    });
+
+    it("an arrow starts from the one left once a filter hides the clicked row", async () => {
+      type("drop");
+      await rest();
+      expect(row(hashOf(102))).toBeNull();
+      const top = row(hashOf(1));
+      if (!top) throw new Error("commit 1 is not drawn");
+      fireEvent.keyDown(top, { key: "ArrowDown" });
+      expect(st().selectedCommitHash).toBe(hashOf(3));
+    });
+
+    it("an arrow over search results starts from the one left", async () => {
+      grep = async (_, repo) => [1, 102, 103].map((i) => history(repo)[i]);
+      type("commit");
+      searchAll();
+      await waitFor(() => rowCount(3));
+      fireEvent.keyDown(row(hashOf(1)) ?? port(), { key: "ArrowDown" });
+      expect(st().selectedCommitHash).toBe(hashOf(102));
+    });
+  });
 
   it("a refresh that adds a commit on top moves nothing", async () => {
     // Short of a full page, so the refresh also loads one commit more.

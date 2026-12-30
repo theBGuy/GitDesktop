@@ -12,6 +12,7 @@ const FIELDS = [
   "paused",
   "phase",
   "heldElsewhere",
+  "nextTurn",
 ] as const satisfies (keyof Snapshot)[];
 
 /** `items` is for `hasReadyPlan` alone: it can be behind the conversation. */

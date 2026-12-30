@@ -450,7 +450,7 @@ beforeEach(async () => {
   onRemote = [];
   worktrees = [];
   kinds = new Map();
-  outcome = { kind: "stashedOnly" };
+  outcome = { kind: "stashedOnly", unidentified: false };
   onClone.mockReset();
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
   installTransport({
@@ -2140,6 +2140,49 @@ describe("the repository changed", () => {
     },
   );
 
+  it.each<[string, object, string]>([
+    [
+      "landed",
+      {
+        kind: "reapplyConflicted",
+        stderr: "boom",
+        conflicted: false,
+        stashSha: null,
+        holdsStaged: false,
+        unidentified: true,
+      },
+      "Switch in widgets finished — your",
+    ],
+    [
+      "failed",
+      {
+        kind: "opFailedStashKept",
+        stderr: "boom",
+        inProgress: false,
+        holdsStaged: false,
+        restored: false,
+        unidentified: true,
+      },
+      "Couldn't switch to feat/a in widgets — your",
+    ],
+  ])(
+    "names it once when a stash can't be told apart: the switch %s",
+    async (_n, unknown, lead) => {
+      outcome = unknown;
+      await askedAboutChanges();
+      render(<Toaster />);
+      const switched = hold("git_switch_autostash");
+      await press("Stash and switch");
+      act(away);
+      await switched();
+      expect(
+        await screen.findByText(
+          `${lead} changes are in the stash list, but GitDesktop couldn't tell which stash is yours. Check the list before you pop one.`,
+        ),
+      ).toBeInTheDocument();
+    },
+  );
+
   it("names it when a stash was put back too", async () => {
     outcome = { kind: "opFailedRestored", stderr: "fatal: broken" };
     await askedAboutChanges();
@@ -2151,6 +2194,71 @@ describe("the repository changed", () => {
       "In widgets · Your changes are back where they were.",
     );
   });
+
+  it.each<[string, () => void, string]>([
+    ["still there", () => undefined, ""],
+    ["left", away, "In widgets · "],
+  ])(
+    "says that a stash was lost while one was put back: %s",
+    async (_n, change, origin) => {
+      outcome = {
+        kind: "opFailedRestored",
+        stderr: "fatal: broken",
+        lostStash: "0123456789abcdef0123456789abcdef01234567",
+      };
+      await askedAboutChanges();
+      const switched = hold("git_switch_autostash");
+      await press("Stash and switch");
+      act(change);
+      await switched();
+      expect(
+        error.mock.calls.map((call: [string, { description?: string }?]) => [
+          call[0],
+          call[1]?.description,
+        ]),
+      ).toEqual([
+        ["broken", `${origin}Your changes are back where they were.`],
+        [
+          `${origin}A stash (0123456) is no longer in the stash list and couldn't be put back there. Recover it under View stashes → Recoverable.`,
+          undefined,
+        ],
+      ]);
+    },
+  );
+
+  it.each<[string, object, string]>([
+    [
+      "the switch landed",
+      { kind: "stashedOnly", unidentified: true },
+      "Switched to feat/a. Your",
+    ],
+    [
+      "the switch failed",
+      {
+        kind: "opFailedStashKept",
+        stderr: "fatal: broken",
+        inProgress: false,
+        holdsStaged: true,
+        restored: false,
+        unidentified: true,
+      },
+      "Couldn't switch to feat/a — your",
+    ],
+  ])(
+    "asks to check the stash before a pop when it can't be told apart: %s",
+    async (_n, unknown, lead) => {
+      outcome = unknown;
+      await askedAboutChanges();
+      render(<Toaster />);
+      await press("Stash and switch");
+      expect(
+        await screen.findByText(
+          `${lead} changes are in the stash list, but GitDesktop couldn't tell which stash is yours. Check the list before you pop one.`,
+        ),
+      ).toBeInTheDocument();
+      expect(said(success)).toEqual([]);
+    },
+  );
 });
 
 describe("focus after it closed", () => {

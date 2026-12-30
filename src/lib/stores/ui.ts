@@ -13,6 +13,7 @@ import {
   tabForPath,
   tabKnownForPath,
 } from "@/lib/repo-tabs/store";
+import { registerSettingsOpener } from "@/lib/settings-opener";
 import {
   DEFAULT_SIDEBAR_TABS,
   type SidebarTabs,
@@ -90,6 +91,87 @@ function isOverlayView(v: AppView): v is OverlayView {
 /** Why History offers no single commit for Edit dates: several are selected,
  *  or Search all history is searching. */
 export type HistoryDatesHold = "multi-select" | "search";
+
+/** The rows picked in History's list, beside `selectedCommitHash`, the one it shows alone. */
+export interface CommitPicks {
+  /** Full ids, newest first: in the loaded log's order as of the last pick, or of a later
+   *  answer that held them all, any it didn't hold last. Empty when no row is picked but a
+   *  Shift step still has an anchor. */
+  hashes: readonly string[];
+  /** The row a Shift step extends from. */
+  anchor: string | null;
+  /** Whether no row between the first and the last was left out: false over one that was,
+   *  null while that isn't known, since the loaded log doesn't hold a pick and shows no such
+   *  row between the others. A pick judges the rows shown; a prune or a new log answer
+   *  judges the whole loaded log, and never takes back true. */
+  unbroken: boolean | null;
+}
+
+/** `picks` without the commits `gone` names: the same object when it names none of
+ *  them, null once neither a pick nor the anchor is left. */
+export function picksWithout(
+  picks: CommitPicks,
+  gone: (hash: string) => boolean,
+): CommitPicks | null {
+  const hashes = picks.hashes.filter((h) => !gone(h));
+  const anchor =
+    picks.anchor !== null && gone(picks.anchor) ? null : picks.anchor;
+  if (hashes.length === picks.hashes.length && anchor === picks.anchor)
+    return picks;
+  if (hashes.length === 0 && anchor === null) return null;
+  return { hashes, anchor, unbroken: picks.unbroken };
+}
+
+/** What a prune that leaves `left` of the picks writes. Never the epoch: a prune is no
+ *  user action. The last one of several becomes the commit shown, or the list would
+ *  highlight a commit the pane doesn't show. A lone pick the prune changed always has an
+ *  anchor, itself when none is left, or a Shift step would have no start. */
+function picksPrunedTo(
+  s: Pick<UiState, "selectedCommitHash" | "commitPicks">,
+  left: CommitPicks | null,
+): Partial<
+  Pick<UiState, "selectedCommitHash" | "commitPicks" | "pendingCommitReveal">
+> {
+  const lastOne =
+    left?.hashes.length === 1 && left !== s.commitPicks ? left.hashes[0] : null;
+  if (left === null || lastOne === null) return { commitPicks: left };
+  const kept = { ...left, anchor: left.anchor ?? lastOne };
+  const ofSeveral = (s.commitPicks?.hashes.length ?? 0) > 1;
+  if (!ofSeveral || lastOne === s.selectedCommitHash)
+    return { commitPicks: kept };
+  return {
+    commitPicks: kept,
+    selectedCommitHash: lastOne,
+    pendingCommitReveal: null,
+  };
+}
+
+/** `picks` with `from`'s place taken by `to`, the commit a rewrite made of it: the
+ *  same object when they hold `from` nowhere. */
+function picksRenamed(
+  picks: CommitPicks,
+  from: string,
+  to: string,
+): CommitPicks {
+  if (picks.anchor !== from && !picks.hashes.includes(from)) return picks;
+  return {
+    hashes: picks.hashes.map((h) => (h === from ? to : h)),
+    anchor: picks.anchor === from ? to : picks.anchor,
+    unbroken: picks.unbroken,
+  };
+}
+
+/** What a Back/Forward step does to History's picks: they yield to a commit other than
+ *  the one shown, or the list would highlight one commit and the pane show another. */
+function picksAfterStep(
+  patch: Partial<UiState>,
+  shown: string | null,
+): Partial<UiState> {
+  return patch.selectedCommitHash !== undefined &&
+    patch.selectedCommitHash !== shown
+    ? { commitPicks: null }
+    : {};
+}
 
 export type RepoTab =
   | "changes"
@@ -169,6 +251,7 @@ export const SETTINGS_ANCHOR_PANEL = {
   "github-links": "general",
   "sidebar-tabs": "appearance",
   "terminal-command": "terminal",
+  "git-identity": "git",
 } as const satisfies Record<string, SettingsTarget>;
 export type SettingsAnchor = keyof typeof SETTINGS_ANCHOR_PANEL;
 
@@ -499,6 +582,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   pendingPrAlign: false,
   pendingIssueAlign: false,
   pendingCommitReveal: null,
+  commitPicks: null,
   pendingIssueDraft: null,
   pendingCreate: null,
   repoSettingsRequest: null,
@@ -825,6 +909,11 @@ export interface UiState {
   } | null;
   selectedFile: SelectedFile | null;
   selectedCommitHash: string | null;
+  /** History's picked rows. Null, or without hashes, while none is: the list then
+   *  highlights `selectedCommitHash`. Every writer of that field keeps this one in
+   *  step in the same set. Not a selection field: Back/Forward and a tab's place
+   *  never record it. */
+  commitPicks: CommitPicks | null;
   /** Why History's commit detail holds Edit dates: History offers no single
    *  commit to act on. Owned by HistoryPanel's publish effect (null while it
    *  isn't mounted or shown), so no repo switch resets it. Not a selection
@@ -1229,17 +1318,28 @@ export interface UiState {
    *  is". Call it BEFORE the local set, so a continuation strands before it can land.
    *  A no-op inside a navigator's `beforeSelect`, whose request-time bump covers it. */
   noteUserInteraction: () => void;
-  selectCommit: (hash: string | null) => void;
-  /** Drop the History selection because its commit left this branch's history (an
-   *  undo removed it), not because the user chose to. A prune, so it never bumps
+  /** The user's own pick in History's list: `hash` for the pane, `picks` for the rows. */
+  pickCommits: (hash: string, picks: CommitPicks) => void;
+  /** Change the picks as a prune or a continuation, never as the user's pick: a no-op
+   *  while `repoPath` isn't the live repository or nothing is picked, silent when `next`
+   *  returns the same object, and never a bump of {@link UiState.interactionEpoch}. The
+   *  last one left of several becomes the commit shown. */
+  updateCommitPicks: (
+    repoPath: string,
+    next: (picks: CommitPicks) => CommitPicks | null,
+  ) => void;
+  /** Drop the History selection, and its commit from the picks, because it left this
+   *  branch's history (an undo removed it), not because the user chose to. The last one
+   *  left of several picks becomes the commit shown. A prune, so it never bumps
    *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
   /** Consumes {@link UiState.pendingCommitReveal}, only while it still names `hash`, so
    *  an older reveal never clears a newer open's. Never bumps the epoch. */
   settleCommitReveal: (hash: string) => void;
   /** Move the History selection onto a rewrite's new commit after its await lands (the
-   *  edit-dates continuation). A landing, not a user action, so it never bumps
-   *  {@link UiState.interactionEpoch}: a late bump would retire a newer action's continuation. */
+   *  edit-dates continuation); the picks hold it in the old one's place. A landing, not
+   *  a user action, so it never bumps {@link UiState.interactionEpoch}: a late bump would
+   *  retire a newer action's continuation. */
   landSelectedCommit: (hash: string) => void;
   /** Publish {@link UiState.historyDatesHold}. Written from an effect, so it
    *  never bumps {@link UiState.interactionEpoch}. */
@@ -1780,6 +1880,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       const epoch = s.interactionEpoch + 1;
       set({
         ...step.patch,
+        ...picksAfterStep(step.patch, s.selectedCommitHash),
         navHistory: step.navHistory,
         interactionEpoch: epoch,
         boardReturn: step.anchor ? { anchor: step.anchor, epoch } : null,
@@ -1895,6 +1996,7 @@ export const useUiStore = create<UiState>()((set, get) => {
                 }
               : {}),
             ...step.patch,
+            ...picksAfterStep(step.patch, get().selectedCommitHash),
             ...(lensGone && step.patch.selectedPr?.kind === "remote"
               ? { selectedPr: null, pendingPrAlign: false }
               : {}),
@@ -2022,6 +2124,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     selectedTodo: null,
     selectedFile: null,
     selectedCommitHash: null,
+    commitPicks: null,
     historyDatesHold: null,
     compareCommitHash: null,
     commitTitle: "",
@@ -2481,6 +2584,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       set((s) => ({
         repoTab: "history",
         selectedCommitHash: hash,
+        commitPicks: null,
         pendingCommitReveal: hash,
         interactionEpoch: s.interactionEpoch + 1,
       }));
@@ -2694,19 +2798,41 @@ export const useUiStore = create<UiState>()((set, get) => {
         selectedTodo: todo,
         interactionEpoch: s.interactionEpoch + 1,
       })),
-    selectCommit: (hash) =>
+    pickCommits: (hash, picks) =>
       set((s) => ({
         selectedCommitHash: hash,
+        commitPicks: picks,
         pendingCommitReveal: null,
         interactionEpoch: s.interactionEpoch + 1,
       })),
+    updateCommitPicks: (repoPath, next) => {
+      const s = get();
+      if (s.repoPath !== repoPath || s.commitPicks === null) return;
+      const picks = next(s.commitPicks);
+      if (picks !== s.commitPicks) set(picksPrunedTo(s, picks));
+    },
     clearSelectedCommit: () =>
-      set({ selectedCommitHash: null, pendingCommitReveal: null }),
+      set((s) => ({
+        selectedCommitHash: null,
+        pendingCommitReveal: null,
+        ...picksPrunedTo(
+          s,
+          s.commitPicks &&
+            picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash),
+        ),
+      })),
     settleCommitReveal: (hash) => {
       if (get().pendingCommitReveal === hash)
         set({ pendingCommitReveal: null });
     },
-    landSelectedCommit: (hash) => set({ selectedCommitHash: hash }),
+    landSelectedCommit: (hash) =>
+      set((s) => ({
+        selectedCommitHash: hash,
+        commitPicks:
+          s.commitPicks && s.selectedCommitHash !== null
+            ? picksRenamed(s.commitPicks, s.selectedCommitHash, hash)
+            : s.commitPicks,
+      })),
     setHistoryDatesHold: (hold) => {
       if (get().historyDatesHold !== hold) set({ historyDatesHold: hold });
     },
@@ -3183,6 +3309,10 @@ registerNavTabProbe((repoPath) => {
     return false;
   return ownTabIdentity(repoPath);
 });
+
+registerSettingsOpener((...args) =>
+  useUiStore.getState().openSettings(...args),
+);
 
 // `repointedPlaces` belongs to the open repository's tab: a delivered list that
 // leaves the open repository known to have no tab parks it under `repoVisit` and

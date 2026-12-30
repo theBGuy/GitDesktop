@@ -41,6 +41,7 @@ export const CAPABILITIES: Capabilities = {
 export const expectedSnapshot = {
   capabilities: CAPABILITIES,
   heldElsewhere: false,
+  nextTurn: [],
   phase: "idle",
   ...expected,
 } as unknown as Snapshot;
@@ -73,6 +74,7 @@ export function snapshot(id: string, change: Partial<Snapshot> = {}): Snapshot {
     phase: "idle",
     capabilities: CAPABILITIES,
     heldElsewhere: false,
+    nextTurn: [],
     seq: 10,
     ...change,
   };

@@ -22,10 +22,11 @@ use tokio::task::JoinHandle;
 
 use self::mapping::Mapper;
 use self::settings::{Bypasses, Kept, Policy, UserConfig};
-use self::transport::{CallError, Client, Incoming, Means, ProcessLines, EXIT_GRACE};
+use self::transport::{CallError, Client, Incoming, Means, ProcessLines, EXIT_GRACE, START};
 use super::contract::{Access, Agent, Capabilities, CapabilityNote, Reply, Request};
 use super::driver::{
-    Applied, DriverEvent, DriverSink, OpenRequest, ResolvedMcp, TurnInput, TurnSettings,
+    Applied, DriverEvent, DriverSink, OpenRequest, OpenedWithout, ResolvedMcp, TurnInput,
+    TurnSettings,
 };
 use super::one_shot::{cant_take_over, NotReady};
 use super::process::{LineProcess, SpawnError};
@@ -224,19 +225,12 @@ impl Codex {
     pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
         let live = self.live()?;
         let policy = settings::policy(next)?;
-        // The running turn can still start a subagent, so a stricter policy is asked for again
-        // when the next turn starts.
-        let may_outlive =
-            |mapper: &Mapper| mapper.running_turn().is_some() && mapper.tightens(&policy);
-        let reopens = live.kept.is_outdated(next)
-            || live.needs_reopen(next, &policy)
-            || live.client.read(may_outlive);
+        let reopens = live.kept.is_outdated(next) || live.needs_reopen(next, &policy);
+        // Never now, not between two turns either: only `turn/start` tells Codex.
         Ok(if reopens {
             Applied::Reopen
-        } else if live.client.read(|mapper| mapper.running_turn().is_some()) {
-            Applied::NextTurn
         } else {
-            Applied::Now
+            Applied::NextTurn
         })
     }
 
@@ -269,6 +263,17 @@ fn not_started(error: SpawnError) -> AppError {
 
 /// The sentence the one-shot runner gives for the same event.
 const FRESH: &str = "GitDesktop could not continue the earlier Codex conversation, so this turn started a new one. The agent does not remember the earlier turns.";
+
+/// Of the model, the effort and the access: what `turn_params` brings and `thread_params` doesn't. A
+/// new thread takes what isn't picked from the user's own config, as its turns do; a resumed one
+/// may still have it from its last turn.
+pub fn opened_without(settings: &TurnSettings, is_resumed: bool) -> OpenedWithout {
+    OpenedWithout {
+        model: is_resumed && settings.model.trim().is_empty(),
+        effort: is_resumed || settings::effort(&settings.effort).is_some(),
+        access: settings.access == Access::Edit,
+    }
+}
 
 impl Live {
     async fn start(&mut self, request: &OpenRequest, sink: &DriverSink) -> Result<(), NotOpen> {
@@ -441,14 +446,13 @@ impl Live {
     }
 
     /// The servers, web search and hooks are the thread's config, which no turn can change. A
-    /// subagent keeps its policy, and one that is done can be given work again. The price of the
-    /// new connection: this one's background commands end with it.
+    /// subagent and a turn of Codex's own keep the policy they began with, so a stricter one needs
+    /// a new connection. Its price: this one's background commands end with it.
     fn needs_reopen(&self, next: &TurnSettings, policy: &Policy) -> bool {
-        let is_kept = |mapper: &Mapper| mapper.tightens(policy) && mapper.has_subagent();
         self.servers != next.mcp
             || self.access != next.access
             || self.reviewer != policy.reviewer
-            || self.client.read(is_kept)
+            || self.client.read(|mapper| mapper.tightens(policy))
     }
 
     fn running_turn(&self) -> AppResult<String> {
@@ -488,7 +492,7 @@ impl Live {
             .client
             .call("turn/start", params, THREAD_LIMIT, Means::Turn)
             .await
-            .map_err(|e| e.into_app_error("start the turn"))?;
+            .map_err(|e| e.into_app_error(START))?;
         if !reply["turn"]["id"].is_string() {
             return Err(AppError::Command(
                 "Codex started a turn without naming it.".into(),
@@ -703,8 +707,8 @@ impl Live {
         if let Some(process) = &self.process {
             let handle = process.handle();
             handle.close_stdin();
-            // What Codex lets through by another policy mustn't run on.
-            let at_once = self.client.contradiction().is_some();
+            // What Codex does by another policy mustn't run on, nor a turn that counts as over.
+            let at_once = self.client.ends_at_once();
             if at_once || handle.wait(EXIT_GRACE).await.is_none() {
                 process.kill().await;
             }

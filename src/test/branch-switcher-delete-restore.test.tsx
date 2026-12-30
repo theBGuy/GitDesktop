@@ -65,6 +65,7 @@ import {
   type UserWorktree,
 } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useMutation } from "@/lib/started-mutation";
@@ -121,6 +122,10 @@ vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   lockWorktree: vi.fn(),
   moveUserWorktree: vi.fn(),
   removeWorktree: vi.fn(),
+}));
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
@@ -247,6 +252,7 @@ beforeEach(() => {
   vi.mocked(readRepoBranchRules).mockResolvedValue(null);
   vi.mocked(getSecret).mockResolvedValue(null);
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitKeepLocalHookStatus).mockResolvedValue(HOOK);
   vi.mocked(gitCheckoutBranch).mockResolvedValue(undefined);

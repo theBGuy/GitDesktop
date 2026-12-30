@@ -9,12 +9,13 @@ export function heldParentProps(holding: boolean): { "aria-busy"?: true } {
 }
 
 /**
- * Wraps a detail view's content for `useEntityHold`: while `holding`, the old
- * item stays in flow, inert and dimmed the way the diff pane dims a held file.
- * Pass the layout classes the content needs from its box (`flex h-full
- * min-h-0 flex-col`) as `className`. Renders a focus sink just before the
- * frame, so its parent gets two children; the sink is absolutely positioned
- * (`sr-only`), so flex and grid layouts ignore it.
+ * Wraps a detail view's content for `useEntityHold`, or for a host that runs its
+ * own hold (History's detail pane): while `holding`, the old item stays in flow,
+ * inert and dimmed the way the diff pane dims a held file. Pass the layout
+ * classes the content needs from its box (`flex h-full min-h-0 flex-col`) as
+ * `className`. Renders a focus sink just before the frame, so its parent gets two
+ * children; the sink is absolutely positioned (`sr-only`), so flex and grid
+ * layouts ignore it.
  */
 export function HeldFrame({
   holding,

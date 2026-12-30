@@ -1,4 +1,10 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  type QueryFilters,
+  queryOptions,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useMutation } from "@/lib/started-mutation";
 import * as api from "../api";
 
@@ -12,6 +18,24 @@ export function useGlobalIdentity() {
   });
 }
 
+/** Whether Git can put a name and email on a commit made in `repoPath`, a folder that need
+ *  not exist yet; null asks without one. */
+export const commitIdentityOptions = (repoPath: string | null) =>
+  queryOptions({
+    queryKey: ["commit-identity", repoPath] as const,
+    queryFn: () => api.gitCommitIdentity(repoPath, null),
+    networkMode: "always",
+    // The config can change outside the app at any time, so an old answer proves nothing.
+    staleTime: 0,
+  });
+
+/** Reads what `filters` matches again, reads under way included: an invalidation alone
+ *  joins a first read, whose answer can be from before the change. Never rejects. */
+async function readAgain(queryClient: QueryClient, filters: QueryFilters) {
+  await queryClient.cancelQueries(filters);
+  await queryClient.invalidateQueries(filters);
+}
+
 export function useSetGlobalIdentity() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -19,8 +43,18 @@ export function useSetGlobalIdentity() {
       api.gitSetGlobalIdentity(args.name, args.email),
     // Local git-config write — never park it offline.
     networkMode: "always",
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["global-identity"] }),
+    onSettled: () => {
+      // Any repository without an identity of its own takes the global one. Not awaited:
+      // a create waits for this save, and it doesn't rest on these reads.
+      void readAgain(queryClient, {
+        predicate: ({ queryKey }) =>
+          queryKey[0] === "repo" && queryKey[2] === "user-identity",
+      });
+      return Promise.all([
+        readAgain(queryClient, { queryKey: ["global-identity"] }),
+        readAgain(queryClient, { queryKey: ["commit-identity"] }),
+      ]);
+    },
   });
 }
 
@@ -41,7 +75,7 @@ export function useSetGlobalDefaultBranch() {
     // Local git-config write — never park it offline.
     networkMode: "always",
     onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["global-default-branch"] }),
+      readAgain(queryClient, { queryKey: ["global-default-branch"] }),
   });
 }
 
@@ -61,8 +95,7 @@ export function useSetGlobalAutocrlf() {
     mutationFn: (value: string) => api.gitSetGlobalAutocrlf(value),
     // Local git-config write — never park it offline.
     networkMode: "always",
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["global-autocrlf"] }),
+    onSettled: () => readAgain(queryClient, { queryKey: ["global-autocrlf"] }),
   });
 }
 
@@ -92,11 +125,11 @@ export function useSetLocalIdentity(repo: string) {
     // Local git-config write — never park it offline.
     networkMode: "always",
     onSettled: () => {
-      queryClient.invalidateQueries({
+      void readAgain(queryClient, {
         queryKey: ["repo", repo, "local-identity"],
       });
       // The effective identity (used for co-author suggestions) changes too.
-      queryClient.invalidateQueries({
+      void readAgain(queryClient, {
         queryKey: ["repo", repo, "user-identity"],
       });
     },

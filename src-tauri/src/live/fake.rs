@@ -85,6 +85,7 @@ struct State {
     failures: HashMap<&'static str, String>,
     holds: HashMap<&'static str, Arc<Semaphore>>,
     applied: Option<Applied>,
+    unsure_of_permission: bool,
     forked: Option<String>,
     rewinds: bool,
 }
@@ -227,6 +228,11 @@ impl Script {
         self.state().applied = Some(applied);
     }
 
+    /// Whether the process may be at another permission than it was last known to have.
+    pub fn set_unsure_of_permission(&self, is_unsure: bool) {
+        self.state().unsure_of_permission = is_unsure;
+    }
+
     pub fn set_forked(&self, native_id: Option<&str>) {
         self.state().forked = native_id.map(str::to_string);
     }
@@ -322,6 +328,10 @@ impl Fake {
         let settings = next.clone();
         self.0.run(Call::Configure { settings }).await?;
         Ok(self.0.state().applied.unwrap_or(Applied::Now))
+    }
+
+    pub fn is_unsure_of_permission(&self) -> bool {
+        self.0.state().unsure_of_permission
     }
 
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {

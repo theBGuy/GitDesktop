@@ -16,29 +16,38 @@ fn result(now: &[&str], next_turn: &[&str]) -> ConfigureResult {
     ConfigureResult {
         now: names(now),
         next_turn: names(next_turn),
-        unsure: false,
-    }
-}
-
-/// While nobody can say what settings the connection has.
-fn unsure(told: ConfigureResult) -> ConfigureResult {
-    ConfigureResult {
-        unsure: true,
-        ..told
     }
 }
 
 impl Rig {
-    async fn finish(&self, times: usize) {
+    pub(super) async fn finish(&self, times: usize) {
         self.emit(turn_done(Outcome::Done)).await;
         self.page.ended(times).await;
         self.page.phase(Phase::Idle).await;
     }
 
-    async fn configured(&self, times: usize) -> TurnSettings {
+    pub(super) async fn configured(&self, times: usize) -> TurnSettings {
         match self.script.called("configure", times).await {
             Call::Configure { settings } => settings,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Lets the session go, and another window has a turn there with each of `agents`.
+    /// Codex has its conversation under the id given.
+    pub(super) async fn had_elsewhere(&self, codex: &str, agents: &[Agent]) {
+        self.name_conversation(Agent::Codex, codex).await;
+        for agent in agents {
+            let patch = SessionPatch {
+                agent: Some(*agent),
+                ..SessionPatch::default()
+            };
+            self.write_as_another(SessionEvent::SessionPatched { patch })
+                .await;
+            let mut turn = self.logged().turns.pop().unwrap();
+            (turn.id, turn.index, turn.agent) = (new_id(), turn.index + 1, *agent);
+            self.write_as_another(SessionEvent::TurnStarted { turn })
+                .await;
         }
     }
 }
@@ -218,11 +227,7 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
             rig.script.fail("configure", "busy");
         }
         let told = rig.configure(json!({ "permission": "askAll" })).await;
-        let expected = ConfigureResult {
-            unsure: fails,
-            ..result(&[], &["permission"])
-        };
-        assert_eq!(told.unwrap(), expected);
+        assert_eq!(told.unwrap(), result(&[], &["permission"]));
         rig.script.mend("configure");
         assert_eq!(rig.look().await.phase, Phase::Running);
         rig.finish(1).await;
@@ -237,7 +242,7 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
     }
 }
 
-fn to(level: &str) -> Value {
+pub(super) fn to(level: &str) -> Value {
     json!({ "permission": level })
 }
 
@@ -265,8 +270,8 @@ async fn a_level_that_waits_isnt_told_as_in_force() {
         if ends_first {
             rig.finish(1).await;
         }
-        let expected = if ends_first { &now } else { &later };
-        assert_eq!(rig.configure(to("askAll")).await.unwrap(), *expected);
+        // A turn that the CLI begins next wouldn't have it either.
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), later);
         if !ends_first {
             rig.finish(1).await;
         }
@@ -311,7 +316,7 @@ async fn a_change_taken_in_part_is_told_as_nothing_in_force() {
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     rig.script.set_applied(Applied::InPart);
-    let later = unsure(result(&[], &["permission"]));
+    let later = result(&[], &["permission"]);
     assert_eq!(rig.configure(to("full")).await.unwrap(), later);
     assert_eq!(rig.configure(to("editFreely")).await.unwrap(), later);
     rig.look().await;
@@ -342,13 +347,13 @@ async fn a_pick_after_one_that_went_wrong_reaches_the_driver() {
             rig.script.fail("configure", "no such model");
         }
         let typo = rig.configure(json!({ "model": "typo" })).await.unwrap();
-        assert_eq!(typo, unsure(result(&[], &["model"])));
+        assert_eq!(typo, result(&[], &["model"]));
         rig.script.mend("configure");
         // The level it had isn't known to be there any more, and a refusal doesn't change that.
         rig.script.set_applied(Applied::Reopen);
         for times in [2, 3] {
             let told = rig.configure(to("editFreely")).await.unwrap();
-            assert_eq!(told, unsure(later.clone()));
+            assert_eq!(told, later);
             let had = ("m".to_string(), Permission::EditFreely);
             assert_eq!(seen(&rig.configured(times).await), had);
         }
@@ -367,9 +372,9 @@ async fn a_pick_after_one_that_went_wrong_reaches_the_driver() {
     }
 }
 
-/// The page keeps "from the next turn" then, also when the user goes back to what the turn had.
+/// Also while other things are picked, and when the user goes back to what the turn had.
 #[tokio::test]
-async fn an_answer_says_when_nobody_knows_what_runs() {
+async fn a_level_stays_marked_while_nobody_knows_what_runs() {
     for fails in [true, false] {
         let rig = Rig::new(EDIT).await;
         rig.started("go").await;
@@ -381,28 +386,36 @@ async fn an_answer_says_when_nobody_knows_what_runs() {
             rig.script.fail("configure", "no answer");
         }
         let told = rig.configure(to("full")).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["permission"])));
+        assert_eq!(told, result(&[], &["permission"]));
         // Nothing of these is the driver's to answer.
-        let told = rig.configure(servers.clone()).await.unwrap();
-        assert_eq!(told, unsure(later.clone()));
+        assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+        rig.marks(&["permission", "mcpServers"]).await;
         let told = rig.configure(json!({ "agent": "codex" })).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["agent"])));
-        rig.configure(json!({ "agent": "claude" })).await.unwrap();
+        assert_eq!(told, result(&[], &["agent"]));
+        let agents = ["agent", "model", "effort"];
+        rig.marks(&[&agents[..], &["permission", "mcpServers"]].concat())
+            .await;
+        let back = json!({ "agent": "claude", "model": "m", "effort": "high" });
+        rig.configure(back).await.unwrap();
+        rig.marks(&["permission", "mcpServers"]).await;
 
         rig.script.mend("configure");
         rig.script.set_applied(Applied::Now);
         let told = rig.configure(to("full")).await.unwrap();
         assert_eq!(told, result(&["permission"], &[]));
         assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+        rig.marks(&["mcpServers"]).await;
 
-        // The CLI can begin a turn by itself, so it is said at rest too.
+        // The CLI can begin a turn by itself, so it counts at rest too.
         rig.script.fail("configure", "no answer");
-        let told = rig.configure(to("askAll")).await.unwrap();
-        assert!(told.unsure);
+        rig.configure(to("askAll")).await.unwrap();
         rig.finish(1).await;
-        let told = rig.configure(to("askAll")).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["permission"])));
-        assert_eq!(rig.configure(servers).await.unwrap(), unsure(later));
+        for level in ["askAll", "full"] {
+            let told = rig.configure(to(level)).await.unwrap();
+            assert_eq!(told, result(&[], &["permission"]));
+            rig.marks(&["permission", "mcpServers"]).await;
+        }
+        assert_eq!(rig.configure(servers).await.unwrap(), later);
     }
 }
 
@@ -410,7 +423,7 @@ async fn an_answer_says_when_nobody_knows_what_runs() {
 /// may have the other one.
 #[tokio::test]
 async fn a_change_at_rest_without_an_answer_is_told_as_one() {
-    let later = unsure(result(&[], &["permission"]));
+    let later = result(&[], &["permission"]);
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     rig.finish(1).await;
@@ -447,7 +460,7 @@ async fn a_change_at_rest_without_an_answer_is_told_as_one() {
 async fn a_model_never_undoes_a_level_that_isnt_known() {
     let model = |name: &str| json!({ "model": name });
     let now = result(&["model"], &[]);
-    let later = unsure(result(&[], &["model"]));
+    let later = result(&[], &["model"]);
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     // After a model that went wrong, the right one is sent.
@@ -482,7 +495,7 @@ async fn a_failed_way_back_doesnt_make_the_level_known() {
     rig.configure(to("askAll")).await.unwrap();
     rig.configure(to("editFreely")).await.unwrap();
     rig.script.mend("configure");
-    let later = unsure(result(&[], &["model"]));
+    let later = result(&[], &["model"]);
     assert_eq!(rig.configure(model("m2")).await.unwrap(), later);
     rig.look().await;
     assert_eq!(rig.script.names()[2..], ["configure"; 2]);
@@ -555,7 +568,6 @@ async fn a_turn_after_a_refused_start_says_its_settings_again() {
 async fn a_start_never_overtakes_a_change() {
     let now = result(&["permission"], &[]);
     let later = result(&[], &["permission"]);
-    let nobody_knows = unsure(later.clone());
     let reopened = ["close", "open", "startTurn"];
     let (full, freely) = (Permission::Full, Permission::EditFreely);
     // What becomes of the first; what a driver like Claude's says after that; what the two picks
@@ -564,13 +576,13 @@ async fn a_start_never_overtakes_a_change() {
         (
             None,
             Applied::Reopen,
-            [&nobody_knows, &nobody_knows],
+            [&later, &later],
             &[full, freely, freely][..],
         ),
         (
             Some(Applied::InPart),
             Applied::Reopen,
-            [&nobody_knows, &nobody_knows],
+            [&later, &later],
             &[full, freely, freely],
         ),
         (
@@ -662,7 +674,7 @@ async fn a_turn_never_starts_on_a_change_taken_in_part() {
     rig.script.release("configure");
     rig.script.release("configure");
     let told = rig.configure(to("editFreely")).await.unwrap();
-    assert_eq!(told, unsure(result(&[], &["permission"])));
+    assert_eq!(told, result(&[], &["permission"]));
 }
 
 /// Also when the turn wants what the driver had before it: a part of the change may be there.
@@ -683,7 +695,7 @@ async fn a_turn_after_a_failed_change_says_its_settings_again() {
     assert_eq!(rig.script.names()[2..], calls);
 }
 
-fn linear() -> ResolvedMcp {
+pub(super) fn linear() -> ResolvedMcp {
     let server = json!({ "id": "linear", "name": "Linear", "transport": "stdio", "command": "c",
         "args": [], "env": [], "url": "", "headers": [] });
     ResolvedMcp(serde_json::from_value(server).unwrap())
@@ -1415,6 +1427,113 @@ async fn a_message_after_a_change_of_agent_waits_for_the_new_one() {
     assert_eq!(rig.logged().turns.last().unwrap().agent, Agent::Codex);
 }
 
+// ------------------------------------------------------------- the style of research
+
+#[tokio::test]
+async fn a_session_that_begins_to_research_has_a_style() {
+    let (brainstorm, deep) = (Some(ResearchStyle::Brainstorm), Some(ResearchStyle::Deep));
+    let side = json!([{ "type": "sideOf", "sessionId": "p" }]);
+    let asked = json!([{ "type": "sideOf", "sessionId": "p", "byAgent": true }]);
+    let research = json!({ "access": "research" });
+    let with_codex = json!({ "access": "research", "agent": "codex" });
+    let with_deep = json!({ "access": "research", "researchStyle": "deep" });
+    let with_none = json!({ "access": "research", "researchStyle": null });
+    for (links, had, change, expected) in [
+        (json!([]), None, &research, brainstorm),
+        (json!([]), deep, &research, deep),
+        (json!([]), None, &with_deep, deep),
+        (json!([]), None, &with_none, brainstorm),
+        (json!([]), None, &with_codex, brainstorm),
+        (json!([]), None, &json!({ "access": "edit" }), None),
+        (json!([]), None, &json!({ "model": "m2" }), None),
+        (side, None, &research, None),
+        (asked, None, &research, None),
+    ] {
+        let case = format!("{links} {had:?} {change}");
+        // Only a session without a folder of its own is one beside another.
+        let shape = if links == json!([]) { EDIT } else { PLAN };
+        let rig = Rig::new(shape).await;
+        let patch = SessionPatch {
+            links: Some(serde_json::from_value(links).unwrap()),
+            research_style: Some(had),
+            ..SessionPatch::default()
+        };
+        rig.write_as_another(SessionEvent::SessionPatched { patch })
+            .await;
+        rig.configure(change.clone()).await.unwrap();
+        assert_eq!(rig.logged().record.research_style, expected, "{case}");
+        rig.configure(json!({ "access": "plan" })).await.unwrap();
+        assert_eq!(
+            rig.logged().record.research_style,
+            expected,
+            "{case}, and back"
+        );
+    }
+}
+
+/// Whatever a change says of the style, a session at Research keeps one. One that says nothing of
+/// it, or of the access, leaves it alone.
+#[tokio::test]
+async fn a_style_is_taken_away_only_where_none_is_needed() {
+    let (brainstorm, deep) = (Some(ResearchStyle::Brainstorm), Some(ResearchStyle::Deep));
+    let gone = json!({ "researchStyle": null });
+    for (access, had, change, expected) in [
+        (Access::Research, deep, &gone, brainstorm),
+        (Access::Plan, deep, &gone, None),
+        (Access::Research, None, &json!({ "model": "m2" }), None),
+        (Access::Research, None, &json!({ "title": "Mine" }), None),
+    ] {
+        let rig = Rig::new(PLAN).await;
+        let patch = SessionPatch {
+            access: Some(access),
+            research_style: Some(had),
+            ..SessionPatch::default()
+        };
+        rig.write_as_another(SessionEvent::SessionPatched { patch })
+            .await;
+        rig.configure(change.clone()).await.unwrap();
+        let style = rig.logged().record.research_style;
+        assert_eq!(style, expected, "{access:?} {had:?} {change}");
+    }
+}
+
+/// With the app's own instructions, which need a style.
+#[tokio::test]
+async fn a_session_that_begins_to_research_goes_on() {
+    for (shape, has_begun) in [(PLAN, false), (PLAN, true), (EDIT, true)] {
+        let rig = Rig::new(shape).await;
+        rig.host.world(|world| world.real_instructions = true);
+        if has_begun {
+            rig.started("one").await;
+            rig.finish(1).await;
+        }
+        rig.configure(json!({ "access": "research" }))
+            .await
+            .unwrap();
+        let turns = rig.logged().turns.len();
+        rig.send("look it up").await;
+        let reached = until(&rig.page.changed, "the turn", || {
+            let events = rig.page.events();
+            let mut ends = events.iter().filter_map(|(_, event)| match event {
+                SessionEvent::TurnEnded { error, .. } => Some(error.clone()),
+                _ => None,
+            });
+            let phases = rig.page.phases();
+            let ran = phases.iter().filter(|p| **p == Phase::Running).count();
+            match ends.nth(turns) {
+                Some(error) => Some(Err(error)),
+                None => (ran > turns).then_some(Ok(())),
+            }
+        });
+        assert_eq!(
+            reached.await,
+            Ok(()),
+            "{:?}, begun: {has_begun}",
+            shape.access
+        );
+    }
+}
+
 // ------------------------------------------------------------- allowed for the session
 
 fn asks(id: &str, command: &str, cwd: Option<&str>) -> DriverEvent {
@@ -1531,6 +1650,79 @@ async fn another_agent_asks_again() {
     codex.called("startTurn", 1).await;
     codex.emit(asks("r2", "npm test", None)).await;
     rig.page.phase(Phase::Waiting).await;
+}
+
+/// A session at rest after a turn in which "npm test" was allowed for all of it.
+async fn allowed_npm_test() -> Rig {
+    let rig = Rig::new(EDIT).await;
+    let turn = rig.started("go").await;
+    rig.emit(asks("r1", "npm test", None)).await;
+    rig.page.phase(Phase::Waiting).await;
+    let all = Reply::Approve {
+        option_id: "all".into(),
+    };
+    rig.handle.reply(format!("{turn}/r1"), all).await.unwrap();
+    rig.finish(1).await;
+    rig
+}
+
+const NO: Reply = Reply::Decline { feedback: None };
+
+/// Asks for "npm test" again, and the user declines. What the agent hears first: that, or a yes
+/// from what was allowed. The agent's answers are counted from the first of its connections.
+async fn first_reply(rig: &Rig, script: &Script, times: usize) -> Reply {
+    script.emit(asks("r2", "npm test", None)).await;
+    let opened = |event: &SessionEvent| match event {
+        SessionEvent::RequestOpened { request } => request.id().map(str::to_string),
+        _ => None,
+    };
+    let id = rig.page.see("the request", 2, opened).await;
+    // Refused where it was answered already.
+    let _ = rig.handle.reply(id, NO).await;
+    match script.called("reply", times).await {
+        Call::Reply { reply, .. } => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_agent_picked_in_another_window_asks_again() {
+    for (id, opens) in [("codex-e1", false), ("codex-e2", true)] {
+        let rig = allowed_npm_test().await;
+        let codex = Script::register(id);
+        rig.had_elsewhere(id, &[Agent::Codex]).await;
+        if opens {
+            // It reads the log as well, before the next message does.
+            let page = Box::new(TestPage::new());
+            rig.handle.open(5, page).await.unwrap();
+        }
+        rig.send("on").await;
+        codex.called("startTurn", 1).await;
+        let first = first_reply(&rig, &codex, 1).await;
+        assert_eq!(first, NO, "nobody was asked, opened before: {opens}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_had_another_after_it_in_another_window_asks_again() {
+    let rig = allowed_npm_test().await;
+    rig.had_elsewhere("codex-e3", &[Agent::Codex, Agent::Claude])
+        .await;
+    rig.started("on").await;
+    let first = first_reply(&rig, &rig.script, 2).await;
+    assert_eq!(first, NO, "nobody was asked");
+}
+
+#[tokio::test]
+async fn what_is_allowed_for_the_session_outlives_its_agents_turns_in_another_window() {
+    let rig = allowed_npm_test().await;
+    rig.had_elsewhere("codex-e4", &[Agent::Claude, Agent::Claude])
+        .await;
+    rig.started("on").await;
+    let yes = Reply::Approve {
+        option_id: "yes".into(),
+    };
+    assert_eq!(first_reply(&rig, &rig.script, 2).await, yes);
 }
 
 // ------------------------------------------------------------- one item, and going on

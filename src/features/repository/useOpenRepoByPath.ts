@@ -46,6 +46,7 @@ import { repoNameFromPath } from "@/lib/stores/notifications";
 import { registerRepoShellWarmup, useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { toastComposedError, toastError } from "@/lib/toast";
+import { offerToInit } from "./init-folder";
 import { createOpenClaims } from "./open-claims";
 import { settleWithin } from "./repo-shell-budget";
 import { warmRepoShell } from "./repo-shell-prefetch";
@@ -117,6 +118,18 @@ function departureOf(stillCurrent: () => boolean): DepartureCell {
     claimedDepartures.get(stillCurrent) ??
     captureDeparture(useUiStore.getState().repoPath)
   );
+}
+
+/** A held claim that also needs `mayLand`, asked first: a terminal's claim remembers an
+ *  open dialog as its own refusal and reports it. The departing tab stays the one
+ *  captured at the claim. */
+function narrowClaim(
+  stillCurrent: () => boolean,
+  mayLand: () => boolean,
+): () => boolean {
+  const narrowed = () => mayLand() && stillCurrent();
+  claimedDepartures.set(narrowed, departureOf(stillCurrent));
+  return narrowed;
 }
 
 /** Notes the latest open without claiming one; the check fails once a newer
@@ -286,6 +299,37 @@ export async function openFinishedRepo(
   return opened;
 }
 
+/**
+ * Ends an open whose folder Git calls no repository: offers to make it one
+ * ({@link offerToInit}), then opens the result through `open` with the request's own
+ * claim; for a repository made here, no dialog may be open either when the switch is
+ * requested. One made here that isn't opened, because something newer was asked for or a
+ * dialog is open, is recorded in recents all the same and named in a toast that offers
+ * Open. `lastWait` runs right before the offer shows; one ahead of the switch is up to
+ * `open`. Resolves whether the switch was requested.
+ */
+export async function openOrOfferInit(
+  path: string,
+  stillCurrent: () => boolean,
+  openRecorded: ReturnType<typeof useOpenRecordedRepo>,
+  open: (info: RepoInfo, stillCurrent: () => boolean) => Promise<boolean>,
+  lastWait?: () => Promise<void>,
+): Promise<boolean> {
+  const answer = await offerToInit(path, stillCurrent, lastWait);
+  if (answer === null) return false;
+  const { info, made } = answer;
+  if (!made) return await open(info, stillCurrent);
+  // Asked at the landing, since a dialog can open during the recents write and the
+  // warm-up, and the switch would close it with the user's text in it.
+  const opened = await open(
+    info,
+    narrowClaim(stillCurrent, () => !anyOpenModal()),
+  );
+  if (opened) toast.success(`Created ${info.name}`);
+  else offerFinishedRepo(openRecorded, info, "Created");
+  return opened;
+}
+
 /** Names a finished clone or create that wasn't opened and offers a plain open of it. */
 export function offerFinishedRepo(
   openRecorded: ReturnType<typeof useOpenRecordedRepo>,
@@ -304,10 +348,13 @@ export function offerFinishedRepo(
  * the app to it. A `source: "recent"` path that's no longer a git repo offers a
  * toast to **Locate…** the folder's new home (moved on disk) or **Remove** the
  * stale row; a `source: "picker"` or `"terminal"` one is a folder the user just
- * named rather than a recents row to repair, so it only reports that it isn't a
- * repository. Those two differ only in what usage data records.
- * Resolves whether the switch was requested: false on a failure (which toasts)
- * and when a newer open or navigation superseded this one (silent); a dirty
+ * named rather than a recents row to repair, so it goes to {@link openOrOfferInit},
+ * which offers to make it a repository or says why it can't. Those two differ only
+ * in what usage data records.
+ * Resolves whether the switch was requested: false on a failure (which toasts),
+ * when that offer is turned down (silent), and when a newer open or navigation
+ * superseded this one (silent, but a folder that is no repository is named all the
+ * same, and so is a repository made of one); a dirty
  * Settings may still hold the switch behind its Unsaved changes prompt, whose
  * Keep editing cancels it, and one with nothing unsaved but a save still
  * writing holds it until the save lands (a failed save, a later move or a newer
@@ -437,6 +484,8 @@ export function useOpenRepoByPath() {
       stillCurrent: () => boolean = claimRepoOpen(),
       // true = the Shift escape / "Open in main workspace": never redirect.
       // `onApplied` gets the repository opened, only once the switch lands.
+      // `beforeSwitch` runs before the switch, and before an offer to make the folder
+      // a repository as well.
       opts?: {
         preferMain?: boolean;
         tab?: "pick";
@@ -498,7 +547,18 @@ export function useOpenRepoByPath() {
           if (source !== "recent") {
             // The user is acting on a folder they just named, not on a recents
             // row, so the row-repair actions (Locate/Remove) don't apply here.
-            toast.error(`${path} is not a git repository.`);
+            return await openOrOfferInit(
+              path,
+              stillCurrent,
+              openRecorded,
+              (info, claim) =>
+                recordOpenAndTrack(info, source, claim, {
+                  tab: opts?.tab,
+                  onApplied: opts?.onApplied,
+                  beforeSwitch: opts?.beforeSwitch,
+                }),
+              opts?.beforeSwitch,
+            );
           } else {
             toast.error(`${path} is no longer a git repository.`, {
               duration: 10_000,
@@ -528,6 +588,7 @@ export function useOpenRepoByPath() {
       }
     },
     [
+      openRecorded,
       recordOpenAndTrack,
       locateAndReopen,
       removeRecent,

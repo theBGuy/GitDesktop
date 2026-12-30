@@ -87,10 +87,10 @@ struct Live {
     models: Value,
     /// Instructions Claude still has to get: too long for the command line, or lost with a
     /// message that was cancelled.
-    pending_instructions: Vec<String>,
+    pending_instructions: Option<String>,
     last_instructions: Option<String>,
     /// The last message that carried instructions, and which.
-    carrier: Option<(String, Vec<String>)>,
+    carrier: Option<(String, String)>,
 }
 
 /// Why a change of settings stopped on its way.
@@ -509,9 +509,9 @@ impl Claude {
         }
         // A resumed conversation already holds its instructions.
         let (pending_instructions, last_instructions) = match (fresh, appended.is_some()) {
-            (true, true) => (Vec::new(), instructions),
-            (true, false) => (instructions.into_iter().collect(), None),
-            (false, _) => (Vec::new(), None),
+            (true, true) => (None, instructions),
+            (true, false) => (instructions, None),
+            (false, _) => (None, None),
         };
         let live = Live {
             wire,
@@ -590,6 +590,12 @@ impl Claude {
 
     pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
         self.live()?.configure(next, CONTROL_LIMIT).await
+    }
+
+    /// An empty `doubt` names no other permission that the process may be at.
+    pub fn is_unsure_of_permission(&self) -> bool {
+        let mut doubts = self.live.iter().filter_map(|live| live.doubt.as_ref());
+        doubts.any(|levels| !levels.is_empty())
     }
 
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {
@@ -679,8 +685,8 @@ impl Live {
         let given = instructions
             .filter(|text| !text.trim().is_empty())
             .filter(|text| self.last_instructions.as_ref() != Some(text));
-        let mut instructions = self.pending_instructions.clone();
-        instructions.extend(given.filter(|text| !self.pending_instructions.contains(text)));
+        // What the engine gives is always the whole text, so nothing of an earlier one is missing.
+        let instructions = given.or_else(|| self.pending_instructions.clone());
         let mut content: Vec<Value> = instructions
             .iter()
             .map(|text| protocol::text_block(text))
@@ -706,10 +712,10 @@ impl Live {
             self.wire.mapper().abandon_turn();
             return Err(e);
         }
-        if let Some(last) = instructions.last() {
-            self.last_instructions = Some(last.clone());
-            self.pending_instructions.clear();
-            self.carrier = Some((uuid, instructions));
+        if let Some(sent) = instructions {
+            self.last_instructions = Some(sent.clone());
+            self.pending_instructions = None;
+            self.carrier = Some((uuid, sent));
         }
         Ok(())
     }
@@ -720,7 +726,7 @@ impl Live {
         let lost = self.carrier.take_if(|(uuid, _)| mapper.was_cancelled(uuid));
         drop(mapper);
         if let Some((_, instructions)) = lost {
-            self.pending_instructions = instructions;
+            self.pending_instructions = Some(instructions);
             self.last_instructions = None;
         }
     }
@@ -898,7 +904,10 @@ impl Live {
     }
 
     fn may_be_at(&mut self, permission: Permission) {
-        self.doubt.get_or_insert_default().push(permission);
+        let levels = self.doubt.get_or_insert_default();
+        if !levels.contains(&permission) {
+            levels.push(permission);
+        }
     }
 
     /// After a refused permission, whose rules went out ahead of it. When this fails too,
@@ -945,6 +954,13 @@ impl Live {
             match &step {
                 Step::Model(model) => {
                     let answer = self.wire.control(step.request(), limit).await;
+                    let went = !matches!(answer, Err(Unanswered::Refused(_)));
+                    let had = (self.settings.access, self.settings.permission);
+                    if went && had == (Access::Edit, Permission::Auto) {
+                        // Claude can leave Auto with its model. Only a permission that it takes
+                        // after that says where it is, so whatever fails first leaves this doubt.
+                        self.may_be_at(Permission::AskAll);
+                    }
                     answer.map_err(|e| self.failed(e, "Claude Code didn't switch the model"))?;
                     self.settings.model.clone_from(model);
                 }
@@ -955,7 +971,8 @@ impl Live {
                 }
                 Step::Permission(permission, mode) => {
                     match self.set_mode(*permission, mode, limit).await {
-                        Ok(()) => {}
+                        // Without a doubt from before: a process in one gets no steps.
+                        Ok(()) => self.doubt = None,
                         Err(Unanswered::Refused(_)) => {
                             // In a mode nobody asked for, the rules may be all that still asks.
                             if self.doubt.is_none() && !self.has_left_its_level() {

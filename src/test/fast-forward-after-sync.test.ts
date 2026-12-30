@@ -186,15 +186,29 @@ describe.each(ROUTES)("$command $mode", ({ command, run, value }) => {
 describe.each(AUTOSTASH_ROUTES)("$command $mode result", ({ command, run }) => {
   const OUTCOMES: [AutostashOutcome, boolean][] = [
     [{ kind: "opFailedRestored", stderr: "e" }, false],
-    [{ kind: "opFailedStashKept", stderr: "e", inProgress: true }, false],
+    [
+      {
+        kind: "opFailedStashKept",
+        stderr: "e",
+        inProgress: true,
+        holdsStaged: true,
+        restored: false,
+        unidentified: false,
+        lostStash: "a".repeat(40),
+      },
+      false,
+    ],
     [{ kind: "nothingStashed" }, true],
     [{ kind: "reapplied" }, true],
+    [{ kind: "reappliedWithoutStaging", stderr: "e" }, true],
     [
       {
         kind: "reapplyConflicted",
         stderr: "e",
         conflicted: true,
         stashSha: null,
+        holdsStaged: false,
+        unidentified: false,
       },
       true,
     ],

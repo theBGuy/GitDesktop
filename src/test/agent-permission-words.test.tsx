@@ -755,7 +755,11 @@ describe("a look at Claude's models", () => {
     delete fake.answers.agentCapabilities;
     button("Permission: Accept edits").focus();
     await user.keyboard("{Enter}");
-    await screen.findByRole("menu");
+    const menu = await screen.findByRole("menu");
+    // It takes the focus a moment after it appears.
+    await waitFor(() =>
+      expect(menu.contains(document.activeElement)).toBe(true),
+    );
     await user.keyboard("{End}");
     const row = () =>
       screen.getByRole("menuitemradio", { name: /^Never asks/ });

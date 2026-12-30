@@ -23,6 +23,7 @@ after(() => hooks.deregister());
 const {
   BRANCH_PUSHED_DISCLOSURE,
   composedErrorPresentation,
+  isIdentityUnknown,
   isTransportError,
   otherChangesSaved,
   presentError,
@@ -2568,4 +2569,129 @@ test("a failed clone gives git's reason, not the line naming its target", () => 
       assert.equal(p.summary, summary);
       assert.equal(p.fullText, text, "Details keeps every line");
     }
+});
+
+// ------------------------------------------------- a commit with no author
+
+/** Measured with nothing configured, git 2.51.1 (a merge says Committer). */
+const NO_IDENTITY = `Author identity unknown
+
+*** Please tell me who you are.
+
+Run
+
+  git config --global user.email "you@example.com"
+  git config --global user.name "Your Name"
+
+to set your account's default identity.
+Omit --global to set the identity only in this repository.
+
+fatal: unable to auto-detect email address (got 'me@host.(none)')`;
+const IDENTITY_SUMMARY = "Git doesn't have your name and email yet";
+
+test("a commit git can't name an author for leads to Settings", () => {
+  for (const text of [
+    NO_IDENTITY,
+    NO_IDENTITY.replace("Author", "Committer"),
+    NO_IDENTITY.replaceAll("\n", "\r\n"),
+    // The "tell me" line decides, whatever git's fatal line adds.
+    NO_IDENTITY.replace(
+      /fatal: .*$/,
+      "fatal: empty ident name (for <me@host>) not allowed",
+    ),
+  ]) {
+    const error = gitError(text);
+    assert.equal(isIdentityUnknown(error), true, text);
+    assert.deepEqual(presentError(error), {
+      label: "Git error",
+      summary: IDENTITY_SUMMARY,
+      hint: "Add them in Settings.",
+      fix: "git-identity",
+      fullText: text,
+      long: true,
+    });
+  }
+  const fromStderr = {
+    kind: "git",
+    message: "commit failed",
+    stderr: NO_IDENTITY,
+  };
+  assert.equal(presentError(fromStderr).summary, IDENTITY_SUMMARY);
+});
+
+test("a name git can't use gets its own words", () => {
+  for (const text of [
+    "fatal: empty ident name (for <me@host>) not allowed",
+    "fatal: name consists only of disallowed characters: ,",
+  ]) {
+    assert.equal(isIdentityUnknown(gitError(text)), true, text);
+    assert.deepEqual(presentError(gitError(text)), {
+      label: "Git error",
+      summary: "Git can't use your name",
+      hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
+      fix: "git-identity",
+      fullText: text,
+      long: true,
+    });
+  }
+});
+
+test("only git's own whole lines count as a missing author", () => {
+  for (const text of [
+    "error: pathspec '*** Please tell me who you are.' did not match any file(s)",
+    "*** Please tell me who you are. Now.",
+    "remote: *** Please tell me who you are.",
+    "error: could not apply 1234567... fatal: empty ident name",
+    "fatal: unable to auto-detect email address (got 'me@host.(none)')",
+  ]) {
+    assert.equal(isIdentityUnknown(gitError(text)), false, text);
+    assert.equal(presentError(gitError(text)).fix, undefined, text);
+  }
+  for (const other of [
+    { kind: "command", message: NO_IDENTITY },
+    { kind: "gh", message: NO_IDENTITY },
+    new Error(NO_IDENTITY),
+    NO_IDENTITY,
+    null,
+  ])
+    assert.equal(isIdentityUnknown(other), false);
+});
+
+test("a first line that says where the work stands outranks the missing author", () => {
+  const stashed =
+    "The cherry-pick was rolled back — main is unchanged. Changes that weren't committed are in Stashes.";
+  for (const verdict of [
+    stashed,
+    "The cherry-pick failed and its automatic rollback also failed.",
+    "The cherry-pick failed; the rollback restored main.",
+    "The rewrite failed and its automatic rollback also failed.",
+    "The rebase was interrupted and left in progress — continue or abort it from the banner.",
+    "The rebase timed out and was left in progress — continue or abort it from the banner.",
+    "abc1234 is already applied, but skipping it failed. Changes that weren't committed are in Stashes.",
+  ]) {
+    const p = presentError(gitError(`${verdict}\n${NO_IDENTITY}`));
+    assert.equal(p.summary, verdict);
+    assert.equal(p.fix, undefined, verdict);
+  }
+  // Below the first line the same words are somebody's text, not a verdict.
+  assert.equal(
+    presentError(gitError(`${NO_IDENTITY}\nthe deploy is left in progress`))
+      .summary,
+    IDENTITY_SUMMARY,
+  );
+  const clean = presentError(
+    gitError(
+      `The cherry-pick was rolled back — main is unchanged.\n${NO_IDENTITY}`,
+    ),
+  );
+  assert.equal(clean.summary, IDENTITY_SUMMARY);
+});
+
+test("one composed error keeps where to fix it, several don't", () => {
+  const error = gitError(NO_IDENTITY);
+  assert.equal(composedErrorPresentation("T", [error]).fix, "git-identity");
+  assert.equal(
+    composedErrorPresentation("T", [error, error]).fix,
+    undefined,
+  );
 });

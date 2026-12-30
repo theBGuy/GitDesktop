@@ -257,6 +257,10 @@ async fn whoever_has_the_key_alone_starts_nothing() {
     rig.page.row(&parent.id, "its end", idle).await;
     let none = Said::refused(asks_text::NO_TURN);
     assert_eq!(hear(parent.asks("X").await).await, none);
+    // Where the user switched it off, that is the reason, turn or not.
+    rig.host.world(|world| world.lets_ask = false);
+    let off = Said::refused(asks_text::SWITCHED_OFF);
+    assert_eq!(hear(parent.asks("X").await).await, off);
     assert_eq!(sessions(&rig), (1, 1));
 }
 
@@ -450,6 +454,37 @@ async fn a_call_starts_nothing_in_a_later_turn() {
     // One that comes now does.
     let _call = parent.asks("Look").await;
     parent.child(&rig, "Look").await;
+}
+
+/// Also where the later one could start it without a question, and its own couldn't.
+#[tokio::test]
+async fn a_call_whose_turn_ends_while_the_switches_are_read_starts_nothing() {
+    for level in ["full", "askAll"] {
+        let rig = Rig::new().await.watched().await;
+        let parent = Parent::new(&rig, json!({ "permission": level })).await;
+        let gate = Arc::new(Semaphore::new(0));
+        rig.host
+            .world(|world| (world.ai_gate, world.asked_ai) = (Some(Arc::clone(&gate)), 0));
+        let call = parent.asks("Look").await;
+        rig.until("the look at the switches", |world| world.asked_ai == 1)
+            .await;
+        // Nothing else waits there.
+        rig.host.world(|world| world.ai_gate = None);
+        parent.script.emit(done()).await;
+        let idle = |row: &SessionSummary| row.phase == Phase::Idle;
+        rig.page.row(&parent.id, "its end", idle).await;
+        let full = serde_json::from_value(json!({ "permission": "full" })).unwrap();
+        rig.manager.configure(&parent.id, full).await.unwrap();
+        rig.send(&parent.id, "More").await.unwrap();
+        parent.script.called("startTurn", 2).await;
+        gate.add_permits(1);
+        let refused = Said::refused(asks_text::NO_TURN);
+        assert_eq!(hear(call).await, refused, "{level}");
+        assert_eq!(sessions(&rig).0, 1, "{level}");
+        // One that comes now does.
+        let _call = parent.asks("Look").await;
+        parent.child(&rig, "Look").await;
+    }
 }
 
 /// The look at the other agent, held up from now on.

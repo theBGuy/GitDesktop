@@ -6,7 +6,7 @@ import {
   type MarkdownEditorHandle,
 } from "@/components/markdown-editor";
 import { useDiscardGuard } from "@/components/use-discard-guard";
-import { focusIsLost } from "@/lib/focus-lost";
+import { focusIsFreeFor, focusIsLost } from "@/lib/focus-lost";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import { COMMENT_EDIT_PENDING_REASON } from "@/lib/offline-writes";
 import type { MentionSource } from "./useMentionCandidates";
@@ -87,10 +87,20 @@ export function CommentEditor({
 
   // Focus one frame LATE: the actions DropdownMenu that opened this editor
   // returns focus to its trigger as it closes, landing AFTER the textarea mounts
-  // and stealing it.
+  // and stealing it. An `<Activity>` show runs this again, and then it takes only
+  // focus nobody has. Marked in the frame that focuses: StrictMode cancels the
+  // first one.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const hasFocused = useRef(false);
   useEffect(() => {
     if (!autoFocus) return;
-    const raf = requestAnimationFrame(() => editorRef.current?.focus());
+    const raf = requestAnimationFrame(() => {
+      const root = rootRef.current;
+      if (root === null || (hasFocused.current && !focusIsFreeFor(root)))
+        return;
+      hasFocused.current = true;
+      editorRef.current?.focus();
+    });
     return () => cancelAnimationFrame(raf);
   }, [autoFocus]);
 
@@ -98,7 +108,6 @@ export function CommentEditor({
   // and toolbar, so focus on one moves to the held Save, and a save that ends
   // with the editor still open hands it back to the field, caret at the end.
   // Both read the focus at that commit, so focus the user moved out stays.
-  const rootRef = useRef<HTMLDivElement>(null);
   const saveRef = useRef<HTMLButtonElement>(null);
   const wasPending = useRef(false);
   // A failed save's own signal: a rejection can settle before its pending

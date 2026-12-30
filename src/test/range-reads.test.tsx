@@ -6,20 +6,27 @@ import {
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { gitRangeFileDiff, gitRangeFiles } from "@/lib/git/api";
-import { useRangeFileDiff, useRangeFiles } from "@/lib/git/queries";
-import type { FileDiff, RangeFile } from "@/lib/git/types";
+import { gitCommitRange, gitRangeFileDiff, gitRangeFiles } from "@/lib/git/api";
+import {
+  useCommitRange,
+  useRangeFileDiff,
+  useRangeFiles,
+} from "@/lib/git/queries";
+import type { CommitRange, FileDiff, RangeFile } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitCommitRange: vi.fn(),
   gitRangeFiles: vi.fn(),
   gitRangeFileDiff: vi.fn(),
 }));
 
 const FROM = "a".repeat(40);
 const TO = "b".repeat(40);
+
+const UNRELATED: CommitRange = { kind: "unrelated" };
 
 const row = (path: string): RangeFile => ({
   path,
@@ -61,6 +68,7 @@ const pass = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.mocked(gitCommitRange).mockReset().mockResolvedValue(UNRELATED);
   vi.mocked(gitRangeFiles)
     .mockReset()
     .mockResolvedValue([row("x")]);
@@ -195,5 +203,92 @@ describe("both range reads", () => {
       await pass();
       expect(result.current.isSuccess).toBe(true);
     });
+
+    it.each([
+      ["two commits", FROM, TO, 1],
+      ["the empty tree and a commit", "", TO, 1],
+      ["the working tree", FROM, null, 2],
+      ["a ref name as the end", FROM, "refs/heads/main", 2],
+      ["a ref name as the start", "refs/heads/main", TO, 2],
+    ])(`${name}: another observer over %s`, async (_ends, from, to, calls) => {
+      const { wrapper } = setup();
+      renderHook(() => useRead("/r", from, to, once), { wrapper });
+      await pass();
+      expect(api).toHaveBeenCalledTimes(1);
+      const { result } = renderHook(() => useRead("/r", from, to, once), {
+        wrapper,
+      });
+      await pass();
+      expect(result.current.isSuccess).toBe(true);
+      expect(api).toHaveBeenCalledTimes(calls);
+    });
   }
+});
+
+describe("useCommitRange", () => {
+  it("sends the ids as given and keys on the repository and each of them", async () => {
+    const { wrapper, keys } = setup();
+    const { result } = renderHook(() => useCommitRange("/r", [TO, FROM]), {
+      wrapper,
+    });
+    await pass();
+    expect(result.current.data).toEqual(UNRELATED);
+    expect(vi.mocked(gitCommitRange).mock.calls).toEqual([["/r", [TO, FROM]]]);
+    expect(keys()).toEqual([["repo", "/r", "commit-range", TO, FROM]]);
+  });
+
+  it("reads nothing for null or fewer than two commits", async () => {
+    const { wrapper } = setup();
+    const { rerender } = renderHook(
+      ({ commits }: { commits: string[] | null }) =>
+        useCommitRange("/r", commits),
+      { wrapper, initialProps: { commits: null as string[] | null } },
+    );
+    await pass();
+    rerender({ commits: [] });
+    await pass();
+    rerender({ commits: [TO] });
+    await pass();
+    expect(gitCommitRange).not.toHaveBeenCalled();
+    rerender({ commits: [TO, FROM] });
+    await pass();
+    expect(gitCommitRange).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows no other selection's answer while a new one loads", async () => {
+    const { wrapper } = setup();
+    const { result, rerender } = renderHook(
+      ({ commits }: { commits: string[] }) => useCommitRange("/r", commits),
+      { wrapper, initialProps: { commits: [TO, FROM] } },
+    );
+    await pass();
+    expect(result.current.data).toEqual(UNRELATED);
+    vi.mocked(gitCommitRange).mockReturnValue(new Promise(() => undefined));
+    // The same ids in another order are another selection too.
+    rerender({ commits: [FROM, TO] });
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isPending).toBe(true);
+  });
+
+  it("reads while the machine is offline", async () => {
+    onlineManager.setOnline(false);
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useCommitRange("/r", [TO, FROM]), {
+      wrapper,
+    });
+    await pass();
+    expect(result.current.isSuccess).toBe(true);
+  });
+
+  it("reads one selection once for any number of observers", async () => {
+    const { wrapper } = setup();
+    renderHook(() => useCommitRange("/r", [TO, FROM]), { wrapper });
+    await pass();
+    const { result } = renderHook(() => useCommitRange("/r", [TO, FROM]), {
+      wrapper,
+    });
+    await pass();
+    expect(result.current.data).toEqual(UNRELATED);
+    expect(gitCommitRange).toHaveBeenCalledTimes(1);
+  });
 });

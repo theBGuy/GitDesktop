@@ -3,7 +3,6 @@ import {
   ChatCircleIcon,
   CircleDashedIcon,
   GitBranchIcon,
-  GitCommitIcon,
   GitPullRequestIcon,
   ListChecksIcon,
   PlayIcon,
@@ -19,6 +18,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useTransition,
@@ -59,6 +59,7 @@ import { DiscussionView } from "@/features/discussions/DiscussionView";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { BlameFilePickerDialog } from "@/features/history/BlameFilePickerDialog";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
+import { HistoryDetailPane } from "@/features/history/HistoryDetailPane";
 import { HistoryPanel, StatusLogSync } from "@/features/history/HistoryPanel";
 import { IssuesPanel } from "@/features/issues/IssuesPanel";
 import { JiraIssueView } from "@/features/issues/JiraIssueView";
@@ -300,6 +301,7 @@ export function RepositoryView() {
   const setRepoTab = useUiStore((s) => s.setRepoTab);
   const requestCreate = useUiStore((s) => s.requestCreate);
   const selectedCommitHash = useUiStore((s) => s.selectedCommitHash);
+  const commitPicks = useUiStore((s) => s.commitPicks);
   const compareCommitHash = useUiStore((s) => s.compareCommitHash);
   const compareBranch = useUiStore((s) => s.compareBranch);
   const selectedPr = useUiStore((s) => s.selectedPr);
@@ -320,7 +322,17 @@ export function RepositoryView() {
   // lag stays whenever a previous item is shown (reveal guards and holds read it).
   // A repo switch's first render still holds the old repo's deferred values, so
   // that render reads the live ones, which the store sets with their repo.
-  const deferredCommitHash = useRepoDeferred(selectedCommitHash, repoPath);
+  // History's commit and picks defer as ONE value: two deferrals could pair new
+  // picks with an old commit. Memoized for the deferral, which needs an identity
+  // that changes only with the selection.
+  const commitSelection = useMemo(
+    () =>
+      selectedCommitHash === null && (commitPicks?.hashes.length ?? 0) < 2
+        ? null
+        : { hash: selectedCommitHash, picks: commitPicks },
+    [selectedCommitHash, commitPicks],
+  );
+  const deferredCommits = useRepoDeferred(commitSelection, repoPath);
   const deferredCompareCommitHash = useRepoDeferred(
     compareCommitHash,
     repoPath,
@@ -1018,18 +1030,11 @@ export function RepositoryView() {
             </Suspense>
           </TabPanel>
           <TabPanel active={repoTab === "history"}>
-            {deferredCommitHash ? (
-              <CommitDetailView
-                repoPath={repoPath}
-                hash={deferredCommitHash}
-                filterSurface="history"
-              />
-            ) : (
-              <DiffPlaceholder
-                icon={GitCommitIcon}
-                message="Select a commit to see its changes"
-              />
-            )}
+            <HistoryDetailPane
+              repoPath={repoPath}
+              hash={deferredCommits?.hash ?? null}
+              picks={deferredCommits?.picks ?? null}
+            />
           </TabPanel>
           <TabPanel active={repoTab === "compare"}>
             {deferredCompareCommitHash ? (

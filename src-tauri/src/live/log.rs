@@ -536,6 +536,7 @@ impl LoadedSession {
             }
             SessionEvent::PhaseChanged { .. }
             | SessionEvent::ConnectionChanged { .. }
+            | SessionEvent::NextTurnChanged { .. }
             | SessionEvent::Unknown => {}
         }
     }

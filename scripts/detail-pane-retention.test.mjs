@@ -76,6 +76,16 @@ const SITES = [
     isErrorDecls: ["failed", "retryErrored"],
   },
   {
+    file: "src/features/history/CommitRangeView.tsx",
+    component: "CommitRangeView",
+    read: "files",
+    noun: "diff",
+    noticeNoun: "this diff",
+    stale: "files.isPlaceholderData",
+    identity: ["entity"],
+    shell: "content",
+  },
+  {
     file: "src/features/repository/StashesDialog.tsx",
     component: "StashFiles",
     read: "files",

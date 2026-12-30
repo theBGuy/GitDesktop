@@ -42,3 +42,11 @@ export function focusIsLost(): boolean {
   if (el === rescueLanding) return true;
   return !isRendered(el);
 }
+
+/** Whether `el` may take focus when its view shows again: focus is lost, or on
+ *  a box around `el`, where that view's own landing puts lost focus first. */
+export function focusIsFreeFor(el: Element): boolean {
+  if (focusIsLost()) return true;
+  const active = document.activeElement;
+  return active !== null && active !== el && active.contains(el);
+}
