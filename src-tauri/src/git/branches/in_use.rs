@@ -889,6 +889,7 @@ pub(crate) async fn refuse_while_publishing(repo_path: &str, name: &str) -> AppR
     Ok(())
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

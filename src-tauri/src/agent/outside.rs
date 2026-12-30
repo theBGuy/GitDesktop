@@ -16,6 +16,7 @@ use crate::agy::{git_entry_on_disk, remove_dir_with_retry, GitEntryProbe};
 use crate::error::{AppError, AppResult};
 use crate::opencode2::Version;
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 

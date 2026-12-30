@@ -605,6 +605,7 @@ async fn working_diff_text(
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

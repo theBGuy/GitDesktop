@@ -3424,6 +3424,7 @@ pub(crate) async fn checkout_pre_spawn_gate_on(
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

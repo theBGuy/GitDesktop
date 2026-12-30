@@ -587,6 +587,7 @@ fn append_delta(item: &mut Item, field: DeltaField, delta: &str) {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

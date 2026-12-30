@@ -7,6 +7,7 @@ mod rules;
 mod server;
 mod state;
 mod stream;
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 

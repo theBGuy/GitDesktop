@@ -1211,6 +1211,7 @@ pub async fn gh_secret_scanning_alerts(
     Ok(secret_scanning_envelope(fetched))
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

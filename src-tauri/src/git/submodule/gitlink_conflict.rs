@@ -646,6 +646,7 @@ fn error_line(e: &AppError) -> String {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

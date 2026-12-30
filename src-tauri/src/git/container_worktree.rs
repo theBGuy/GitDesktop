@@ -1617,6 +1617,7 @@ pub(super) fn named_hook_pairs(listed: &GitOutput, place: &str) -> AppResult<Vec
     Ok(pairs)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

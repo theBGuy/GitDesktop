@@ -2210,6 +2210,7 @@ pub(crate) fn build_run_args_full(
     args
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

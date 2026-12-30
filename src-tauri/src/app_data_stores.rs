@@ -831,6 +831,7 @@ pub(crate) mod test_support {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};

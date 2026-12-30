@@ -520,6 +520,7 @@ fn is_same(here: &Path, kind: &Metadata, there: &Path, until: Instant) -> AppRes
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

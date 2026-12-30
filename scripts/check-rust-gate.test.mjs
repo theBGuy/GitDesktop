@@ -5,16 +5,17 @@
 // step's own env carries GITHUB_OUTPUT. Every test asserts the reason or a log
 // line beside `run`, never `run` alone. The P-pins at the end read
 // rust-tests.yml itself (and the other apt-script callers) and hold the
-// fail-open wiring, the rustfmt step's shape and the matrix's rows; each
-// carries in-memory mutations that must turn it red, all built before any
-// `assert.throws`, so a mutation whose anchor is gone fails the test instead of
-// satisfying the throw.
+// fail-open wiring, the rustfmt step's shape and the matrix's rows, and P13 the
+// sources' half tags; each carries in-memory mutations that must turn it red,
+// all built before any `assert.throws`, so a mutation whose anchor is gone fails
+// the test instead of satisfying the throw.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -3220,18 +3221,24 @@ const MATRIX_ROWS = [
   "windows-2025: shard=3 shards=4",
   "windows-2025: shard=4 shards=4",
   "windows-2025: launcher clippy cache",
-  "macos-26: shard=1 shards=2 cache",
-  "macos-26: shard=2 shards=2",
+  "macos-26: half=1 cache",
+  "macos-26: half=2",
   "ubuntu-24.04: unsharded clippy cache",
   "ubuntu-26.04: unsharded clippy cache fmt",
   "ubuntu-26.04 aarch64-apple-darwin: clippy",
 ];
-// Each step that tests or lints, with the matrix key that turns it on.
+// Each step that tests or lints, with the matrix key that turns it on and the env it sets.
 const MATRIX_STEPS = [
   [
     "Run tests (nextest shard)",
     "matrix.shard",
     `cargo nextest run ${MANIFEST} --partition slice:\${{ matrix.shard }}/\${{ matrix.shards }} --no-fail-fast`,
+  ],
+  [
+    "Run tests (one half)",
+    "matrix.half",
+    `cargo nextest run ${MANIFEST} --lib --no-fail-fast`,
+    { GD_TEST_HALF: "${{ matrix.half }}" },
   ],
   [
     "Run the proc_tree tests through git's launcher",
@@ -3287,8 +3294,15 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
   // An edit to both the rows and the list could still miscount, or put one
   // system's shards on two images. nextest deals a shard out of its own build's
   // list of tests, and two images can build different lists, so each image
-  // carries a whole set of shards.
+  // carries a whole set of shards, or both halves.
   for (const platform of new Set(rows.map((row) => row.get("platform")))) {
+    const halves = rows
+      .filter((row) => row.get("platform") === platform && row.has("half"))
+      .map((row) => row.get("half"));
+    assert.ok(
+      halves.length === 0 || halves.join() === "1,2",
+      `halves of ${platform}: ${halves.join()}`,
+    );
     const own = rows.filter(
       (row) => row.get("platform") === platform && row.has("shard"),
     );
@@ -3305,9 +3319,20 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     "${{ matrix.platform }}",
     "runs-on",
   );
+  // Set anywhere else, it would leave a half out of Windows or Linux too.
+  const setters = text
+    .split("\n")
+    .filter((line) => !isNoise(line) && /gd_test_half/i.test(line));
+  assert.ok(setters.length <= 1, `GD_TEST_HALF set ${setters.length} times`);
+  const steps = stepsOf(job, where);
+  const nextest = stepWith(steps, "name", "Install nextest", where).step;
+  assert.equal(
+    get(nextest, "if", where).value,
+    "matrix.shard || matrix.half || matrix.launcher",
+    "nextest if",
+  );
   // The gate skips on a green run, so a red row must not leave the run green.
   assert.ok(!job.has("continue-on-error"), "job test continue-on-error");
-  const steps = stepsOf(job, where);
   const { step: cache, index: cacheIndex } = stepWith(
     steps,
     "name",
@@ -3382,9 +3407,21 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     CHOOSE_GIT_RUN,
     `${CHOOSE_GIT}: run`,
   );
-  for (const [name, condition, run] of MATRIX_STEPS) {
+  for (const [name, condition, run, vars] of MATRIX_STEPS) {
     const { step, index } = stepWith(steps, "name", name, where);
-    assert.deepEqual([...step.keys()].sort(), ["if", "name", "run"], name);
+    assert.deepEqual(
+      [...step.keys()].sort(),
+      [...(vars ? ["env"] : []), "if", "name", "run"],
+      name,
+    );
+    if (vars) {
+      const set = entries(get(step, "env", name).children, name);
+      assert.deepEqual(
+        Object.fromEntries([...set].map(([key, { value }]) => [key, value])),
+        vars,
+        `${name}: env`,
+      );
+    }
     assert.equal(get(step, "if", name).value, condition, `${name}: if`);
     assert.equal(get(step, "run", name).value, run, `${name}: run`);
     assert.ok(choose.index < index, `${CHOOSE_GIT}: before ${name}`);
@@ -3407,14 +3444,16 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
     return WORKFLOW.slice(at, at + next + 2);
   };
   const shard = (platform, n) => row(`platform: ${platform}`, `shard: ${n}`);
+  const half = (n) =>
+    row("platform: macos-26", `name: test (macos-26 ${n}/2)`, `half: ${n}`);
   const all = [
     ...[1, 2, 3, 4].map((n) => shard("windows-2025", n)),
     row(
       "platform: windows-2025",
       "name: lint (windows-2025, and git's launcher)",
     ),
-    shard("macos-26", 1),
-    shard("macos-26", 2),
+    half(1),
+    half(2),
     row("platform: ubuntu-24.04"),
     row("platform: ubuntu-26.04", "unsharded: true"),
     row("platform: ubuntu-26.04", "name: lint (macOS code, on ubuntu-26.04)"),
@@ -3437,7 +3476,7 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       text
         .split("\n")
         .filter((line) =>
-          / (?:clippy|cache|unsharded|launcher|fmt|target): /.test(line),
+          / (?:clippy|cache|unsharded|launcher|fmt|target|half): /.test(line),
         )
         .map((line) => [
           edit(text, swap(text, `${line}\n`, "")),
@@ -3541,6 +3580,33 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       /^Choose the git the tests start: if/,
     ],
     [edit("/${{ matrix.shards }}", "/4"), /^Run tests \(nextest shard\): run/],
+    [edit("matrix.shard || matrix.half ||", "matrix.shard ||"), /^nextest if/],
+    [
+      edit(" --lib --no-fail-fast", " --no-fail-fast"),
+      /^Run tests \(one half\): run/,
+    ],
+    [
+      edit(
+        " --lib --no-fail-fast",
+        " --lib --partition slice:1/2 --no-fail-fast",
+      ),
+      /^Run tests \(one half\): run/,
+    ],
+    [
+      edit("GD_TEST_HALF: ${{ matrix.half }}", "GD_TEST_HALF: 1"),
+      /^Run tests \(one half\): env/,
+    ],
+    [
+      edit("        env:\n          GD_TEST_HALF: ${{ matrix.half }}\n", ""),
+      /^Run tests \(one half\)/,
+    ],
+    [
+      edit(
+        "          mkdir -p dist && ",
+        '          echo "GD_TEST_HALF=1" >> "$GITHUB_ENV"\n          mkdir -p dist && ',
+      ),
+      /^GD_TEST_HALF set 2 times$/,
+    ],
     [
       edit("test(/^proc_tree::/)", "all()"),
       /^Run the proc_tree tests through git's launcher: run/,
@@ -3580,13 +3646,20 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       ),
     WORKFLOW,
   );
+  const sameHalf = edit(macTwo, swap(macTwo, "half: 2", "half: 1"));
   for (const [broken, from, to, pattern] of [
     [miscounted, "shards=4", "shards=5", /^shards of windows-2025/],
     [
       splitMacs,
-      "macos-26: shard=2",
-      "macos-15-intel: shard=2",
-      /^shards of macos-26/,
+      "macos-26: half=2",
+      "macos-15-intel: half=2",
+      /^halves of macos-26: 1$/,
+    ],
+    [
+      sameHalf,
+      "macos-26: half=2",
+      "macos-26: half=1",
+      /^halves of macos-26: 1,1$/,
     ],
   ]) {
     const list = MATRIX_ROWS.map((text) => text.replace(from, to));
@@ -3594,6 +3667,164 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       () => pinMatrixRows(broken, list),
       (err) => pattern.test(err.message),
       String(pattern),
+    );
+  }
+});
+
+const HALF_TAG = /^#\[cfg\(not\(test_half = "([12])"\)\)\]$/;
+const TESTS_MOD = /^(?:pub(?:\([^)]*\))? )?mod \w*tests(?: \{|;)$/;
+// lib.rs's test that the build script leaves a half out only when asked.
+const HALF_CHECK =
+  '        let left_out = [cfg!(test_half = "1"), cfg!(test_half = "2")];';
+
+/** Every source file of the app's crate, by its path under src-tauri/src. */
+function crateSources() {
+  const src = fileURLToPath(new URL("../src-tauri/src/", import.meta.url));
+  return new Map(
+    readdirSync(src, { recursive: true })
+      .filter((path) => path.endsWith(".rs"))
+      .map((path) => [
+        path.replaceAll(BACKSLASH, "/"),
+        readFileSync(join(src, path), "utf8"),
+      ]),
+  );
+}
+
+/** Each macOS row leaves out the test modules tagged for it. A test is lost when
+ *  both rows leave it out, by two tags on one module or by a tag inside a module
+ *  that has the other one, so a tag has one shape and place: at column 0, right
+ *  above the `#[cfg(test)]` of a module whose name ends in `tests`, in a file
+ *  whose path holds no such name, since a tagged module's own files do. The rows
+ *  also pass `--lib`, so only the library's tests run there, and a Cargo config
+ *  that set `GD_TEST_HALF` would give both the same half. Not seen: a file that
+ *  a tagged module takes in by `include!` or `#[path]`. */
+function pinHalfTags(files, manifest, configs = "") {
+  assert.ok(!/gd_test_half/i.test(configs), "half set in a Cargo config");
+  const lib = (files.get("lib.rs") ?? "").split(/\r?\n/);
+  assert.ok(lib.includes(HALF_CHECK), "half check: not in lib.rs");
+  const tagged = new Set();
+  for (const [path, text] of files) {
+    const lines = text.split(/\r?\n/);
+    for (const [i, line] of lines.entries()) {
+      if (!/\btest_half\b/.test(line) || /^\s*\/\//.test(line)) continue;
+      if (path === "lib.rs" && line === HALF_CHECK) continue;
+      const at = `${path}:${i + 1}`;
+      const tag = HALF_TAG.exec(line);
+      assert.ok(tag, `half tag shape: ${at}: ${line}`);
+      assert.ok(
+        lines[i + 1] === "#[cfg(test)]" && TESTS_MOD.test(lines[i + 2]),
+        `half tag place: ${at}: not above a test module's #[cfg(test)]`,
+      );
+      assert.ok(
+        !/tests(?:\/|\.rs$)/.test(path),
+        `half tag place: ${at}: in a test module's file`,
+      );
+      let above = i;
+      while (/^(?:#|\/\/)/.test(lines[above - 1] ?? "")) above -= 1;
+      assert.ok(
+        !/\bpath\s*=/.test(lines.slice(above, i).join("\n")),
+        `half tag place: ${at}: on a #[path] module`,
+      );
+      tagged.add(tag[1]);
+    }
+  }
+  assert.deepEqual([...tagged].sort(), ["1", "2"], "half tags: both halves");
+  const code = (path) =>
+    (files.get(path) ?? "").replace(/^\s*\/\/.*$/gm, "").replaceAll("\r", "");
+  assert.ok(
+    !/\b(?:mod|include|test)\b/.test(code("main.rs")),
+    "tests outside the library: main.rs",
+  );
+  for (const path of [...files.keys()].filter((p) => p.startsWith("bin/"))) {
+    assert.ok(
+      !/\btest\b/.test(code(path)),
+      `tests outside the library: ${path}`,
+    );
+  }
+  assert.ok(
+    !/^\s*\[\[test\]\]/m.test(manifest),
+    "tests outside the library: [[test]] in Cargo.toml",
+  );
+}
+
+test("P13 a half tag never drops a test from both macOS rows", () => {
+  const sources = crateSources();
+  const crate = new URL("../src-tauri/", import.meta.url);
+  const configs = ["../.cargo/", ".cargo/"]
+    .flatMap((dir) => [`${dir}config.toml`, `${dir}config`])
+    .map((path) => new URL(path, crate))
+    .filter((path) => existsSync(path))
+    .map((path) => readFileSync(path, "utf8"));
+  pinHalfTags(
+    sources,
+    readFileSync(new URL("Cargo.toml", crate), "utf8"),
+    configs.join("\n"),
+  );
+  assert.ok(sources.has("main.rs"), "main.rs is read");
+  assert.ok(!readdirSync(crate).includes("tests"), "src-tauri/tests");
+  const tag = (half) => `#[cfg(not(test_half = "${half}"))]\n`;
+  const mod = "#[cfg(test)]\nmod tests {\n}\n";
+  const base = {
+    "a.rs": `fn a() {}\n${tag(1)}${mod}`,
+    "b/mod.rs": `// on test_half\n${tag(2)}#[cfg(test)]\npub(crate) mod tests;\n`,
+    "b/tests/mod.rs": "mod inner;\nfn test_half_way() {}\n",
+    "bin/x.rs": "fn main() {}\n",
+    "lib.rs": `mod a;\n${HALF_CHECK}\n`,
+    "main.rs": "// A test.\nfn main() {}\n",
+  };
+  const pin = (change, manifest = "[lib]\n", configs = "") =>
+    pinHalfTags(
+      new Map(Object.entries({ ...base, ...change })),
+      manifest,
+      configs,
+    );
+  pin({});
+  pin({ "a.rs": base["a.rs"].replaceAll("\n", "\r\n") });
+  assert.throws(() => pin({}, "[[test]]\n"), /Cargo\.toml/);
+  assert.throws(
+    () => pin({}, undefined, '[env]\nGD_TEST_HALF = "1"\n'),
+    /in a Cargo config/,
+  );
+  for (const [path, text, pattern] of [
+    ["a.rs", `#[cfg(test_half = "1")]\n${mod}`, /^half tag shape: a\.rs:1/],
+    ["a.rs", `${tag(3)}${mod}`, /^half tag shape/],
+    ["a.rs", `mod m {\n    ${tag(1)}${mod}}\n`, /^half tag shape: a\.rs:2/],
+    [
+      "a.rs",
+      '#[cfg(all(test, not(test_half = "1")))]\nmod tests {\n}\n',
+      /^half tag shape/,
+    ],
+    ["a.rs", `${tag(1)}${tag(2)}${mod}`, /^half tag place: a\.rs:1: not above/],
+    ["a.rs", `#[cfg(test)]\n${tag(1)}mod tests {\n}\n`, /: not above/],
+    ["a.rs", `${tag(1)}mod live {\n}\n`, /: not above/],
+    ["a.rs", `${tag(1)}#[cfg(test)]\nfn tests() {}\n`, /: not above/],
+    ["a.rs", `${tag(1)}#[cfg(test)]\nmod fixtures {\n}\n`, /: not above/],
+    // Inside a tagged module, however its file is reached.
+    ["b/tests/mod.rs", `${tag(1)}${mod}`, /: in a test module's file$/],
+    ["b/tests.rs", `${tag(1)}${mod}`, /: in a test module's file$/],
+    ["a/tests/big.rs", `${tag(2)}${mod}`, /: in a test module's file$/],
+    ["a/lib/more_tests.rs", `${tag(2)}${mod}`, /: in a test module's file$/],
+    [
+      "a.rs",
+      `#[path = "y.rs"]\n// note\n${tag(1)}${mod}`,
+      /^half tag place: a\.rs:3: on a #\[path\] module$/,
+    ],
+    [
+      "a.rs",
+      `#[cfg_attr(test, path = "y.rs")]\n${tag(1)}${mod}`,
+      /: on a #\[path\] module$/,
+    ],
+    ["a.rs", "fn a() {}\n", /^half tags: both halves/],
+    ["lib.rs", "mod a;\n", /^half check/],
+    ["main.rs", "mod cli;\nfn main() {}\n", /library: main\.rs$/],
+    ["main.rs", 'include!("t.rs");\nfn main() {}\n', /library: main\.rs$/],
+    ["main.rs", "#[test]\nfn t() {}\n", /library: main\.rs$/],
+    ["bin/x.rs", "#[tokio::test]\nasync fn t() {}\n", /library: bin\/x\.rs$/],
+  ]) {
+    assert.throws(
+      () => pin({ [path]: text }),
+      (err) => pattern.test(err.message),
+      `${path}: ${text}`,
     );
   }
 });

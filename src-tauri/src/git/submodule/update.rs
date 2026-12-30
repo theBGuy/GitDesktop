@@ -346,6 +346,7 @@ tokio::task_local! {
     static UPDATE_SETTLE_HOOK: PickLandedHook;
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

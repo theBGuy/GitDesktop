@@ -869,6 +869,7 @@ fn sorted_names(rows: &[DiffStatRowBytes]) -> Vec<Vec<u8>> {
     names
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

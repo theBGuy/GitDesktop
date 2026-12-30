@@ -3190,6 +3190,7 @@ async fn decided_autostash_run(repo: &str, decided: &Decided) -> AppResult<Autos
     .await
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

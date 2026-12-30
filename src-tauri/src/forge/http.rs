@@ -845,6 +845,7 @@ async fn incomplete_body_request(
     (req, body_started, server)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

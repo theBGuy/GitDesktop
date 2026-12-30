@@ -9024,6 +9024,7 @@ async fn opencode2_copy_sign_ins(
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod child_env_tests {
     use super::*;
@@ -10377,10 +10378,11 @@ mod child_env_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::source_scan::{first_failing, spliced};
+    use crate::source_scan::{first_failing, spliced, stripped_code, stripped_fn_body};
 
     /// Whether a parser's returned event ends the run: the parsers return
     /// `Done`/`Error` on exactly the lines that are terminal.
@@ -10831,30 +10833,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// The open text with the `then` and `else` blocks of the `if` on `cond` swapped.
-    pub(crate) fn then_else_swapped(
-        scan: &crate::source_scan::Scan,
-        open: &str,
-        cond: &str,
-    ) -> String {
-        let arm = scan
-            .nodes()
-            .kind(crate::source_scan::Kind::If)
-            .iter()
-            .find(|i| i.cond().is_some_and(|c| c.is(cond)) && i.else_body().is_some())
-            .expect("the arm");
-        let then = arm.body().expect("a then block").at();
-        let other = arm.else_body().expect("an else block").at();
-        format!(
-            "{}{}{}{}{}",
-            &open[..then.start],
-            &open[other.clone()],
-            &open[then.end..other.start],
-            &open[then],
-            &open[other.end..]
-        )
-    }
-
     fn agy_detect_arm(scan: &crate::source_scan::Scan, cond: &str) -> Result<(), String> {
         use crate::source_scan::{first_failing, Kind};
         let calls = scan.calls("agy_detection");
@@ -10879,7 +10857,7 @@ pub(crate) mod tests {
         let respelled =
             respell_first_callee(scan.label(), &open, "agy_detection", "opencode_detection");
         flips(&check, &scan, &respelled, "callee respelled", clause);
-        let swapped = then_else_swapped(&scan, &open, AGY_KIND_COND);
+        let swapped = crate::source_scan::then_else_swapped(&scan, &open, AGY_KIND_COND);
         flips(&check, &scan, &swapped, "then and else swapped", clause);
         let call = scan.calls("agy_detection").expect_one();
         let arm_cond = scan
@@ -19839,29 +19817,6 @@ opencode/x-preview-f-free
         }
     }
 
-    /// The body of the first fn whose header starts at `head`, as the wiring pins read
-    /// it: CRLF normalised, whole comment lines dropped, all whitespace stripped, and a
-    /// comma directly before `)` dropped (rustfmt adds one when it breaks a call across
-    /// lines).
-    pub(super) fn stripped_fn_body(src: &str, head: &str) -> Option<String> {
-        let src = src.replace("\r\n", "\n");
-        let start = src.find(head)?;
-        let open = start + src[start..].find("{\n")? + 2;
-        let close = open + src[open..].find("\n}\n")?;
-        Some(stripped_code(&src[open..close]))
-    }
-
-    /// `stripped_fn_body`'s normalization of fn code: whole `//` lines dropped, whitespace
-    /// removed, and a comma directly before `)` dropped.
-    fn stripped_code(code: &str) -> String {
-        let code: String = code
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        let stripped: String = code.split_whitespace().collect();
-        stripped.replace(",)", ")")
-    }
-
     /// stream_agent's body as the wiring pin reads it.
     fn stream_agent_body(src: &str) -> Option<String> {
         stripped_fn_body(src, "async fn stream_agent(")
@@ -21631,6 +21586,7 @@ mod login_shell_probe_tests {
 
 /// Source pins over the login-shell probe, and the resolver's miss cache driven with
 /// an injected capture, clock and probe.
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod login_shell_tests {
     use std::cell::{Cell, RefCell};
@@ -21644,14 +21600,13 @@ mod login_shell_tests {
 
     use tokio::sync::{mpsc, watch};
 
-    use super::tests::stripped_fn_body;
     use super::LoginShellProbe::{Failed, Found, Missing};
     use super::{
         resolve_via_login_shell_with, LoginShellMisses, LoginShellProbe, MissEntry,
         LOGIN_SHELL_CACHE_CAP,
     };
     use crate::proc_tree::test_support::HANG_GUARD;
-    use crate::source_scan::{spliced, Scan};
+    use crate::source_scan::{spliced, stripped_fn_body, Scan};
 
     /// Whether the fn headed `header` in `src` calls `name` once, with exactly `args`.
     fn calls_once_with(src: &str, header: &str, name: &str, args: &[&str]) -> bool {
@@ -22340,6 +22295,7 @@ mod login_shell_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod session_core_tests {
     use super::*;
@@ -23594,6 +23550,7 @@ mod session_core_tests {
 
 /// Starts in a folder that may hold programs of its own: no agent may run one of them, and
 /// an ordinary repository's own scripts keep working.
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod repo_program_tests {
     use super::*;

@@ -1017,6 +1017,7 @@ pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> A
     Ok(())
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

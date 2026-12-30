@@ -2054,6 +2054,7 @@ pub struct Capabilities {
     pub notes: Vec<CapabilityNote>,
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};

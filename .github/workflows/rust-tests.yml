@@ -2,14 +2,14 @@ name: rust-tests
 
 # Cross-platform Rust CI: runs the tests on Windows, Linux, and macOS for every
 # change to the Tauri backend (`cargo test` on Linux, doctests included; four
-# nextest shards on Windows and two on macOS), `cargo clippy` for all three, and
-# a `cargo fmt` check of the whole crate. This is the only place the
+# nextest shards on Windows, two halves on macOS), `cargo clippy` for all three,
+# and a `cargo fmt` check of the whole crate. This is the only place the
 # `#[cfg(unix)]` modules and other cfg-gated behavior get compiled and exercised
 # off Windows — local verification is Windows-only. Deliberately bare-bones: no
 # frontend test runner, no e2e, no release logic (that lives in release.yml).
 #
 # The slowest job is the wait, so clippy runs apart from the Windows and macOS
-# shards. macOS is linted from a Linux runner: GitHub runs at most five macOS
+# tests. macOS is linted from a Linux runner: GitHub runs at most five macOS
 # jobs at once for this account, and with two a push they already queue.
 #
 # A cheap `gate` job runs first and skips the matrix whenever the exact Rust
@@ -166,6 +166,8 @@ jobs:
       # one system's shards could too, since nextest deals each shard out of
       # its own build's list of tests. The unsharded Linux rows run plain
       # `cargo test`, the only run of the doctests.
+      # A `half` row compiles half of the large test modules, where a shard
+      # compiles them all; what each leaves out is tagged in the sources.
       # `cache` marks the one row per platform that saves its build cache.
       matrix:
         include:
@@ -187,12 +189,12 @@ jobs:
             clippy: true
             cache: true
           - platform: macos-26
-            shard: 1
-            shards: 2
+            name: test (macos-26 1/2)
+            half: 1
             cache: true
           - platform: macos-26
-            shard: 2
-            shards: 2
+            name: test (macos-26 2/2)
+            half: 2
           - platform: ubuntu-24.04
             unsharded: true
             clippy: true
@@ -207,8 +209,8 @@ jobs:
             target: aarch64-apple-darwin
             clippy: true
     runs-on: ${{ matrix.platform }}
-    # Room for a macOS shard on a slow runner: up to 47 minutes of building and
-    # 17 of tests (runs of 2026-12-26 to 29).
+    # Twice the longest Windows job (37 minutes): GitHub's Macs differ far more, 11
+    # to 47 minutes for one and the same build (runs of 2026-12-26 to 29).
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -286,7 +288,7 @@ jobs:
           mkdir -p dist && echo '<!doctype html>' > dist/index.html
 
       - name: Install nextest
-        if: matrix.shard || matrix.launcher
+        if: matrix.shard || matrix.half || matrix.launcher
         uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-nextest@0.9.151
@@ -314,6 +316,18 @@ jobs:
         if: matrix.shard
         run: cargo nextest run --manifest-path src-tauri/Cargo.toml --partition slice:${{ matrix.shard }}/${{ matrix.shards }} --no-fail-fast
 
+      # Compiling all the tests takes 11 GB on GitHub's Mac, which has 7, and nearly
+      # half of the processor went to squeezing memory (run 52622275042).
+      # GD_TEST_HALF is read by src-tauri/build.rs; a test module without a tag of
+      # its own, or of a module around it, runs on both rows. `--lib`
+      # skips the test program of `main`, which holds no tests but would compile the
+      # crate a second time, so only a release links the app itself on a Mac.
+      - name: Run tests (one half)
+        if: matrix.half
+        env:
+          GD_TEST_HALF: ${{ matrix.half }}
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --lib --no-fail-fast
+
       # The tests around starting and stopping git. One step per module: nextest
       # fails a run that selects no test, and a filter for both would hide either
       # one coming up empty.
@@ -334,7 +348,7 @@ jobs:
       # objc2-exception-helper, ring) can be empty objects. The stand-in answers
       # compiles only: cc-rs asks its compiler other things first, and the real cc
       # answers those. Build scripts and proc macros run as on Linux here; only the
-      # macOS shards run them on a Mac.
+      # macOS test jobs run them on a Mac.
       - name: Prepare linting macOS code on Linux
         if: matrix.target
         env:

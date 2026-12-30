@@ -162,6 +162,16 @@ the length of the run; its exit code is the suite's.
   or the git runner's kill paths, also run it with `GD_FULL_SUITE_KEEP_PATH=1`.
   In CI the Windows shards skip the shim too, and the Windows lint row runs the
   tests of those two modules through it.
+- **Large test modules are dealt between the two macOS jobs,** because one build
+  of all the tests takes more memory than GitHub's Mac has. A module tagged
+  `#[cfg(not(test_half = "2"))]`, on the line above its `#[cfg(test)]`, is left
+  out of job 2 (P13 in `scripts/check-rust-gate.test.mjs` holds that shape). Give
+  a new test module of 500 lines or more a tag for either half, unless a module
+  around it has one; without a tag it runs on both Macs, which costs time and
+  drops nothing. A helper that tests elsewhere in the crate use belongs outside a
+  tagged module, or the other half doesn't compile, and no job but a macOS one
+  builds the halves. To build one, from Git Bash or on a Mac:
+  `GD_TEST_HALF=1 cargo test --manifest-path src-tauri/Cargo.toml --lib <module>::`.
 
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
 never the tree-wide `pnpm lint` (hard rule 4), which would rewrite the user's

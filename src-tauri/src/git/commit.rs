@@ -2025,6 +2025,7 @@ pub async fn git_recent_commits(repo_path: String, limit: u32) -> AppResult<Vec<
     Ok(parse_commit_log(&out.stdout_lossy()))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

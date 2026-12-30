@@ -247,6 +247,7 @@ pub async fn git_unpushed_count(repo_path: String) -> AppResult<UnpushedCount> {
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

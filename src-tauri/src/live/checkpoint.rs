@@ -1317,6 +1317,7 @@ pub(crate) async fn delete_session_refs(checkout: &str, session: &str) -> AppRes
     Ok(())
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

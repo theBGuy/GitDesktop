@@ -1183,6 +1183,7 @@ pub async fn mcp_global_remove(client: String) -> AppResult<()> {
     )))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

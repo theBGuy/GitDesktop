@@ -329,6 +329,7 @@ async fn incomplete_clone(repo: &str) -> AppResult<bool> {
     Ok(shallow.stdout_lossy().trim() == "true" || is_partial)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;
