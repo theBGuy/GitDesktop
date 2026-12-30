@@ -613,7 +613,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;
