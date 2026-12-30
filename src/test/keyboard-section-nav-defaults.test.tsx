@@ -369,6 +369,56 @@ describe("Settings → Keyboard recording ignores a held key", () => {
     expect(screen.queryByText(/stays quiet|so this shortcut needs/)).toBeNull();
   });
 
+  it.each([
+    ["F1", "{F1}", "f1", null],
+    ["F8", "{F8}", "f8", null],
+    ["Shift+F9", "{Shift>}{F9}{/Shift}", "shift+f9", null],
+    [
+      "Shift+F10",
+      "{Shift>}{F10}{/Shift}",
+      "shift+f10",
+      "Shift+F10 stays quiet while you're typing, and fires anywhere else.",
+    ],
+    [
+      "Q",
+      "q",
+      "q",
+      "Q stays quiet while you're typing or in a menu or picker, and fires anywhere else.",
+    ],
+  ])(
+    "%s is recorded, noted only where it stays quiet",
+    async (_, keys, binding, note) => {
+      await recordGoBack();
+      // Where the app's own listener sits: a recorded F1 never opens the guide.
+      const heard = vi.fn();
+      window.addEventListener("keydown", heard);
+      await userEvent.setup().keyboard(keys);
+      window.removeEventListener("keydown", heard);
+      expect(heard).not.toHaveBeenCalled();
+      expect(recordingRow()).toBeNull();
+      expect(hotkeys()["go-back"]).toBe(binding);
+      if (note === null) expect(screen.queryByText(/stays quiet/)).toBeNull();
+      else expect(screen.getAllByText(note)).toHaveLength(2);
+    },
+  );
+
+  // The recorder stops the press short of the reload guard, so it prevents it itself.
+  it.each([
+    ["F5", "{F5}", "f5"],
+    ["Ctrl+R", "{Control>}r{/Control}", "mod+r"],
+  ])("%s is recorded without reloading the app", async (_, keys, binding) => {
+    await recordGoBack();
+    const pressed: KeyboardEvent[] = [];
+    const record = (e: KeyboardEvent) => pressed.push(e);
+    document.addEventListener("keydown", record, true);
+    window.addEventListener("keydown", record, true);
+    await userEvent.setup().keyboard(keys);
+    document.removeEventListener("keydown", record, true);
+    window.removeEventListener("keydown", record, true);
+    expect(pressed.at(-1)?.defaultPrevented).toBe(true);
+    expect(hotkeys()["go-back"]).toBe(binding);
+  });
+
   it("a fresh Escape cancels and a fresh Backspace unbinds", async () => {
     const row = await recordGoBack();
     expect(fireEvent.keyDown(row, { key: "Escape" })).toBe(false);

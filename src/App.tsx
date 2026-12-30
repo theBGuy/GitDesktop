@@ -23,8 +23,8 @@ import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import { InitFolderDialog } from "@/features/repository/InitFolderDialog";
+import { KeptRepositoryView } from "@/features/repository/KeptRepositoryView";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
-import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
 import { FOLDER_MENU_STATUS_KEY } from "@/features/settings/FolderMenuRow";
 import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
@@ -261,7 +261,7 @@ function App() {
   // screen that never renders, surfacing only after Retry.
   useHotkeyAction("open-settings", openSettings, gitInstalled.isSuccess);
   // App owns the three repo actions outright: they must work on every screen
-  // (Settings/Help/Explore mount neither the welcome list nor the repo
+  // (Settings/Help/Explore show neither the welcome list nor the repo
   // switcher), and duplicate registrations would shadow by mount order.
   // Disabled until git resolves — the dialogs render below the early returns,
   // so a click before then would stash a stale `open` that pops later. Under an
@@ -453,7 +453,7 @@ function App() {
       <div className="relative flex h-screen flex-col overflow-clip">
         <RepoTabStrip />
         {view === "welcome" && <WelcomeScreen />}
-        {view === "repo" && <RepositoryView />}
+        <KeptRepositoryView />
         {view === "settings" && <SettingsScreen />}
         {view === "help" && <HelpScreen />}
         {view === "explore" && <ExploreScreen />}

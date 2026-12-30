@@ -29,7 +29,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   PlanIssueButton,
   SolveIssueButton,
@@ -42,12 +41,15 @@ import {
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
+  DescriptionReactions,
+  reactionsWaitReason,
+} from "@/features/conversations/DescriptionReactions";
+import {
   EditTitleBodyDialog,
   rereadEditedItem,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { makeQuoteReply } from "@/features/conversations/quoteReply";
-import { ReactionBar } from "@/features/conversations/ReactionBar";
 import {
   detailNoticeMessage,
   offlinePendingMessage,
@@ -59,6 +61,7 @@ import {
   hasVisibleBody,
   Thread,
 } from "@/features/conversations/Thread";
+import { useFeedLatch } from "@/features/conversations/useFeedLatch";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
@@ -622,17 +625,21 @@ export function RemoteIssueView({
 
   const issue = details.data;
 
-  // The feed lands whole: comments and timeline events appear together once the
-  // shown issue's timeline has answered, so no event inserts above a comment
-  // after the fact. A DISABLED timeline never leaves pending, so with none
-  // coming a settled forge probe stands in for it.
+  // The feed first lands whole: comments and timeline events appear together
+  // once the shown issue's timeline has answered, so no event inserts above a
+  // comment after the fact (a later answer, as a failed read's, joins the open
+  // feed).
+  // A DISABLED timeline never leaves pending, so with none coming a settled
+  // forge probe stands in for it.
   // Reactions ride the same landing: the bars draw their chips before the
   // add button, so late counts would push it sideways. A disabled read
   // (`canReact` false) never answers, so it never holds anything.
   const reactionsReady = !canReact || readAnswered(reactions);
-  const feedReady =
+  const feedReady = useFeedLatch(
+    shownIdentity,
     reactionsReady &&
-    (timelineEnabled ? readAnswered(timeline) : !forge.isPending);
+      (timelineEnabled ? readAnswered(timeline) : !forge.isPending),
+  );
   // The thread's hotkeys wait for the feed too: a jump would land on its
   // skeleton rows.
   const threadActive = isSelectedIssue && !!issue && !detailsStale && feedReady;
@@ -877,6 +884,7 @@ export function RemoteIssueView({
     ? ISSUE_SWITCH_LOADING_REASON
     : undefined;
   const heldItemReason = detailsStale ? ISSUE_SWITCH_LOADING_REASON : undefined;
+  const reactionsWait = canReact ? reactionsWaitReason(reactions) : null;
   // Offline, the selected issue's reads key on its number under the previous
   // issue's paint; held, every read keys on the shown issue, so they agree.
   const feedMismatch = detailsPlaceholder;
@@ -1184,9 +1192,10 @@ export function RemoteIssueView({
   function toggleReaction(subjectId: string, content: string, active: boolean) {
     // The subject is the rendered issue's body or one of its comments, while the
     // write and its optimistic patch address `number` — GitLab routes by both, so
-    // a mismatched pair awards the wrong note or 404s. The bars disable on the
-    // same flag; this arm is the belt-and-braces behind them.
-    if (detailsStale) return;
+    // a mismatched pair awards the wrong note or 404s. The bars are disabled, or
+    // inert under a hold, then and until the reactions load; this arm is the
+    // belt-and-braces behind them.
+    if (detailsStale || reactions.data === undefined) return;
     void toggleReactionMutation
       .mutateAsync({
         reactionsKey: repoKeys.reactions(repoPath, ["issue", lens, number]),
@@ -1400,8 +1409,8 @@ export function RemoteIssueView({
               ? (content, active) => toggleReaction(c.id, content, active)
               : undefined
           }
-          reactionsHeld={detailsPlaceholder}
-          reactionsReason={staleReason}
+          reactionsHeld={detailsPlaceholder || reactionsWait !== null}
+          reactionsReason={staleReason ?? reactionsWait}
           // The picker is portaled out of the hold's `inert`, so it closes then.
           reactionPickerHeld={detailsStale}
           mentions={mentions}
@@ -1852,16 +1861,10 @@ export function RemoteIssueView({
                       No description provided.
                     </p>
                   )}
-                  {canReact && !reactionsReady && (
-                    // The bar's 24px row, until its counts land.
-                    <div aria-hidden className="flex h-6 items-center">
-                      <Skeleton className="h-5 w-12" />
-                    </div>
-                  )}
-                  {canReact && reactionsReady && (
+                  {canReact && (
                     // The counts are a read and stay; only the toggles hold.
-                    <ReactionBar
-                      reactions={reactions.data?.body ?? []}
+                    <DescriptionReactions
+                      read={reactions}
                       disabled={detailsPlaceholder}
                       reason={staleReason}
                       held={detailsStale}

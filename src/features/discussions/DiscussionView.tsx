@@ -51,9 +51,12 @@ import {
 } from "@/features/conversations/ConversationListPanel";
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
+import {
+  DescriptionReactions,
+  reactionsWaitReason,
+} from "@/features/conversations/DescriptionReactions";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { makeQuoteReply } from "@/features/conversations/quoteReply";
-import { ReactionBar } from "@/features/conversations/ReactionBar";
 import {
   detailNoticeMessage,
   offlinePendingMessage,
@@ -523,6 +526,7 @@ export function DiscussionView({
   const detailsStale = details.isPlaceholderData;
   // Matches the wording the PR and issue views use for the same wait.
   const staleReason = detailsStale ? "Loading this discussion…" : undefined;
+  const reactionsWait = reactionsWaitReason(reactions);
   // A disabled menu item drops pointer events, so its reason rides the label.
   const staleSuffix = staleReason ? ` — ${staleReason}` : "";
   const detailFailed = refreshFailed(details);
@@ -780,8 +784,9 @@ export function DiscussionView({
   }
 
   // Both subjects come off the rendered discussion while the optimistic patch
-  // writes the SELECTED one's cache entry, so both hold through a switch. The
-  // controls disable too; these arms are the belt-and-braces behind them.
+  // writes the SELECTED one's cache entry, so both hold through a switch, and a
+  // reaction until the reactions load. The controls disable too; these arms are the
+  // belt-and-braces behind them.
   function toggleUpvote(subjectId: string, upvoted: boolean) {
     if (detailsStale) return;
     void toggleUpvoteMutation
@@ -790,7 +795,7 @@ export function DiscussionView({
   }
 
   function toggleReaction(subjectId: string, content: string, active: boolean) {
-    if (detailsStale) return;
+    if (detailsStale || reactions.data === undefined) return;
     void toggleReactionMutation
       .mutateAsync({
         reactionsKey: repoKeys.reactions(repoPath, ["discussion", number]),
@@ -1267,8 +1272,8 @@ export function DiscussionView({
                     reason={upvoteReason}
                     onClick={() => toggleUpvote(d.id, d.viewerHasUpvoted)}
                   />
-                  <ReactionBar
-                    reactions={reactions.data?.body ?? []}
+                  <DescriptionReactions
+                    read={reactions}
                     disabled={detailsStale}
                     reason={staleReason}
                     onToggle={(content, active) =>
@@ -1321,8 +1326,8 @@ export function DiscussionView({
                       onToggleReaction={(content, active) =>
                         toggleReaction(c.id, content, active)
                       }
-                      reactionsHeld={detailsStale}
-                      reactionsReason={staleReason}
+                      reactionsHeld={detailsStale || reactionsWait !== null}
+                      reactionsReason={staleReason ?? reactionsWait}
                       mentions={mentions}
                     />
                   </div>
@@ -1409,8 +1414,8 @@ export function DiscussionView({
                           onToggleReaction={(content, active) =>
                             toggleReaction(r.id, content, active)
                           }
-                          reactionsHeld={detailsStale}
-                          reactionsReason={staleReason}
+                          reactionsHeld={detailsStale || reactionsWait !== null}
+                          reactionsReason={staleReason ?? reactionsWait}
                           mentions={mentions}
                         />
                       ))}

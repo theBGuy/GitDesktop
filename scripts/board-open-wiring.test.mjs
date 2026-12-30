@@ -420,9 +420,10 @@ const KEEPER_IMPORT =
   'import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";';
 
 /** The views that can cover an open repository: their navigators keep `repoPath`
- *  (src/lib/stores/ui.ts), so each must render where the keeper does. */
+ *  (src/lib/stores/ui.ts), so each must render where the keeper does. The
+ *  repository screen itself is App's KeptRepositoryView. */
 const REPO_COVERING_VIEWS = [
-  "RepositoryView",
+  "KeptRepositoryView",
   "SettingsScreen",
   "HelpScreen",
   "ExploreScreen",

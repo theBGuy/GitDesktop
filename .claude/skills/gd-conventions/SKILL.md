@@ -1432,13 +1432,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   focused control, for a fresh press of the unmodified key it natively means
   (Shift allowed) while no enabled action is bound to that key, or an exact
   `eventToBinding` chord it owns. A text field keeps every key without
-  Ctrl/Meta/Alt, bound or not (F5 included), and the native editing chords;
-  a typeahead list keeps its bare character keys and Space. Every other key
-  bound to an enabled action, and every other key carrying Ctrl/Meta/Alt,
-  belongs to the window listener, which consumes a fresh press of a
-  registered chord even when nothing runs (bare Space only when its
-  action ran). The listener applies the whole order, and `eventToBinding`
-  answers null for an input-method key.
+  Ctrl/Meta/Alt, bound or not, but the function keys, which type nothing
+  (`firesInEditable`; Shift+F10 stays its own, for its menu), and it keeps
+  the native editing chords; a typeahead list keeps its bare character keys
+  and Space. Every other key bound to an enabled action, and every other key
+  carrying Ctrl/Meta/Alt, belongs to the window listener, which consumes a
+  fresh press of a registered chord even when nothing runs (bare Space only
+  when its action ran). The listener applies the whole order, and
+  `eventToBinding` answers null for an input-method key. One exception to
+  the order: outside a composition the listener prevents, whatever owns the
+  key, what the webview itself would do with bare F7 and, on Windows, with its
+  find keys and its reload chords (`isNativeReload` in hotkeys.tsx, by key
+  code). A reload drops every unsaved text, so its chords are prevented inside
+  a composition too.
   The palette, the shared Markdown editor and its mention list, the projects
   board and table, and Edit History apply the input-method tier; a local IME
   branch also stops propagation, since Base UI's document-level Escape
@@ -1463,10 +1469,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provider (`registerNavAnchorProvider`) and consumes its return request while
   active, epoch-checked (`useBoardReturn` on Projects is the instance); leaving
   the repo view for an overlay records the current tab's anchor first, since
-  the panel unmounts under the overlay. A tab whose panel can stop rendering is
-  reported through `setNavHiddenTabs`. The history is a list of segments, one
-  per stretch of one repository under one lens, and `useNavLensSync` re-seeds
-  the current segment alone when the live lens differs. A repository change
+  the panel unmounts, or hides, under the overlay. A tab whose panel can stop
+  rendering is reported through `setNavHiddenTabs`. The history is a list of
+  segments, one per stretch of one repository under one lens, and
+  `useNavLensSync` re-seeds the current segment alone when the live lens
+  differs from the one that segment was recorded under. A repository change
   empties it, unless the landing re-points the departing repository tab or
   restores a tab's saved place (both below), or is a navigator landing
   that passes `carryHistory: true` (the board's card opens, the Activity
@@ -1654,8 +1661,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the user set, never what the loaded rows leave of it, except Repository files'
   rule filter (a reload with fewer rules clears it).
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
-  such state leaks into every tab. A panel tells repository visits apart
-  through `UiState.repoVisit`, which every `crossRepoReset` advances, read
+  such state leaks into every tab. The user guide hides it instead of
+  unmounting it (`KeptRepositoryView`), so a half-written comment survives F1;
+  any other screen, and a return to another visit, unmounts it. The header
+  mounts anew on the return; the banners and the hoisted dialogs get the same
+  `<Activity>` hide as the panels, but their floating UI stays at `<body>`
+  (`ScreenPanel` publishes no portal target), so a raw `Popover.Portal` in the
+  header needs no container. A poller or sweep that takes a mount for a
+  fresh start goes in `RepositoryWatchers`, which the guide unmounts, never in
+  `RepositoryView`. A panel tells repository visits apart through
+  `UiState.repoVisit`, which every `crossRepoReset` advances, read
   through `useRepoVisitKey(repoPath)` for a remount key or an effect's
   compare, or `useRepoVisitReset(repoPath, reset)`, whose `reset` calls only
   the panel's own setters in the render that first sees a new visit (both in

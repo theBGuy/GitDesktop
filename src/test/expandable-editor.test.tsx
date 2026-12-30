@@ -389,6 +389,16 @@ describe("a rebound expand chord", () => {
     expectExpanded(true);
   });
 
+  it("a function key toggles from a text field, once per press", async () => {
+    await mountRebound({ "toggle-editor-expand": "f8" });
+    key(titleBox(), { key: "F8", code: "F8" });
+    expectExpanded(true);
+    key(titleBox(), { key: "F8", code: "F8", repeat: true });
+    expectExpanded(true);
+    key(titleBox(), { key: "F8", code: "F8" });
+    expectExpanded(false);
+  });
+
   it("a chord an earlier action also holds stays that action's", async () => {
     // Both rebound: Show branches comes first in the registry, so it owns it.
     await mountRebound({

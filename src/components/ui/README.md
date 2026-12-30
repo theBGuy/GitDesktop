@@ -34,12 +34,12 @@ app zoom is inert, the drawer's own included.
 
 Coverage is partial and indirect. `pnpm run checks` runs
 `lone-activity-boundary`, which pins the `<Activity>` side of the contract
-(no JSX `<Activity` outside `TabPanel.tsx`; a second one inside that file
-goes uncaught) but cannot see a missing `container` prop here. It also runs
-scan S2 in `scripts/hotkey-registry.test.mjs`, which fails when `dialog.tsx`
-or `sheet.tsx` stops rendering `PanelPortalReset`. Nothing else guards this
-folder, so a live smoke is the remaining check. Two things decide whether
-one tests anything:
+(no JSX `<Activity` outside `TabPanel.tsx` and `ScreenPanel.tsx`; a second
+one inside either goes uncaught) but cannot see a missing `container` prop
+here. It also runs scan S2 in `scripts/hotkey-registry.test.mjs`, which
+fails when `dialog.tsx` or `sheet.tsx` stops rendering `PanelPortalReset`.
+Nothing else guards this folder, so a live smoke is the remaining check. Two
+things decide whether one tests anything:
 
 - **Switch tabs without clicking a tab.** An outside click dismisses an
   open modal before it is ever concealed, so the click path never reaches
@@ -47,10 +47,10 @@ one tests anything:
   dialog or sheet every tab hotkey is inert, so leave through navigation
   that is not a shortcut, such as a toast's action button (clicking a toast
   leaves the modal open).
-- **Pick a trigger that sits inside a panel.** Several obvious ones do not:
-  `CommitDialog`, the commit box and its Co-authors popover all render above
-  `TabPanel`, so they never enter a concealed subtree. A changed-file row's
-  context menu does.
+- **Pick a trigger that sits inside a panel.** The header's menus and
+  `CommitDialog` do not: they render above every `TabPanel`, so a tab switch
+  never conceals them (the user guide does, with the whole screen). A
+  changed-file row's context menu and the commit box's Co-authors popover do.
 
 Since 19.3 conceals body-level portals on its own, visibility no longer tells
 these deltas apart from their absence. What still does is containment: open a

@@ -612,8 +612,9 @@ export function __resetListScrollForTests(): void {
   filters.clear();
 }
 
-// A mark never outlives a stay in the repository view: leaving it unmounts every list,
-// and a return restores each once. Cleared in the leaving set, before any render.
+// A mark never outlives a stay in the repository view: leaving it unmounts every list, or
+// hides them under the user guide, and a return restores each once. Cleared in the leaving
+// set, before any render.
 const unsubscribe = useUiStore.subscribe((s, prev) => {
   if (prev.view !== "repo" || s.view === "repo") return;
   marks.clear();
