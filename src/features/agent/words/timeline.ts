@@ -427,8 +427,8 @@ const CODEX_UNGUARDED =
 /** Codex's own sandbox keeps `.git`, `.codex` and `.agents` read-only here too (measured on
  *  0.177.4). The engine adds the other such files only in a session's own worktree. */
 const CODEX_IN_CHECKOUT =
-  "Its edits here can include files that start programs, such as Git hooks in .husky.";
-/** The same where no line before it names Codex or the place. */
+  "Codex's edits here can include files that start programs, such as Git hooks in .husky.";
+/** The same where no line before it names the place. */
 const CODEX_IN_CHECKOUT_ALONE =
   "Codex's edits in your current checkout can include files that start programs, such as Git hooks in .husky.";
 

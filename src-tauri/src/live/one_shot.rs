@@ -1153,7 +1153,7 @@ fn own_rules(
         (Agent::Codex, _) => "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
         // Never asks is all it has for edits.
-        (Agent::Opencode, Access::Research | Access::Plan) => "opencode doesn't ask about plugins, yours or this repository's.",
+        (Agent::Opencode, Access::Research | Access::Plan) => "opencode's settings and plugins, yours or this repository's, can allow more than reading.",
         _ => return None,
     };
     Some((level, text))

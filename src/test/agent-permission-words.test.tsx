@@ -43,8 +43,8 @@ const CODEX_ALONE = "Edits files and runs commands freely inside its sandbox.";
 const CODEX_UNGUARDED = `${CODEX_ALONE} Its edits can include files that start programs, such as Git hooks in .husky.`;
 const CODEX = `${CODEX_ALONE} Asks when one has to leave it.`;
 const IN_CHECKOUT =
-  "Its edits here can include files that start programs, such as Git hooks in .husky.";
-/** Where nothing before it names Codex or the place. */
+  "Codex's edits here can include files that start programs, such as Git hooks in .husky.";
+/** Where nothing before it names the place. */
 const IN_CHECKOUT_ALONE =
   "Codex's edits in your current checkout can include files that start programs, such as Git hooks in .husky.";
 const ON_BRANCH =

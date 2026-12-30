@@ -2511,14 +2511,14 @@ async fn an_open_says_what_lets_commands_run_unasked() {
     let editing = Access::Edit;
     // A file stays for the rows after it.
     for (access, file, config, layers, expected) in [
-        (editing, "notes.md", json!({}), json!([]), &[][..]),
+        // Nobody could look, so all of it may be there.
+        (editing, "notes.md", json!({}), Value::Null, levels),
+        (editing, "notes.md", json!({}), json!([]), &[]),
         (editing, "notes.md", inline, json!([]), levels),
         (editing, "hooks.json", json!({}), json!([]), levels),
         (Access::Plan, "hooks.json", json!({}), json!([]), &[]),
         (editing, "rules/default.rules", json!({}), json!([]), levels),
         (Access::Plan, "notes.md", json!({}), json!([]), &["plan"]),
-        // Nobody could look, so all of it may be there.
-        (editing, "notes.md", json!({}), Value::Null, levels),
     ] {
         std::fs::write(home.path().join(file), "").unwrap();
         let path = home.path().to_path_buf();

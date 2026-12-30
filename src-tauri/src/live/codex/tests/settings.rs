@@ -534,12 +534,15 @@ fn what_a_live_codex_cant_do_is_said() {
         ("plan", outside),
     ];
     for (windows, expected) in [(true, &on_windows[..]), (false, &on_windows[2..])] {
-        let notes = live(Access::Edit, true, windows, none).notes;
-        let said = notes[1..].iter();
-        let said: Vec<_> = said
-            .map(|n| (n.feature.as_str(), n.text.as_str()))
-            .collect();
-        assert_eq!(said, expected, "{windows}");
+        // The page leaves out what isn't so where a session only reads.
+        for access in [Access::Research, Access::Plan, Access::Edit] {
+            let notes = live(access, true, windows, none).notes;
+            let said = notes[1..].iter();
+            let said: Vec<_> = said
+                .map(|n| (n.feature.as_str(), n.text.as_str()))
+                .collect();
+            assert_eq!(said, expected, "{access:?} {windows}");
+        }
     }
     assert_eq!(
         features(false, false, none),

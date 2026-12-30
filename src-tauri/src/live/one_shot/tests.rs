@@ -1586,7 +1586,8 @@ fn no_note_says_that_a_session_only_reads() {
         text(Agent::Codex, Access::Edit, "editFreely"),
         "Commands that Codex rules or hooks allow can run outside the sandbox."
     );
-    let own = "opencode doesn't ask about plugins, yours or this repository's.";
+    let own =
+        "opencode's settings and plugins, yours or this repository's, can allow more than reading.";
     assert_eq!(text(Agent::Opencode, Access::Plan, "plan"), own);
     assert_eq!(text(Agent::Opencode, Access::Research, "research"), own);
     assert!(text(Agent::Codex, Access::Plan, "mcp").ends_with("Codex can't use them here."));
