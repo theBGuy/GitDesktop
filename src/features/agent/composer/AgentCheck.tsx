@@ -161,7 +161,7 @@ export function useAgentCheck({
       const { permission: from, workspace } = latest.current.record ?? record;
       const fits = fittingFor(from, permissions);
       const text = latest.current.refusal(capabilities, agent);
-      const others = starts ? otherNotes(capabilities) : [];
+      const others = starts ? otherNotes(capabilities, fits ?? null) : [];
       const place = {
         isolation: record.isolation,
         agent,

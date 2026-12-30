@@ -176,8 +176,9 @@ fn capabilities(
         permissions.push(Permission::Auto);
     }
     permissions.push(Permission::Full);
-    const OWN_RULES: &str =
-        "Your Claude settings, rules or hooks can let some actions run without asking.";
+    const OWN_RULES: &str = "Claude usually doesn't ask about what your own Claude setup or this repository's already allows.";
+    const OWN_RULES_READING: &str =
+        "Claude doesn't ask about what your own Claude setup already allows.";
     const HOOKS_UNKNOWN: &str =
         "Git couldn't say where this repository's hooks are, so Claude asks before every edit.";
     let notes = [
@@ -185,9 +186,13 @@ fn capabilities(
         (
             access == Access::Research && own_rules,
             "research",
-            OWN_RULES,
+            OWN_RULES_READING,
         ),
-        (access == Access::Plan && own_rules, "plan", OWN_RULES),
+        (
+            access == Access::Plan && own_rules,
+            "plan",
+            OWN_RULES_READING,
+        ),
         (edits && own_rules, "askAll", OWN_RULES),
         (edits && own_rules, "editFreely", OWN_RULES),
         (edits && own_rules && offers_auto, "auto", OWN_RULES),

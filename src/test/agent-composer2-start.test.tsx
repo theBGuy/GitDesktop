@@ -470,7 +470,7 @@ describe("what the agent can't do", () => {
     ]);
   });
 
-  const WEAK = "On Windows, Codex can't keep every command offline.";
+  const WEAK = "Codex doesn't ask about commands that its rules allow.";
   const weak = () => able({ notes: [{ feature: "editFreely", text: WEAK }] });
 
   it("says where a permission falls short, in the form and in its menu", async () => {
@@ -488,29 +488,44 @@ describe("what the agent can't do", () => {
     expect(screen.queryByText(WEAK)).toBeNull();
   });
 
-  it("says that a first command is slow in the form only, where a sandbox runs it", async () => {
-    const SLOW = "Codex's first command in a folder can take a minute.";
+  it("says that a first command is slow in the menu only, where a sandbox sets up", async () => {
+    const SLOW = "The first command can take a minute.";
+    const OTHER = "Some more about it.";
     const capabilities = able({
       permissions: ["askAll", "editFreely", "full"],
-      notes: [{ feature: "firstCommand", text: SLOW }],
+      notes: [
+        { feature: "firstCommand", text: SLOW },
+        { feature: "somethingNew", text: OTHER },
+      ],
     });
     fake.answers.agentCapabilities = capabilities;
     const { user } = await drawComposer();
-    expect(screen.getByText(SLOW)).toBeVisible();
+    /** What stands beside the box, and then in the menu of this name. */
+    const look = async (menu: RegExp) => {
+      expect(screen.queryByText(SLOW)).toBeNull();
+      await user.click(button(menu));
+      expect(await screen.findByText(OTHER)).toBeVisible();
+      return screen.queryAllByText(SLOW).length;
+    };
+    const close = async () => {
+      await user.keyboard("{Escape}");
+      await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    };
     for (const [name, says] of [
-      [/^Never asks/, false],
-      [/^Manual/, true],
+      [/^Accept edits/, 1],
+      [/^Never asks/, 0],
+      [/^Manual/, 1],
     ] as const) {
-      await user.click(button(/^Permission/));
-      await user.click(await screen.findByRole("menuitemradio", { name }));
-      await vi.waitFor(() =>
-        expect(screen.queryAllByText(SLOW)).toHaveLength(says ? 1 : 0),
-      );
+      await pickIn(user, /^Permission/, name);
+      await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(await look(/^Permission/)).toBe(says);
+      await close();
     }
     await press(user, "Plan");
-    expect(screen.queryByText(SLOW)).toBeNull();
+    expect(await look(/^Notes/)).toBe(0);
+    await close();
     await show(session("slow", { capabilities }));
-    expect(screen.queryByText(SLOW)).toBeNull();
+    expect(await look(/^Permission/)).toBe(1);
   });
 
   it("says it in a session at Edit, and not while it only reads", async () => {

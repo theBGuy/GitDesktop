@@ -2,16 +2,19 @@
 import "./fixtures/agent/composer-mocks";
 import { act, cleanup, screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { afterAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { reloadNotesRead } from "@/features/agent/composer/notes-read";
-import type { Capabilities } from "@/features/agent/contract";
+import type { Capabilities, Permission } from "@/features/agent/contract";
 import {
   button,
   drawComposer,
   flush,
   happens,
+  NEW,
   pickIn,
+  press,
   resetComposer,
+  setDraft,
   show,
   shown,
 } from "./fixtures/agent/composer-harness";
@@ -223,4 +226,111 @@ it("leaves a note that has a place in that place", async () => {
   await user.keyboard("{Escape}");
   await user.click(button(/^Agent and model/));
   expect(await screen.findByText("About tools.")).toBeVisible();
+});
+
+describe("what Codex says about its sandbox", () => {
+  const OFFLINE = "Told to stay offline.";
+  const SLOW = "The first one is slow.";
+  const STOPS = "What runs in the background stops.";
+  const OUTSIDE = "It reads outside.";
+  const RULES = "Its rules count.";
+  const codexs = ({ windows }: { windows: boolean }): Capabilities => ({
+    ...says(
+      ["stopItem", "It can't stop one command."],
+      ...((windows
+        ? [
+            ["offline", OFFLINE],
+            ["firstCommand", SLOW],
+          ]
+        : []) as [string, string][]),
+      ["background", STOPS],
+      ["research", OUTSIDE],
+      ["plan", OUTSIDE],
+      ["askAll", RULES],
+      ["editFreely", RULES],
+      ["auto", RULES],
+    ),
+    permissions: ["askAll", "editFreely", "auto", "full"],
+  });
+  const form = async (permission: Permission, windows = true) => {
+    fake.answers.agentCapabilities = codexs({ windows });
+    const drawn = await drawComposer([], {
+      settings: { defaultAgent: "codex" },
+    });
+    setDraft(NEW, { start: { permission } });
+    await act(flush);
+    return drawn;
+  };
+
+  it.each([
+    ["askAll", true, `${OFFLINE} ${SLOW} `],
+    ["editFreely", true, `${OFFLINE} ${SLOW} `],
+    ["auto", true, `${OFFLINE} ${SLOW} `],
+    ["editFreely", false, ""],
+  ] as const)(
+    "at %s stands in the menu, not beside the form; on Windows: %s",
+    async (permission, windows, sandbox) => {
+      const { user } = await form(permission, windows);
+      expect(screen.getAllByText(RULES)).toHaveLength(1);
+      for (const text of [OFFLINE, SLOW, STOPS, OUTSIDE])
+        expect(screen.queryByText(text)).toBeNull();
+      expect(mark()).not.toBeNull();
+      const menu = await open(user, /^Permission: .*, new note$/);
+      expect(menu).toHaveAccessibleDescription(
+        `${sandbox}${OUTSIDE} ${STOPS} ${RULES}`,
+      );
+      await user.keyboard("{Escape}");
+      expect(mark()).toBeNull();
+    },
+  );
+
+  it("keeps only the part about lowering it at Never asks", async () => {
+    const { user } = await form("full");
+    for (const text of [OFFLINE, SLOW, STOPS, RULES])
+      expect(screen.queryByText(text)).toBeNull();
+    const menu = await open(user, /^Permission: Never asks, new note$/);
+    expect(menu).toHaveAccessibleDescription(`${OUTSIDE} ${STOPS} ${RULES}`);
+  });
+
+  it.each(["Research", "Plan"])(
+    "in %s says only that it stays offline, whatever was picked before",
+    async (level) => {
+      const { user } = await form("full");
+      await press(user, level);
+      const menu = await open(user, /^Notes: About Codex here/);
+      expect(within(menu).getByText(OFFLINE)).toBeVisible();
+      for (const text of [SLOW, STOPS])
+        expect(within(menu).queryByText(text)).toBeNull();
+    },
+  );
+
+  it.each(["full", "editFreely"] as const)(
+    "in an open plan that is to be edited at %s, too",
+    async (permission) => {
+      const capabilities = codexs({ windows: true });
+      fake.answers.agentCapabilities = capabilities;
+      const record = { agent: "codex", permission } as const;
+      const { user } = await drawComposer([
+        planSession("a", { capabilities, record }),
+      ]);
+      const menu = await open(user, /^Notes: About Codex here/);
+      expect(within(menu).getByText(OFFLINE)).toBeVisible();
+      for (const text of [SLOW, STOPS])
+        expect(within(menu).queryByText(text)).toBeNull();
+    },
+  );
+
+  it("stands in the menu of an open session, not beside its box", async () => {
+    const capabilities = codexs({ windows: true });
+    fake.answers.agentCapabilities = capabilities;
+    const { user } = await drawComposer([
+      session("a", { capabilities, record: { agent: "codex" } }),
+    ]);
+    expect(screen.getByText(RULES)).toBeVisible();
+    for (const text of [OFFLINE, SLOW, STOPS])
+      expect(screen.queryByText(text)).toBeNull();
+    const menu = await open(user, /^Permission/);
+    for (const text of [OFFLINE, SLOW, STOPS])
+      expect(within(menu).getByText(text)).toBeVisible();
+  });
 });

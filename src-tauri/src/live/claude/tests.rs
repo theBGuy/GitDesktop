@@ -4219,13 +4219,19 @@ fn only_the_top_of_a_skill_counts() {
 
 #[test]
 fn own_rules_are_noted_where_a_command_could_skip_the_question() {
-    let words = "Your Claude settings, rules or hooks can let some actions run without asking.";
+    let edits = "Claude usually doesn't ask about what your own Claude setup or this repository's already allows.";
+    let reads = "Claude doesn't ask about what your own Claude setup already allows.";
     let noted = |access: Access, auto: bool, own_rules: bool| -> Vec<String> {
         let models = auto.then(|| "default".to_string()).into_iter().collect();
         let capabilities = super::capabilities(access, true, Auto::For(models), own_rules, false);
         let notes = capabilities.notes.into_iter();
-        let notes = notes.filter(|note| note.text == words);
-        notes.map(|note| note.feature).collect()
+        let words = match access {
+            Access::Edit => edits,
+            _ => reads,
+        };
+        let notes = notes.filter(|note| [edits, reads].contains(&note.text.as_str()));
+        let said = notes.inspect(|note| assert_eq!(note.text, words));
+        said.map(|note| note.feature).collect()
     };
     let all = ["askAll", "editFreely", "auto"];
     assert_eq!(noted(Access::Edit, true, true), all);

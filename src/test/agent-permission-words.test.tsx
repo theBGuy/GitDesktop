@@ -40,10 +40,13 @@ afterAll(() => expect(unmockedCommands).toEqual([]));
 const CLAUDE =
   "Edits files in its folder freely, and runs common file commands there, such as mkdir, mv and rm. Asks before other commands and anything beyond.";
 const CODEX_ALONE = "Edits files and runs commands freely inside its sandbox.";
-const CODEX_UNGUARDED = `${CODEX_ALONE} It also changes files that can start programs, such as Git hooks in .husky, without asking.`;
+const CODEX_UNGUARDED = `${CODEX_ALONE} Its edits can include files that start programs, such as Git hooks in .husky.`;
 const CODEX = `${CODEX_ALONE} Asks when one has to leave it.`;
 const IN_CHECKOUT =
-  "In your current checkout, Codex also changes files that can start programs, such as Git hooks in .husky, without asking.";
+  "Its edits here can include files that start programs, such as Git hooks in .husky.";
+/** Where nothing before it names Codex or the place. */
+const IN_CHECKOUT_ALONE =
+  "Codex's edits in your current checkout can include files that start programs, such as Git hooks in .husky.";
 const ON_BRANCH =
   "Edit works on its own branch, so your files stay as they are.";
 
@@ -182,7 +185,7 @@ describe("the bar of a ready plan", () => {
 
 describe("the current checkout, among the places to edit a plan in", () => {
   const WARNING =
-    "Codex can change files that start programs there, such as Git hooks in .husky, without asking.";
+    "Codex edits freely there, including files that start programs, such as Git hooks in .husky.";
   async function places(record: Parameters<typeof planSession>[1]) {
     fake.answers.agentCapabilities = able({
       permissions: ["askAll", "editFreely", "auto", "full"],
@@ -242,7 +245,7 @@ describe("Edit picked for the next message of a plan", () => {
       },
     });
     await act(flush);
-    return screen.queryByText(IN_CHECKOUT);
+    return screen.queryByText(IN_CHECKOUT_ALONE);
   };
 
   it("says what Codex changes in the current checkout, before it is sent", async () => {
@@ -269,7 +272,7 @@ describe("a session that goes on with Codex in the current checkout", () => {
         turns: [turn("t1", { agent: before })],
       }),
     ]);
-    return screen.queryByText(IN_CHECKOUT);
+    return screen.queryByText(IN_CHECKOUT_ALONE);
   };
 
   it("says what Codex changes there, until its first turn", async () => {
@@ -278,7 +281,7 @@ describe("a session that goes on with Codex in the current checkout", () => {
       kind: "turnStarted",
       turn: turn("t2", { agent: "codex" }),
     });
-    expect(screen.queryByText(IN_CHECKOUT)).toBeNull();
+    expect(screen.queryByText(IN_CHECKOUT_ALONE)).toBeNull();
   });
 
   it("says nothing with the other agent, or in a worktree", async () => {

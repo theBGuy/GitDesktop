@@ -99,7 +99,11 @@ export function PickMenu<T extends string>({
         <CaretDownIcon className="size-3 opacity-60" />
       </DropdownMenuTrigger>
       <DropdownMenuContent
-        className="w-auto max-w-80"
+        // Wide enough that the notes fit without scrolling at the default window size.
+        className={cn(
+          "w-auto",
+          about ? "max-w-[min(26rem,var(--available-width))]" : "max-w-80",
+        )}
         // The arrow keys pass it by, so it is read with the menu itself.
         aria-describedby={about ? aboutId : undefined}
       >

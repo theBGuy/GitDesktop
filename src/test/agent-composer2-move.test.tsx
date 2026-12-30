@@ -308,6 +308,59 @@ describe("“Use another agent”", () => {
     expect(moves()).toEqual(["codex"]);
   });
 
+  describe("with what Codex says about its sandbox", () => {
+    const OFFLINE = "Told to stay offline.";
+    const OTHERS = [
+      { feature: "stopItem", text: "Can't stop one command." },
+      { feature: "firstCommand", text: "The first one is slow." },
+      { feature: "background", text: "What runs in the background stops." },
+      { feature: "research", text: "Reads outside." },
+      { feature: "plan", text: "Reads outside." },
+    ];
+    const says = (notes: Capabilities["notes"]) =>
+      able({ permissions: ["askAll", "editFreely", "auto", "full"], notes });
+    const windows = says([{ feature: "offline", text: OFFLINE }, ...OTHERS]);
+    const mac = says(OTHERS.filter((one) => one.feature !== "firstCommand"));
+    const at = (permission: Permission) =>
+      drawComposer([planSession("a", { record: { permission } })]);
+
+    it.each(["askAll", "editFreely", "auto"] as const)(
+      "asks once on Windows at %s, and says only that it stays offline",
+      async (permission) => {
+        const { user } = await at(permission);
+        agentsSay(windows);
+        await pickCodex(user);
+        expect(writes()).toEqual([]);
+        expect(screen.getAllByText(OFFLINE)).toHaveLength(1);
+        for (const { text } of OTHERS)
+          expect(screen.queryByText(text)).toBeNull();
+        await press(user, "Start editing with Codex");
+        expect(moves()).toEqual(["codex"]);
+      },
+    );
+
+    it.each([
+      ["on Windows at Never asks", windows, "full"],
+      ["elsewhere at Never asks", mac, "full"],
+      ["elsewhere at Manual", mac, "askAll"],
+    ] as const)("goes on without a press %s", async (_, said, permission) => {
+      const { user } = await at(permission);
+      agentsSay(said);
+      await pickCodex(user);
+      expect(moves()).toEqual(["codex"]);
+    });
+
+    it("says nothing about a sandbox in a question at Never asks", async () => {
+      const { user } = await at("full");
+      const MORE = { feature: "somethingNew", text: "Some more about it." };
+      agentsSay(says([...windows.notes, MORE]));
+      await pickCodex(user);
+      expect(screen.getByText(MORE.text)).toBeVisible();
+      for (const { text } of windows.notes)
+        expect(screen.queryByText(text)).toBeNull();
+    });
+  });
+
   it("sends it no file that it can't read", async () => {
     const { user } = await drawComposer([planSession("a")]);
     setDraft("a", { text: "See this", attachments: [IMAGE] });
