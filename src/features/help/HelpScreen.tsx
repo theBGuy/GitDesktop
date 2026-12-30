@@ -35,6 +35,7 @@ import { openingPage } from "./guide-origin";
 import { readGuidePage } from "./guide-outline";
 import type { GuideTarget } from "./guide-search";
 import { resolveBody } from "./resolve-body";
+import { useRevealOnResize } from "./use-reveal-on-resize";
 
 /** The window width from which the outline has a column of its own. */
 const OUTLINE_COLUMN_FROM = 960;
@@ -121,6 +122,7 @@ export function HelpScreen() {
     const list = listRef.current;
     revealRow(list, list?.querySelector('[aria-current="page"]'));
   }, [active.id, wide]);
+  useRevealOnResize(listRef, "[aria-current=page]");
 
   // The row's menu is drawn outside every focus-rescue owner, so when the row
   // leaves with its menu open nothing else takes the focus the menu held.

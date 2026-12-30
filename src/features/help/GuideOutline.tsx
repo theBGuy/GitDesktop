@@ -21,6 +21,7 @@ import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { revealRow } from "@/lib/stores/list-scroll";
 import { cn } from "@/lib/utils";
 import { type GuideHeading, nestHeadings } from "./guide-outline";
+import { useRevealOnResize } from "./use-reveal-on-resize";
 
 const TITLE = "On this page";
 
@@ -63,6 +64,7 @@ export function GuideOutlineColumn({
     if (headings[current]) revealRow(nav, nav.querySelector("[aria-current]"));
     else nav.scrollTop = 0;
   }, [headings, current, focusInside]);
+  useRevealOnResize(navRef, "[aria-current]");
 
   const entry = (i: number) => {
     const { level, text } = headings[i];

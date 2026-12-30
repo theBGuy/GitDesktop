@@ -249,6 +249,18 @@ describe("where the guide was opened from", () => {
     const before = st();
     st().setGuidePlace({ ...place });
     expect(st()).toBe(before);
+    const onBlock = (words: string[]) => ({
+      ...place,
+      jumped: { heading: "Stash", position: 3, text: "a b", words },
+    });
+    st().setGuidePlace(onBlock(["a", "b"]));
+    const held = st();
+    expect(held.guidePlace).toEqual(onBlock(["a", "b"]));
+    st().setGuidePlace(onBlock(["a", "b"]));
+    expect(st()).toBe(held);
+    st().setGuidePlace(onBlock(["a"]));
+    expect(st().guidePlace).toEqual(onBlock(["a"]));
+    st().setGuidePlace(place);
     for (const change of [
       { through: 0 },
       { heading: null },

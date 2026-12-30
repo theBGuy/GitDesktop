@@ -190,6 +190,17 @@ export type RepoTab =
   | "agent";
 /** Where the guide was opened from: the open repository tab, or the screen it was opened over. */
 export type GuideOrigin = RepoTab | Exclude<AppView, "repo" | "help">;
+/** The paragraph, list item or code block a search result landed on. */
+export interface GuideBlockPlace {
+  /** Text of the heading above it; null before the first. */
+  heading: string | null;
+  /** Which of the page's blocks it was, and all its text: Hide AI can move another
+   *  one to that position. */
+  position: number;
+  text: string;
+  /** The words searched for, which find the match in it. */
+  words: string[];
+}
 /** The guide page last read and how far down it was, by its text rather than in
  *  pixels, since another window size lays the text out anew. */
 export interface GuidePlace {
@@ -200,9 +211,10 @@ export interface GuidePlace {
   /** How far the pane's top was from that heading to the next one, or to the end
    *  of the text, as a fraction. Below 0 while the heading is still under it. */
   through: number;
-  /** Text of the heading a jump went to, while it is held and in view: the end of
-   *  the page can keep it below the one being read. Null without one. */
-  jumped: string | null;
+  /** What a jump went to, while it is held and in view: a heading by its text, or a
+   *  block. The end of the page can keep it below the heading being read. Null
+   *  without one. */
+  jumped: string | GuideBlockPlace | null;
 }
 /** Total over {@link RepoTab}, so the runtime check below can't drift from the union. */
 const REPO_TAB_KEYS: Record<RepoTab, true> = {
@@ -2939,14 +2951,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       startViewTransition(() => set({ view: get().previousView }));
     },
     setGuidePlace: (place) => {
-      const now = get().guidePlace;
-      if (
-        now?.page === place.page &&
-        now.heading === place.heading &&
-        now.through === place.through &&
-        now.jumped === place.jumped
-      )
-        return;
+      if (sameListValue(get().guidePlace, place)) return;
       set({ guidePlace: place });
     },
     openExplore: () => {

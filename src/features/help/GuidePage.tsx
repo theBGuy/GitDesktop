@@ -31,16 +31,27 @@ export interface GuidePageHandle {
 
 /** The heading a jump named, which the end of the page can keep from reaching the
  *  top. A scroll ends the hold; a layout that takes its target out of view only
- *  pauses it. New text replaces every element, so the old target is never in view
- *  again and its index is not read. */
+ *  pauses it. New text replaces every element and empties every range, so the old
+ *  target is never in view again and its index is not read. */
 interface Hold {
   heading: number;
-  /** What the jump landed on; a block's heading can be far above it. */
-  el: Element;
+  /** What the jump went to: the match in a block, else the element. The block may
+   *  well show without it, and a reopening goes to the match. */
+  target: Element | Range;
+  /** What the place keeps of it. */
+  jumped: GuidePlace["jumped"];
   /** The offset our own write left; its scroll event is not the user's. */
   top: number;
   /** The layout `top` was read in. */
   layout: string;
+}
+
+/** The place, and all that has to be the same for it to still be right. */
+interface Taken {
+  place: GuidePlace;
+  top: number;
+  layout: string;
+  headings: GuideHeading[];
 }
 
 /** The sizes that change when the text re-wraps or the pane is resized. */
@@ -72,10 +83,10 @@ function headingAtTop(scroller: HTMLElement): number {
   return at;
 }
 
-/** Whether any of `el` is in the pane's view; touching its edge is not. */
-function inView(scroller: HTMLElement, el: Element): boolean {
+/** Whether any of `part` is in the pane's view; touching its edge is not. */
+function inView(scroller: HTMLElement, part: Element | Range): boolean {
   const box = scroller.getBoundingClientRect();
-  const at = el.getBoundingClientRect();
+  const at = part.getBoundingClientRect();
   return at.bottom > box.top && at.top < box.bottom;
 }
 
@@ -84,6 +95,23 @@ function allInView(scroller: HTMLElement, part: Element | Range): boolean {
   const box = scroller.getBoundingClientRect();
   const at = part.getBoundingClientRect();
   return at.top >= box.top && at.bottom <= box.bottom;
+}
+
+/** Scrolls to `el`, and on to the match in it when that isn't in view yet: a long
+ *  block can hold it below the pane's end. */
+function goTo(scroller: HTMLElement, el: Element, match: Range | null) {
+  const { top, height } = scroller.getBoundingClientRect();
+  scroller.scrollTop += el.getBoundingClientRect().top - top - JUMP_GAP;
+  if (match && !allInView(scroller, match))
+    scroller.scrollTop += match.getBoundingClientRect().top - top - height / 3;
+}
+
+/** The index of the heading a place names, -1 for the text before the first; null
+ *  when the page no longer has it. */
+function indexOf(headings: GuideHeading[], text: string | null): number | null {
+  if (text === null) return -1;
+  const at = headings.findIndex((h) => h.text === text);
+  return at === -1 ? null : at;
 }
 
 /** The text from `heading` to the next one, or to its end: where it starts,
@@ -117,10 +145,7 @@ function placeOf(
     page,
     heading: headings[reading]?.text ?? null,
     through: stretch && stretch.height > 0 ? -stretch.top / stretch.height : 0,
-    // A hold on a block or a title names no heading that was jumped to.
-    jumped: held?.el.matches(GUIDE_HEADING_SELECTOR)
-      ? headings[held.heading].text
-      : null,
+    jumped: held?.jumped ?? null,
   };
 }
 
@@ -176,32 +201,60 @@ export function GuidePage({
   const holdRef = useRef<Hold | null>(null);
   // Taken at every move, not as the page unmounts: the commit that unmounts it
   // may have taken the outline out first, and the text has then re-wrapped.
-  const placeRef = useRef<GuidePlace | null>(null);
+  const takenRef = useRef<Taken | null>(null);
 
-  function goTo(scroller: HTMLElement, el: Element) {
-    scroller.scrollTop +=
-      el.getBoundingClientRect().top -
-      scroller.getBoundingClientRect().top -
-      JUMP_GAP;
-  }
-
-  function hold(scroller: HTMLElement, el: Element, heading: number) {
+  function hold(
+    scroller: HTMLElement,
+    jump: Pick<Hold, "heading" | "target" | "jumped">,
+  ) {
     holdRef.current = {
-      heading,
-      el,
+      ...jump,
       top: scroller.scrollTop,
       layout: layoutOf(scroller),
     };
   }
 
+  function take(scroller: HTMLElement, place: GuidePlace) {
+    takenRef.current = {
+      place,
+      top: scroller.scrollTop,
+      layout: layoutOf(scroller),
+      headings,
+    };
+  }
+
   /** Reports the current heading, the held one while its target is in view, and
-   *  takes the place. */
+   *  takes the place if anything has moved since it was taken. */
   function report(scroller: HTMLElement) {
     const now = holdRef.current;
-    const held = now && inView(scroller, now.el) ? now : null;
+    const held = now && inView(scroller, now.target) ? now : null;
     const reading = headingAtTop(scroller);
-    placeRef.current = placeOf(scroller, page, headings, reading, held);
+    const taken = takenRef.current;
+    if (
+      taken?.top !== scroller.scrollTop ||
+      taken.layout !== layoutOf(scroller) ||
+      taken.headings !== headings
+    )
+      take(scroller, placeOf(scroller, page, headings, reading, held));
     onCurrentChange(held?.heading ?? reading);
+  }
+
+  /** Holds what the place kept of a jump, if the page still has it. */
+  function holdAgain(scroller: HTMLElement, jumped: GuidePlace["jumped"]) {
+    if (jumped === null) return;
+    const block = typeof jumped === "string" ? null : jumped;
+    const text = typeof jumped === "string" ? jumped : jumped.heading;
+    const heading = indexOf(headings, text);
+    if (heading === null) return;
+    const el = block
+      ? scroller.querySelectorAll(GUIDE_BLOCK_SELECTOR)[block.position]
+      : scroller.querySelectorAll(GUIDE_HEADING_SELECTOR)[heading];
+    if (!el || (block && el.textContent !== block.text)) return;
+    const match = block && drawnMatch(el, block.words);
+    const target = match ?? el;
+    // A lower window can cut off what a taller one showed.
+    if (!allInView(scroller, target)) goTo(scroller, el, match);
+    hold(scroller, { heading, target, jumped });
   }
 
   function land(target: GuideTarget) {
@@ -209,16 +262,25 @@ export function GuidePage({
     const main = scroller?.querySelector("main");
     if (!scroller || !main) return;
     const el = targetElement(main, target);
-    if (target.kind === "title") scroller.scrollTop = 0;
-    else goTo(scroller, el);
-    // A long block can hold the match below the pane's end.
-    const match = target.kind === "block" ? drawnMatch(el, target.words) : null;
-    if (match && !allInView(scroller, match)) {
-      const { top, height } = scroller.getBoundingClientRect();
-      scroller.scrollTop +=
-        match.getBoundingClientRect().top - top - height / 3;
+    if (target.kind === "title") {
+      scroller.scrollTop = 0;
+      hold(scroller, { heading: -1, target: el, jumped: null });
+    } else {
+      const { heading } = target;
+      const text = headings[heading]?.text ?? null;
+      const block = target.kind === "block" ? target : null;
+      const match = block && drawnMatch(el, block.words);
+      goTo(scroller, el, match);
+      const jumped = block && {
+        heading: text,
+        position: block.position,
+        text: el.textContent,
+        words: block.words,
+      };
+      hold(scroller, { heading, target: match ?? el, jumped: jumped ?? text });
     }
-    hold(scroller, el, target.kind === "title" ? -1 : target.heading);
+    // A jump can name another target without moving the text.
+    takenRef.current = null;
     report(scroller);
     // Focusable by script only, so it adds no Tab stop.
     if (el instanceof HTMLElement) el.tabIndex = -1;
@@ -260,22 +322,16 @@ export function GuidePage({
     // place in this same commit, and that is what starts this one at the top.
     const place = useUiStore.getState().guidePlace;
     if (place?.page !== page) return;
-    const indexOf = (text: string | null) =>
-      headings.findIndex((h) => h.text === text);
-    const reading = indexOf(place.heading);
+    const reading = indexOf(headings, place.heading);
     // A heading that is gone leaves the page at its top.
-    const stretch =
-      reading === -1 && place.heading !== null
-        ? null
-        : stretchOf(scroller, reading);
+    const stretch = reading === null ? null : stretchOf(scroller, reading);
     if (stretch)
       scroller.scrollTop += stretch.top + place.through * stretch.height;
-    const jumped = indexOf(place.jumped);
-    const el = scroller.querySelectorAll(GUIDE_HEADING_SELECTOR)[jumped];
-    if (!el) return;
-    // A lower window can cut it off where the taller one showed it.
-    if (!allInView(scroller, el)) goTo(scroller, el);
-    hold(scroller, el, jumped);
+    holdAgain(scroller, place.jumped);
+    // As it was, not read again: a zoomed WebKit lands up to a step short, and
+    // every opening would lose another. Only a jump the page no longer has goes.
+    if (stretch)
+      take(scroller, { ...place, jumped: holdRef.current?.jumped ?? null });
   });
 
   useLayoutEffect(() => {
@@ -291,8 +347,8 @@ export function GuidePage({
     return () => {
       scroller.removeEventListener("scroll", onScroll);
       observer.disconnect();
-      if (placeRef.current)
-        useUiStore.getState().setGuidePlace(placeRef.current);
+      if (takenRef.current)
+        useUiStore.getState().setGuidePlace(takenRef.current.place);
     };
   }, []);
 

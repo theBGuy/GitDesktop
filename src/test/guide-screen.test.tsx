@@ -121,6 +121,9 @@ let width = 0;
 let maxTop = Number.POSITIVE_INFINITY;
 /** Whether the page ends with its last stretch, in place of at `maxTop`. */
 let pageEnds = false;
+/** The page zoom of a WebKit that cuts what it is told to scroll to: to a whole
+ *  number, and once zoomed to a whole number again. Null cuts nothing. */
+let cutZoom: number | null = null;
 const tops = new WeakMap<Element, number>();
 const scrollTopOf = Object.getOwnPropertyDescriptor(
   Element.prototype,
@@ -173,6 +176,8 @@ function rectOf(el: Element): DOMRect {
 
 /** The line of a match, as far down its block as the text before it. */
 function lineOf(match: Range): DOMRect {
+  // What it was in has been replaced; both engines answer zeros.
+  if (match.collapsed) return new DOMRect(0, 0, 0, 0);
   const block = match.startContainer.parentElement?.closest(
     GUIDE_BLOCK_SELECTOR,
   ) as Element;
@@ -269,6 +274,16 @@ function resize(to: number) {
   });
 }
 
+/** A window of another height, the width as it was. */
+function setListHeight(list: Element, height: number) {
+  LIST.height = height;
+  relaid(list);
+}
+const watching = (el: Element) =>
+  RecordingResizeObserver.made.filter(
+    (o) => !o.disconnected && o.observed.includes(el),
+  );
+
 const settle = (ms: number) =>
   act(() => new Promise<void>((done) => setTimeout(done, ms)));
 
@@ -327,6 +342,8 @@ beforeEach(() => {
   PANE.height = 500;
   maxTop = Number.POSITIVE_INFINITY;
   pageEnds = false;
+  cutZoom = null;
+  LIST.height = 200;
   menuZoom = 1;
   perLetter = 0;
   gapOf = () => 400;
@@ -348,7 +365,8 @@ beforeEach(() => {
       return this.isConnected ? (tops.get(this) ?? 0) : 0;
     },
     set(this: Element, to: number) {
-      tops.set(this, Math.min(Math.max(to, 0), endOf(this)));
+      const cut = cutZoom ? Math.trunc(Math.trunc(to) * cutZoom) / cutZoom : to;
+      tops.set(this, Math.min(Math.max(cut, 0), endOf(this)));
     },
   });
 });
@@ -466,6 +484,27 @@ describe("the page list", () => {
       resize(to);
       expect(shown(page(), list)).toBe(true);
     }
+  });
+
+  it("keeps its open entry in view in a lower window", () => {
+    draw({ from: "actions" });
+    const list = railList() as HTMLElement;
+    expect(list.scrollTop).toBeGreaterThan(0);
+    setListHeight(list, 120);
+    expect(shown(page(), list)).toBe(true);
+    leave();
+    expect(watching(list)).toEqual([]);
+  });
+
+  it("keeps the entry in focus in view there, before the open one", () => {
+    draw({ from: "actions" });
+    const list = railList() as HTMLElement;
+    const last = within(rail()).getAllByRole("button").at(-1) as HTMLElement;
+    act(() => last.focus());
+    list.scrollTop += last.getBoundingClientRect().bottom - LIST.top - 200;
+    setListHeight(list, 120);
+    expect(shown(last, list)).toBe(true);
+    expect(shown(page(), list)).toBe(false);
   });
 
   it("a pick during a search clears it and shows the page at the top", async () => {
@@ -685,6 +724,30 @@ describe("the outline", () => {
     expect(nav.scrollTop).toBe(280);
   });
 
+  it("keeps the current entry in view in a lower window", () => {
+    setBody("changes", many(12));
+    draw();
+    const nav = outline() as HTMLElement;
+    scrollTo(HEADING_AT(4));
+    expect(nav.scrollTop).toBe(0);
+    setListHeight(nav, 120);
+    expect(shown(entries()[4], nav)).toBe(true);
+    leave();
+    expect(watching(nav)).toEqual([]);
+  });
+
+  it("keeps the entry in focus in view there, before the current one", () => {
+    setBody("changes", many(12));
+    draw();
+    const nav = outline() as HTMLElement;
+    scrollTo(HEADING_AT(0));
+    act(() => entries()[4].focus());
+    setListHeight(nav, 120);
+    expect(current()).toEqual(["H0"]);
+    expect(shown(entries()[4], nav)).toBe(true);
+    expect(shown(entries()[0], nav)).toBe(false);
+  });
+
   it("shows the entry a jump from the keyboard took", async () => {
     setBody("changes", many(12));
     const user = draw();
@@ -847,6 +910,18 @@ describe("the outline", () => {
     const user = draw();
     // An entry that is still there afterwards, at another index.
     await user.click(entries()[1]);
+    expect(current()).toEqual(["Stays"]);
+    await setSettings({ hideAi: true });
+    expect(entries().map((e) => e.textContent)).toEqual(["Stays", "Last"]);
+    expect(current()).toEqual([]);
+  });
+
+  it("drops the hold on a block's match when the text changes", async () => {
+    const ai = "{{ai}}\n## Gone\n{{/ai}}";
+    const parts = ["# T", ai, "## Stays", "quokka", "## Last"];
+    setBody("changes", parts.join("\n\n"));
+    const user = draw();
+    await user.type(search(), "quokka{Enter}");
     expect(current()).toEqual(["Stays"]);
     await setSettings({ hideAi: true });
     expect(entries().map((e) => e.textContent)).toEqual(["Stays", "Last"]);
@@ -1259,6 +1334,24 @@ describe("the search", () => {
     expect(index()).toBe(0);
   });
 
+  it("keeps the marked row in view in a lower window", async () => {
+    setBody("changes", quolls(8));
+    const user = draw();
+    // The list comes only with the second query.
+    fireEvent.change(search(), { target: { value: "zebrafish" } });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.change(search(), { target: { value: "quoll" } });
+    act(() => search().focus());
+    await user.keyboard("{ArrowDown}".repeat(4));
+    const list = screen.getByRole("listbox");
+    expect(list.scrollTop).toBe(0);
+    setListHeight(list, 120);
+    expect(marked()).toEqual([options()[4]]);
+    expect(shown(marked()[0], list)).toBe(true);
+    fireEvent.change(search(), { target: { value: "zebrafish" } });
+    expect(watching(list)).toEqual([]);
+  });
+
   it.each(["ArrowDown", "ArrowUp"])("Shift+%s is the field's own", (key) => {
     setBody("changes", quolls(3));
     draw();
@@ -1625,6 +1718,16 @@ describe("the place", () => {
       expect(marks()).toEqual([above]);
     });
 
+    it("a second jump that has nowhere to go is the one it keeps", async () => {
+      const user = draw();
+      await jump(user, "Third");
+      await jump(user, "Second child");
+      expect(at()).toBe(800);
+      leave();
+      openGuide();
+      expect(marks()).toEqual(["Second child"]);
+    });
+
     it("Escape out of a search marks it again", async () => {
       const user = draw();
       await jump(user, "Third");
@@ -1665,9 +1768,204 @@ describe("the place", () => {
     });
   });
 
+  describe("reopened without a move", () => {
+    const place = () => useUiStore.getState().guidePlace;
+    /** The offsets ten openings show, none of which touches the place. */
+    const reopenTen = () => {
+      const kept = place();
+      const shownAt = Array.from({ length: 10 }, () => {
+        openGuide();
+        echo();
+        relaid(reader() as HTMLElement);
+        const top = at();
+        leave();
+        expect(place()).toBe(kept);
+        return top;
+      });
+      return Array.from(new Set(shownAt));
+    };
+    /** The user's own scroll, which nothing cuts. */
+    const wheelTo = (top: number) => {
+      tops.set(reader() as HTMLElement, top);
+      fireEvent.scroll(reader() as HTMLElement);
+    };
+    beforeEach(() => {
+      width = 1280;
+    });
+
+    it.each([
+      ["a heading jumped to", 0.85, () => entries()[2].click()],
+      ["a plain scroll", 0.85, () => scrollTo(1037)],
+      // The screen's pixel 1299: whole numbers give 1298 and 1300.
+      ["an offset no write gives", 1.25, () => wheelTo(1299 / 1.25)],
+    ])(
+      "ten times after %s, a zoomed WebKit loses one step at most",
+      (_, zoom, go) => {
+        cutZoom = zoom;
+        draw();
+        act(go);
+        const top = at();
+        leave();
+        const [first, ...more] = reopenTen();
+        expect(more).toEqual([]);
+        expect(top - first).toBeGreaterThanOrEqual(0);
+        expect(top - first).toBeLessThan(1 / zoom + 0.001);
+      },
+    );
+
+    it("a higher window that can't show the place leaves it for a lower one", () => {
+      setPane(500);
+      draw();
+      scrollTo(1300);
+      leave();
+      const kept = place();
+      setPane(1000);
+      openGuide();
+      expect(at()).toBe(800);
+      leave();
+      expect(place()).toBe(kept);
+      setPane(500);
+      openGuide();
+      expect(at()).toBe(1300);
+    });
+  });
+
+  describe("after a result that landed on a block", () => {
+    const marks = () =>
+      entries().flatMap((e) =>
+        e.hasAttribute("aria-current") ? [e.textContent] : [],
+      );
+    const four = [0, 1, 2, 3].map((i) => `## H${i}`);
+    const filler = (n: number) => Array.from({ length: n }, () => "filler");
+    beforeEach(() => {
+      width = 1280;
+    });
+
+    it.each([
+      ["a lower window goes to it", 1000, 500, 800, 1300],
+      ["a higher one shows it where it is", 500, 1000, 1300, 800],
+      ["the same one is as it was left", 1000, 1000, 800, 800],
+    ])(
+      "near the page's end, %s, marked and without the focus",
+      async (_, from, to, landed, top) => {
+        setPane(from);
+        const parts = ["# T", ...four, ...filler(12), "quokka"];
+        setBody("changes", parts.join("\n\n"));
+        const user = draw();
+        await user.type(search(), "quokka{Enter}");
+        expect(at()).toBe(landed);
+        expect(marks()).toEqual(["H3"]);
+        leave();
+        setPane(to);
+        openGuide();
+        expect(at()).toBe(top);
+        const block = screen.getByText("quokka");
+        expect(topIn(block)).toBeGreaterThanOrEqual(0);
+        expect(topIn(block) + 20).toBeLessThanOrEqual(to);
+        expect(marks()).toEqual(["H3"]);
+        expect(document.body).toHaveFocus();
+        echo();
+        expect(marks()).toEqual(["H3"]);
+        // Nobody moved there, so the first window has it as it was.
+        leave();
+        setPane(from);
+        openGuide();
+        expect(at()).toBe(landed);
+        // The user's own scroll ends it, for the next opening too.
+        scrollTo(700);
+        expect(marks()).toEqual(["H1"]);
+        leave();
+        openGuide();
+        expect(at()).toBeCloseTo(700);
+        expect(marks()).toEqual(["H1"]);
+      },
+    );
+
+    it.each([
+      ["a lower window goes to its match", 1000, 300],
+      ["a higher one shows its match where it was", 300, 1000],
+    ])("deep in a long one, %s", async (_, from, to) => {
+      perLetter = 5;
+      PANE.height = from;
+      setBody("changes", `# T\n\n## H0\n\n${"filler ".repeat(60)}quokka end`);
+      const user = draw();
+      await user.type(search(), "quokka{Enter}");
+      const spot = () => {
+        const block = screen.getByText(/quokka end$/);
+        const before = (block.textContent as string).indexOf("quokka");
+        return topIn(block) + before * perLetter;
+      };
+      expect(spot()).toBeCloseTo(from / 3);
+      leave();
+      PANE.height = to;
+      openGuide();
+      expect(spot()).toBeCloseTo(100);
+      expect(marks()).toEqual(["H0"]);
+      expect(document.body).toHaveFocus();
+    });
+
+    it.each([
+      ["landed on", false],
+      ["reopened at", true],
+    ])(
+      "find scrolling away from the match %s stays there, in the same block",
+      async (_, reopened) => {
+        perLetter = 5;
+        const long = `${"filler ".repeat(60)}quokka end`;
+        const parts = ["# T", "## H0", long, "## H1", "## H2"];
+        setBody("changes", parts.join("\n\n"));
+        const user = draw();
+        await user.type(search(), "quokka{Enter}");
+        if (reopened) {
+          leave();
+          openGuide();
+        }
+        expect(marks()).toEqual(["H0"]);
+        const el = reader() as HTMLElement;
+        vi.spyOn(el, "clientHeight", "get").mockReturnValue(460);
+        scrollTo(700);
+        relaid(el);
+        const block = screen.getByText(/quokka end$/).getBoundingClientRect();
+        expect(block.top).toBeLessThan(PANE.top);
+        expect(block.bottom).toBeGreaterThan(PANE.top + PANE.height);
+        expect(marks()).toEqual(["H1"]);
+        leave();
+        openGuide();
+        expect(at()).toBeCloseTo(700);
+        expect(marks()).toEqual(["H1"]);
+      },
+    );
+
+    it("another block at its position, once Hide AI took one, is not it", async () => {
+      setPane(1000);
+      const ai = "{{ai}}\ngone\n{{/ai}}";
+      const parts = ["# T", ...four, ai, ...filler(11), "quokka", "after"];
+      setBody("changes", parts.join("\n\n"));
+      const user = draw();
+      await user.type(search(), "quokka{Enter}");
+      expect(marks()).toEqual(["H3"]);
+      leave();
+      await setSettings({ hideAi: true });
+      setPane(500);
+      openGuide();
+      expect(at()).toBe(800);
+      expect(marks()).toEqual(["H1"]);
+      // Nor does it come back with AI: the reader last saw the page without it.
+      leave();
+      await setSettings({ hideAi: false });
+      openGuide();
+      expect(at()).toBe(800);
+      expect(marks()).toEqual(["H1"]);
+    });
+  });
+
   it.each([
     ["a heading", "second child", "Second child"],
-    ["a block", "numbat", null],
+    [
+      "a block",
+      "numbat",
+      { heading: "Third", position: 4, text: "numbat text", words: ["numbat"] },
+    ],
     ["a title", "alpha title", null],
   ])(
     "a result that lands on %s, by %j, keeps %j as jumped to",
@@ -1710,6 +2008,11 @@ describe("the place", () => {
     openGuide();
     expect(page()).toHaveTextContent("Changes");
     expect(at()).toBe(to === 0 ? 0 : HEADING_AT(to));
+    // Only a place that led nowhere gives way to the one the page opened at.
+    leave();
+    expect(useUiStore.getState().guidePlace?.heading).toBe(
+      to === 0 ? null : "Next",
+    );
   });
 
   it("a search that takes the outline, and so re-wraps the text, moves nothing", async () => {
@@ -1721,6 +2024,33 @@ describe("the place", () => {
     await user.type(search(), "beta");
     await user.keyboard("{Escape}");
     expect(at()).toBe(spot);
+  });
+
+  it("text that wraps anew under an offset that stays is a new place", () => {
+    draw();
+    const spot = HEADING_AT(2) + 100;
+    scrollTo(spot);
+    const el = reader() as HTMLElement;
+    gapOf = () => 300;
+    vi.spyOn(el, "scrollHeight", "get").mockReturnValue(1400);
+    relaid(el);
+    leave();
+    openGuide();
+    expect(at()).toBeCloseTo(spot);
+  });
+
+  it("so is other text of the same height", async () => {
+    const ai = "{{ai}}\n## Gone\n{{/ai}}";
+    const parts = ["# T", ai, "## Stays", "## Next", "## Last"];
+    setBody("changes", parts.join("\n\n"));
+    draw();
+    const spot = HEADING_AT(1) + 100;
+    scrollTo(spot);
+    await setSettings({ hideAi: true });
+    expect(at()).toBe(spot);
+    leave();
+    openGuide();
+    expect(at()).toBeCloseTo(spot);
   });
 
   it("another origin opens its own page at the top, even the one last read", () => {

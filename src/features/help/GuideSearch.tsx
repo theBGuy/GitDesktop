@@ -35,6 +35,7 @@ import {
   searchGuide,
 } from "./guide-search";
 import { resolveBody } from "./resolve-body";
+import { useRevealOnResize } from "./use-reveal-on-resize";
 
 const LISTBOX_ID = "guide-search-results";
 const MAX_RESULTS = 50;
@@ -249,6 +250,7 @@ export function GuideSearchResults({ search }: { search: GuideSearch }) {
     const list = listRef.current;
     revealRow(list, list?.querySelector(`#${activeId}`));
   }, [activeId, results]);
+  useRevealOnResize(listRef, "[aria-selected=true]", results.length > 0);
 
   return (
     <>
