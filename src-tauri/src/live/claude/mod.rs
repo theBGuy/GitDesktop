@@ -356,15 +356,29 @@ async fn begin(
     let models = &reply["models"];
     auto::add_auto(version, models);
     let mode = protocol::permission_mode(settings.access, settings.permission)?;
+    let mut is_unsure = false;
     let mut holds = same_mode(tools::str_of(&reply, "current_permission_mode"), mode)
         && !lacks_auto(models, settings);
     if holds && wants_auto(settings) && protocol::is_unnamed(models, &settings.model) {
         // That mode can still be the one of the flag: whether the model has it is looked at beside
         // the start, and nothing waits for that (read in 2.1.296).
         let again = Step::Permission(settings.permission, mode).request();
-        let answer = wire.control(again, CONTROL_LIMIT).await;
-        holds = answer.is_ok_and(|a| same_mode(tools::str_of(&a, "mode"), mode));
-        if holds {
+        holds = match wire.control(again, CONTROL_LIMIT).await {
+            Ok(answer) => same_mode(tools::str_of(&answer, "mode"), mode),
+            Err(Unanswered::Refused(_)) => false,
+            // Nobody said no. A process that ended can have said why.
+            Err(why) => {
+                let failure = wire.mapper().start_failure().cloned();
+                wire.close().await;
+                return match failure {
+                    Some(_) => not_begun(why, failure, settings),
+                    None => Err(why.into_error("Claude Code didn't change the permission")),
+                };
+            }
+        };
+        // The answer can be about one that Claude has gone to meanwhile, which has to say it again.
+        is_unsure = wire.mapper().switched().is_some();
+        if holds && !is_unsure {
             auto::confirm_auto(version, settings.model.trim());
         }
     }
@@ -373,11 +387,14 @@ async fn begin(
         return Err(not_held(settings.permission));
     }
     // With that one, so that the abilities made from it offer what this open was accepted for.
-    let models = auto::with_confirmed(version, models.clone());
+    let mut models = auto::with_confirmed(version, models.clone());
+    if is_unsure {
+        auto::list_with_auto(&mut models, settings.model.trim());
+    }
     Ok(Begun::Live(wire, version.to_string(), models))
 }
 
-/// What a start comes to whose first request got no answer.
+/// What a start comes to when one of its requests got no answer.
 fn not_begun(
     why: Unanswered,
     failure: Option<StartFailure>,

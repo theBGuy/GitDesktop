@@ -178,15 +178,16 @@ fn indented(words: &str) -> String {
     words.replace("\r\n", "\n").replace(['\r', '\n'], "\n  ")
 }
 
-/// Nobody can tell which part of such a turn was flagged, so none of its words is told.
-fn is_flagged(turn: &Turn) -> bool {
-    turn.withheld == Some(Withheld::Flagged)
+/// Nobody can tell which part of such a turn was flagged, or what a newer build held one back for,
+/// so none of its words is told.
+fn tells_nothing(turn: &Turn) -> bool {
+    matches!(turn.withheld, Some(Withheld::Flagged | Withheld::Unknown))
 }
 
 /// The newest plan or report. Its state says nothing here: going back can leave a replaced
 /// plan as the current one.
 fn newest_artifact(turns: &[&Turn]) -> Option<String> {
-    let told = turns.iter().rev().filter(|turn| !is_flagged(turn));
+    let told = turns.iter().rev().filter(|turn| !tells_nothing(turn));
     let mut items = told.flat_map(|turn| turn.items.iter().rev());
     let (kind, title, markdown) = items.find_map(|item| match item {
         Item::Plan {
@@ -266,10 +267,10 @@ impl TurnText {
             turn.checkpoint,
             Some(Checkpoint::Commit { .. } | Checkpoint::Snapshot { .. })
         );
-        if is_flagged(turn) && has_changes {
+        if tells_nothing(turn) && has_changes {
             before.push(Part::new("(Files were changed before that.)"));
         }
-        for item in turn.items.iter().filter(|_| !is_flagged(turn)) {
+        for item in turn.items.iter().filter(|_| !tells_nothing(turn)) {
             match item {
                 Item::Steer { prompt, state, .. } if *state != SteerState::Returned => {
                     prompt_parts(prompt, &mut before);
@@ -280,14 +281,14 @@ impl TurnText {
                 _ => {}
             }
         }
-        let words = agent_words(turn).filter(|_| !is_flagged(turn));
+        let words = agent_words(turn).filter(|_| !tells_nothing(turn));
         Self {
             head: format!("### Turn {}", turn.index.saturating_add(1)),
             before,
             agent: words.map(|words| format!("Agent: {}", indented(&words))),
             now: match turn.outcome {
-                None => now_lines(turn, asks),
-                Some(_) => String::new(),
+                None if !tells_nothing(turn) => now_lines(turn, asks),
+                _ => String::new(),
             },
             outcome: match turn.outcome {
                 _ if turn.withheld.is_some() => "",
@@ -561,7 +562,7 @@ fn files_touched(turns: &[&Turn]) -> Option<String> {
     let mut seen = HashSet::new();
     let mut files: Vec<(&str, &str)> = Vec::new();
     // Its line says that it changed some.
-    let told = turns.iter().rev().filter(|turn| !is_flagged(turn));
+    let told = turns.iter().rev().filter(|turn| !tells_nothing(turn));
     for item in told.flat_map(|turn| turn.items.iter().rev()) {
         let Item::Tool {
             tool,
@@ -790,7 +791,12 @@ mod tests {
                     held["withheld"] = json!(reason);
                     held["trigger"] = json!(trigger);
                     let turns = [serde_json::from_value(held).unwrap()];
-                    let expected = format!("{INTRO}\n\n### Turn 1\n{line}\nUser: and this");
+                    // Nobody here knows what a reason of a newer build is about.
+                    let steer = match reason {
+                        "hook" => "\nUser: and this",
+                        _ => "",
+                    };
+                    let expected = format!("{INTRO}\n\n### Turn 1\n{line}{steer}");
                     assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
                 }
             }
@@ -799,12 +805,13 @@ mod tests {
 
     #[test]
     fn nothing_of_a_flagged_message_is_told() {
-        let line = "(Claude's safety check stopped this message, so it was not answered)";
+        let flagged = "(Claude's safety check stopped this message, so it was not answered)";
+        let another = "(this message was held back before it was answered)";
         let changed = "\n(Files were changed before that.)";
         let commit = json!({ "type": "commit", "hash": "c" });
         let snapshot = json!({ "type": "snapshot", "hash": "c" });
         let none = json!({ "type": "none", "reason": "refused" });
-        let held = |outcome: &str, trigger: &str, checkpoint: &Value| -> Turn {
+        let held = |reason: &str, outcome: &str, trigger: &str, checkpoint: &Value| -> Turn {
             let prompt = json!({
                 "text": "SECRET",
                 "attachments": [{ "id": "a", "name": "SECRET", "mime": "SECRET", "bytes": 1 }],
@@ -831,19 +838,37 @@ mod tests {
                 6,
                 "each one is read"
             );
-            held["withheld"] = json!("flagged");
+            held["withheld"] = json!(reason);
             held["trigger"] = json!(trigger);
             held["checkpoint"] = checkpoint.clone();
             serde_json::from_value(held).unwrap()
         };
-        for outcome in ["failed", "stopped"] {
-            for trigger in ["user", "goal", "asked", "agent", "continue"] {
-                for (checkpoint, more) in [(&commit, changed), (&snapshot, changed), (&none, "")] {
-                    let turns = [held(outcome, trigger, checkpoint)];
-                    let expected = format!("{INTRO}\n\n### Turn 2\n{line}{more}");
-                    assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
+        for (reason, line) in [("flagged", flagged), ("of a newer build", another)] {
+            for outcome in ["failed", "stopped"] {
+                for trigger in ["user", "goal", "asked", "agent", "continue"] {
+                    for (checkpoint, more) in
+                        [(&commit, changed), (&snapshot, changed), (&none, "")]
+                    {
+                        let turns = [held(reason, outcome, trigger, checkpoint)];
+                        let expected = format!("{INTRO}\n\n### Turn 2\n{line}{more}");
+                        assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
+                    }
                 }
             }
+            // A side chat reads one that still runs, with what it waits for and what it runs.
+            let mut runs = held(reason, "failed", "user", &none);
+            (runs.outcome, runs.checkpoint) = (None, None);
+            let tool = tool("run", "running", "SECRET", Value::Null);
+            runs.items.push(serde_json::from_value(tool).unwrap());
+            let ask = json!({ "type": "question", "id": "q", "turnId": runs.id, "at": 1,
+                "blocking": true, "questions": [{ "id": "0", "text": "SECRET",
+                "options": [], "multi": false, "allowText": true }] });
+            let asks = [serde_json::from_value(ask).unwrap()];
+            let told = build(&record(Value::Null), &[runs], None, &asks);
+            let Some(ContextBlock::Digest { body, .. }) = told else {
+                panic!("a history")
+            };
+            assert_eq!(body, format!("{INTRO}\n\n### Turn 2\n{line}"));
         }
         // What the others wrote and changed is told as ever.
         let earlier = json!([
@@ -852,11 +877,11 @@ mod tests {
         ]);
         let turns = [
             turn(0, said("one"), "done", earlier),
-            held("failed", "user", &commit),
+            held("flagged", "failed", "user", &commit),
         ];
         let told = body(&turns, None).unwrap();
         assert!(told.contains("## The latest plan: Peel\n"), "{told}");
-        let end = format!("{line}{changed}\n\nFiles touched:\n- a.ts (edited)");
+        let end = format!("{flagged}{changed}\n\nFiles touched:\n- a.ts (edited)");
         assert!(told.ends_with(&end), "{told}");
         assert!(!told.contains("SECRET"), "{told}");
     }

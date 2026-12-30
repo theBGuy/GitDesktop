@@ -24,7 +24,8 @@ export function withoutClosing(text: string): string {
 const isForGoal = ({ trigger, prompt }: Pick<Turn, "trigger" | "prompt">) =>
   trigger === "goal" || prompt.context.some(({ type }) => type === "goal");
 
-/** The engine empties a text whose words became the plan's or the report's card. */
+/** The engine empties a text whose words became the plan's or the report's card, and one that the
+ *  agent took back. */
 const isEmptied = (item: Item) => item.type === "text" && !item.text.trim();
 
 /** A turn's items as they are shown. Those that stay the same are the same objects. */

@@ -658,8 +658,8 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Why no agent is told a turn's message: each is told only that it was held back. The page shows
-/// it all the same.
+/// Why no agent is told a turn's message: each is told only that it was held back and, unless a hook
+/// did that, whether files were changed before it. The page shows it all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Withheld {

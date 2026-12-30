@@ -166,10 +166,18 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
-    /// The running turn's message is told to nobody. Comes right before its `TurnDone`.
+    /// The running turn's message is told to nobody. `Hook` comes right before its `TurnDone`.
+    /// `Flagged` comes as soon as it is known, however the turn goes on from there, and once more
+    /// before that end.
     Withheld {
         why: Withheld,
     },
+    /// The agent goes on with the running turn's message after all, so an earlier `Flagged` no
+    /// longer holds.
+    NotWithheld,
+    /// A turn of the CLI's own is over that nobody was told of, since the running one was on its way
+    /// by then. What it was about is in the agent's memory alone.
+    EndedInFront,
     TurnDone {
         outcome: Outcome,
         error: Option<String>,
@@ -493,6 +501,8 @@ mod tests {
             json!({ "kind": "turnStarted", "prompt": null, "steerIds": ["s"] }),
             json!({ "kind": "nativeTurn", "nativeId": "n" }),
             json!({ "kind": "withheld", "why": "hook" }),
+            json!({ "kind": "notWithheld" }),
+            json!({ "kind": "endedInFront" }),
             json!({ "kind": "turnDone", "outcome": "failed", "error": "e",
                 "usage": { "input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4 },
                 "costUsd": 0.5, "heldSteers": ["s"], "unread": true }),

@@ -31,6 +31,7 @@ pub enum Call {
         turn_id: String,
         text: String,
         instructions: Option<String>,
+        model: String,
     },
     Steer {
         item_id: String,
@@ -301,6 +302,7 @@ impl Fake {
             turn_id: input.turn_id,
             text: input.text,
             instructions: input.instructions,
+            model: input.settings.model,
         };
         self.0.run(call).await
     }

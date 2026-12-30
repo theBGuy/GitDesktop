@@ -653,19 +653,22 @@ impl<H: Host> Actor<H> {
             None => return None,
         };
         let is_limit = |item: &Item| matches!(item, Item::Note { code, .. } if code == "limit");
-        Some(match turn.outcome? {
-            Outcome::Done => First::Done(answer_in(turn)),
+        let outcome = turn.outcome?;
+        // Its answer is told to nobody, and the words it failed with are for the user.
+        let held_back = turn.withheld.map(|why| {
+            First::Failed(String::from(match why {
+                Withheld::Hook => "a hook of the user's blocked the request",
+                Withheld::Flagged => "Claude's safety check stopped the request",
+                Withheld::Unknown => "the request was held back",
+            }))
+        });
+        Some(match outcome {
+            Outcome::Done => held_back.unwrap_or_else(|| First::Done(answer_in(turn))),
             Outcome::Declined => First::Declined,
-            Outcome::Failed => match turn.withheld {
-                // The words it failed with are for the user.
-                Some(why) => First::Failed(String::from(match why {
-                    Withheld::Hook => "a hook of the user's blocked the request",
-                    Withheld::Flagged => "Claude's safety check stopped the request",
-                    Withheld::Unknown => "the request was held back",
-                })),
-                None if turn.items.iter().any(is_limit) => First::Limited,
-                None => First::Failed(turn.error.clone().unwrap_or_default()),
-            },
+            Outcome::Failed => held_back.unwrap_or_else(|| match turn.items.iter().any(is_limit) {
+                true => First::Limited,
+                false => First::Failed(turn.error.clone().unwrap_or_default()),
+            }),
             Outcome::Stopped => First::Stopped,
             Outcome::Interrupted | Outcome::Unknown => First::Interrupted,
         })

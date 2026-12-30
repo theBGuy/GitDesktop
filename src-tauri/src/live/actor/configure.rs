@@ -397,13 +397,17 @@ impl<H: Host> Actor<H> {
     pub(super) fn model_switched(&mut self, model: String) -> AppResult<()> {
         self.switched = Some(model.clone());
         let record = &self.session.record;
-        let is_no_pick = |has: &Has| self.agent == record.agent && has.model == record.model;
+        // One that is on its way is a pick, even when it names what the agent has now.
+        let picks = self.changing.iter().any(|change| change.model.is_some());
+        let is_no_pick =
+            |has: &Has| !picks && self.agent == record.agent && has.model == record.model;
         let is_sessions = self.reached().is_some_and(is_no_pick) && record.model != model;
+        let had = self.reached().map(|has| has.model.clone());
         // While it opens, `call_finished` comes back to this.
         let Some(applied) = &mut self.applied else {
             return Ok(());
         };
-        applied.settings.model.clone_from(&model);
+        let before = std::mem::replace(&mut applied.settings.model, model.clone());
         // An agent can leave Auto with its model.
         let is_at_auto = (applied.access, applied.permission) == (Access::Edit, Permission::Auto);
         // Not after a stricter pick that nobody confirmed: asking for Auto could take it back.
@@ -422,6 +426,9 @@ impl<H: Host> Actor<H> {
             .iter_mut()
             .for_each(|one| goes_on(&mut one.has));
         self.told_too().for_each(goes_on);
+        if !picks && had.as_ref() == Some(&before) {
+            self.prepared_goes_on(&before, &model);
+        }
         if is_sessions {
             let patch = SessionPatch {
                 model: Some(model),
@@ -433,6 +440,25 @@ impl<H: Host> Actor<H> {
             self.ask_for_level_again(Permission::Auto);
         }
         Ok(())
+    }
+
+    /// A message that was prepared with the model the agent had, and hasn't gone out, goes with the
+    /// one it has now. Any other model in it is a pick.
+    fn prepared_goes_on(&mut self, before: &str, model: &str) {
+        let asks = self.asks.iter_mut().filter_map(|ask| match ask {
+            Ask::Start { input, .. } => Some(&mut input.settings.model),
+            Ask::Configure { settings, .. } => Some(&mut settings.model),
+            _ => None,
+        });
+        let turn = self.turn.iter_mut();
+        let ready = turn.flat_map(|turn| {
+            let ready = turn.ready.as_mut().map(|ready| &mut ready.settings.model);
+            let has = (!turn.asked).then_some(&mut turn.has.model);
+            ready.into_iter().chain(has)
+        });
+        for told in asks.chain(ready).filter(|told| *told == before) {
+            *told = model.to_string();
+        }
     }
 
     /// As a page's change of that alone would, which nobody waits for. One that is on its way

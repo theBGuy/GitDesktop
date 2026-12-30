@@ -23,6 +23,7 @@ use super::super::redact::Secrets;
 use super::auto::Auto;
 use super::mapper::{native, reset_words_at, Mapped, Mapper, Readable, Setup};
 use super::process::Unanswered;
+use super::process::Wire;
 use super::protocol::{self, changes, launch_args, supports_live, Start, Started, Step};
 use super::{own_rules, preview, tools, Asker};
 use crate::error::{AgentSessionRefusal, AppError};
@@ -245,6 +246,7 @@ fn check_turns(log: &[Entry]) -> Result<usize, String> {
             DriverEvent::Delta { .. }
             | DriverEvent::SteerRead { .. }
             | DriverEvent::Withheld { .. }
+            | DriverEvent::NotWithheld
             | DriverEvent::NativeTurn { .. } => true,
             _ => false,
         };
@@ -474,7 +476,10 @@ fn a_wake_up_that_ends_first_leaves_our_turn_open_and_its_cost_with_us() {
     let mut played = started();
     let wake = json!({ "origin": { "kind": "task-notification" },
         "model_usage_since_last_result": model_usage(5, 0.25) });
-    assert_eq!(played.json(result(wake)), [] as [Value; 0]);
+    assert_eq!(
+        played.json(result(wake)),
+        [json!({ "kind": "endedInFront" })]
+    );
     let ours = json!({ "user_message_uuids": ["u1"],
         "model_usage_since_last_result": model_usage(7, 0.5) });
     let events = played.json(result(ours));
@@ -804,6 +809,7 @@ fn led_to(name: &str, frames: &[Value]) -> Vec<String> {
         DriverEvent::SteerRead { item_id } => Some(format!("read {item_id}")),
         DriverEvent::SteerRefused { item_id } => Some(format!("refused {item_id}")),
         DriverEvent::Withheld { why } => Some(format!("withheld {why:?}")),
+        DriverEvent::NotWithheld => Some("not withheld".into()),
         DriverEvent::TurnDone {
             outcome,
             error,
@@ -816,7 +822,10 @@ fn led_to(name: &str, frames: &[Value]) -> Vec<String> {
         }
         _ => None,
     });
-    events.collect()
+    let mut events: Vec<String> = events.collect();
+    // One that is known early is said again right before the turn's end.
+    events.dedup_by(|event, before| event == before && event.starts_with("withheld"));
+    events
 }
 
 const HELD_BACK: &[&str] = &["withheld Hook", "Failed unread Some(\"Not this one\") []"];
@@ -1887,7 +1896,10 @@ fn every_message_does_what_its_row_says() {
                 "model_refusal_no_fallback",
                 json!({ "original_model": "claude-fable-5-2" }),
             ),
-            vec![note("modelRefused", "Fable 5.2 declined to answer this.")],
+            vec![
+                json!({ "kind": "withheld", "why": "flagged" }),
+                note("modelRefused", "Fable 5.2 declined to answer this."),
+            ],
         ),
         (
             system("session_writes_lost", json!({ "lost": ["transcript"] })),
@@ -2000,7 +2012,7 @@ fn every_message_does_what_its_row_says() {
         let mut played = started();
         assert_eq!(played.json(frame.clone()), expected, "{frame}");
         // Whatever it was, the turn around it goes on and ends.
-        played.json(result(json!({ "user_message_uuids": ["u1"] })));
+        played.json(answers(&["u1"]));
         assert_eq!(check_turns(&played.log), Ok(1), "{frame}");
     }
     let mut played = started();
@@ -5010,8 +5022,7 @@ fn fake_cli() {
             std::process::exit(1);
         }
         "account" => {
-            say(json!({ "type": "result", "is_error": true, "num_turns": 0,
-                "errors": ["This session was started with another account"] }));
+            say(another_account());
             std::process::exit(1);
         }
         "flag" => {
@@ -5040,6 +5051,7 @@ fn fake_cli() {
     let mut heard: Vec<Value> = Vec::new();
     let mut open = None;
     let mut queued: Option<Value> = None;
+    let mut last_words = None;
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let uuid = message["uuid"].clone();
@@ -5082,13 +5094,26 @@ fn fake_cli() {
                 continue;
             }
             let mut requesting = requesting();
-            requesting["user_message_uuids"] = json!([uuid]);
-            say(requesting);
+            if text != "declined in front" && text != "declined unnamed and gone" {
+                requesting["user_message_uuids"] = json!([uuid]);
+            }
+            say(requesting.clone());
             if text.as_str().unwrap().starts_with("declined") {
-                say(no_fallback());
+                say(refuses(match text == "declined in front" {
+                    true => Value::Null,
+                    false => uuid.clone(),
+                }));
                 say(refused_by("<synthetic>", ERROR));
-                if text == "declined and gone" {
-                    std::process::exit(3)
+                match text.as_str().unwrap() {
+                    "declined and gone" | "declined unnamed and gone" | "declined in front" => {
+                        std::process::exit(3)
+                    }
+                    "declined and waits" => continue,
+                    "declined and tries again" => {
+                        last_words = Some(requesting);
+                        continue;
+                    }
+                    _ => {}
                 }
                 say(ends_declined(json!({ "user_message_uuids": [uuid] })));
                 continue;
@@ -5164,6 +5189,8 @@ fn fake_cli() {
             );
         };
         heard.push(request.clone());
+        // What a finished task said comes ahead of any message.
+        let declines = kind == "declines" && request["subtype"] == "initialize";
         let picked = heard.iter().rev().find(|h| h["subtype"] == "set_model");
         let model = picked.map(|h| h["model"].clone());
         let has_no_auto = model.unwrap_or(json!(value("--model"))) == NO_AUTO;
@@ -5226,6 +5253,20 @@ fn fake_cli() {
             }
             "set_model" if request["model"] == "none" => refuse("Model 'none' not found"),
             "set_permission_mode" if kind == "mute" && request["mode"] == "acceptEdits" => {}
+            "set_permission_mode" if kind == "switches-at-auto" && request["mode"] == "auto" => {
+                if heard.iter().filter(|h| h["mode"] == "auto").count() == 1 {
+                    switch(UNLISTED);
+                }
+                reply(json!({ "mode": "auto" }));
+            }
+            "set_permission_mode"
+                if kind.starts_with("ends-at-auto") && request["mode"] == "auto" =>
+            {
+                if kind.ends_with("-says-why") {
+                    say(another_account());
+                }
+                std::process::exit(1)
+            }
             "set_permission_mode" if kind.starts_with("mute-auto") && request["mode"] == "auto" => {
             }
             // Something else changes the mode right after an answer.
@@ -5312,12 +5353,24 @@ fn fake_cli() {
             }
             _ => reply(json!({})),
         }
+        if declines {
+            say(requesting());
+            say(refused_by("<synthetic>", ERROR));
+            std::process::exit(3)
+        }
     }
+    last_words.into_iter().for_each(say);
     if let Some(look) = look {
         // Long enough to tell its input's end from its own.
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(look.join("ended"), "").unwrap();
     }
+}
+
+/// What it prints right before it ends without having started.
+fn another_account() -> Value {
+    json!({ "type": "result", "is_error": true, "num_turns": 0,
+        "errors": ["This session was started with another account"] })
 }
 
 /// A model Claude went to that its list doesn't name.
@@ -6230,26 +6283,34 @@ async fn an_open_at_auto_needs_a_model_that_has_it() {
 #[tokio::test]
 async fn an_open_at_auto_goes_by_claudes_word_where_its_list_says_nothing() {
     let auto = Permission::Auto;
-    for (at, (kind, model, is_held)) in [
-        ("cli", UNLISTED, true),
-        ("no-autos", UNLISTED, true),
-        ("cli", NO_AUTO, false),
-        ("checks-late", NO_AUTO, false),
-        ("names-another", UNLISTED, false),
-        ("mute-auto", UNLISTED, false),
+    let refused = Some(LACKS_AUTO);
+    // Nobody said no.
+    let unanswered = Some("Claude Code didn't change the permission: Claude Code didn't answer.");
+    let another = "Claude Code didn't start: This session was started with another account";
+    for (at, (kind, model, error)) in [
+        ("cli", UNLISTED, None),
+        ("no-autos", UNLISTED, None),
+        ("cli", NO_AUTO, refused),
+        ("checks-late", NO_AUTO, refused),
+        ("names-another", UNLISTED, refused),
+        ("mute-auto", UNLISTED, unanswered),
+        ("ends-at-auto", UNLISTED, unanswered),
+        ("ends-at-auto-and-says-why", UNLISTED, Some(another)),
         // Nobody could look, and this one the list names.
-        ("unlisted", UNLISTED, false),
-        ("no-autos", "default", false),
-        ("no-autos", "", false),
+        ("unlisted", UNLISTED, refused),
+        ("no-autos", "default", refused),
+        ("no-autos", "", refused),
     ]
     .into_iter()
     .enumerate()
     {
-        let version = format!("2.9.{}", 60 + at);
+        let version = format!("2.9.{}", 160 + at);
+        let is_held = error.is_none();
         let opened = Fake::try_model(kind, model, auto, &version).await;
         let Auto::For(known) = Auto::known_to(Asker::Page, &version) else {
+            let said = opened.err().map(|e| e.to_string());
             assert!(!is_held, "{kind} {model}");
-            assert_eq!(opened.err().unwrap().to_string(), LACKS_AUTO);
+            assert_eq!(said.as_deref(), error, "{kind} {model}");
             continue;
         };
         assert_eq!(
@@ -6258,7 +6319,8 @@ async fn an_open_at_auto_goes_by_claudes_word_where_its_list_says_nothing() {
             "{kind} {model}"
         );
         if !is_held {
-            assert_eq!(opened.err().unwrap().to_string(), LACKS_AUTO, "{kind}");
+            let said = opened.err().map(|e| e.to_string());
+            assert_eq!(said.as_deref(), error, "{kind}");
             continue;
         }
         let mut fake = opened.unwrap();
@@ -6268,6 +6330,29 @@ async fn an_open_at_auto_goes_by_claudes_word_where_its_list_says_nothing() {
         assert!(names.contains(&model.to_string()), "{kind}");
         assert_eq!(changes_heard(&fake.ask("Hello").await), ["auto"]);
     }
+}
+
+/// The yes can be about the one it went to, so it is remembered for neither. The session opens.
+#[tokio::test]
+async fn a_yes_to_auto_during_a_switch_is_remembered_for_no_model() {
+    let (auto, before) = (Permission::Auto, "claude-opus-5");
+    let mut fake = Fake::with_model("switches-at-auto", before, auto, "2.9.180").await;
+    assert!(fake.capabilities.permissions.contains(&auto));
+    let offered = fake.capabilities.auto_models.clone().unwrap();
+    assert!(offered.contains(&before.to_string()), "{offered:?}");
+    let Auto::For(known) = Auto::known_to(Asker::Page, "2.9.180") else {
+        panic!("its list is known")
+    };
+    assert!(!known.iter().any(|one| one == before || one == UNLISTED));
+    fake.settings.model = UNLISTED.into();
+    assert_eq!(changes_heard(&fake.ask("Hello").await), ["auto", "auto"]);
+    let Auto::For(known) = Auto::known_to(Asker::Page, "2.9.180") else {
+        panic!("its list is known")
+    };
+    assert!(
+        known.contains(&UNLISTED.to_string()),
+        "asked again: {known:?}"
+    );
 }
 
 #[tokio::test]
@@ -6852,8 +6937,14 @@ fn a_block_that_says_who_answers_is_no_item() {
 const ERROR: &str = "No pineapple for you";
 
 fn no_fallback() -> Value {
+    refuses(json!("u1"))
+}
+
+/// `message` = the user's message it is about, as the CLI says itself; `null` for a turn that
+/// nobody's message began.
+fn refuses(message: Value) -> Value {
     json!({ "type": "system", "subtype": "model_refusal_no_fallback",
-        "original_model": "claude-fable-5-2", "refused_user_message_uuid": "u1" })
+        "original_model": "claude-fable-5-2", "refused_user_message_uuid": message })
 }
 
 /// An answer that ends as a refusal: a model's own, or the CLI's frame for an error.
@@ -7015,8 +7106,18 @@ fn a_message_that_was_answered_after_all_is_not_marked() {
             played.json(frame.clone());
         }
         assert_eq!(played.ends(), [(Outcome::Done, None, vec![])], "{name}");
-        let is_mark = |event: &DriverEvent| matches!(event, DriverEvent::Withheld { .. });
-        assert!(!played.events().iter().any(is_mark), "{name}");
+        let mut is_held = false;
+        for event in played.events() {
+            is_held = match event {
+                DriverEvent::Withheld { .. } => true,
+                DriverEvent::NotWithheld => {
+                    assert!(is_held, "{name}: nothing to take back");
+                    false
+                }
+                _ => is_held,
+            };
+        }
+        assert!(!is_held, "{name}");
         let is_text = |item: &&Item| matches!(item, Item::Text { .. });
         let texts = played.items().iter().filter(is_text).count();
         assert_eq!(texts, usize::from(frames.contains(&words())), "{name}");
@@ -7031,7 +7132,8 @@ fn a_message_that_was_answered_after_all_is_not_marked() {
         ends_declined(json!({ "user_message_uuids": ["other"] })),
         answers(&["u1"]),
     ];
-    assert_eq!(led_to("in front", &in_front), ["Done None []"]);
+    let taken_back = ["withheld Flagged", "not withheld", "Done None []"];
+    assert_eq!(led_to("in front", &in_front), taken_back);
     // Another failure, whatever its words say.
     let mut other = error();
     other["message"]["stop_reason"] = json!("stop_sequence");
@@ -7040,6 +7142,88 @@ fn a_message_that_was_answered_after_all_is_not_marked() {
         led_to("another failure", &[other, ends]),
         [r#"Failed Some("Claude's safety check flagged this message") []"#]
     );
+}
+
+/// How the turn goes on from there can be a Stop, a quit or the end of the process, and none of them
+/// has a result.
+#[test]
+fn a_flagged_message_is_marked_as_soon_as_claude_says_so() {
+    let error = || refused_by("<synthetic>", ERROR);
+    let marks = |played: &mut Played, frame: Value| -> Vec<String> {
+        let events = played.json(frame).into_iter();
+        let marks = events.filter_map(|event| match event["kind"].as_str()? {
+            "withheld" => Some(event["why"].as_str()?.to_string()),
+            kind @ ("notWithheld" | "turnDone" | "steerRead") => Some(kind.to_string()),
+            _ => None,
+        });
+        marks.collect()
+    };
+    let none: &[&str] = &[];
+
+    let mut played = started();
+    for (frame, expected) in [
+        (asking(&["u1"]), none),
+        (no_fallback(), &["flagged"]),
+        (error(), none),
+        // The CLI tries again, and this one is flagged too.
+        (asking(&["u1"]), &["notWithheld"]),
+        (error(), &["flagged"]),
+        (ends_declined(json!({})), &["flagged", "turnDone"]),
+    ] {
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+
+    // A turn of the CLI's own in front of ours names nothing of ours, and ours is still to come.
+    let mut played = started();
+    for (frame, expected) in [
+        (requesting(), none),
+        (refuses(Value::Null), none),
+        (error(), none),
+        (ends_declined(json!({ "user_message_uuids": null })), none),
+    ] {
+        // Its result says whose it is by its origin.
+        let mut frame = frame;
+        if frame["type"] == "result" {
+            frame["origin"] = json!({ "kind": "task-notification" });
+        }
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+    assert_eq!(marks(&mut played, asking(&["u1"])), none);
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+
+    // The refusal says itself whose it is, whatever the request before it named. Claude has read
+    // the steer that it names.
+    for (request, message, expected) in [
+        (requesting(), json!("u1"), &["flagged"][..]),
+        (requesting(), json!("other"), none),
+        (requesting(), json!("s"), &["steerRead"]),
+        (requesting(), Value::Null, none),
+        (asking(&["u1"]), json!("s"), &["steerRead", "flagged"]),
+        (asking(&["u1"]), Value::Null, &["flagged"]),
+        (
+            json!({ "type": "system", "subtype": "none" }),
+            json!("other"),
+            none,
+        ),
+    ] {
+        let mut played = started();
+        played.act(&sends("s"));
+        played.json(request.clone());
+        let refusal = refuses(message.clone());
+        assert_eq!(marks(&mut played, refusal), expected, "{request} {message}");
+    }
+
+    // The Stop took ours out of the queue while that one ran, before any request said whose it is.
+    let mut played = started();
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+    interrupts(&mut played);
+    let ended = marks(&mut played, cancelled(&["u1"]));
+    assert_eq!(ended, ["notWithheld", "turnDone"]);
+
+    // No turn runs.
+    let mut played = started();
+    played.json(answers(&["u1"]));
+    assert_eq!(marks(&mut played, no_fallback()), none);
 }
 
 #[test]
@@ -7096,6 +7280,7 @@ async fn a_flagged_message_leaves_none_of_its_files_readable() {
         ("declined", false),
         ("declined", true),
         ("declined and gone", false),
+        ("declined unnamed and gone", false),
     ] {
         let id = format!("{how} {known}");
         let mut fake = Fake::on("cli", &id, &file).await;
@@ -7104,24 +7289,115 @@ async fn a_flagged_message_leaves_none_of_its_files_readable() {
             fake.answered().await;
         }
         fake.turn_with(how, &file).await.unwrap();
-        let why = Withheld::Flagged;
-        fake.until(|event| *event == DriverEvent::Withheld { why })
-            .await;
-        // The end comes right behind it, from the process or because that is gone.
-        let next = fake.next().await;
-        let is_end = match &next {
+        fake.until(is_flagged).await;
+        let ended = |event: &DriverEvent| match event {
             DriverEvent::TurnDone {
                 outcome, unread, ..
             } => how == "declined" && (*outcome, *unread) == (Outcome::Failed, false),
-            DriverEvent::Exited { .. } => how == "declined and gone",
+            DriverEvent::Exited { .. } => how.ends_with("and gone"),
             _ => false,
         };
-        assert!(is_end, "{id}: {next:?}");
+        fake.until(ended).await;
         assert_eq!(fake.may_read(&file), known, "{id}");
         fake.claude.close().await;
         let next = Fake::on("cli", &id, &file).await.reads().await;
         assert_eq!(next, known, "{id}, on the next connection");
     }
+}
+
+fn is_flagged(event: &DriverEvent) -> bool {
+    let why = Withheld::Flagged;
+    *event == DriverEvent::Withheld { why }
+}
+
+/// A second try would need them.
+#[tokio::test]
+async fn the_files_of_a_flagged_message_stay_until_nothing_can_answer_it() {
+    let (_folder, file) = binary_file();
+    let mut fake = Fake::on("cli", "flagged, closed", &file).await;
+    fake.turn_with("declined and waits", &file).await.unwrap();
+    fake.until(is_flagged).await;
+    assert!(fake.may_read(&file));
+    fake.claude.close().await;
+    let next = Fake::on("cli", "flagged, closed", &file).await;
+    assert!(!{ next }.reads().await);
+
+    // Once it is being closed, nobody hears that the process begins again.
+    let id = "flagged, closed, tried again";
+    let mut fake = Fake::on("cli", id, &file).await;
+    fake.turn_with("declined and tries again", &file)
+        .await
+        .unwrap();
+    fake.until(is_flagged).await;
+    fake.claude.close().await;
+    assert!(!super::attached_to(id).holds(&file));
+    assert!(!{ Fake::on("cli", id, &file).await }.reads().await);
+}
+
+/// Claude had read the message that brought the file, and one that came later is flagged.
+#[tokio::test]
+async fn a_flagged_turn_takes_back_the_files_of_every_message_in_it() {
+    let (_folder, file) = binary_file();
+    for (how, known) in [
+        ("declined and gone", false),
+        ("declined and gone", true),
+        // Only the refusal says that Claude read it.
+        ("declined unnamed and gone", false),
+        ("declined and waits", false),
+    ] {
+        let id = format!("steered: {how} {known}");
+        let mut fake = Fake::on("cli", &id, &file).await;
+        if known {
+            fake.turn_with("Hello", &file).await.unwrap();
+            fake.answered().await;
+        }
+        fake.turn("wait", None).await.unwrap();
+        fake.steer_with(how, &file).await.unwrap();
+        fake.until(is_flagged).await;
+        if how.ends_with("and gone") {
+            fake.ends().await;
+            assert_eq!(fake.may_read(&file), known, "{id}");
+        }
+        fake.claude.close().await;
+        let next = Fake::on("cli", &id, &file).await.reads().await;
+        assert_eq!(next, known, "{id}, on the next connection");
+    }
+}
+
+/// The process ends in a turn that Claude began by itself, with ours waiting behind it.
+#[tokio::test]
+async fn the_clis_own_flagged_turn_marks_no_message_of_ours() {
+    let (_folder, file) = binary_file();
+    let mut fake = Fake::on("cli", "flagged in front", &file).await;
+    fake.turn_with("declined in front", &file).await.unwrap();
+    let mut events = Vec::new();
+    while !matches!(events.last(), Some(DriverEvent::Exited { .. })) {
+        events.push(fake.next().await);
+    }
+    let is_note = |event: &DriverEvent| matches!(event, DriverEvent::Note { code, .. } if code == "modelRefused");
+    assert!(events.iter().any(is_note), "{events:?}");
+    assert!(!events.iter().any(is_flagged), "{events:?}");
+}
+
+/// Whoever opens the connection hears of its end first, and then nobody asks the driver any more.
+#[tokio::test]
+async fn a_turn_that_is_flagged_while_the_connection_opens_is_marked() {
+    let settings = fake_settings(Permission::AskAll);
+    let request = fake_request("declines", &settings, Some("s1"));
+    let args = launch_args(&settings, Start::Resume("s1"), None, &[]).unwrap();
+    let setup = super::setup(&request.launch, &settings, "flagged early", Some("s1"));
+    let (sink, mut events) = DriverSink::channel();
+    let wire = Wire::start(&request.launch, args, Mapper::new(setup), sink);
+    let wire = wire.await.unwrap();
+    let request = json!({ "subtype": "initialize" });
+    wire.control(request, HANG_GUARD).await.unwrap();
+    let mut heard = Vec::new();
+    while !heard.iter().any(is_flagged) {
+        let event = tokio::time::timeout(HANG_GUARD, events.recv()).await;
+        heard.push(event.expect("an event in time").unwrap());
+    }
+    let is_start = |event: &DriverEvent| matches!(event, DriverEvent::TurnStarted { .. });
+    assert_eq!(heard.iter().filter(|event| is_start(event)).count(), 1);
 }
 
 #[test]

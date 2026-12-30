@@ -146,6 +146,7 @@ impl<H: Host> Actor<H> {
                 }))
             }
             Move::Back { to, restore_files } => {
+                let alone = Arc::clone(&self.alone);
                 let kept = self.kept_turns(to.as_deref())?;
                 let last = self.session.turns.last();
                 let restore = (restore_files && last.is_some())
@@ -171,6 +172,7 @@ impl<H: Host> Actor<H> {
                             return Done::Moved(Moved::Back(Err(e)));
                         }
                     }
+                    let _alone = alone.lock().await;
                     let mut left = Vec::new();
                     for (agent, known) in agents {
                         let mut memory = None;
@@ -223,12 +225,8 @@ impl<H: Host> Actor<H> {
         let turns = &self.session.turns;
         let at = turns.iter().position(|turn| turn.id == turn_id)?;
         let (earlier, turn) = (&turns[..at], &turns[at]);
-        let is_users = matches!(
-            turn.trigger,
-            Trigger::User | Trigger::Queue | Trigger::Schedule
-        );
         let conversation = self.session.record.conversations.get(&turn.agent)?;
-        if !is_users || !is_forgettable(turn) || conversation.native_id.is_none() {
+        if !is_forgettable(turn) || conversation.native_id.is_none() {
             return None;
         }
         // The same as for a move of the user's: no process starts in a folder that goes away.
@@ -238,7 +236,7 @@ impl<H: Host> Actor<H> {
         let own = own.filter(|one| one.agent == turn.agent && was_asked(one));
         let mut between = own.take_while(|one| point.is_none_or(|point| point.id != one.id));
         let loses_nothing = match point {
-            Some(_) => between.all(did_nothing),
+            Some(_) => between.all(|turn| was_sent(turn) && did_nothing(turn)),
             None => between.all(is_forgettable),
         };
         loses_nothing.then(|| Move::Forget {
@@ -256,7 +254,8 @@ impl<H: Host> Actor<H> {
             && (self.work.as_ref()).is_none_or(|work| work.job == Job::Move)
     }
 
-    /// The agent's memory stays as it was: the move only ever works on a copy of it.
+    /// The agent's memory stays as it was: the one agent whose driver marks a turn as flagged moves
+    /// in a copy of it. For one that goes back in place, `remembers` would have to come first.
     pub(super) fn give_up_forgetting(&mut self) {
         let Some(Move::Forget { agent, .. }) = self.moving.as_ref().map(|moving| &moving.to) else {
             return;
@@ -483,24 +482,33 @@ pub(super) fn last_point(turns: &[Turn], agent: Agent) -> Option<&Turn> {
 
 /// The agent's memory of the turn is its message, which was flagged, and nothing worth keeping.
 fn is_forgettable(turn: &Turn) -> bool {
-    turn.withheld == Some(Withheld::Flagged) && did_nothing(turn)
+    turn.withheld == Some(Withheld::Flagged) && was_sent(turn) && did_nothing(turn)
 }
 
-/// No tool ran, no subagent, and no steer was read. A plan, a task list and an answer to a question
-/// come from a tool that has no row of its own.
+/// The CLI didn't begin it by itself. What it was told then, such as what a task in the background
+/// came to, is in its agent's memory alone.
+fn was_sent(turn: &Turn) -> bool {
+    !matches!(turn.trigger, Trigger::Agent | Trigger::Unknown)
+}
+
+/// No tool with a row ran, no subagent, and no steer was read. A plan, a task list and an answer to
+/// a question come from a tool that has no row of its own. A lookup that has none either, such as
+/// `ToolSearch` or `TaskGet`, can have run: nothing worth keeping is lost with it.
 fn did_nothing(turn: &Turn) -> bool {
-    turn.items.iter().all(|item| {
-        matches!(
-            item,
-            Item::Text { .. }
-                | Item::Reasoning { .. }
-                | Item::Note { .. }
-                | Item::Steer {
-                    state: SteerState::Returned,
-                    ..
-                }
-        )
-    })
+    turn.items.iter().all(is_nothing)
+}
+
+pub(super) fn is_nothing(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Text { .. }
+            | Item::Reasoning { .. }
+            | Item::Note { .. }
+            | Item::Steer {
+                state: SteerState::Returned,
+                ..
+            }
+    )
 }
 
 /// The newest plan still shown, as the current one, when every plan still shown was replaced by

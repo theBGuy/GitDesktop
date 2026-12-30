@@ -47,9 +47,11 @@ impl<H: Host> Actor<H> {
                     before: None,
                 })
             }
-            DriverEvent::Withheld { why } => {
-                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.takes_events()) {
-                    turn.withheld = Some(why);
+            DriverEvent::Withheld { why } => self.withhold(Some(why)),
+            DriverEvent::NotWithheld => self.withhold(None),
+            DriverEvent::EndedInFront => {
+                if let Some(turn) = &mut self.turn {
+                    turn.outlived_others = true;
                 }
                 Ok(())
             }
@@ -134,10 +136,42 @@ impl<H: Host> Actor<H> {
             }
             DriverEvent::NativeTurn { .. }
             | DriverEvent::Withheld { .. }
+            | DriverEvent::NotWithheld
+            | DriverEvent::EndedInFront
             | DriverEvent::TurnDone { .. }
             | DriverEvent::Note { .. } => true,
             _ => false,
         }
+    }
+
+    /// What the running turn's message is held back for, as far as that is known by now. The agent
+    /// can still go on with a flagged one, so nothing but what others are told goes by it before
+    /// the turn is over.
+    fn withhold(&mut self, why: Option<Withheld>) -> AppResult<()> {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.takes_events()) {
+            turn.withheld = why;
+        }
+        self.log_mark()
+    }
+
+    /// The log says so too, where a side chat reads it.
+    pub(super) fn log_mark(&mut self) -> AppResult<()> {
+        let Some(turn) = self.turn.as_ref().filter(|turn| turn.takes_events()) else {
+            return Ok(());
+        };
+        let why = turn.withheld;
+        // That one's turn ends with the driver's next word.
+        let is_over = why == Some(Withheld::Hook);
+        let logged = self.turn_record(&turn.id);
+        let logged = logged.filter(|turn| turn.withheld != why && !is_over);
+        let Some(turn) = logged.cloned() else {
+            return Ok(());
+        };
+        let turn = Turn {
+            withheld: why,
+            ..turn
+        };
+        self.record(SessionEvent::TurnStarted { turn })
     }
 
     /// The same words in the same turn say nothing new.
@@ -188,6 +222,13 @@ impl<H: Host> Actor<H> {
             } => self.seen.get(parent).cloned(),
             _ => None,
         }
+    }
+
+    /// Not a step of an earlier turn's, which goes on in the background.
+    pub(super) fn is_of_running(&self, item: &Item) -> bool {
+        let known = item.id().and_then(|id| self.seen.get(id)).cloned();
+        let owner = known.or_else(|| self.turn_of_parent(item));
+        owner.is_none_or(|id| self.is_current(&id))
     }
 
     /// Where a subagent belongs that begins while no turn runs. It doesn't say who started it,

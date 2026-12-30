@@ -1,5 +1,6 @@
 //! The connection to the agent, and the calls on it: one at a time.
 
+use super::moves::is_nothing;
 use super::*;
 
 /// How long the call for a steer may take. More than a driver with limits of its own waits in
@@ -87,9 +88,9 @@ pub(super) async fn ask(
 }
 
 impl<H: Host> Actor<H> {
-    pub(super) fn start_call(&mut self) {
+    pub(super) fn start_call(&mut self) -> AppResult<()> {
         if self.call.is_some() {
-            return;
+            return Ok(());
         }
         while let Some(mut next) = self.asks.pop_front() {
             if let Ask::Adjust {
@@ -104,6 +105,27 @@ impl<H: Host> Actor<H> {
                     continue;
                 }
             }
+            let Some(connection) = &self.connection else {
+                self.give_up(next);
+                continue;
+            };
+            let model = connection.model();
+            let mut tells = match &mut next {
+                Ask::Start { input, .. } => Some(&mut input.settings),
+                Ask::Configure { settings, .. } => Some(settings),
+                Ask::Adjust { settings, .. } => settings.as_mut(),
+                _ => None,
+            };
+            self.may_set_model = tells.as_ref().is_some_and(|told| self.may_set_model(told));
+            // The agent can have gone to another model that nobody here has heard of yet. A call
+            // that brings none would take the old one back.
+            if let (Some(told), Some(model), false) = (&mut tells, model, self.may_set_model) {
+                if told.model != model {
+                    told.model.clone_from(&model);
+                    self.model_switched(model)?;
+                }
+            }
+            let tells = tells.cloned();
             let Some(connection) = self.connection.take() else {
                 self.give_up(next);
                 continue;
@@ -122,15 +144,7 @@ impl<H: Host> Actor<H> {
                 } => Some(id.clone()),
                 _ => None,
             };
-            let tells = match &next {
-                Ask::Start { input, .. } => Some(&input.settings),
-                Ask::Configure { settings, .. } => Some(settings),
-                Ask::Adjust { settings, .. } => settings.as_ref(),
-                _ => None,
-            };
-            let tells = tells.cloned();
             self.switched = None;
-            self.may_set_model = tells.as_ref().is_some_and(|told| self.may_set_model(told));
             let (cancel, cancelled) = oneshot::channel();
             self.call = Some(CallInFlight {
                 cancel: Some(cancel),
@@ -138,8 +152,9 @@ impl<H: Host> Actor<H> {
                 tells,
                 future: Box::pin(ask(connection, next, cancelled)),
             });
-            return;
+            return Ok(());
         }
+        Ok(())
     }
 
     /// The driver has said that it has these, now or for the next turn.
@@ -298,8 +313,32 @@ impl<H: Host> Actor<H> {
                         turn.withheld = Some(why);
                     }
                 }
+                DriverEvent::NotWithheld if is_running && !is_in_front => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.withheld = None;
+                    }
+                }
+                DriverEvent::EndedInFront if is_running => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.outlived_others = true;
+                    }
+                }
+                DriverEvent::SteerRead { .. } if is_running && !is_in_front => {
+                    self.did.push(event);
+                }
+                DriverEvent::Item { ref item } if is_running && !is_in_front => {
+                    if !is_nothing(item) && self.is_of_running(item) {
+                        self.did.push(event);
+                    }
+                }
                 DriverEvent::TurnStarted { .. } => is_in_front = is_running,
-                DriverEvent::TurnDone { .. } if is_in_front => is_in_front = false,
+                DriverEvent::TurnDone { .. } if is_in_front => {
+                    is_in_front = false;
+                    // As with `EndedInFront`: the agent's memory alone has what it was about.
+                    if let Some(turn) = &mut self.turn {
+                        turn.outlived_others = true;
+                    }
+                }
                 DriverEvent::TurnDone { .. } => is_running = false,
                 DriverEvent::SteerRefused { item_id } => self.refused.push(item_id),
                 _ => {}

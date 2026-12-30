@@ -7,6 +7,7 @@ use super::steers::tell;
 use super::*;
 use crate::live::contract::GoalState;
 use crate::live::goal;
+use crate::live::manager::standing::when_cut_off;
 
 impl<H: Host> Actor<H> {
     pub(super) async fn command(&mut self, command: Command) -> AppResult<()> {
@@ -335,12 +336,12 @@ impl<H: Host> Actor<H> {
             if turn.outcome.is_none() {
                 events.push(SessionEvent::TurnEnded {
                     turn_id: turn.id.clone(),
-                    outcome: Outcome::Interrupted,
+                    outcome: when_cut_off(turn.withheld),
                     error: None,
                     usage: None,
                     cost_usd: None,
                     ended_at: None,
-                    withheld: None,
+                    withheld: turn.withheld,
                 });
             }
         }
@@ -807,7 +808,7 @@ impl<H: Host> Actor<H> {
         let result = match &mut self.turn {
             // The user's Stop holds, however soon after it the app quits.
             Some(turn) if turn.stopping => self.finish(End::plain(Outcome::Stopped)),
-            // Its driver was about to end it: its message was held back.
+            // Its message was held back, so it isn't one to continue.
             Some(turn) if turn.withheld.is_some() => self.finish(End::plain(Outcome::Failed)),
             // Any other is left without an end, so that it can be continued.
             Some(turn) => {

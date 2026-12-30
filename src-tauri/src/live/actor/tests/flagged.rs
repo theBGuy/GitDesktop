@@ -7,7 +7,7 @@ use super::order::with_a_word_everywhere;
 use super::*;
 use crate::live::asks_text;
 use crate::live::claude::tests::{look_launch, NO_AUTO, UNLISTED, VERSION};
-use crate::live::contract::GoalState;
+use crate::live::contract::{GoalState, GoalWhy};
 
 const NONE: &[&str] = &[];
 const LEVEL: &[&str] = &["permission"];
@@ -35,6 +35,16 @@ impl Rig {
     async fn models(&self) -> (String, String) {
         let now = self.look().await;
         (now.record.model, now.turns.last().unwrap().model.clone())
+    }
+
+    /// The model that came with the last message.
+    fn told_model(&self) -> String {
+        let calls = self.script.calls().into_iter().rev();
+        let mut models = calls.filter_map(|call| match call {
+            Call::StartTurn { model, .. } => Some(model),
+            _ => None,
+        });
+        models.next().expect("a message went out")
     }
 
     fn settings_told(&self) -> Vec<TurnSettings> {
@@ -143,6 +153,116 @@ async fn a_model_picked_meanwhile_stays_the_users() {
         let after = rig.over_again().await.logged().record;
         assert_eq!((&*after.model, after.agent), ("m2", before.agent));
     }
+}
+
+/// Its change waits behind another one, and what it names can be what the agent has right now.
+#[tokio::test]
+async fn a_pick_on_its_way_stays_the_users_whatever_the_agent_has() {
+    // Back to where it was, while the agent goes on to a third one.
+    let rig = Rig::working().await;
+    rig.script.hold("configure");
+    let first = rig.change(json!({ "model": "b" }));
+    rig.configured(1).await;
+    let second = rig.change(json!({ "model": "m" }));
+    // The switch comes behind it.
+    until(&rig.page.changed, "the second pick", || {
+        (rig.logged().record.model == "m").then_some(())
+    })
+    .await;
+    rig.switches("c").await;
+    rig.look().await;
+    rig.script.set_model("c");
+    rig.script.release("configure");
+    first.await.unwrap();
+    assert_eq!(rig.configured(2).await.model, "m", "it still goes out");
+    rig.script.set_model("m");
+    rig.script.release("configure");
+    second.await.unwrap();
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await.0, "m");
+    rig.finish(1).await;
+    rig.emit(cli_turn(None)).await;
+    assert_eq!(rig.models().await, pair("m", "m"));
+
+    // The agent goes there by itself and back again, before it answers.
+    for (has, marks) in [("b", NONE), ("m", &["model"][..])] {
+        let rig = Rig::working().await;
+        rig.script.hold("configure");
+        let pick = rig.change(json!({ "model": "b" }));
+        rig.configured(1).await;
+        rig.switches("b").await;
+        rig.switches("m").await;
+        rig.look().await;
+        rig.script.set_model(has);
+        rig.script.release("configure");
+        pick.await.unwrap();
+        rig.marks(marks).await;
+        assert_eq!(rig.models().await.0, "b", "the agent has {has}");
+    }
+}
+
+/// The driver has read of it, and its word is still on its way to the session.
+#[tokio::test]
+async fn a_call_without_a_model_never_takes_the_old_one_back() {
+    // A change of the effort alone.
+    let rig = Rig::working().await;
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let change = rig.change(json!({ "effort": "low" }));
+    let told = rig.configured(1).await;
+    assert_eq!((&*told.model, &*told.effort), ("x", "low"));
+    rig.switches("x").await;
+    rig.script.release("configure");
+    assert_eq!(change.await.unwrap().now, ["effort"]);
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await, pair("x", "m"));
+
+    // A message, and one with other settings than the driver has.
+    for effort in [None, Some("low")] {
+        let rig = Rig::working().await;
+        rig.finish(1).await;
+        rig.page.phase(Phase::Idle).await;
+        if let Some(effort) = effort {
+            // The driver doesn't take it now, so the message asks for it once more.
+            rig.script.set_applied(Applied::Reopen);
+            rig.configure(json!({ "effort": effort })).await.unwrap();
+        }
+        rig.script.set_applied(Applied::Now);
+        rig.script.set_model("x");
+        rig.started("two").await;
+        assert_eq!(rig.told_model(), "x", "with {effort:?}");
+        let told = rig.settings_told();
+        assert_eq!(told.len(), if effort.is_some() { 2 } else { 0 });
+        assert!(told.get(1).is_none_or(|told| told.model == "x"));
+        rig.switches("x").await;
+        rig.heard().await;
+        rig.marks(NONE).await;
+        assert_eq!(rig.models().await.0, "x");
+    }
+
+    // At Auto the level is asked for with it.
+    let rig = Rig::at_auto(Agent::Claude).await;
+    rig.script.set_model("x");
+    let change = rig.configure(json!({ "effort": "low" })).await.unwrap();
+    assert_eq!(change.now, ["effort"]);
+    rig.switches("x").await;
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await.0, "x");
+    let told = rig.settings_told();
+    let is_so = |told: &TurnSettings| (&*told.model, told.permission) == ("x", Permission::Auto);
+    assert!(told.len() > 2 && told[1..].iter().all(is_so), "{told:?}");
+
+    // A pick is one, whatever the driver has by then.
+    let rig = Rig::working().await;
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m2" }));
+    assert_eq!(rig.configured(1).await.model, "m2");
+    rig.switches("x").await;
+    rig.script.set_model("m2");
+    rig.script.release("configure");
+    pick.await.unwrap();
+    assert_eq!(rig.models().await.0, "m2");
 }
 
 /// The driver knows which of the two came last: the model that a change brought, or the one the
@@ -324,8 +444,32 @@ async fn a_switch_while_the_connection_opens_is_heard() {
     rig.asked(1).await;
     rig.heard().await;
     assert_eq!(rig.models().await, pair("x", "m"));
-    // This message was prepared with the old one.
-    rig.marks(&["model"]).await;
+    // This message was prepared with the old one, which nobody picked.
+    assert_eq!(rig.told_model(), "x");
+    rig.marks(NONE).await;
+}
+
+/// It waits for a change that is still on its way, or for the connection's settings.
+#[tokio::test]
+async fn a_prepared_message_goes_with_the_model_the_agent_went_to() {
+    for (pick, expected) in [("m", "x"), ("m2", "m2")] {
+        let rig = Rig::working().await;
+        rig.finish(1).await;
+        rig.script.set_applied(Applied::Reopen);
+        let pick = json!({ "effort": "low", "model": pick });
+        rig.configure(pick).await.unwrap();
+        rig.script.set_applied(Applied::Now);
+        rig.script.hold("configure");
+        rig.send_and_forget("two");
+        assert_eq!(rig.configured(2).await.effort, "low");
+        rig.switches("x").await;
+        rig.look().await;
+        rig.script.set_model(expected);
+        rig.script.release("configure");
+        rig.asked(2).await;
+        assert_eq!(rig.told_model(), expected);
+        assert_eq!(rig.models().await.0, expected);
+    }
 }
 
 #[tokio::test]
@@ -415,6 +559,8 @@ async fn a_session_at_auto_opens_again_with_the_model_claude_went_to() {
     let lacks = "Claude Code can't run this session at “Auto”.";
     for (kind, model, version, error) in [
         ("switches", UNLISTED, "2.9.70", None),
+        // Its list has no Auto at all. The session offers it all the same (`previews` below) as long
+        // as the app's own look at the models hasn't answered.
         ("no-autos", UNLISTED, "2.9.71", None),
         ("switches", NO_AUTO, "2.9.72", Some(lacks)),
     ] {
@@ -449,14 +595,19 @@ async fn a_session_at_auto_opens_again_with_the_model_claude_went_to() {
 const FLAGGED: &str = "(Claude's safety check stopped this message, so it was not answered)";
 const CHANGED: &str = "(Files were changed before that.)";
 
+/// Claude says so before the turn is over, and can go on after it.
+fn flagged_now() -> DriverEvent {
+    let why = Withheld::Flagged;
+    DriverEvent::Withheld { why }
+}
+
 /// How a turn ends whose message the safety check stopped.
 fn declined() -> [DriverEvent; 2] {
     let mut end = turn_done(Outcome::Failed);
     if let DriverEvent::TurnDone { error, .. } = &mut end {
         *error = Some("No pineapple".into());
     }
-    let why = Withheld::Flagged;
-    [DriverEvent::Withheld { why }, end]
+    [flagged_now(), end]
 }
 
 impl Rig {
@@ -650,6 +801,376 @@ async fn a_mark_counts_only_up_to_the_end_of_its_turn() {
     }
 }
 
+/// The agent goes on after it, and then the user stops.
+#[tokio::test]
+async fn a_mark_that_was_taken_back_counts_no_more() {
+    let taken_back = || vec![flagged_now(), DriverEvent::NotWithheld];
+    let again = || [taken_back(), vec![flagged_now()]].concat();
+    for in_a_call in [true, false] {
+        for (events, mark) in [(taken_back(), None), (again(), Some(Withheld::Flagged))] {
+            let rig = Rig::stopped_ahead_of(in_a_call, events).await;
+            assert_eq!(
+                rig.held_back_turns(),
+                [None, mark],
+                "in a call: {in_a_call}"
+            );
+        }
+    }
+
+    // The same where the actor has heard both by then.
+    let rig = Rig::that_goes_back().await;
+    rig.turned("one").await;
+    let two = rig.started("a pineapple").await;
+    rig.heard().await;
+    let marks = [None, Some(Withheld::Flagged)];
+    for (event, marks) in [
+        (flagged_now(), marks),
+        (DriverEvent::NotWithheld, [None; 2]),
+    ] {
+        rig.emit(event).await;
+        rig.look().await;
+        assert_eq!(rig.held_back_turns(), marks);
+        assert_eq!(rig.logged().turns[1].outcome, None, "it goes on");
+    }
+    rig.handle.stop().await.unwrap();
+    rig.host.fire(Timer::StopGrace).await;
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Stopped);
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.held_back_turns(), [None, None]);
+    assert_eq!(rig.memory(), memory("c1", &two));
+}
+
+/// None of these waits for what the agent's driver says at the turn's end.
+#[tokio::test]
+async fn a_turn_cut_off_after_the_refusal_is_flagged_all_the_same() {
+    for how in ["no answer to the Stop", "gone", "quit", "quit after a Stop"] {
+        let rig = Rig::that_goes_back().await;
+        let one = rig.turned("one").await;
+        let two = rig.started("a pineapple").await;
+        rig.emit(flagged_now()).await;
+        rig.look().await;
+        let quits = how.starts_with("quit");
+        if how.contains("Stop") {
+            rig.handle.stop().await.unwrap();
+        }
+        match how {
+            "gone" => rig.emit(exited("")).await,
+            "no answer to the Stop" => rig.host.fire(Timer::StopGrace).await,
+            _ => {}
+        }
+        if !quits {
+            rig.page.ended(2).await;
+            rig.page.phase(Phase::Idle).await;
+        }
+        let rig = rig.over_again().await;
+        let last = rig.logged().turns.pop().unwrap();
+        let outcome = match how.contains("Stop") {
+            true => Outcome::Stopped,
+            false => Outcome::Failed,
+        };
+        let ended = (last.withheld, last.outcome);
+        assert_eq!(ended, (Some(Withheld::Flagged), Some(outcome)), "{how}");
+        // A quit waits for no move.
+        let (memory_is, told) = match quits {
+            true => (memory("c1", &two), String::new()),
+            false => (memory("c2", &one), line_of(2)),
+        };
+        assert_eq!(rig.memory(), memory_is, "{how}");
+        assert_eq!(rig.tells_next().await, told, "{how}");
+    }
+}
+
+/// With Claude's own driver, from its lines to the log.
+#[tokio::test]
+async fn claudes_driver_marks_the_turn_before_its_end() {
+    for how in ["stop", "gone", "quit"] {
+        let rig = Rig::new(EDIT).await;
+        let launch = look_launch("cli", rig.root.path());
+        rig.host.world(|world| world.claude = Some(launch));
+        let gone = how == "gone";
+        let text = if gone {
+            "declined and gone"
+        } else {
+            "declined and waits"
+        };
+        rig.send_and_forget(text);
+        let is_marked = |event: &SessionEvent| match event {
+            SessionEvent::TurnStarted { turn } => turn.withheld,
+            _ => None,
+        };
+        rig.page.see("the mark", 1, is_marked).await;
+        if how == "stop" {
+            rig.handle.stop().await.unwrap();
+            rig.host.fire(Timer::StopGrace).await;
+        }
+        if how == "quit" {
+            rig.handle.shutdown().await;
+        } else {
+            rig.page.ended(1).await;
+            rig.page.phase(Phase::Idle).await;
+            // It had nothing before that message.
+            assert_eq!(rig.memory(), (None, None), "{how}");
+        }
+        assert_eq!(rig.held_back_turns(), [Some(Withheld::Flagged)], "{how}");
+        rig.handle.shutdown().await;
+    }
+}
+
+/// Only the refusal names the steer, and the process is gone before any result.
+#[tokio::test]
+async fn a_steer_that_claude_refused_was_read() {
+    let rig = Rig::new(EDIT).await;
+    let launch = look_launch("cli", rig.root.path());
+    rig.host.world(|world| world.claude = Some(launch));
+    rig.send_and_forget("wait");
+    let is_answered = |event: &SessionEvent| match event {
+        SessionEvent::ItemUpserted { item, .. } => matches!(item, Item::Text { .. }).then_some(()),
+        _ => None,
+    };
+    rig.page.see("an answer", 1, is_answered).await;
+    let sent = rig.send("declined unnamed and gone").await;
+    assert_eq!(sent, Sent::Steered);
+    rig.page.ended(1).await;
+    rig.page.phase(Phase::Idle).await;
+    let logged = rig.logged();
+    let turn = &logged.turns[0];
+    assert_eq!(turn.withheld, Some(Withheld::Flagged));
+    let steer = turn.items.iter().find_map(|item| match item {
+        Item::Steer { state, .. } => Some(*state),
+        _ => None,
+    });
+    assert_eq!(steer, Some(SteerState::Read));
+    assert_eq!(logged.queue, []);
+    assert_eq!(rig.memory().1.as_ref(), Some(&turn.id), "no going back");
+    rig.handle.shutdown().await;
+}
+
+/// Claude can begin a turn by itself before the connection is there for ours.
+#[tokio::test]
+async fn a_turn_flagged_while_the_connection_opens_is_marked() {
+    let rig = Rig::new(EDIT).await;
+    rig.script.hold("open");
+    rig.send_and_forget("one");
+    rig.script.called("open", 1).await;
+    for event in [cli_turn(Some("woke")), flagged_now(), exited("")] {
+        rig.emit(event).await;
+    }
+    // Ours goes back to the queue first.
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    let turns = rig.logged().turns;
+    let own = turns.iter().find(|turn| turn.trigger == Trigger::Agent);
+    assert_eq!(own.unwrap().withheld, Some(Withheld::Flagged));
+    rig.script.release("open");
+}
+
+/// The user stops while a call is under way, and the connection takes its time to close.
+#[tokio::test]
+async fn a_mark_that_nobody_had_heard_is_in_the_log_at_once() {
+    for (events, mark) in [
+        (vec![flagged_now()], Some(Withheld::Flagged)),
+        (vec![flagged_now(), DriverEvent::NotWithheld], None),
+    ] {
+        let rig = Rig::after_one().await;
+        rig.script.hold("startTurn");
+        rig.script.hold("close");
+        rig.send_and_forget("a pineapple");
+        rig.asked(2).await;
+        rig.look().await;
+        // The actor doesn't run between these lines.
+        for event in events {
+            rig.emit(event).await;
+        }
+        rig.handle.stop().await.unwrap();
+        rig.script.called("close", 1).await;
+        rig.handle.side(None).await.unwrap();
+        let two = rig.logged().turns.pop().unwrap();
+        assert_eq!((two.outcome, two.withheld), (None, mark));
+        rig.script.release("close");
+        rig.page.ended(2).await;
+        assert_eq!(rig.held_back_turns(), [None, mark]);
+    }
+}
+
+/// What the driver had said of the turn's work when the connection was given up.
+#[tokio::test]
+async fn work_that_nobody_had_heard_of_keeps_the_agents_memory() {
+    let in_front = || vec![DriverEvent::EndedInFront];
+    let told = || {
+        let report = text("w", "The report", true);
+        vec![cli_turn(Some("woke")), report, turn_done(Outcome::Done)]
+    };
+    for (what, hears, forgets, is_kept_later) in [
+        ("words", vec![text("h", "Half", true)], true, false),
+        ("a tool", vec![tool("t", "done")], false, true),
+        ("a tool that runs", vec![tool("t", "running")], false, true),
+        ("a plan", vec![plan_item()], false, true),
+        ("a steer", Vec::new(), false, true),
+        ("a turn in front", in_front(), false, false),
+        ("a turn in front, told", told(), false, false),
+    ] {
+        let rig = Rig::that_goes_back().await;
+        let one = rig.turned("one").await;
+        let two = rig.started("a pineapple").await;
+        rig.heard().await;
+        let mut hears = hears;
+        if what == "a steer" {
+            let item_id = rig.steered("a word").await;
+            hears.push(DriverEvent::SteerRead { item_id });
+        }
+        rig.look().await;
+        rig.handle.stop().await.unwrap();
+        rig.script.called("interrupt", 1).await;
+        rig.host.armed(Timer::StopGrace).await;
+        rig.look().await;
+        // The actor doesn't run between these lines.
+        for event in hears.into_iter().chain([flagged_now()]) {
+            rig.emit(event).await;
+        }
+        rig.host.fire(Timer::StopGrace).await;
+        rig.page.ended(2).await;
+        rig.page.phase(Phase::Idle).await;
+        let expected = match forgets {
+            true => memory("c2", &one),
+            false => memory("c1", &two),
+        };
+        assert_eq!(rig.memory(), expected, "{what}");
+        assert_eq!(rig.logged().queue, [], "{what}: nobody gets it again");
+        if is_kept_later {
+            // The turn itself says so from then on.
+            rig.flagged().await;
+            assert_eq!(rig.went_to(), Vec::<String>::new(), "{what}");
+        }
+    }
+}
+
+/// A step of an earlier turn's in the background says nothing of this one, and is over by then.
+#[tokio::test]
+async fn an_earlier_turns_step_that_nobody_had_heard_of_stays_unheard() {
+    let rig = Rig::that_goes_back().await;
+    rig.started("one").await;
+    rig.emit(tool("bg", "running")).await;
+    rig.finish(1).await;
+    rig.started("a pineapple").await;
+    rig.heard().await;
+    rig.look().await;
+    rig.handle.stop().await.unwrap();
+    rig.script.called("interrupt", 1).await;
+    rig.host.armed(Timer::StopGrace).await;
+    rig.look().await;
+    // The actor doesn't run between these lines.
+    for event in [tool("bg", "running"), flagged_now()] {
+        rig.emit(event).await;
+    }
+    rig.host.fire(Timer::StopGrace).await;
+    rig.page.ended(2).await;
+    rig.page.phase(Phase::Idle).await;
+    let logged = serde_json::to_value(rig.logged().turns).unwrap();
+    let steps = |turn: usize| logged[turn]["items"].as_array().unwrap().clone();
+    let bg: Vec<_> = steps(0)
+        .into_iter()
+        .filter(|i| i["type"] == "tool")
+        .collect();
+    assert_eq!(bg.len(), 1);
+    assert_ne!(bg[0]["status"], "running", "{bg:?}");
+    assert!(steps(1).iter().all(|item| item["type"] != "tool"));
+}
+
+/// A turn of the CLI's own that ended before ours began, and that only its driver knew of.
+#[tokio::test]
+async fn a_turn_that_ended_in_front_keeps_the_agents_memory() {
+    let rig = Rig::that_goes_back().await;
+    rig.turned("one").await;
+    let events = vec![text("w", "Good", true), DriverEvent::EndedInFront];
+    let two = rig.stops_after(Trigger::User, events).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.memory(), memory("c1", &two));
+    assert_eq!(rig.closed(), 0);
+}
+
+/// The app was killed. Nobody knows whether the message was answered in the end.
+#[tokio::test]
+async fn a_mark_outlives_a_crash() {
+    let rig = Rig::new(EDIT).await;
+    rig.turned("one").await;
+    let goal = json!({ "text": "A pineapple", "state": "active" });
+    rig.configure(json!({ "goal": goal })).await.unwrap();
+    rig.asked(2).await;
+    rig.emit(flagged_now()).await;
+    rig.look().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("s1")).unwrap();
+    for file in std::fs::read_dir(rig.root.path().join("s1")).unwrap() {
+        let file = file.unwrap();
+        if file.path().extension().is_some_and(|kind| kind == "jsonl") {
+            std::fs::copy(file.path(), root.path().join("s1").join(file.file_name())).unwrap();
+        }
+    }
+    let after = Rig::over(root, rig.script.clone()).await;
+    let standing = after.host.world(|world| world.standings.last().cloned());
+    let shown = standing.unwrap().summary.last.unwrap().outcome;
+    assert_eq!(shown, Outcome::Failed, "nobody drives it yet");
+    after.configure(json!({ "effort": "low" })).await.unwrap();
+    let session = after.logged();
+    let last = session.turns.last().unwrap();
+    let ended = (last.withheld, last.outcome);
+    let expected = (Some(Withheld::Flagged), Some(Outcome::Failed));
+    assert_eq!(ended, expected);
+    // As after a quit: neither the turn nor its goal goes on, with whichever agent.
+    let goal = session.record.goal.unwrap();
+    let ended = (goal.state, goal.why);
+    assert_eq!(ended, (GoalState::Stopped, Some(GoalWhy::Failed)));
+    assert!(after.handle.go_on().await.is_err());
+}
+
+/// A side chat reads the turn that still runs in the log, whenever it was opened.
+#[tokio::test]
+async fn a_side_chat_beside_a_flagged_turn_is_told_the_line() {
+    for case in ["opened after it", "opened before it", "answered after all"] {
+        let rig = Rig::new(EDIT).await;
+        rig.turned("one").await;
+        rig.started("a pineapple").await;
+        rig.emit(text("h", "Half a pineapple", true)).await;
+        rig.emit(tool("pineapple", "running")).await;
+        rig.emit(approval("pineapple?", None)).await;
+        let forked = async || rig.handle.side(None).await.unwrap();
+        let before = match case {
+            "opened before it" => Some(forked().await),
+            _ => None,
+        };
+        rig.emit(flagged_now()).await;
+        rig.look().await;
+        if case == "answered after all" {
+            rig.emit(DriverEvent::NotWithheld).await;
+            rig.look().await;
+        }
+        let forked = match before {
+            Some(forked) => forked,
+            None => forked().await,
+        };
+        let side = input(ForkKind::Side, ForkWorkspace::Share, None);
+        let record = forked.record(&side, "side".into(), 7, None).unwrap();
+        let dir = rig.root.path().join("side");
+        forked.create(&dir, &record).await.unwrap();
+        let script = Script::register(&record.conversations[&Agent::Claude].id);
+        // The parent goes on beside it.
+        let Rig { root, handle, .. } = rig;
+        let chat = Rig::at(root, script, "side").await;
+        chat.tells_the_real_history();
+        chat.started("what is this?").await;
+        let (text, turns) = chat.history(1).await;
+        if case == "answered after all" {
+            assert!(turns.contains("User: a pineapple"), "{turns}");
+            assert!(turns.contains("Half a pineapple"), "{turns}");
+            assert!(turns.ends_with("(not finished yet)"), "{turns}");
+        } else {
+            is_silent(&text);
+            let expected = format!("### Turn 1\nUser: one\n\n{}", line_of(2));
+            assert_eq!(turns, expected, "{case}");
+        }
+        handle.shutdown().await;
+    }
+}
+
 /// What a finished task said can be flagged too.
 #[tokio::test]
 async fn a_flagged_turn_of_the_clis_own_is_told_as_the_line() {
@@ -680,13 +1201,18 @@ async fn a_goal_ends_with_its_flagged_turn() {
     let goal = json!({ "text": "A pineapple", "state": "active" });
     rig.configure(json!({ "goal": goal })).await.unwrap();
     rig.asked(2).await;
-    let _gate = rig.gate_checkpoints();
+    rig.goes_back_to("c2");
+    let gate = rig.gate_checkpoints();
     for event in declined() {
         rig.emit(event).await;
     }
     rig.checkpoints_begun(2).await;
     let goal = rig.logged().record.goal.map(|goal| goal.state);
     assert_eq!(goal, Some(GoalState::Stopped), "while the turn is saved");
+    gate.add_permits(9);
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.went_to(), ["n1"]);
+    assert_eq!(rig.asks_so_far(), 2, "nothing is sent again");
 }
 
 #[tokio::test]
@@ -697,6 +1223,14 @@ async fn whoever_asked_hears_why_a_message_was_held_back() {
         let rig = Rig::was_asked().await;
         let [_, end] = declined();
         for event in [DriverEvent::Withheld { why }, end] {
+            rig.emit(event).await;
+        }
+        assert_eq!(rig.first().await, First::Failed(words.into()));
+
+        // Whatever a newer build let such a turn end as.
+        let rig = Rig::was_asked().await;
+        rig.emit(text("a", "A pineapple", true)).await;
+        for event in [DriverEvent::Withheld { why }, turn_done(Outcome::Done)] {
             rig.emit(event).await;
         }
         assert_eq!(rig.first().await, First::Failed(words.into()));
@@ -748,6 +1282,36 @@ impl Rig {
     fn goes_back_to(&self, id: &str) {
         self.script.set_rewinds(true);
         self.script.during("rewind", vec![native(id, true)]);
+    }
+
+    /// A copy that is asked for while a held move works on the agent's memory. Lets both go on.
+    async fn copied_behind_the_move(&self, turns: usize) -> fork::Forked {
+        let previewed = || self.host.world(|world| world.previewed.len());
+        let before = previewed();
+        let mut copying = Box::pin(self.handle.fork(None));
+        let asks = std::future::poll_fn(|cx| std::task::Poll::Ready(copying.as_mut().poll(cx)));
+        assert!(asks.await.is_pending());
+        // A side chat asks nothing of the agent. Its question came behind the copy's, so the copy
+        // has reached the actor, which gets to it before this goes on.
+        let side = tokio::time::timeout(HANG_GUARD, self.handle.side(None)).await;
+        assert_eq!(side.expect("at once").unwrap().turns.len(), turns);
+        assert_eq!(
+            previewed(),
+            before,
+            "opening a conversation begins with that"
+        );
+        self.script.release("rewind");
+        let forked = tokio::time::timeout(HANG_GUARD, copying).await;
+        let forked = forked.expect("it is answered").unwrap();
+        let names = self.script.names();
+        let from = names.iter().position(|name| *name == "rewind").unwrap();
+        assert_eq!(names[from..], ["rewind", "close", "open", "fork", "close"]);
+        forked
+    }
+
+    fn closed(&self) -> usize {
+        let calls = self.script.names();
+        calls.iter().filter(|name| **name == "close").count()
     }
 
     fn asks_so_far(&self) -> usize {
@@ -830,6 +1394,9 @@ async fn the_agent_forgets_a_message_that_was_flagged() {
         (Trigger::User, false),
         (Trigger::Queue, true),
         (Trigger::Schedule, false),
+        (Trigger::Asked, false),
+        (Trigger::Goal, false),
+        (Trigger::Continue, true),
     ] {
         let mut rig = Rig::that_goes_back().await;
         let one = rig.turned("one").await;
@@ -907,9 +1474,6 @@ async fn the_agent_keeps_what_it_would_lose() {
         ("a subagent", user, vec![item(subagent)]),
         ("a plan", user, vec![plan_item()]),
         ("a task list", user, vec![item(tasks)]),
-        ("another agent's message", Trigger::Asked, vec![]),
-        ("the goal's", Trigger::Goal, vec![]),
-        ("to go on", Trigger::Continue, vec![]),
         ("the CLI's own", Trigger::Agent, vec![]),
     ] {
         let rig = Rig::that_goes_back().await;
@@ -992,6 +1556,114 @@ async fn work_without_an_end_of_its_own_keeps_the_agents_memory() {
         rig.flagged().await;
         assert_eq!(rig.went_to().len(), usize::from(!works));
     }
+}
+
+/// What a task in the background came to is told nowhere else in full, so the turn that Claude began
+/// on it stays in its memory, however it ended.
+#[tokio::test]
+async fn a_turn_the_agent_began_by_itself_is_never_forgotten() {
+    let failed = || vec![turn_done(Outcome::Failed)];
+    let own = || declined().to_vec();
+    for (what, has_one, ends, native_id) in [
+        ("failed", true, failed(), None),
+        ("flagged", true, own(), None),
+        ("failed, with nothing before it", false, failed(), None),
+        ("flagged, with nothing before it", false, own(), None),
+        ("flagged, with an end", true, own(), Some("woke")),
+        (
+            "flagged, with an end and nothing before it",
+            false,
+            own(),
+            Some("woke"),
+        ),
+    ] {
+        let rig = Rig::that_goes_back().await;
+        if has_one {
+            rig.turned("one").await;
+        }
+        let before = usize::from(has_one);
+        // In front of ours, so that no other turn stands between the two.
+        rig.script.hold("startTurn");
+        rig.send_and_forget("a pineapple");
+        rig.script.called("startTurn", before + 1).await;
+        rig.emit(native("c1", false)).await;
+        rig.emit(cli_turn(Some("The task is done"))).await;
+        rig.emit(text("w", "Good", true)).await;
+        rig.look().await;
+        rig.script.release("startTurn");
+        rig.look().await;
+        if let Some(id) = native_id {
+            let native_id = id.to_string();
+            rig.emit(DriverEvent::NativeTurn { native_id }).await;
+        }
+        for event in ends {
+            rig.emit(event).await;
+        }
+        rig.page.ended(before + 1).await;
+        let (went, closed) = (rig.went_to().len(), rig.closed());
+        for event in declined() {
+            rig.emit(event).await;
+        }
+        rig.page.ended(before + 2).await;
+        rig.page.phase(Phase::Idle).await;
+        let last = rig.logged().turns.pop().unwrap().id;
+        if let Some(id) = native_id {
+            // Its end is a point like any other.
+            assert_eq!(rig.went_to()[went..], [id.to_string()], "{what}");
+            assert_eq!(rig.memory().0.as_deref(), Some("c2"), "{what}");
+        } else {
+            assert_eq!(rig.went_to().len(), went, "{what}");
+            assert_eq!(rig.closed(), closed, "{what}");
+            assert_eq!(rig.memory(), memory("c1", &last), "{what}");
+        }
+    }
+}
+
+/// Another agent asks in a session of its own, and lets it go once it has its answer.
+#[tokio::test]
+async fn an_asked_session_forgets_its_flagged_message_too() {
+    let stopped = || First::Failed("Claude's safety check stopped the request".into());
+    // The first message there: the conversation starts anew.
+    let rig = Rig::was_asked().await;
+    rig.tells_the_real_history();
+    rig.emit(native("c1", false)).await;
+    for event in declined() {
+        rig.emit(event).await;
+    }
+    assert_eq!(rig.first().await, stopped());
+    rig.handle.let_go().await.unwrap();
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.memory(), (None, None));
+    assert_eq!(rig.script.names(), ["open", "startTurn", "close"]);
+    assert_eq!(rig.tells_next().await, line_of(1));
+
+    // Behind one that was answered, whoever asked lets it go while the agent goes back.
+    let rig = Rig::new(PLAN).await;
+    rig.tells_the_real_history();
+    rig.goes_back_to("c2");
+    let asking = rig.handle.begin(plain_prompt("One"), Trigger::Asked, false);
+    asking.await.unwrap();
+    rig.asked(1).await;
+    rig.emit(native("c1", false)).await;
+    let native_id = "n1".to_string();
+    rig.emit(DriverEvent::NativeTurn { native_id }).await;
+    rig.emit(text("a", "Yes", true)).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(1).await;
+    rig.page.phase(Phase::Idle).await;
+    let one = rig.logged().turns[0].id.clone();
+    rig.script.hold("rewind");
+    rig.stops_after(Trigger::Asked, Vec::new()).await;
+    rig.script.called("rewind", 1).await;
+    rig.handle.let_go().await.unwrap();
+    rig.script.release("rewind");
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.memory(), memory("c2", &one));
+    assert_eq!(rig.asks_so_far(), 2, "nothing is sent again");
+    let logged = rig.logged();
+    assert_eq!(logged.paused, None);
+    assert_eq!(logged.turns[1].outcome, Some(Outcome::Failed));
+    assert_eq!(rig.tells_next().await, line_of(2));
 }
 
 #[tokio::test]
@@ -1262,16 +1934,7 @@ async fn a_copy_behind_a_flagged_turn_ends_before_it() {
     rig.script.hold("rewind");
     rig.stops_after(Trigger::User, Vec::new()).await;
     rig.script.called("rewind", 1).await;
-    let handle = rig.handle.clone();
-    let forking = tokio::spawn(async move { handle.fork(None).await });
-    // A side chat asks nothing of the agent.
-    let side = tokio::time::timeout(HANG_GUARD, rig.handle.side(None)).await;
-    assert_eq!(side.expect("at once").unwrap().turns.len(), 2);
-    let copies = rig.script.names().into_iter();
-    let opened = copies.filter(|name| *name == "open").count();
-    assert_eq!(opened, 2, "the copy waits for the move");
-    rig.script.release("rewind");
-    let forked = forking.await.unwrap().unwrap();
+    let forked = rig.copied_behind_the_move(2).await;
     let Call::Fork { after } = rig.script.called("fork", 1).await else {
         unreachable!()
     };
@@ -1303,6 +1966,28 @@ async fn a_copy_behind_a_flagged_turn_ends_before_it() {
     let copied = Rig::at(rig.root, script, "s2").await;
     copied.tells_the_real_history();
     assert_eq!(copied.tells_next().await, line_of(2));
+}
+
+/// Two processes in one conversation: each would write into what the other one reads.
+#[tokio::test]
+async fn a_copy_waits_for_a_move_of_the_users_too() {
+    let rig = Rig::that_goes_back().await;
+    rig.script.set_forked(Some("copy"));
+    let one = rig.turned("one").await;
+    rig.turned("two").await;
+    rig.script.hold("rewind");
+    let (handle, to) = (rig.handle.clone(), Some(one.clone()));
+    let going = tokio::spawn(async move { handle.rewind(to, false).await });
+    rig.script.called("rewind", 1).await;
+    let forked = rig.copied_behind_the_move(2).await;
+    assert_eq!(
+        forked.turns.len(),
+        2,
+        "both were there when it was asked for"
+    );
+    going.await.unwrap().unwrap();
+    assert_eq!(rig.shown(), ["one"]);
+    assert_eq!(rig.memory(), memory("c2", &one));
 }
 
 /// The message is in the agent's memory all the same.

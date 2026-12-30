@@ -849,6 +849,7 @@ pub(crate) fn spawn<H: Host>(
         until_failure: HashSet::new(),
         held: Vec::new(),
         refused: Vec::new(),
+        did: Vec::new(),
         allowed: Vec::new(),
         allowed_paths: Vec::new(),
         others: Others::default(),
@@ -1287,7 +1288,7 @@ struct Running {
     quiet: bool,
     /// Work of an earlier turn ended while this one ran, and its agent may not know that yet.
     outlived_others: bool,
-    /// Its message is told to nobody.
+    /// Its message is told to nobody, as far as that is known by now.
     withheld: Option<Withheld>,
     /// Its driver is done with it.
     end: Option<End>,
@@ -1503,6 +1504,9 @@ struct Actor<H> {
     /// Steers a hook of the user's refused, as a connection that was given up still had to say.
     /// `give_back` marks them.
     refused: Vec<String>,
+    /// What `drop_events` found of the running turn's work. After a flagged message it says what
+    /// the agent would lose with that turn.
+    did: Vec<DriverEvent>,
     /// What the user allowed for the whole session.
     allowed: Vec<Allowed>,
     /// The paths on the cards the user allowed, each with the turn of its card.
@@ -1637,11 +1641,13 @@ impl<H: Host> Actor<H> {
 
     /// Starts everything that can start now, and tells the pages where the session stands.
     fn settle(&mut self) -> AppResult<()> {
+        // `drop_events` can have found one.
+        self.log_mark()?;
         self.give_back_unsent()?;
         self.configure_next();
         self.save_background();
         self.start_work();
-        self.start_call();
+        self.start_call()?;
         if self.is_free() && self.quitting.is_none() {
             self.last_end = None;
             self.end_goal_if_over()?;

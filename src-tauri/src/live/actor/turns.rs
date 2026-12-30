@@ -740,6 +740,7 @@ impl<H: Host> Actor<H> {
         }
         self.events = Some(events);
         self.switched = None;
+        self.did.clear();
         self.seen.clear();
         self.waited.clear();
         let settings = ready.settings.clone();
@@ -1056,6 +1057,18 @@ impl<H: Host> Actor<H> {
 
     /// Ends the running turn, exactly once: its items, `turnEnded`, then its checkpoint.
     pub(super) fn finish(&mut self, end: End) -> AppResult<()> {
+        let did = std::mem::take(&mut self.did);
+        let running = self.turn.as_ref().and_then(|turn| turn.withheld);
+        for event in did
+            .into_iter()
+            .filter(|_| running == Some(Withheld::Flagged))
+        {
+            match event {
+                DriverEvent::Item { item } => self.on_item(item)?,
+                DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id])?,
+                _ => {}
+            }
+        }
         let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };

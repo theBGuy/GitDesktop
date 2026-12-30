@@ -197,9 +197,9 @@ export type Outcome = Stored<
   "done" | "declined" | "failed" | "stopped" | "interrupted"
 >;
 
-/** Why no agent is told a turn's message: each is told only that it was held back. The page shows
- *  it all the same. "hook" = a hook of the user's own stopped it, "flagged" = Claude's safety
- *  check did. */
+/** Why no agent is told a turn's message: each is told only that it was held back and, unless a hook
+ *  did that, whether files were changed before it. The page shows it all the same. "hook" = a hook
+ *  of the user's own stopped it, "flagged" = Claude's safety check did. */
 export type Withheld = Stored<"hook" | "flagged">;
 
 export interface Turn {

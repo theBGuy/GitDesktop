@@ -87,7 +87,7 @@ impl Readable {
         self.all().extend(brought);
     }
 
-    /// Claude never got this message.
+    /// Nothing may be read because of this message any more, whether Claude had it or not.
     fn take_back(&self, uuid: &str) {
         self.all().retain(|(message, _)| message != uuid);
     }
@@ -225,6 +225,13 @@ pub struct Mapper {
     stopped_by_hook: bool,
     /// Claude's safety check stopped what runs now, and nothing has answered it since.
     flagged: bool,
+    /// The engine was told so of the running turn.
+    told_flagged: bool,
+    /// Whether what Claude works on answers our message, as its newest request says: a turn of the
+    /// CLI's own can run in front of ours, and names no message of ours. `None` before the first.
+    answers_ours: Option<bool>,
+    /// The messages that Claude read into the running turn.
+    read: Vec<String>,
     interrupts: HashSet<String>,
     interrupted: bool,
     /// Our last message that Claude never read: an interrupt took it out of the CLI's queue, or
@@ -287,6 +294,9 @@ impl Mapper {
             completed: 0,
             stopped_by_hook: false,
             flagged: false,
+            told_flagged: false,
+            answers_ours: None,
+            read: Vec::new(),
             interrupts: HashSet::new(),
             interrupted: false,
             cancelled: None,
@@ -399,14 +409,12 @@ impl Mapper {
         self.setup.readable.add(uuid, paths);
     }
 
-    /// What a turn that has no end yet is held back for, once its process is gone.
-    pub fn cut_off(&mut self) -> Option<Withheld> {
-        let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
-        let is_flagged = std::mem::take(&mut self.flagged) && is_running;
-        is_flagged.then(|| {
-            self.take_files_back(&[]);
-            Withheld::Flagged
-        })
+    /// The process is gone, so nothing answers any more. Until then a flagged turn's files stay
+    /// readable, since a second try needs them.
+    pub fn cut_off(&mut self) {
+        if std::mem::take(&mut self.flagged) {
+            self.take_flagged_files_back(&[]);
+        }
     }
 
     /// Whether the CLI gave this message up before Claude read it.
@@ -631,8 +639,13 @@ impl Mapper {
                     self.ensure_started(frame, out);
                     // Claude goes on, so no hook holds this turn back, and it has what is named.
                     self.stopped_by_hook = false;
-                    self.flagged = false;
+                    self.unmark_flagged(out);
                     let named = answered_messages(frame).unwrap_or_default();
+                    if let Turn::Ours(uuid) = &self.turn {
+                        // Named once, it is ours to the end: a later request can leave the names out.
+                        let is_named = named.contains(&uuid.as_str());
+                        self.answers_ours = Some(is_named || self.answers_ours == Some(true));
+                    }
                     self.read_steers(&named, out);
                 }
             }
@@ -672,7 +685,16 @@ impl Mapper {
             "model_refusal_fallback" => self.fell_back(frame, out),
             // Only ever about the main thread.
             "model_refusal_no_fallback" => {
-                self.flagged = true;
+                let refused = str_of(frame, "refused_user_message_uuid");
+                // Claude has read what it refuses, also where no request named it.
+                self.read_steers(refused.as_slice(), out);
+                if let (Turn::Ours(uuid), Some(refused)) = (&self.turn, refused) {
+                    // It says so itself. A steer can be in a turn of either kind.
+                    if !self.read.iter().any(|steer| steer == refused) {
+                        self.answers_ours = Some(refused == uuid);
+                    }
+                }
+                self.mark_flagged(out);
                 let model = str_of(frame, "original_model").map(model_name);
                 let model = model.unwrap_or_else(|| "The model".into());
                 out.note("modelRefused", format!("{model} declined to answer this."));
@@ -697,6 +719,26 @@ impl Mapper {
             | "mirror_error"
             | "elicitation_complete" => {}
             other => self.unknown(&format!("system/{other}")),
+        }
+    }
+
+    /// Claude's safety check stopped what runs now. The engine hears it at once, or whatever ends
+    /// this turn before its result would find no mark on it.
+    fn mark_flagged(&mut self, out: &mut Mapped) {
+        self.flagged = true;
+        let is_anothers = matches!(self.turn, Turn::Ours(_)) && self.answers_ours == Some(false);
+        let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
+        if is_running && !is_anothers && !std::mem::replace(&mut self.told_flagged, true) {
+            let why = Withheld::Flagged;
+            out.events.push(DriverEvent::Withheld { why });
+        }
+    }
+
+    /// Claude goes on after it.
+    fn unmark_flagged(&mut self, out: &mut Mapped) {
+        self.flagged = false;
+        if std::mem::take(&mut self.told_flagged) {
+            out.events.push(DriverEvent::NotWithheld);
         }
     }
 
@@ -811,6 +853,9 @@ impl Mapper {
         self.silenced = false;
         self.stopped_by_hook = false;
         self.flagged = false;
+        self.told_flagged = false;
+        self.answers_ours = None;
+        self.read.clear();
         self.last_message = None;
         self.texts.clear();
         self.noted_switch = None;
@@ -833,6 +878,8 @@ impl Mapper {
             None => (self.notice.take(), Vec::new()),
         };
         self.enter(Turn::Cli);
+        self.read
+            .extend(taken.iter().map(|steer| steer.uuid.clone()));
         out.events.push(DriverEvent::TurnStarted {
             prompt,
             steer_ids: taken.into_iter().map(|steer| steer.item_id).collect(),
@@ -850,6 +897,7 @@ impl Mapper {
 
     fn read_steers(&mut self, uuids: &[&str], out: &mut Mapped) {
         for steer in self.take_steers(uuids) {
+            self.read.push(steer.uuid);
             out.events.push(DriverEvent::SteerRead {
                 item_id: steer.item_id,
             });
@@ -942,7 +990,15 @@ impl Mapper {
                 Some(list) => list.contains(&uuid.as_str()),
                 None => origin.is_none(),
             };
+            self.answers_ours = Some(ours);
             if !ours {
+                if flagged {
+                    self.take_flagged_files_back(uuids.as_deref().unwrap_or_default());
+                }
+                self.unmark_flagged(out);
+                self.answers_ours = None;
+                self.read.clear();
+                out.events.push(DriverEvent::EndedInFront);
                 // A turn of the CLI's own won the race and ended first. Ours comes next, and
                 // takes its usage along: nothing else will report it.
                 self.carried = (
@@ -963,8 +1019,11 @@ impl Mapper {
         if let (true, Turn::Ours(uuid)) = (blocked, &self.turn) {
             self.cancelled = Some(uuid.clone());
         }
-        if blocked || flagged {
+        if blocked {
             self.take_files_back(uuids.as_deref().unwrap_or_default());
+        }
+        if flagged {
+            self.take_flagged_files_back(uuids.as_deref().unwrap_or_default());
         }
         let (outcome, error) = if (aborted || flagged) && self.interrupted {
             (Outcome::Stopped, None)
@@ -1021,6 +1080,17 @@ impl Mapper {
         }
     }
 
+    /// The same after a flagged turn, whose steers Claude may have had too by then.
+    fn take_flagged_files_back(&mut self, uuids: &[&str]) {
+        if self.answers_ours != Some(false) {
+            self.take_files_back(&[]);
+        }
+        let read = std::mem::take(&mut self.read);
+        for uuid in read.iter().map(String::as_str).chain(uuids.iter().copied()) {
+            self.setup.readable.take_back(uuid);
+        }
+    }
+
     /// Closes what belongs to the turn alone. `read` = the messages it answered.
     fn wind_down(&mut self, read: &[&str], out: &mut Mapped) {
         let closing: HashSet<String> = self
@@ -1047,6 +1117,8 @@ impl Mapper {
     ) {
         let unread = matches!(&self.turn, Turn::Ours(uuid) if self.was_cancelled(uuid));
         self.turn = Turn::Idle;
+        self.told_flagged = false;
+        self.read.clear();
         self.interrupted = false;
         self.block = None;
         self.items.retain(|tracked| {
@@ -1215,7 +1287,7 @@ impl Mapper {
                     self.main_model = Some(model.to_string());
                 }
                 self.is_by(str_of(message, "model"), out);
-                self.flagged = false;
+                self.unmark_flagged(out);
             }
             "content_block_start" => {
                 let block = &event["content_block"];
@@ -1318,7 +1390,9 @@ impl Mapper {
         {
             // The result says it again, and decides whether it was a failure.
             self.error_kind = kind.map(String::from).or(self.error_kind.take());
-            self.flagged |= is_refusal;
+            if is_refusal {
+                self.mark_flagged(out);
+            }
             let text: String = blocks.iter().filter_map(|b| str_of(b, "text")).collect();
             if !text.trim().is_empty() {
                 self.synthetic = Some(text.trim().to_string());
@@ -1327,7 +1401,9 @@ impl Mapper {
         }
         self.is_by(str_of(message, "model"), out);
         // A refusal by a model itself settles nothing: the CLI can try again after it.
-        self.flagged &= is_refusal;
+        if !is_refusal {
+            self.unmark_flagged(out);
+        }
         let id = str_of(message, "id").unwrap_or_default();
         if self.blocks.0 != id {
             self.blocks = (id.to_string(), 0);
@@ -2056,6 +2132,8 @@ impl Mapper {
                 }
             }
             if ours {
+                // What was flagged ran in front of it.
+                self.unmark_flagged(out);
                 // No result follows for a message the CLI never took.
                 self.wind_down(&[], out);
                 let spent = std::mem::take(&mut self.carried);
