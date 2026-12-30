@@ -340,6 +340,7 @@ impl<H: Host> Actor<H> {
                     usage: None,
                     cost_usd: None,
                     ended_at: None,
+                    withheld: None,
                 });
             }
         }

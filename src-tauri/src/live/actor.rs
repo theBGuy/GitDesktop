@@ -38,7 +38,7 @@ use super::contract::{
     Goal, Isolation, Item, Link, Meter, NewWorkspace, NoCheckpoint, Outcome, Paused, Permission,
     Phase, PlanState, Prompt, QueueOp, Queued, RemovingBy, Replied, Reply, Request, ResearchStyle,
     Seen, Sent, SessionEvent, SessionPatch, SessionRecord, Snapshot, SteerState, SubagentStatus,
-    TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Workspace, WorkspaceMode,
+    TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Withheld, Workspace, WorkspaceMode,
 };
 use super::driver::{
     Applied, Connection, DeltaField, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest,
@@ -423,7 +423,7 @@ impl LentFolders {
 #[derive(Debug, Clone)]
 pub(crate) struct Lent {
     pub record: SessionRecord,
-    /// The first message, for a commit's subject.
+    /// The first message that wasn't held back, for a commit's subject.
     pub first_prompt: String,
     /// The last commit the session recorded, else the one it began at.
     pub head: String,
@@ -1214,6 +1214,7 @@ struct End {
     held: Vec<String>,
     /// The driver says that the agent never got the message.
     unread: bool,
+    withheld: Option<Withheld>,
 }
 
 impl End {
@@ -1225,6 +1226,7 @@ impl End {
             cost_usd: None,
             held: Vec::new(),
             unread: false,
+            withheld: None,
         }
     }
 
@@ -1270,6 +1272,8 @@ struct Running {
     declined: bool,
     limit: bool,
     quiet: bool,
+    /// Its message is told to nobody.
+    withheld: Option<Withheld>,
     /// Its driver is done with it.
     end: Option<End>,
 }
@@ -1296,6 +1300,7 @@ impl Running {
             declined: false,
             limit: false,
             quiet: false,
+            withheld: None,
             end: None,
         }
     }
@@ -1682,9 +1687,10 @@ impl<H: Host> Actor<H> {
         });
         let record = self.session.record.clone();
         let _ = answer.send(Ok(Box::new(Lent {
+            // An agent reads in git's log what this becomes.
             first_prompt: shown
                 .clone()
-                .next()
+                .find(|turn| turn.withheld.is_none() && turn.trigger != Trigger::Continue)
                 .map(|turn| turn.prompt.text.clone())
                 .unwrap_or_default(),
             head: head.unwrap_or_else(|| record.workspace.base.clone()),
@@ -1999,6 +2005,7 @@ impl<H: Host> Actor<H> {
                 usage: None,
                 cost_usd: None,
                 ended_at: Some(self.host.now_ms()),
+                withheld: None,
             });
         }
         if !self.session.queue.is_empty() && self.session.paused.is_none() {

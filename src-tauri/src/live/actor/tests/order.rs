@@ -682,6 +682,188 @@ async fn a_message_the_driver_calls_unread_is_told_again() {
     }
 }
 
+/// A message with a word in each of its parts that a hook could look for.
+fn with_a_word_everywhere() -> Prompt {
+    serde_json::from_value(json!({
+        "text": "buy a pineapple", "attachments": [],
+        "comments": [{ "path": "pineapple.rs", "side": "new", "line": 1, "excerpt": "pineapple",
+            "text": "a pineapple here" }],
+        "context": [{ "type": "issue", "title": "No pineapple", "body": "pineapple",
+            "ref": "pineapple#77" }],
+    }))
+    .unwrap()
+}
+
+impl Rig {
+    /// The app's own history in place of the short one.
+    fn tells_the_real_history(&self) {
+        self.host.world(|world| world.real_history = true);
+    }
+
+    /// After "one", with that word in "two", which a hook stopped. The agent remembers "one".
+    pub(super) async fn after_a_blocked_one(shape: Shape) -> Self {
+        let rig = Self::new(shape).await;
+        rig.tells_the_real_history();
+        rig.started("one").await;
+        let id = "n1".to_string();
+        let replaces = false;
+        rig.emit(DriverEvent::NativeId { id, replaces }).await;
+        rig.emit(turn_done(Outcome::Done)).await;
+        rig.page.ended(1).await;
+        rig.page.phase(Phase::Idle).await;
+        rig.ends_held_back(with_a_word_everywhere(), 2).await;
+        rig
+    }
+
+    /// Sends `prompt` as the turn number `times`, which a hook stops.
+    pub(super) async fn ends_held_back(&self, prompt: Prompt, times: usize) {
+        let sent = self.handle.send(prompt, Delivery::Auto, None).await;
+        assert_eq!(sent.unwrap(), Sent::Started);
+        self.asked(times).await;
+        for event in held_back(Outcome::Failed) {
+            self.emit(event).await;
+        }
+        self.page.ended(times).await;
+        self.page.phase(Phase::Idle).await;
+    }
+
+    /// The message its agent got as number `times`, and the turns the history in it tells of.
+    pub(super) async fn history(&self, times: usize) -> (String, String) {
+        self.tells_the_real_history();
+        let Call::StartTurn { text, .. } = self.script.called("startTurn", times).await else {
+            unreachable!()
+        };
+        let turns = text.find("### Turn").map(|at| text[at..].to_string());
+        (text, turns.unwrap_or_default())
+    }
+
+    fn held_back_turns(&self) -> Vec<Option<Withheld>> {
+        let turns = self.logged().turns.into_iter().filter(|turn| !turn.hidden);
+        turns.map(|turn| turn.withheld).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_message_a_hook_blocked_is_never_told_again() {
+    let expected = format!("### Turn 2\n{HELD_BACK}");
+    // The same connection, and another run of the app.
+    for reopens in [false, true] {
+        let mut rig = Rig::after_a_blocked_one(EDIT).await;
+        if reopens {
+            rig.handle.shutdown().await;
+            rig = Rig::over(rig.root, rig.script).await;
+            rig.tells_the_real_history();
+        }
+        rig.started("three").await;
+        let (text, turns) = rig.history(3).await;
+        assert!(text.starts_with("three"), "{text}");
+        assert!(!text.contains("pineapple"), "{text}");
+        assert_eq!(turns, expected, "reopens: {reopens}");
+        assert_eq!(rig.held_back_turns(), [None, Some(Withheld::Hook), None]);
+    }
+
+    // Another agent, which has heard of nothing.
+    let rig = Rig::after_a_blocked_one(EDIT).await;
+    let codex = Script::register("codex-blocked");
+    rig.switch_to("codex-blocked").await;
+    rig.send("three").await;
+    let Call::StartTurn { text, .. } = codex.called("startTurn", 1).await else {
+        unreachable!()
+    };
+    assert!(!text.contains("pineapple"), "{text}");
+    let told = format!("### Turn 1\nUser: one\n\n{expected}");
+    assert!(text.ends_with(&told), "{text}");
+}
+
+#[tokio::test]
+async fn each_blocked_message_has_its_own_line() {
+    let rig = Rig::after_a_blocked_one(EDIT).await;
+    rig.ends_held_back(with_a_word_everywhere(), 3).await;
+    // The user pressed Stop, and the hook had answered just before.
+    rig.started("a pineapple too").await;
+    rig.handle.stop().await.unwrap();
+    for event in held_back(Outcome::Stopped) {
+        rig.emit(event).await;
+    }
+    assert_eq!(rig.page.ended(4).await, (Outcome::Stopped, None));
+    rig.page.phase(Phase::Idle).await;
+    rig.started("five").await;
+    let (text, turns) = rig.history(5).await;
+    assert!(!text.contains("pineapple"), "{text}");
+    let lines = [2, 3, 4].map(|turn| format!("### Turn {turn}\n{HELD_BACK}"));
+    assert_eq!(turns, lines.join("\n\n"));
+}
+
+#[tokio::test]
+async fn only_a_message_that_was_held_back_loses_its_words() {
+    for (outcome, end) in [
+        (Outcome::Stopped, "(stopped by the user)"),
+        (Outcome::Failed, "(this turn failed)"),
+    ] {
+        let rig = Rig::after_one().await;
+        rig.tells_the_real_history();
+        let native = DriverEvent::NativeId {
+            id: "n1".into(),
+            replaces: false,
+        };
+        rig.emit(native).await;
+        rig.look().await;
+        rig.started("buy a pineapple").await;
+        let [_, unread] = held_back(outcome);
+        rig.emit(unread).await;
+        rig.page.ended(2).await;
+        rig.page.phase(Phase::Idle).await;
+        rig.started("three").await;
+        let expected = format!("### Turn 2\nUser: buy a pineapple\n{end}");
+        assert_eq!(rig.history(3).await.1, expected);
+        assert_eq!(rig.held_back_turns(), [None; 3]);
+    }
+}
+
+/// All of it happens before the call that sent the message comes back.
+#[tokio::test]
+async fn the_mark_belongs_to_the_message_behind_the_clis_own_turn() {
+    let rig = Rig::after_one().await;
+    rig.tells_the_real_history();
+    let sending = rig.on_its_way().await;
+    rig.emit(cli_turn(Some("woke"))).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.script.release("startTurn");
+    sending.await.unwrap().unwrap();
+    rig.page.ended(4).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.held_back_turns(), [None, None, Some(Withheld::Hook)]);
+    // Its call is held too, and nobody waits for that here.
+    rig.send_and_forget("three");
+    let turns = rig.history(3).await.1;
+    assert!(turns.contains("\nUser: woke\n"), "{turns}");
+    assert!(turns.ends_with(&format!("\n{HELD_BACK}")), "{turns}");
+    assert!(!turns.contains("two"), "{turns}");
+}
+
+/// The agent doesn't have it yet, so whatever a hook stopped was something else.
+#[tokio::test]
+async fn a_message_that_is_still_being_prepared_gets_no_mark() {
+    let rig = Rig::after_one().await;
+    let gate = Arc::new(Semaphore::new(0));
+    rig.host
+        .world(|world| world.prepare_gate = Some(Arc::clone(&gate)));
+    rig.send_and_forget("two");
+    rig.page.phase(Phase::Starting).await;
+    let why = Withheld::Hook;
+    rig.emit(DriverEvent::Withheld { why }).await;
+    rig.look().await;
+    gate.add_permits(9);
+    rig.asked(2).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(2).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.held_back_turns(), [None, None]);
+}
+
 /// The CLI lost the conversation in the middle of its connection, and the run ended before it
 /// had a new one.
 #[tokio::test]

@@ -209,6 +209,8 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
             turn["prompt"]["context"] = json!([more]);
         } else if more == "hidden" {
             turn["hidden"] = json!(true);
+        } else if more == "withheld" {
+            turn["withheld"] = json!("hook");
         }
         serde_json::from_value(turn).unwrap()
     };
@@ -222,6 +224,7 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
     let first = |title: &str| turn("a", user, "Plan this:\nadd x", plan(title));
     let none = || Value::Null;
     let hidden = || json!("hidden");
+    let withheld = || json!("withheld");
     for (turns, subject) in [
         (vec![turn("a", user, "Fix it\nnow", none())], "Fix it"),
         (
@@ -280,6 +283,15 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
         (
             vec![turn("a", cont, "It was cut off.", none())],
             "It was cut off.",
+        ),
+        // An agent reads these in git's log, so none has the words that were held back.
+        (vec![turn("a", user, "Fix it", withheld())], "Agent turn"),
+        (
+            vec![
+                turn("a", user, "Fix it", withheld()),
+                turn("b", cont, "It was cut off.", none()),
+            ],
+            "Agent turn",
         ),
     ] {
         let last = turns.last().unwrap().id.clone();
@@ -944,6 +956,24 @@ async fn a_turn_that_fails_ends_the_goal() {
     assert_eq!(rig.goal_ends().await, stopped(GoalWhy::Failed));
     assert_eq!(rig.logged().turns.len(), 1);
     assert!(rig.script.names().is_empty());
+}
+
+/// Its message holds the goal's own words.
+#[tokio::test]
+async fn a_blocked_goal_ends_and_isnt_told_again() {
+    let rig = Rig::at_the_goal().await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    assert_eq!(rig.goal_ends().await, stopped(GoalWhy::Failed));
+    rig.host.world(|world| world.real_history = true);
+    rig.started("two").await;
+    let text = rig.asks(2).await;
+    assert!(
+        text.ends_with(&format!("### Turn 1\n{HELD_BACK}")),
+        "{text}"
+    );
+    assert!(!text.contains(GOAL), "{text}");
 }
 
 #[tokio::test]

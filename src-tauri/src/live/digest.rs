@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use super::contract::{
     Approval, ApprovalAction, ContextBlock, FileChange, GoalState, Item, Outcome, Prompt, Question,
     Request, SessionRecord, SteerState, SubagentStatus, ToolKind, ToolStatus, Trigger, Turn,
+    Withheld,
 };
 use super::prompts::{comment_place, fenced, one_line};
 
@@ -234,12 +235,19 @@ impl Part {
 impl TurnText {
     fn new(turn: &Turn, asks: &[Request]) -> Self {
         let mut before = Vec::new();
-        match turn.trigger {
+        match (turn.withheld, turn.trigger) {
+            // Any part of the message can be what it was held back for, even an issue's title.
+            (Some(why), _) => before.push(Part::new(match why {
+                Withheld::Hook => {
+                    "(a hook of the user's blocked this message before it was answered)"
+                }
+                Withheld::Unknown => "(this message was held back before it was answered)",
+            })),
             // The prompt of such a turn is ours, not the user's.
-            Trigger::Continue | Trigger::Goal => {
+            (None, Trigger::Continue | Trigger::Goal) => {
                 before.push(Part::new("(GitDesktop asked it to go on)"));
             }
-            Trigger::Asked => {
+            (None, Trigger::Asked) => {
                 let request = indented(&turn.prompt.text);
                 before.push(Part::new(&format!("Another agent: {request}")));
             }
@@ -265,6 +273,7 @@ impl TurnText {
                 Some(_) => String::new(),
             },
             outcome: match turn.outcome {
+                _ if turn.withheld.is_some() => "",
                 Some(Outcome::Failed) => "\n(this turn failed)",
                 Some(Outcome::Stopped) => "\n(stopped by the user)",
                 Some(Outcome::Interrupted) => "\n(cut off)",
@@ -740,6 +749,33 @@ mod tests {
         turns[3].hidden = true;
         assert_eq!(told(&turns, Some("t1")), None);
         assert_eq!(told(&[], None), None);
+    }
+
+    #[test]
+    fn a_message_that_was_held_back_is_one_line() {
+        let hook = "(a hook of the user's blocked this message before it was answered)";
+        let another = "(this message was held back before it was answered)";
+        let prompt = json!({
+            "text": "SECRET", "attachments": [],
+            "comments": [{ "path": "SECRET", "side": "new", "line": 1, "excerpt": "", "text": "SECRET" }],
+            "context": [{ "type": "issue", "title": "SECRET", "body": "SECRET", "ref": "SECRET" }],
+        });
+        for (reason, line) in [("hook", hook), ("of a newer build", another)] {
+            for outcome in ["failed", "stopped", "interrupted"] {
+                for trigger in ["user", "goal", "asked"] {
+                    let items = json!([
+                        { "type": "steer", "id": "s", "state": "read", "prompt": said("and this") },
+                    ]);
+                    let held = turn(0, prompt.clone(), outcome, items);
+                    let mut held = serde_json::to_value(held).unwrap();
+                    held["withheld"] = json!(reason);
+                    held["trigger"] = json!(trigger);
+                    let turns = [serde_json::from_value(held).unwrap()];
+                    let expected = format!("{INTRO}\n\n### Turn 1\n{line}\nUser: and this");
+                    assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
+                }
+            }
+        }
     }
 
     #[test]

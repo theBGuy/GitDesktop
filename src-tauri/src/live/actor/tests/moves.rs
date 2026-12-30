@@ -837,6 +837,31 @@ async fn a_side_chat_beside_a_first_turn_is_told_its_message_and_holds_nothing_u
     assert_eq!(text, "[one] what is it doing?");
 }
 
+/// Neither has a memory of its own here, so each is told all that was said.
+#[tokio::test]
+async fn a_copy_behind_a_blocked_message_doesnt_tell_it_either() {
+    let expected = format!("### Turn 1\nUser: one\n\n### Turn 2\n{HELD_BACK}");
+    let rig = Rig::after_a_blocked_one(PLAN).await;
+    let forked = rig.handle.fork(None).await.unwrap();
+    let copy = input(ForkKind::Fork, ForkWorkspace::Share, None);
+    let record = forked.record(&copy, "s2".into(), 7, None).unwrap();
+    let dir = rig.root.path().join("s2");
+    forked.create(&dir, &record).await.unwrap();
+    let script = Script::register(&record.conversations[&Agent::Claude].id);
+    let copied = Rig::at(rig.root, script, "s2").await;
+
+    let rig = Rig::after_a_blocked_one(EDIT).await;
+    let forked = rig.handle.side(None).await.unwrap();
+    let chat = side_by_side(rig, &forked).await;
+    for rig in [copied, chat] {
+        rig.host.world(|world| world.real_history = true);
+        rig.started("on").await;
+        let (text, turns) = rig.history(1).await;
+        assert!(!text.contains("pineapple"), "{text}");
+        assert_eq!(turns, expected);
+    }
+}
+
 /// Every turn after the first says only that GitDesktop asked the agent to go on.
 #[tokio::test]
 async fn a_side_chat_is_told_what_its_parent_works_toward() {

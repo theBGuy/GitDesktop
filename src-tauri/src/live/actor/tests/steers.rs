@@ -273,6 +273,115 @@ async fn a_stop_between_two_turns_ends_what_the_cli_holds() {
     assert_eq!(rig.logged().paused, Some(Paused::Stopped));
 }
 
+fn refused(id: &str) -> DriverEvent {
+    DriverEvent::SteerRefused { item_id: id.into() }
+}
+
+#[tokio::test]
+async fn a_steer_that_is_refused_comes_back_at_once() {
+    // With the agent that works, and with another one picked meanwhile.
+    for switches in [false, true] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("go").await;
+        let id = rig.steered("quick").await;
+        if switches {
+            rig.configure(json!({ "agent": "codex" })).await.unwrap();
+        }
+        rig.emit(refused(&id)).await;
+        rig.look().await;
+        assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+        assert_eq!(rig.page.count("turnEnded"), 0, "the turn goes on");
+        rig.emit(done_holding(&[])).await;
+        rig.page.checkpointed(1).await;
+        rig.page.phase(Phase::Idle).await;
+        assert!(!rig.host.is_armed(Timer::HeldSteer));
+        assert!(rig.waiting().is_empty());
+        assert_eq!(rig.prompts().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_held_steer_that_is_refused_holds_nothing_up() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    rig.emit(done_holding(&[&id])).await;
+    rig.page.checkpointed(1).await;
+    rig.host.armed(Timer::HeldSteer).await;
+    rig.later("later").await;
+    rig.emit(refused(&id)).await;
+    rig.asked(2).await;
+    assert!(!rig.host.is_armed(Timer::HeldSteer));
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert_eq!(rig.prompts()[1], ("later".into(), Trigger::Queue));
+
+    // The CLI opens a turn for it first, which fails with the hook's words.
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    rig.emit(done_holding(&[&id])).await;
+    rig.host.armed(Timer::HeldSteer).await;
+    for event in [started_with(&[]), refused(&id), turn_done(Outcome::Failed)] {
+        rig.emit(event).await;
+    }
+    rig.page.ended(2).await;
+    rig.page.phase(Phase::Idle).await;
+    assert!(!rig.host.is_armed(Timer::HeldSteer));
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert!(rig.waiting().is_empty());
+}
+
+#[tokio::test]
+async fn a_steer_can_be_refused_before_its_call_returns() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.hold("steer");
+    let handle = rig.handle.clone();
+    let sending = tokio::spawn(async move {
+        let quick = plain_prompt("quick");
+        handle.send(quick, Delivery::Auto, None).await.unwrap()
+    });
+    let Call::Steer { item_id, .. } = rig.script.called("steer", 1).await else {
+        unreachable!()
+    };
+    rig.emit(refused(&item_id)).await;
+    rig.look().await;
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    rig.script.release("steer");
+    assert_eq!(sending.await.unwrap(), Sent::Steered);
+    rig.emit(done_holding(&[])).await;
+    rig.page.checkpointed(1).await;
+    rig.page.phase(Phase::Idle).await;
+    assert!(!rig.host.is_armed(Timer::HeldSteer));
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert!(rig.waiting().is_empty());
+}
+
+/// Its agent still works, so the sender isn't told that it has finished.
+#[tokio::test]
+async fn a_refused_steer_goes_back_to_its_sender_when_another_agent_is_picked() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.hold("steer");
+    let handle = rig.handle.clone();
+    let sending = tokio::spawn(async move {
+        let quick = plain_prompt("quick");
+        handle.send(quick, Delivery::Steer, None).await
+    });
+    let Call::Steer { item_id, .. } = rig.script.called("steer", 1).await else {
+        unreachable!()
+    };
+    rig.configure(json!({ "agent": "codex" })).await.unwrap();
+    rig.emit(refused(&item_id)).await;
+    rig.look().await;
+    rig.script.release("steer");
+    let why = sending.await.unwrap().unwrap_err().to_string();
+    assert_eq!(why, "Claude didn't read this, so it came back to you.");
+    assert_eq!(rig.logged().turns[0].outcome, None, "it still works");
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert!(rig.waiting().is_empty());
+}
+
 #[tokio::test]
 async fn a_failed_turn_starts_nothing_with_the_steers_its_cli_holds() {
     let rig = Rig::new(EDIT).await;

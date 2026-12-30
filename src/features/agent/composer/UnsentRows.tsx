@@ -24,7 +24,7 @@ const WHY: Record<UnsentWhy, ((agent: string) => string) | null> = {
   // The user put something else in the box.
   replaced: null,
   otherWindow: () => "You wrote this in another window.",
-  unread: (agent) => `${agent} has finished, so this wasn't sent.`,
+  unread: (agent) => `${agent} didn't read this, so it came back to you.`,
   stopped: (agent) => `${agent} was stopped, so this wasn't sent.`,
 };
 const nameOf = (agent: Agent = "unknown") =>

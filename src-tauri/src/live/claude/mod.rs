@@ -24,7 +24,7 @@ pub use self::auto::{asks_about_auto, auto_unread, await_auto, knows_auto, learn
 pub use self::protocol::supports_live;
 
 use self::auto::Auto;
-use self::mapper::{Mapper, Setup, StartFailure};
+use self::mapper::{Mapper, Readable, Setup, StartFailure};
 use self::process::{attachments, exited, Unanswered, Wire};
 use self::protocol::{same_mode, Start, Started, Step};
 use super::contract::{
@@ -51,19 +51,11 @@ pub struct Claude {
 
 /// The attached files each conversation was given by path. They outlive a connection, since
 /// Claude can ask for one again after the next one opened.
-static ATTACHED: Mutex<BTreeMap<String, Vec<PathBuf>>> = Mutex::new(BTreeMap::new());
+static ATTACHED: Mutex<BTreeMap<String, Readable>> = Mutex::new(BTreeMap::new());
 
-fn attached_to(conversation: &str) -> Vec<PathBuf> {
-    let all = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
-    all.get(conversation).cloned().unwrap_or_default()
-}
-
-fn remember_attached(conversation: &str, path: PathBuf) {
+fn attached_to(conversation: &str) -> Readable {
     let mut all = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let known = all.entry(conversation.to_string()).or_default();
-    if !known.contains(&path) {
-        known.push(path);
-    }
+    all.entry(conversation.to_string()).or_default().clone()
 }
 
 struct Live {
@@ -691,7 +683,7 @@ impl Live {
             .iter()
             .map(|text| protocol::text_block(text))
             .collect();
-        let uuid = self.compose(&mut content, &text, &attached).await?;
+        let (uuid, by_path) = self.compose(&mut content, &text, &attached).await?;
         let message = protocol::user_message(&uuid, content);
         loop {
             {
@@ -699,6 +691,7 @@ impl Live {
                 let mut mapper = self.wire.mapper();
                 if !mapper.mode_drifted(mode) {
                     mapper.begin_turn(&uuid)?;
+                    mapper.allow_read(&uuid, by_path);
                     break;
                 }
             }
@@ -709,7 +702,7 @@ impl Live {
             self.apply(again(), &settings, CONTROL_LIMIT).await?;
         }
         if let Err(e) = self.wire.write(&message).await {
-            self.wire.mapper().abandon_turn();
+            self.wire.mapper().abandon_turn(&uuid);
             return Err(e);
         }
         if let Some(sent) = instructions {
@@ -731,13 +724,14 @@ impl Live {
         }
     }
 
-    /// Adds the files and the text, and returns the message's new id.
+    /// Adds the files and the text, and returns the message's new id and the files that Claude
+    /// is to read for itself.
     async fn compose(
         &self,
         content: &mut Vec<Value>,
         text: &str,
         attached: &[PathBuf],
-    ) -> AppResult<String> {
+    ) -> AppResult<(String, Vec<PathBuf>)> {
         if self.launch.container.is_some() && !attached.is_empty() {
             return Err(AppError::Command(
                 "Files can't be attached while the session runs in a container.".into(),
@@ -746,18 +740,17 @@ impl Live {
         let (blocks, by_path) = attachments(attached).await?;
         content.extend(blocks);
         content.push(protocol::text_block(text));
-        let mut mapper = self.wire.mapper();
-        for path in by_path {
-            remember_attached(&self.conversation, path.clone());
-            mapper.allow_read(path);
-        }
-        Ok(uuid::Uuid::new_v4().to_string())
+        Ok((uuid::Uuid::new_v4().to_string(), by_path))
     }
 
     async fn steer(&mut self, item_id: &str, text: &str, attached: &[PathBuf]) -> AppResult<()> {
         let mut content = Vec::new();
-        let uuid = self.compose(&mut content, text, attached).await?;
-        self.wire.mapper().add_steer(&uuid, item_id)?;
+        let (uuid, by_path) = self.compose(&mut content, text, attached).await?;
+        {
+            let mut mapper = self.wire.mapper();
+            mapper.add_steer(&uuid, item_id)?;
+            mapper.allow_read(&uuid, by_path);
+        }
         let sent = self
             .wire
             .write(&protocol::user_message(&uuid, content))

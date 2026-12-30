@@ -3,14 +3,16 @@
 //! driver sends for it, in order.
 
 use super::super::places::test_support::Folder;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::task::Poll;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use super::super::contract::{
     Access, Agent, Answer, ApprovalEffect, Conversation, Item, Outcome, Permission, Reply, Request,
-    SubagentStatus, ToolOutput, ToolStatus,
+    SubagentStatus, ToolOutput, ToolStatus, Withheld,
 };
 use super::super::driver::{
     Applied, Connection, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest, ResolvedMcp,
@@ -19,7 +21,7 @@ use super::super::driver::{
 use super::super::proposed::OnDisk;
 use super::super::redact::Secrets;
 use super::auto::Auto;
-use super::mapper::{native, reset_words_at, Mapped, Mapper, Setup};
+use super::mapper::{native, reset_words_at, Mapped, Mapper, Readable, Setup};
 use super::process::Unanswered;
 use super::protocol::{self, changes, launch_args, supports_live, Start, Started, Step};
 use super::{own_rules, preview, tools, Asker};
@@ -66,7 +68,7 @@ fn setup() -> Setup {
         replaces: false,
         resumed: false,
         on_host: true,
-        readable: Vec::new(),
+        readable: Readable::default(),
         secrets: Secrets::default(),
         clock: || NOW,
     }
@@ -242,6 +244,7 @@ fn check_turns(log: &[Entry]) -> Result<usize, String> {
             }
             DriverEvent::Delta { .. }
             | DriverEvent::SteerRead { .. }
+            | DriverEvent::Withheld { .. }
             | DriverEvent::NativeTurn { .. } => true,
             _ => false,
         };
@@ -324,10 +327,21 @@ fn the_turn_check_sees_each_break() {
             },
         })
     };
+    let withheld = || {
+        let why = Withheld::Hook;
+        Some(DriverEvent::Withheld { why })
+    };
+    let refused = || {
+        let item_id = "s".into();
+        Some(DriverEvent::SteerRefused { item_id })
+    };
     assert_eq!(check_turns(&[None, text(), done()]), Ok(1));
+    let outside = [refused(), None, withheld(), done(), refused()];
+    assert_eq!(check_turns(&outside), Ok(1));
     for (log, words) in [
         (vec![None, done(), done()], "isn't running"),
         (vec![text(), None, done()], "belongs to no turn"),
+        (vec![None, done(), withheld()], "belongs to no turn"),
         (vec![None, started(), done()], "inside another"),
         (vec![None], "never ends"),
     ] {
@@ -723,6 +737,541 @@ fn a_task_claude_waited_for_prompts_no_later_turn() {
     played.json(finished_task("agent", "alpha"));
     played.json(result(json!({ "user_message_uuids": ["u1"] })));
     assert_eq!(played.json(requesting())[0]["prompt"], Value::Null);
+}
+
+// ----------------------------------------------------------------- hooks of the user's own
+
+fn life(uuid: &str, state: &str) -> Value {
+    json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": state })
+}
+
+fn hook_says() -> Value {
+    json!({ "type": "system", "subtype": "informational", "level": "warning",
+        "content": "Not this one", "prevent_continuation": true })
+}
+
+fn replayed(uuid: &str) -> Value {
+    json!({ "type": "user", "isReplay": true, "uuid": uuid, "message": {} })
+}
+
+/// The result of a message that never reached the model.
+fn zero(uuids: &[&str]) -> Value {
+    result(
+        json!({ "num_turns": 0, "terminal_reason": null, "result": "Not this one",
+            "user_message_uuids": uuids }),
+    )
+}
+
+fn answers(uuids: &[&str]) -> Value {
+    result(json!({ "user_message_uuids": uuids }))
+}
+
+fn asking(uuids: &[&str]) -> Value {
+    let mut asking = requesting();
+    asking["user_message_uuids"] = json!(uuids);
+    asking
+}
+
+/// A stop the CLI had no answer for.
+fn aborted(uuids: &[&str]) -> Value {
+    result(
+        json!({ "num_turns": 0, "is_error": true, "terminal_reason": "aborted_streaming",
+            "result": "", "user_message_uuids": uuids }),
+    )
+}
+
+fn sends(uuid: &str) -> Value {
+    json!({ "do": "steer", "uuid": uuid, "item": uuid })
+}
+
+fn stops() -> Value {
+    json!({ "do": "interrupt", "ids": ["i"] })
+}
+
+/// What a run of our message `u1` leads to, without the notes: who read what, and every end.
+fn led_to(name: &str, frames: &[Value]) -> Vec<String> {
+    let mut played = started();
+    for frame in frames {
+        match frame.get("do") {
+            Some(_) => played.act(frame),
+            None => _ = played.json(frame.clone()),
+        }
+    }
+    let turns = check_turns(&played.log).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(turns, played.ends().len(), "{name}");
+    let events = played.events().into_iter().filter_map(|event| match event {
+        DriverEvent::TurnStarted { steer_ids, .. } => Some(format!("cli turn {steer_ids:?}")),
+        DriverEvent::SteerRead { item_id } => Some(format!("read {item_id}")),
+        DriverEvent::SteerRefused { item_id } => Some(format!("refused {item_id}")),
+        DriverEvent::Withheld { why } => Some(format!("withheld {why:?}")),
+        DriverEvent::TurnDone {
+            outcome,
+            error,
+            held_steers,
+            unread,
+            ..
+        } => {
+            let unread = if unread { " unread" } else { "" };
+            Some(format!("{outcome:?}{unread} {error:?} {held_steers:?}"))
+        }
+        _ => None,
+    });
+    events.collect()
+}
+
+const HELD_BACK: &[&str] = &["withheld Hook", "Failed unread Some(\"Not this one\") []"];
+
+/// The orders are those of Claude Code 2.1.296 and 2.1.354.
+#[test]
+fn a_message_a_hook_stops_is_marked_and_a_steer_comes_back() {
+    let own = || vec![life("u1", "started"), asking(&["u1"]), replayed("u1")];
+    let failed = r#"Failed Some("Not this one") []"#;
+    let rows: Vec<(&str, Vec<Value>, Vec<&str>)> = vec![
+        (
+            "blocked",
+            vec![
+                life("u1", "started"),
+                hook_says(),
+                zero(&["u1"]),
+                life("u1", "completed"),
+            ],
+            HELD_BACK.to_vec(),
+        ),
+        (
+            "stopped, and kept by Claude",
+            vec![
+                life("u1", "started"),
+                hook_says(),
+                replayed("u1"),
+                zero(&["u1"]),
+                life("u1", "completed"),
+            ],
+            HELD_BACK.to_vec(),
+        ),
+        (
+            "a steer between two steps",
+            [
+                own(),
+                vec![
+                    sends("s"),
+                    life("s", "queued"),
+                    life("s", "started"),
+                    life("s", "completed"),
+                    hook_says(),
+                    asking(&["u1"]),
+                    result(json!({ "num_turns": 2, "user_message_uuids": ["u1"] })),
+                ],
+            ]
+            .concat(),
+            vec!["refused s", "Done None []"],
+        ),
+        (
+            "two steers beside one that is fine",
+            [
+                own(),
+                vec![
+                    sends("fine"),
+                    sends("b1"),
+                    sends("b2"),
+                    life("b1", "started"),
+                    life("b1", "completed"),
+                    life("b2", "started"),
+                    life("b2", "completed"),
+                    hook_says(),
+                    hook_says(),
+                    replayed("fine"),
+                    life("fine", "started"),
+                    asking(&["u1", "fine"]),
+                    life("fine", "completed"),
+                    result(json!({ "num_turns": 2, "user_message_uuids": ["u1", "fine"] })),
+                ],
+            ]
+            .concat(),
+            vec!["refused b1", "refused b2", "read fine", "Done None []"],
+        ),
+        (
+            "one frame is about the steer that was done first",
+            [
+                own(),
+                vec![
+                    sends("b2"),
+                    sends("b1"),
+                    life("b1", "completed"),
+                    life("b2", "completed"),
+                    hook_says(),
+                    answers(&["u1"]),
+                ],
+            ]
+            .concat(),
+            vec!["refused b1", r#"Done None ["b2"]"#],
+        ),
+        (
+            "a steer during the last words",
+            [
+                own(),
+                vec![
+                    sends("s"),
+                    life("s", "queued"),
+                    answers(&["u1"]),
+                    life("u1", "completed"),
+                    life("s", "started"),
+                    hook_says(),
+                    zero(&["s"]),
+                    life("s", "completed"),
+                ],
+            ]
+            .concat(),
+            vec![r#"Done None ["s"]"#, "cli turn []", "refused s", failed],
+        ),
+        (
+            "the same one, kept by Claude",
+            [
+                own(),
+                vec![
+                    sends("s"),
+                    answers(&["u1"]),
+                    life("s", "started"),
+                    hook_says(),
+                    replayed("s"),
+                    zero(&["s"]),
+                ],
+            ]
+            .concat(),
+            vec![r#"Done None ["s"]"#, "cli turn []", "refused s", failed],
+        ),
+        (
+            "two that waited together",
+            [
+                own(),
+                vec![
+                    sends("a"),
+                    sends("b"),
+                    answers(&["u1"]),
+                    replayed("a"),
+                    life("a", "started"),
+                    life("b", "started"),
+                    hook_says(),
+                    zero(&["a", "b"]),
+                    life("a", "completed"),
+                    life("b", "completed"),
+                ],
+            ]
+            .concat(),
+            vec![
+                r#"Done None ["a", "b"]"#,
+                "cli turn []",
+                "refused a",
+                "refused b",
+                failed,
+            ],
+        ),
+        (
+            "the same two, kept by Claude",
+            [
+                own(),
+                vec![
+                    sends("a"),
+                    sends("b"),
+                    answers(&["u1"]),
+                    replayed("a"),
+                    life("a", "started"),
+                    life("b", "started"),
+                    hook_says(),
+                    replayed("b"),
+                    zero(&["a", "b"]),
+                ],
+            ]
+            .concat(),
+            vec![
+                r#"Done None ["a", "b"]"#,
+                "cli turn []",
+                "refused a",
+                "refused b",
+                failed,
+            ],
+        ),
+        (
+            "ours, while another one waits",
+            vec![
+                life("u1", "started"),
+                sends("s"),
+                life("s", "queued"),
+                hook_says(),
+                zero(&["u1"]),
+                life("u1", "completed"),
+                life("s", "started"),
+                asking(&["s"]),
+                replayed("s"),
+                answers(&["s"]),
+                life("s", "completed"),
+            ],
+            vec![
+                "withheld Hook",
+                r#"Failed unread Some("Not this one") ["s"]"#,
+                r#"cli turn ["s"]"#,
+                "Done None []",
+            ],
+        ),
+        (
+            "a Stop right behind the hook's answer",
+            vec![
+                life("u1", "started"),
+                hook_says(),
+                stops(),
+                aborted(&["u1"]),
+            ],
+            vec!["withheld Hook", "Stopped unread None []"],
+        ),
+        (
+            "a Stop while the hook still thinks",
+            vec![life("u1", "started"), stops(), aborted(&["u1"])],
+            vec!["Stopped None []"],
+        ),
+        (
+            "nothing says that it was a hook",
+            vec![zero(&["u1"])],
+            vec![r#"Failed unread Some("Not this one") []"#],
+        ),
+        (
+            "one that goes well behind it",
+            vec![
+                hook_says(),
+                zero(&["u1"]),
+                json!({ "do": "turn", "uuid": "u2" }),
+                asking(&["u2"]),
+                answers(&["u2"]),
+            ],
+            [HELD_BACK, &["Done None []"]].concat(),
+        ),
+    ];
+    for (name, frames, expected) in rows {
+        assert_eq!(led_to(name, &frames), expected, "{name}");
+    }
+}
+
+/// Orders nobody measured, where the same rules keep a message from being lost or read.
+#[test]
+fn a_hooks_stop_counts_whatever_runs_around_it() {
+    // An abort in a turn of the CLI's own is no failure to start.
+    let late = vec![sends("s"), answers(&["u1"]), hook_says(), aborted(&["s"])];
+    assert_eq!(
+        led_to("late", &late),
+        [
+            r#"Done None ["s"]"#,
+            "cli turn []",
+            "refused s",
+            "Interrupted None []"
+        ]
+    );
+    // Between two turns the steer waits for the one that names it, done or not.
+    let done_before = vec![
+        sends("s"),
+        life("s", "completed"),
+        answers(&["u1"]),
+        hook_says(),
+        zero(&["s"]),
+    ];
+    assert_eq!(
+        led_to("done before", &done_before),
+        [
+            r#"Done None ["s"]"#,
+            "cli turn []",
+            "refused s",
+            r#"Failed Some("Not this one") []"#
+        ]
+    );
+    // A turn of the CLI's own ends in front of ours.
+    let in_front = vec![
+        sends("s"),
+        hook_says(),
+        replayed("s"),
+        zero(&["s"]),
+        answers(&["u1"]),
+    ];
+    assert_eq!(led_to("in front", &in_front), ["refused s", "Done None []"]);
+    // One turn for ours and a steer.
+    let together = vec![
+        sends("s"),
+        replayed("u1"),
+        hook_says(),
+        replayed("s"),
+        zero(&["u1", "s"]),
+    ];
+    let expected = [&["refused s"], HELD_BACK].concat();
+    assert_eq!(led_to("together", &together), expected);
+}
+
+/// What the hook says of a finished task's notice. Claude Code 2.1.354 says it at the level
+/// `notice`, and 2.1.296 at `warning`.
+fn hook_says_of_notice(level: &str) -> Value {
+    let mut said = hook_says();
+    said["level"] = json!(level);
+    said
+}
+
+/// Our turn up to the end of a background task, with a steer in between.
+fn until_a_notice(steer: &str) -> Vec<Value> {
+    vec![
+        life("u1", "started"),
+        asking(&["u1"]),
+        replayed("u1"),
+        asking(&["u1"]),
+        sends(steer),
+        finished_task("sleep", "ready"),
+    ]
+}
+
+/// The notice is blocked, and Claude goes on with the steer `fine`.
+fn goes_on_with_fine(level: &str) -> Vec<Value> {
+    let goes_on = vec![
+        hook_says_of_notice(level),
+        replayed("fine"),
+        life("fine", "started"),
+        asking(&["u1", "fine"]),
+    ];
+    [until_a_notice("fine"), goes_on].concat()
+}
+
+/// In the orders of Claude Code 2.1.296 and 2.1.354.
+#[test]
+fn a_hook_that_stops_a_tasks_notice_touches_no_message() {
+    let later = || {
+        vec![
+            sends("later"),
+            finished_task("sleep", "ready"),
+            life("later", "started"),
+            life("later", "completed"),
+            hook_says(),
+        ]
+    };
+    let ends = |uuids: &[&str]| result(json!({ "num_turns": 4, "user_message_uuids": uuids }));
+    for level in ["notice", "warning"] {
+        let last = vec![
+            asking(&["u1", "fine"]),
+            life("fine", "completed"),
+            ends(&["u1", "fine"]),
+            life("u1", "completed"),
+        ];
+        let beside_fine = [goes_on_with_fine(level), later(), last].concat();
+        let expected = ["read fine", "refused later", "Done None []"];
+        assert_eq!(led_to(level, &beside_fine), expected, "{level}");
+
+        let both = vec![
+            life("s", "started"),
+            life("s", "completed"),
+            hook_says(),
+            hook_says_of_notice(level),
+            asking(&["u1"]),
+        ];
+        let last = vec![asking(&["u1"]), ends(&["u1"]), life("u1", "completed")];
+        let beside_blocked = [until_a_notice("s"), both, later(), last].concat();
+        let expected = ["refused s", "refused later", "Done None []"];
+        assert_eq!(led_to(level, &beside_blocked), expected, "{level}");
+    }
+}
+
+/// Orders nobody measured: a Stop comes before anything else says that a steer was read.
+#[test]
+fn a_steer_read_after_a_blocked_notice_stays_read_after_a_stop() {
+    let stopped = || {
+        let result = result(json!({ "num_turns": 2, "is_error": true, "result": "",
+            "terminal_reason": "aborted_streaming", "user_message_uuids": ["u1"] }));
+        vec![stops(), result]
+    };
+    for level in ["notice", "warning"] {
+        let named = [goes_on_with_fine(level), stopped()].concat();
+        let expected = ["read fine", "Stopped None []"];
+        assert_eq!(led_to(level, &named), expected, "{level}");
+    }
+}
+
+/// The same for one that is only replayed, after a request that didn't name it.
+#[test]
+fn a_replay_counts_again_once_claude_goes_on_after_a_blocked_notice() {
+    let mut frames = until_a_notice("s");
+    frames.extend([
+        hook_says_of_notice("notice"),
+        asking(&["u1"]),
+        replayed("s"),
+        answers(&["u1"]),
+    ]);
+    assert_eq!(led_to("a replay", &frames), ["read s", "Done None []"]);
+}
+
+/// In the order of Claude Code 2.1.296 and 2.1.354.
+#[test]
+fn a_blocked_notice_between_two_turns_starts_none() {
+    for level in ["notice", "warning"] {
+        let mut played = started();
+        played.json(answers(&["u1"]));
+        played.json(finished_task("sleep", "ready"));
+        let blocked = result(json!({ "num_turns": 0, "terminal_reason": null,
+            "result": "Not this one",
+            "origin": { "kind": "task-notification", "producer": "session-task" } }));
+        for frame in [hook_says_of_notice(level), blocked] {
+            let events = played.json(frame);
+            let is_note = |event: &Value| event["kind"] == "note";
+            assert!(events.iter().all(is_note), "{level}: {events:?}");
+        }
+        played.act(&json!({ "do": "turn", "uuid": "u2" }));
+        for frame in [life("u2", "started"), asking(&["u2"]), replayed("u2")] {
+            assert_eq!(played.json(frame), [] as [Value; 0], "{level}");
+        }
+        let events = played.json(answers(&["u2"]));
+        assert_eq!(events.len(), 1, "{level}: {events:?}");
+        assert_eq!(events[0]["outcome"], "done", "{level}");
+        assert_eq!(events[0]["unread"], Value::Null, "{level}");
+    }
+}
+
+/// What a hook said of one message says nothing of the next.
+#[test]
+fn a_hooks_stop_is_forgotten_with_what_it_was_about() {
+    let unread = r#"Failed unread Some("Not this one") []"#;
+    let done = "Done None []";
+    let next = || json!({ "do": "turn", "uuid": "u2" });
+    let between = vec![answers(&["u1"]), hook_says(), next(), zero(&["u2"])];
+    assert_eq!(led_to("between two turns", &between), [done, unread]);
+
+    let read = [
+        r#"Done None ["s"]"#,
+        r#"cli turn ["s"]"#,
+        r#"Failed Some("Not this one") []"#,
+    ];
+    let empty = result(json!({ "num_turns": 0 }));
+    let nothing = vec![
+        sends("s"),
+        answers(&["u1"]),
+        hook_says(),
+        empty,
+        zero(&["s"]),
+    ];
+    assert_eq!(led_to("a result about nothing", &nothing), read);
+    let error = vec![answers(&["u1"]), hook_says(), aborted(&[])];
+    assert_eq!(led_to("an error about nothing", &error), [done]);
+
+    // The last words of a turn that nobody is shown.
+    let last_words = result(json!({ "origin": { "kind": "task-notification" } }));
+    let mut played = started();
+    played.mapper.add_steer("s", "s").unwrap();
+    interrupts(&mut played);
+    played.json(cancelled(&["u1"]));
+    for frame in [hook_says(), last_words] {
+        played.json(frame);
+    }
+    let events = played.json(zero(&["s"]));
+    assert_eq!(events[0]["steerIds"], json!(["s"]), "{events:?}");
+}
+
+/// The level only decides whether the user is shown the words.
+#[test]
+fn a_hooks_stop_counts_at_every_level() {
+    for level in [json!("info"), json!("notice"), Value::Null] {
+        let mut said = hook_says();
+        said["level"] = level.clone();
+        assert_eq!(started().json(said.clone()), [] as [Value; 0], "{level}");
+        assert_eq!(led_to("a level", &[said, zero(&["u1"])]), HELD_BACK);
+    }
 }
 
 // ----------------------------------------------------------------- stopping
@@ -3314,7 +3863,7 @@ fn a_kind_of_request_nobody_knows_is_noted_once() {
 fn an_attached_file_is_read_without_asking() {
     let mut played = started();
     let path = PathBuf::from("/attachments/a1");
-    played.mapper.allow_read(path);
+    played.mapper.allow_read("u1", vec![path]);
     let read = |path: &str| ask("Read", json!({ "file_path": path }), json!({}));
     assert_eq!(played.json(read("/attachments/a1")), [] as [Value; 0]);
     let answer = &played.written[0]["response"]["response"];
@@ -3332,6 +3881,103 @@ fn an_attached_file_is_read_without_asking() {
         json!({}),
     );
     assert_eq!(asked(&mut played, write)["action"], "edit");
+}
+
+/// A file may be read while a message that brought it was sent and isn't known to be lost.
+#[test]
+fn a_file_goes_with_the_message_that_brought_it() {
+    let stops = || json!({ "do": "interrupt", "ids": ["i1"] });
+    let rows: Vec<(&str, &str, Vec<Value>, bool)> = vec![
+        ("held back", "u1", vec![hook_says(), zero(&["u1"])], false),
+        (
+            "held back, and stopped",
+            "u1",
+            vec![hook_says(), stops(), aborted(&["u1"])],
+            false,
+        ),
+        ("ended ahead of the model", "u1", vec![zero(&["u1"])], false),
+        (
+            "taken out of the queue",
+            "u1",
+            vec![stops(), cancelled(&["u1"])],
+            false,
+        ),
+        (
+            "a steer refused in the turn",
+            "s",
+            vec![sends("s"), life("s", "completed"), hook_says()],
+            false,
+        ),
+        (
+            "a steer refused in front of ours",
+            "s",
+            vec![sends("s"), hook_says(), zero(&["s"])],
+            false,
+        ),
+        (
+            "a steer refused after the turn",
+            "s",
+            vec![sends("s"), answers(&["u1"]), hook_says(), zero(&["s"])],
+            false,
+        ),
+        (
+            "a steer that ended ahead of the model",
+            "s",
+            vec![sends("s"), answers(&["u1"]), zero(&["s"])],
+            false,
+        ),
+        (
+            "a steer taken out of the queue",
+            "s",
+            vec![sends("s"), stops(), cancelled(&["s"])],
+            false,
+        ),
+        ("sent", "u1", vec![], true),
+        ("answered", "u1", vec![answers(&["u1"])], true),
+        (
+            "stopped before an answer",
+            "u1",
+            vec![stops(), aborted(&["u1"])],
+            true,
+        ),
+        (
+            "ours, whose steer is refused",
+            "u1",
+            vec![sends("s"), hook_says(), zero(&["s"])],
+            true,
+        ),
+        (
+            "a steer that still waits",
+            "s",
+            vec![sends("s"), answers(&["u1"])],
+            true,
+        ),
+        (
+            "a steer that was read",
+            "s",
+            vec![sends("s"), replayed("s"), answers(&["u1", "s"])],
+            true,
+        ),
+    ];
+    let file = PathBuf::from("/attachments/a1");
+    let read = ask("Read", json!({ "file_path": file }), json!({}));
+    for (name, brings, frames, stays) in rows {
+        for by_another in [false, true] {
+            let mut played = started();
+            if by_another {
+                played.mapper.allow_read("before", vec![file.clone()]);
+            }
+            played.mapper.allow_read(brings, vec![file.clone(); 2]);
+            for frame in &frames {
+                match frame.get("do") {
+                    Some(_) => played.act(frame),
+                    None => _ = played.json(frame.clone()),
+                }
+            }
+            let is_read = played.json(read.clone()).is_empty();
+            assert_eq!(is_read, stays || by_another, "{name}, {by_another}");
+        }
+    }
 }
 
 // ----------------------------------------------------------------- questions
@@ -4389,10 +5035,16 @@ fn fake_cli() {
             let text = content.as_array().unwrap().last().unwrap()["text"].clone();
             if text == "blocked" {
                 // As measured with Claude Code 2.1.354 and a `UserPromptSubmit` hook.
+                if open.is_some() {
+                    say(life(uuid.as_str().unwrap(), "completed"));
+                }
                 say(
                     json!({ "type": "system", "subtype": "informational", "level": "warning",
                     "content": BLOCKED, "prevent_continuation": true }),
                 );
+                if open.is_some() {
+                    continue;
+                }
                 say(result(
                     json!({ "num_turns": 0, "terminal_reason": null, "result": BLOCKED,
                     "user_message_uuids": [uuid] }),
@@ -4412,6 +5064,10 @@ fn fake_cli() {
                     let token = std::env::var("GD_TEST_TOKEN").unwrap_or_default();
                     eprintln!("bad token {token} on main");
                     std::process::exit(3)
+                }
+                "leave" => {
+                    say(result(json!({ "user_message_uuids": [uuid] })));
+                    std::process::exit(0)
                 }
                 "wait" => open = Some(uuid),
                 "background" => {
@@ -5993,19 +6649,204 @@ async fn the_last_instructions_given_replace_those_of_cancelled_messages() {
     assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
 }
 
-/// Too large for a block, so Claude is told its path and reads it itself.
-#[tokio::test]
-async fn an_attached_file_stays_readable_on_every_connection() {
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("a1");
-    std::fs::write(&file, [0; 16]).unwrap();
-    let open = |id: &'static str| {
-        let mut request = fake_request("cli", &fake_settings(Permission::AskAll), Some("s1"));
+impl Fake {
+    /// On the conversation `id`, with `file` as the one the stand-in asks to read.
+    async fn on(kind: &str, id: &str, file: &Path) -> Self {
+        let mut request = fake_request(kind, &fake_settings(Permission::AskAll), Some("s1"));
         request.conversation.id = id.into();
         let output = file.to_string_lossy().into_owned();
         request.launch.env.push((OUTPUT.into(), output));
-        Fake::from(request)
-    };
+        Self::from(request).await
+    }
+
+    async fn turn_with(&mut self, text: &str, file: &Path) -> Result<(), AppError> {
+        let input = TurnInput {
+            turn_id: "t".into(),
+            text: text.into(),
+            attachments: vec![file.into()],
+            settings: self.settings.clone(),
+            instructions: None,
+        };
+        self.claude.start_turn(input).await
+    }
+
+    async fn steer_with(&mut self, text: &str, file: &Path) -> Result<(), AppError> {
+        self.claude.steer("s", text, &[file.into()]).await
+    }
+
+    async fn until(&mut self, comes: impl Fn(&DriverEvent) -> bool) {
+        while !comes(&self.next().await) {}
+    }
+
+    async fn ends(&mut self) {
+        self.until(|event| matches!(event, DriverEvent::Exited { .. }))
+            .await;
+    }
+
+    /// Whether Claude may read `file` without asking. The process needn't be there any more.
+    fn may_read(&mut self, file: &Path) -> bool {
+        let read = ask("Read", json!({ "file_path": file }), json!({}));
+        let mapped = self.live().wire.mapper().line(&read.to_string());
+        !mapped.outgoing.is_empty()
+    }
+
+    /// The same of a process that asks for it.
+    async fn reads(&mut self) -> bool {
+        self.turn("read", None).await.unwrap();
+        let (_, events) = self.answered().await;
+        let asked = |event: &DriverEvent| matches!(event, DriverEvent::Request { .. });
+        !events.iter().any(asked)
+    }
+
+    /// Takes a message with `file` that Claude never gets, in the way `how` names. `None` when
+    /// Claude got it after all.
+    async fn after_one_lost(how: &str, id: &str, file: &Path) -> Option<Self> {
+        let kind = match how {
+            "refused start" => "keeps-moving",
+            _ => "cli",
+        };
+        let mut fake = Self::on(kind, id, file).await;
+        match how {
+            "refused start" => {
+                for level in [Permission::EditFreely, Permission::AskAll] {
+                    fake.settings = fake.at(level);
+                    let next = fake.settings.clone();
+                    assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
+                }
+                fake.overheard().await;
+                // A report that is read too late lets it through.
+                fake.turn_with("Hello", file).await.err()?;
+            }
+            "refused steer" => {
+                fake.steer_with("Hello", file).await.unwrap_err();
+            }
+            "unwritten start" => {
+                fake.turn("leave", None).await.unwrap();
+                fake.ends().await;
+                fake.turn_with("Hello", file).await.unwrap_err();
+            }
+            "unwritten steer" => {
+                fake.turn("exit", None).await.unwrap();
+                fake.ends().await;
+                fake.steer_with("Hello", file).await.unwrap_err();
+            }
+            "held-back start" => {
+                fake.turn_with("blocked", file).await.unwrap();
+                fake.answered().await;
+            }
+            "held-back steer" => {
+                fake.turn("wait", None).await.unwrap();
+                fake.steer_with("blocked", file).await.unwrap();
+                fake.until(|event| matches!(event, DriverEvent::SteerRefused { .. }))
+                    .await;
+            }
+            "cancelled start" => {
+                fake.turn_with("queued", file).await.unwrap();
+                fake.claude.interrupt().await.unwrap();
+                fake.answered().await;
+            }
+            "cancelled steer" => {
+                fake.turn("wait", None).await.unwrap();
+                fake.steer_with("queued", file).await.unwrap();
+                fake.claude.interrupt().await.unwrap();
+                fake.answered().await;
+            }
+            other => panic!("no way {other}"),
+        }
+        Some(fake)
+    }
+}
+
+/// Too large for a block, so Claude is told its path and reads it itself.
+fn large_file() -> (tempfile::TempDir, PathBuf) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a1");
+    std::fs::write(&file, [0; 16]).unwrap();
+    (folder, file)
+}
+
+#[tokio::test]
+async fn a_message_claude_never_got_leaves_no_file_readable() {
+    let (_folder, file) = large_file();
+    let mut wrong = Vec::new();
+    for how in [
+        "refused start",
+        "refused steer",
+        "unwritten start",
+        "unwritten steer",
+        "held-back start",
+        "held-back steer",
+        "cancelled start",
+        "cancelled steer",
+    ] {
+        for known in [false, true] {
+            let lost = async {
+                for n in 0.. {
+                    let id = format!("{how} {known} {n}");
+                    if known {
+                        let mut before = Fake::on("cli", &id, &file).await;
+                        before.turn_with("Hello", &file).await.unwrap();
+                        before.answered().await;
+                        before.claude.close().await;
+                    }
+                    if let Some(fake) = Fake::after_one_lost(how, &id, &file).await {
+                        return (id, fake);
+                    }
+                }
+                unreachable!()
+            };
+            let lost = tokio::time::timeout(HANG_GUARD, lost).await;
+            let (id, mut fake) = lost.unwrap_or_else(|_| panic!("{how} in time"));
+            let here = fake.may_read(&file);
+            fake.claude.close().await;
+            let next = Fake::on("cli", &id, &file).await.reads().await;
+            if (here, next) != (known, known) {
+                wrong.push(format!("{how}, known {known}: {here}, then {next}"));
+            }
+        }
+    }
+    assert_eq!(wrong, [] as [String; 0]);
+}
+
+/// Polls a call until its file may be read, and gives it up there: its message is on its way.
+async fn give_up(call: impl Future<Output = Result<(), AppError>>, id: &str, file: &Path) {
+    let mut call = std::pin::pin!(call);
+    let on_its_way = std::future::poll_fn(|cx| {
+        let is_written = call.as_mut().poll(cx).is_ready();
+        assert!(!is_written, "the file is readable before that");
+        match super::attached_to(id).holds(file) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    });
+    let on_its_way = tokio::time::timeout(HANG_GUARD, on_its_way).await;
+    on_its_way.expect("the message is on its way");
+}
+
+#[tokio::test]
+async fn a_message_that_was_sent_keeps_its_files_readable() {
+    let (_folder, file) = large_file();
+    for how in ["steer", "start given up", "steer given up"] {
+        let mut fake = Fake::on("cli", how, &file).await;
+        if how != "start given up" {
+            fake.turn("wait", None).await.unwrap();
+        }
+        match how {
+            "steer" => fake.steer_with("wait", &file).await.unwrap(),
+            "start given up" => give_up(fake.turn_with("Hello", &file), how, &file).await,
+            _ => give_up(fake.steer_with("wait", &file), how, &file).await,
+        }
+        assert!(fake.may_read(&file), "{how}");
+        fake.claude.close().await;
+        let mut next = Fake::on("cli", how, &file).await;
+        assert!(next.reads().await, "{how}, on the next connection");
+    }
+}
+
+#[tokio::test]
+async fn an_attached_file_stays_readable_on_every_connection() {
+    let (_folder, file) = large_file();
+    let open = |id: &'static str| Fake::on("cli", id, &file);
     let allowed = |given: Value| {
         let heard = given["heard"].as_array().unwrap().clone();
         let answer = heard
@@ -6014,14 +6855,7 @@ async fn an_attached_file_stays_readable_on_every_connection() {
         answer.map(|answer| answer["response"]["behavior"].clone())
     };
     let mut fake = open("attached").await;
-    let input = TurnInput {
-        turn_id: "t".into(),
-        text: "read".into(),
-        attachments: vec![file.clone()],
-        settings: fake.settings.clone(),
-        instructions: None,
-    };
-    fake.claude.start_turn(input).await.unwrap();
+    fake.turn_with("read", &file).await.unwrap();
     fake.answered().await;
     // The answer goes out on its own, so it can come after the next message.
     async fn heard(fake: &mut Fake, allowed: impl Fn(Value) -> Option<Value>) -> Value {

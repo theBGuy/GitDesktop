@@ -62,6 +62,7 @@ impl<H: Host> Actor<H> {
             research_style: record.research_style,
             outcome: None,
             error: None,
+            withheld: None,
             items: Vec::new(),
             usage: None,
             cost_usd: None,
@@ -1032,6 +1033,7 @@ impl<H: Host> Actor<H> {
             usage: end.usage,
             cost_usd: end.cost_usd,
             ended_at: Some(self.host.now_ms()),
+            withheld: end.withheld,
         })
     }
 
@@ -1061,6 +1063,7 @@ impl<H: Host> Actor<H> {
         } else if turn.declined && end.outcome == Outcome::Done {
             end.outcome = Outcome::Declined;
         }
+        end.withheld = turn.withheld;
         let outcome = end.outcome;
         self.last_end = Some(outcome);
 
@@ -1087,9 +1090,9 @@ impl<H: Host> Actor<H> {
         self.log_meter(&turn.id, end.cost_usd)?;
         let unread = end.unread;
         self.end_turn(&turn.id, end)?;
-        // A message the agent never read is told again, and what came with it, its instructions
-        // above all. A driver that can't tell leaves it at a turn that was cut short before the
-        // agent said anything.
+        // What came with a message the agent never read is told again, its instructions above
+        // all, and so are its words unless they are withheld. A driver that can't tell leaves it
+        // at a turn that was cut short before the agent said anything.
         if unread {
             let before = turn.told_before.take().unwrap_or_default();
             if turn.heard {

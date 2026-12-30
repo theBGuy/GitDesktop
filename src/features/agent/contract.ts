@@ -197,6 +197,9 @@ export type Outcome = Stored<
   "done" | "declined" | "failed" | "stopped" | "interrupted"
 >;
 
+/** Why a turn's message is told to nobody: the history says so in its place. */
+export type Withheld = Stored<"hook">;
+
 export interface Turn {
   id: string;
   index: number;
@@ -216,6 +219,7 @@ export interface Turn {
   /** Absent = running. */
   outcome?: Outcome;
   error?: string;
+  withheld?: Withheld;
   items: Item[];
   /** This turn only, like `costUsd`. */
   usage?: Usage;
@@ -549,6 +553,7 @@ export type SessionEvent =
       usage?: Usage;
       costUsd?: number;
       endedAt?: number;
+      withheld?: Withheld;
     }
   /** May repeat for one turn; the last one wins. */
   | { kind: "checkpointed"; turnId: string; checkpoint: Checkpoint }

@@ -34,6 +34,7 @@ impl<H: Host> Actor<H> {
                 Ok(())
             }
             DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id]),
+            DriverEvent::SteerRefused { item_id } => self.give_back(vec![item_id], false),
             DriverEvent::TurnStarted { prompt, steer_ids } => self.on_cli_turn(prompt, &steer_ids),
             DriverEvent::NativeTurn { native_id } => {
                 self.hear()?;
@@ -45,6 +46,12 @@ impl<H: Host> Actor<H> {
                     native_id: Some(native_id),
                     before: None,
                 })
+            }
+            DriverEvent::Withheld { why } => {
+                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.takes_events()) {
+                    turn.withheld = Some(why);
+                }
+                Ok(())
             }
             DriverEvent::TurnDone {
                 outcome,
@@ -60,6 +67,7 @@ impl<H: Host> Actor<H> {
                 cost_usd,
                 held: held_steers,
                 unread,
+                withheld: None,
             }),
             DriverEvent::Meter {
                 context,
@@ -124,6 +132,7 @@ impl<H: Host> Actor<H> {
                 item_id.is_none_or(is_new)
             }
             DriverEvent::NativeTurn { .. }
+            | DriverEvent::Withheld { .. }
             | DriverEvent::TurnDone { .. }
             | DriverEvent::Note { .. } => true,
             _ => false,

@@ -17,6 +17,10 @@ pub(super) fn subject_of(turns: &[Turn], id: &str) -> String {
     let fallback = "Agent turn";
     let mut at = turns.iter().position(|turn| turn.id == id);
     while let Some(turn) = at.map(|at| &turns[at]) {
+        // An agent reads the subject in git's log.
+        if turn.withheld.is_some() {
+            break;
+        }
         let earlier = &turns[..at.unwrap_or_default()];
         let goal = turn.prompt.context.iter().find_map(|block| match block {
             ContextBlock::Goal { body, .. } if turn.trigger == Trigger::Goal => Some(body),

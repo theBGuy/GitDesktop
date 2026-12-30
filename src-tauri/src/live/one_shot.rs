@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use super::contract::{
     Access, Agent, AttachmentSupport, Capabilities, CapabilityNote, Conversation, DeltaField,
     Interrupt, Item, Outcome, Permission, QuestionSupport, Reply, Request, ToolKind, ToolStatus,
+    Withheld,
 };
 use super::driver::{
     Applied, DriverEvent, DriverSink, OpenRequest, ResolvedMcp, TurnInput, TurnSettings,
@@ -802,6 +803,18 @@ impl Turn {
                 text,
                 is_error: false,
                 cost_usd,
+            })) if self.is_blocked(&text) => {
+                let mut out: Vec<DriverEvent> = self.begins(shared).into_iter().collect();
+                let why = Withheld::Hook;
+                out.push(DriverEvent::Withheld { why });
+                let end = turn_done(Outcome::Failed, Some(self.said(&text)), cost_usd);
+                out.push(unread(end, true));
+                out
+            }
+            Ok(Some(ReviewEvent::Done {
+                text,
+                is_error: false,
+                cost_usd,
             })) => {
                 let mut out: Vec<DriverEvent> = self.begins(shared).into_iter().collect();
                 out.extend(self.settle_step(ToolStatus::Done));
@@ -842,6 +855,17 @@ impl Turn {
                 out
             }
         }
+    }
+
+    /// Whether `text` is what Claude Code says of a message that a hook of the user's stopped.
+    /// An answer can open with the same words, but something of it was streamed before.
+    fn is_blocked(&self, text: &str) -> bool {
+        const OPENINGS: [&str; 2] = [
+            "UserPromptSubmit operation blocked by hook:",
+            "Operation stopped by hook:",
+        ];
+        let opens = OPENINGS.iter().any(|opening| text.starts_with(opening));
+        self.agent == Agent::Claude && !self.spoke && opens
     }
 
     fn failed(&mut self, why: &str, cost_usd: Option<f64>) -> Vec<DriverEvent> {

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 pub use super::contract::DeltaField;
 use super::contract::{
     Access, Agent, Capabilities, Context, Conversation, Item, Outcome, Permission, RateLimit,
-    Reply, Request, Usage,
+    Reply, Request, Usage, Withheld,
 };
 use super::places::Kept;
 use crate::error::AppResult;
@@ -152,6 +152,10 @@ pub enum DriverEvent {
     SteerRead {
         item_id: String,
     },
+    /// Nobody will read this steer, and sending it again is up to the user.
+    SteerRefused {
+        item_id: String,
+    },
     /// The CLI began a turn GitDesktop didn't start. `steer_ids` = the held steers it is
     /// reading.
     TurnStarted {
@@ -162,6 +166,10 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
+    /// The running turn's message is told to nobody. Comes right before its `TurnDone`.
+    Withheld {
+        why: Withheld,
+    },
     TurnDone {
         outcome: Outcome,
         error: Option<String>,
@@ -170,8 +178,8 @@ pub enum DriverEvent {
         /// Steers the CLI still holds unread.
         held_steers: Vec<String>,
         /// The turn's own message never reached the agent: the run failed before the CLI
-        /// started, or it was cancelled before it was read. It is told again with the next one,
-        /// and so are its instructions.
+        /// started, or it was cancelled or blocked before it was read. Its instructions go out
+        /// again with the next one, and so do its words unless `Withheld` came first.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
     },
@@ -466,8 +474,10 @@ mod tests {
             } }),
             json!({ "kind": "requestGone", "requestId": "q" }),
             json!({ "kind": "steerRead", "itemId": "i" }),
+            json!({ "kind": "steerRefused", "itemId": "i" }),
             json!({ "kind": "turnStarted", "prompt": null, "steerIds": ["s"] }),
             json!({ "kind": "nativeTurn", "nativeId": "n" }),
+            json!({ "kind": "withheld", "why": "hook" }),
             json!({ "kind": "turnDone", "outcome": "failed", "error": "e",
                 "usage": { "input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4 },
                 "costUsd": 0.5, "heldSteers": ["s"], "unread": true }),

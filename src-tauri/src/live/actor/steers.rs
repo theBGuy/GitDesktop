@@ -128,8 +128,8 @@ impl<H: Host> Actor<H> {
     }
 
     /// Nobody will read these any more. They go to the front of the queue, or are only marked:
-    /// after a Stop, and when another agent is picked by now than the one that was to read them.
-    /// The queue would give it words that were never for it.
+    /// after a Stop, when a hook refused one, and when another agent is picked by now than the
+    /// one that was to read them. The queue would give it words that were never for it.
     pub(super) fn give_back(&mut self, ids: Vec<String>, to_queue: bool) -> AppResult<()> {
         self.held.retain(|id| !ids.contains(id));
         let picked = self.session.record.agent;
@@ -277,6 +277,9 @@ impl<H: Host> Actor<H> {
                 AppError::Command(format!("{name} is stopping, so this wasn't sent."))
             }
             Some(refusal) if runs => refusal,
+            None if runs => {
+                AppError::Command(format!("{name} didn't read this, so it came back to you."))
+            }
             _ => AppError::Command(format!("{name} has finished, so this wasn't sent.")),
         };
         let _ = sender.answer.send(Err(why));

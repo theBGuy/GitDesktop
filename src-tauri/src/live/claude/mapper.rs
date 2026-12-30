@@ -3,13 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{json, Value};
 
 use super::super::artifacts::title_of;
 use super::super::contract::{
     Access, Context, DeltaField, Item, Outcome, PlanState, RateLimit, Reply, Request,
-    SubagentStatus, ToolKind, ToolOutput, ToolStatus, Usage,
+    SubagentStatus, ToolKind, ToolOutput, ToolStatus, Usage, Withheld,
 };
 use super::super::driver::DriverEvent;
 use super::super::places::Places;
@@ -68,6 +69,31 @@ pub struct Needs {
     pub paths: Vec<String>,
 }
 
+/// The files the user attached by path, each beside the message that brought it. Claude may read
+/// one without asking while any message holds it. Every connection of a conversation shares them.
+#[derive(Clone, Default)]
+pub struct Readable(Arc<Mutex<Vec<(String, PathBuf)>>>);
+
+impl Readable {
+    fn all(&self) -> MutexGuard<'_, Vec<(String, PathBuf)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, uuid: &str, paths: Vec<PathBuf>) {
+        let brought = paths.into_iter().map(|path| (uuid.to_string(), path));
+        self.all().extend(brought);
+    }
+
+    /// Claude never got this message.
+    fn take_back(&self, uuid: &str) {
+        self.all().retain(|(message, _)| message != uuid);
+    }
+
+    pub fn holds(&self, path: &Path) -> bool {
+        self.all().iter().any(|(_, readable)| readable == path)
+    }
+}
+
 pub struct Setup {
     pub access: Access,
     pub cwd: String,
@@ -78,8 +104,7 @@ pub struct Setup {
     pub resumed: bool,
     /// Its files are on this machine, not in a container.
     pub on_host: bool,
-    /// Files the user attached: Claude may read them without asking.
-    pub readable: Vec<PathBuf>,
+    pub readable: Readable,
     /// What no text may show.
     pub secrets: Secrets,
     pub clock: fn() -> i64,
@@ -139,6 +164,8 @@ struct Block {
 struct Steer {
     uuid: String,
     item_id: String,
+    /// The CLI is done with it although nobody read it. The first one has the lowest number.
+    completed: Option<u64>,
 }
 
 /// Why the CLI refused to start, from the result it prints before it exits.
@@ -179,6 +206,10 @@ pub struct Mapper {
     /// Kinds of requests that were declined because nobody can be shown them.
     noted_kinds: HashSet<String>,
     steers: Vec<Steer>,
+    /// How many steers were marked as `completed`.
+    completed: u64,
+    /// A hook of the user's own stopped what runs now.
+    stopped_by_hook: bool,
     interrupts: HashSet<String>,
     interrupted: bool,
     /// Our last message that Claude never read: an interrupt took it out of the CLI's queue, or
@@ -230,6 +261,8 @@ impl Mapper {
             requests: Vec::new(),
             noted_kinds: HashSet::new(),
             steers: Vec::new(),
+            completed: 0,
+            stopped_by_hook: false,
             interrupts: HashSet::new(),
             interrupted: false,
             cancelled: None,
@@ -294,8 +327,9 @@ impl Mapper {
     }
 
     /// The message was never sent.
-    pub fn abandon_turn(&mut self) {
+    pub fn abandon_turn(&mut self, uuid: &str) {
         self.turn = Turn::Idle;
+        self.setup.readable.take_back(uuid);
     }
 
     pub fn begin_copy(&mut self, uuid: &str) {
@@ -309,16 +343,20 @@ impl Mapper {
         self.steers.push(Steer {
             uuid: uuid.to_string(),
             item_id: item_id.to_string(),
+            completed: None,
         });
         Ok(())
     }
 
     pub fn drop_steer(&mut self, uuid: &str) {
         self.steers.retain(|steer| steer.uuid != uuid);
+        self.setup.readable.take_back(uuid);
     }
 
-    pub fn allow_read(&mut self, path: PathBuf) {
-        self.setup.readable.push(path);
+    /// The files this message brings. Claude can ask for one before the write returns, so this
+    /// comes ahead of it, and only once the message was taken.
+    pub fn allow_read(&mut self, uuid: &str, paths: Vec<PathBuf>) {
+        self.setup.readable.add(uuid, paths);
     }
 
     /// Whether the CLI gave this message up before Claude read it.
@@ -473,6 +511,7 @@ impl Mapper {
         {
             if kind == "result" {
                 self.silenced = false;
+                self.stopped_by_hook = false;
                 // Its cost is lost, and must not count for the next turn.
                 self.usage(&frame);
             }
@@ -503,8 +542,16 @@ impl Mapper {
                     out.note("reset", "Claude Code started the conversation over.");
                 }
             }
-            "tool_progress" | "tool_use_summary" | "prompt_suggestion" | "auth_status"
-            | "command_lifecycle" => {}
+            "command_lifecycle" => {
+                let uuid = str_of(&frame, "command_uuid");
+                let mut steers = self.steers.iter_mut();
+                let steer = steers.find(|steer| Some(steer.uuid.as_str()) == uuid);
+                if let (Some("completed"), Some(steer)) = (str_of(&frame, "state"), steer) {
+                    self.completed += 1;
+                    steer.completed = Some(self.completed);
+                }
+            }
+            "tool_progress" | "tool_use_summary" | "prompt_suggestion" | "auth_status" => {}
             other => self.unknown(other),
         }
         out
@@ -531,6 +578,10 @@ impl Mapper {
                 // Sent right after every `init`, which alone promises no turn.
                 if str_of(frame, "status") == Some("requesting") {
                     self.ensure_started(frame, out);
+                    // Claude goes on, so no hook holds this turn back, and it has what is named.
+                    self.stopped_by_hook = false;
+                    let named = answered_messages(frame).unwrap_or_default();
+                    self.read_steers(&named, out);
                 }
             }
             "compact_boundary" => out.note(
@@ -557,11 +608,13 @@ impl Mapper {
             "task_notification" => self.task_notification(frame, out),
             "background_tasks_changed" => self.background_tasks(frame, out),
             "informational" => {
-                if str_of(frame, "level") == Some("warning") {
-                    if let Some(content) = str_of(frame, "content") {
-                        let content = self.hide(content, Part::Whole);
-                        out.note("cli", format!("Claude Code: {content}"));
-                    }
+                let is_warning = str_of(frame, "level") == Some("warning");
+                if let Some(content) = str_of(frame, "content").filter(|_| is_warning) {
+                    let content = self.hide(content, Part::Whole);
+                    out.note("cli", format!("Claude Code: {content}"));
+                }
+                if frame.get("prevent_continuation").and_then(Value::as_bool) == Some(true) {
+                    self.hook_stopped(out);
                 }
             }
             "model_refusal_fallback" => {
@@ -651,6 +704,7 @@ impl Mapper {
         self.board_shown = false;
         self.interrupted = false;
         self.silenced = false;
+        self.stopped_by_hook = false;
         self.last_message = None;
         self.synthetic = None;
         self.error_kind = None;
@@ -694,7 +748,32 @@ impl Mapper {
         }
     }
 
+    /// A hook of the user's own stopped a message. In a running turn that is the steer the CLI
+    /// was done with first, as each has a frame of its own. Without one it is what runs now, or
+    /// a task's notice, and then the next request to the model or its own result takes it back.
+    fn hook_stopped(&mut self, out: &mut Mapped) {
+        let steers = self.steers.iter().enumerate();
+        let completed = steers.filter_map(|(at, steer)| Some((steer.completed?, at)));
+        match completed.min().filter(|_| !self.is_idle()) {
+            Some((_, at)) => {
+                let steer = self.steers.remove(at);
+                self.refuse([steer], out);
+            }
+            None => self.stopped_by_hook = true,
+        }
+    }
+
+    fn refuse(&mut self, steers: impl IntoIterator<Item = Steer>, out: &mut Mapped) {
+        for steer in steers {
+            self.setup.readable.take_back(&steer.uuid);
+            out.events.push(DriverEvent::SteerRefused {
+                item_id: steer.item_id,
+            });
+        }
+    }
+
     fn result(&mut self, frame: &Value, out: &mut Mapped) {
+        let by_hook = std::mem::take(&mut self.stopped_by_hook);
         let uuids = answered_messages(frame);
         let origin = frame
             .get("origin")
@@ -725,7 +804,12 @@ impl Mapper {
         if empty && (origin.is_some() || self.turn == Turn::Idle) {
             return;
         }
-        if turns == Some(0) && self.turn == Turn::Idle && is_error {
+        // The messages it is about, when a hook held them back. Its reason doesn't count: a Stop
+        // can come right behind the hook's answer.
+        let withheld = uuids.as_deref().filter(|_| by_hook && turns == Some(0));
+        // An error that is about no message has an empty list.
+        let withheld = withheld.filter(|uuids| !uuids.is_empty());
+        if turns == Some(0) && self.turn == Turn::Idle && is_error && withheld.is_none() {
             let text = error().unwrap_or_default();
             self.start_failure = Some(StartFailure {
                 conversation_missing: str_of(frame, "startup_failure_reason")
@@ -736,7 +820,10 @@ impl Mapper {
             return;
         }
 
+        // Taken ahead of the turn that starts here, or that one would read them.
+        let refused = withheld.map_or_else(Vec::new, |uuids| self.take_steers(uuids));
         self.ensure_started(frame, out);
+        self.refuse(refused, out);
         let (usage, cost) = self.usage(frame);
         if let Turn::Ours(uuid) = &self.turn {
             let ours = match &uuids {
@@ -758,10 +845,16 @@ impl Mapper {
 
         let reason = str_of(frame, "terminal_reason");
         let aborted = matches!(reason, Some("aborted_streaming" | "aborted_tools"));
-        // A hook of the user's own blocked the message.
+        // A hook of the user's own blocked the message, whether or not it said so before.
         let blocked = turns == Some(0) && uuids.is_some() && reason.is_none();
+        let blocked = blocked || withheld.is_some();
         if let (true, Turn::Ours(uuid)) = (blocked, &self.turn) {
             self.cancelled = Some(uuid.clone());
+        }
+        if blocked {
+            for uuid in uuids.iter().flatten() {
+                self.setup.readable.take_back(uuid);
+            }
         }
         let (outcome, error) = if aborted && self.interrupted {
             (Outcome::Stopped, None)
@@ -793,6 +886,10 @@ impl Mapper {
                 None => "Claude's usage limit was reached.".to_string(),
             };
             out.note("limit", text);
+        }
+        if withheld.is_some() && matches!(self.turn, Turn::Ours(_)) {
+            let why = Withheld::Hook;
+            out.events.push(DriverEvent::Withheld { why });
         }
         self.end_turn(outcome, error, (usage, cost), out);
     }
@@ -1215,7 +1312,9 @@ impl Mapper {
     fn user(&mut self, frame: &Value, out: &mut Mapped) {
         if frame.get("isReplay").and_then(Value::as_bool) == Some(true) {
             // Also how the CLI replays a task notice, under a uuid GitDesktop never sent.
-            if let Some(uuid) = str_of(frame, "uuid") {
+            // Between turns, or once a hook stopped them, it doesn't mean that Claude read it.
+            let is_read = !self.is_idle() && !self.stopped_by_hook;
+            if let Some(uuid) = str_of(frame, "uuid").filter(|_| is_read) {
                 self.read_steers(&[uuid], out);
             }
             let origin = frame.get("origin");
@@ -1715,10 +1814,8 @@ impl Mapper {
             return out.note("readOnly", text);
         }
         let attached = name == "Read"
-            && str_of(input, "file_path").is_some_and(|path| {
-                let path = Path::new(path);
-                self.setup.readable.iter().any(|readable| readable == path)
-            });
+            && str_of(input, "file_path")
+                .is_some_and(|path| self.setup.readable.holds(Path::new(path)));
         if attached {
             let response = json!({ "behavior": "allow", "updatedInput": input });
             out.outgoing.push(control_answer(id, response));
