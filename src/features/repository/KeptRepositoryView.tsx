@@ -41,8 +41,9 @@ export function nextKeptScreen(
 
 /** Whether a read is held. Any read on screen may be the open tab's, whatever its key
  *  (a session's worktree is another folder), so the hold takes them all. Not one
- *  without data: the screen shows no text over it, and a `forge-status` kept in its
- *  error isn't asked again on the return. Nor one that asks to go with its last reader
+ *  without data: a failed one is normally asked again on the return, held or not, and
+ *  the view has to keep its text through that (`useFeedLatch`), while a `forge-status`
+ *  held in its error never would be. Nor one that asks to go with its last reader
  *  (`gcTime: 0`), nor the pull request poll, whose old snapshot would prime into a
  *  burst of alerts. */
 const isHeldRead = (query: Query) =>

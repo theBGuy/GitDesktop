@@ -59,6 +59,7 @@ import {
   hasVisibleBody,
   Thread,
 } from "@/features/conversations/Thread";
+import { useFeedLatch } from "@/features/conversations/useFeedLatch";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
@@ -172,7 +173,7 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { readAnswered } from "../pulls/pr-section-answered";
-import { IssueSubIssues } from "./IssueRelations";
+import { IssueSubIssues, sectionReadReason } from "./IssueRelations";
 import {
   DeleteIssueDialog,
   ISSUE_SWITCH_LOADING_REASON,
@@ -622,17 +623,21 @@ export function RemoteIssueView({
 
   const issue = details.data;
 
-  // The feed lands whole: comments and timeline events appear together once the
-  // shown issue's timeline has answered, so no event inserts above a comment
-  // after the fact. A DISABLED timeline never leaves pending, so with none
-  // coming a settled forge probe stands in for it.
+  // The feed first lands whole: comments and timeline events appear together
+  // once the shown issue's timeline has answered, so no event inserts above a
+  // comment after the fact (a later answer, as a failed read's, joins the open
+  // feed).
+  // A DISABLED timeline never leaves pending, so with none coming a settled
+  // forge probe stands in for it.
   // Reactions ride the same landing: the bars draw their chips before the
   // add button, so late counts would push it sideways. A disabled read
   // (`canReact` false) never answers, so it never holds anything.
   const reactionsReady = !canReact || readAnswered(reactions);
-  const feedReady =
+  const feedReady = useFeedLatch(
+    shownIdentity,
     reactionsReady &&
-    (timelineEnabled ? readAnswered(timeline) : !forge.isPending);
+      (timelineEnabled ? readAnswered(timeline) : !forge.isPending),
+  );
   // The thread's hotkeys wait for the feed too: a jump would land on its
   // skeleton rows.
   const threadActive = isSelectedIssue && !!issue && !detailsStale && feedReady;
@@ -877,6 +882,14 @@ export function RemoteIssueView({
     ? ISSUE_SWITCH_LOADING_REASON
     : undefined;
   const heldItemReason = detailsStale ? ISSUE_SWITCH_LOADING_REASON : undefined;
+  // A reactions read without an answer, asked again after a failure or parked
+  // offline, leaves the bars without counts, where a press would add a reaction
+  // the viewer already gave.
+  const reactionsWaiting =
+    canReact && reactions.data === undefined && !reactions.isError;
+  const reactionsReason =
+    staleReason ??
+    (reactionsWaiting ? sectionReadReason(reactions, "reactions") : undefined);
   // Offline, the selected issue's reads key on its number under the previous
   // issue's paint; held, every read keys on the shown issue, so they agree.
   const feedMismatch = detailsPlaceholder;
@@ -1400,8 +1413,8 @@ export function RemoteIssueView({
               ? (content, active) => toggleReaction(c.id, content, active)
               : undefined
           }
-          reactionsHeld={detailsPlaceholder}
-          reactionsReason={staleReason}
+          reactionsHeld={detailsPlaceholder || reactionsWaiting}
+          reactionsReason={reactionsReason}
           // The picker is portaled out of the hold's `inert`, so it closes then.
           reactionPickerHeld={detailsStale}
           mentions={mentions}
@@ -1862,8 +1875,8 @@ export function RemoteIssueView({
                     // The counts are a read and stay; only the toggles hold.
                     <ReactionBar
                       reactions={reactions.data?.body ?? []}
-                      disabled={detailsPlaceholder}
-                      reason={staleReason}
+                      disabled={detailsPlaceholder || reactionsWaiting}
+                      reason={reactionsReason}
                       held={detailsStale}
                       onToggle={(content, active) =>
                         toggleReaction(issue.id, content, active)

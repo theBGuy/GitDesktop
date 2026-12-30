@@ -99,6 +99,7 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { AuthorAvatar, LabelChip } from "@/features/conversations/Thread";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
+import { useFeedLatch } from "@/features/conversations/useFeedLatch";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
@@ -1469,15 +1470,7 @@ export function RemotePrView({
     tasks: canTasks ? prTasks : null,
     diff: prDiff,
   });
-  // Once open, the feed stays open for its PR: a later refetch of a read that
-  // failed with nothing loaded turns it pending again, which would close the
-  // feed and unmount the section whose mount refetched it. Each section shows
-  // its own wait or failure from there. A PR switch closes it.
-  const [feedOpenFor, setFeedOpenFor] = useState<string | null>(null);
-  let feedLatch = feedOpenFor === hold.shownKey ? feedOpenFor : null;
-  if (feedAnswered) feedLatch = hold.shownKey;
-  if (feedLatch !== feedOpenFor) setFeedOpenFor(feedLatch);
-  const feedReady = feedLatch !== null;
+  const feedReady = useFeedLatch(hold.shownKey, feedAnswered);
   // The header chip's "View" asks for the tasks section, which mounts with the
   // feed: armed per shown PR and consumed once the section is in the DOM. The
   // wait can last seconds, so a press or a fresh non-modifier key after the

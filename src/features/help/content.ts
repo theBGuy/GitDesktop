@@ -6073,11 +6073,12 @@ combination, and if it clashes with another action the app moves it for you. You
 shortcut also outranks another action's built-in default on the same keys: that action
 shows as unbound for as long as yours holds them, even after a reset. A shortcut can
 be a single key: a bare character key stays quiet while you're typing or in a menu or
-picker, and fires everywhere else. {{key:space}} stays quiet as well on rows, cards
-and controls that use it themselves (a file in **Changes** stages, a board card peeks,
-a checkbox or switch toggles, a tab opens, a linked-issue chip flips its keyword),
-and when its shortcut has nothing to act on, {{key:space}} presses the focused
-button or scrolls as usual. The list there is filterable by action name, category,
+picker, and fires everywhere else. A function key works in a text box too, except
+{{key:shift+f10}}, which the box keeps for opening a menu. {{key:space}} stays quiet as
+well on rows, cards and controls that use it themselves (a file in **Changes** stages, a
+board card peeks, a checkbox or switch toggles, a tab opens, a linked-issue chip flips
+its keyword), and when its shortcut has nothing to act on, {{key:space}} presses the
+focused button or scrolls as usual. The list there is filterable by action name, category,
 or key — {{kbd:focus-filter}} jumps to the filter while the section is open. Many
 actions (creating issues/releases, repository settings, stash views{{ai}}, most agent
 commands{{/ai}}) are palette-only until you bind a key. Defaults match GitHub Desktop
