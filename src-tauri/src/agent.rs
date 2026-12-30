@@ -7850,6 +7850,23 @@ pub(crate) async fn agent_session(
         // would refuse a second one. The hold keeps it from being a turn of this app's.
         let name = crate::agent_sandbox::container_name(&session_id);
         let _ = run_capture(&runtime, &["rm", "-f", &name], DETECT_TIMEOUT).await;
+        // Ahead of everything a turn puts into the home, opencode's turn included.
+        let Some(()) = Box::pin(crate::agent_sandbox::clean_start(
+            &app,
+            &runtime,
+            &runtime_name,
+            &session_id,
+            agent_name,
+            &cancel.notify,
+        ))
+        .await?
+        else {
+            return Ok(None);
+        };
+        // A stop during a long clearing that succeeded isn't spent yet.
+        if turn_cancel_fired(&cancel.notify) {
+            return Ok(None);
+        }
         let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
@@ -7878,17 +7895,19 @@ pub(crate) async fn agent_session(
         }
         let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;
         let home = seeded_home(kind, home)?;
-        // Write the opted-in MCP servers into the mounted home — the seeded home is
-        // clean, so this file is the ONLY MCP source (secrets resolved into the file,
-        // never argv). REMOVE a stale file when this turn has none: the CLIs read it
-        // implicitly, with no host-style `--strict-mcp-config` to ignore a leftover.
+        // The closing connection of a stopped turn can have removed the tools file by now, and
+        // then nobody would remove a new one.
+        if turn_cancel_fired(&cancel.notify) {
+            return Ok(None);
+        }
+        // The opted-in MCP servers, with their secrets in the file and never in argv. Claude is
+        // told its path and reads no other (`--strict-mcp-config`). Codex and Copilot read the
+        // file by themselves: a turn without servers rests on `clean_start`, which took an older one.
         if let Some((filename, _)) = crate::agent_sandbox::container_mcp_config(agent_name) {
             let config_path = home.join(filename);
             // opencode Research also needs its generated read-only-web agent in the
             // file even with no MCP servers; every other case writes only for servers.
-            if mcp_specs.is_empty() && !opencode_research {
-                let _ = std::fs::remove_file(&config_path);
-            } else {
+            if !mcp_specs.is_empty() || opencode_research {
                 let body = match kind {
                     AgentKind::Codex => crate::mcp::build_codex_config(&mcp_specs)?,
                     AgentKind::Claude => {
@@ -8393,12 +8412,13 @@ async fn opencode2_container_session(
             EventSink::send(&on_event, ReviewEvent::Notice { code, text });
         }
     }
-    // opencode reads a leftover file too, so a turn with no servers removes it.
+    // As in `agent_session`: a tools file written after the connection closed would stay.
+    if turn_cancel_fired(&cancel) {
+        return Ok(None);
+    }
     if let Some((filename, _)) = crate::agent_sandbox::container_mcp_config("opencode") {
         let config_file = home.join(filename);
-        if mcp_specs.is_empty() {
-            let _ = std::fs::remove_file(&config_file);
-        } else {
+        if !mcp_specs.is_empty() {
             let body = crate::mcp::build_opencode2_config(
                 mcp_specs,
                 Some(crate::mcp::CONTAINER_TOOL_START),
@@ -20978,6 +20998,180 @@ opencode/x-preview-f-free
         }
     }
 
+    /// Ahead of everything a turn puts into the home, or the clearing would take it.
+    #[test]
+    fn a_container_turn_starts_clean_ahead_of_all_it_puts_into_the_home() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+        const ONE: &str = "one clean start";
+        const OWN: &str = "the clean start of this turn's engine, session and agent";
+        const ENDS: &str = "a refusal or a stop ends the turn";
+        const AFTER: &str = "the clean start after the leftover's removal";
+        const BEFORE: &str = "the clean start ahead of the folder's check and the dispatch";
+        const FILES: &str = "the clean start ahead of the sign-in, the tools and the npm cache";
+        const STOP: &str = "a look at the stop between the clean start and the folder's check";
+        const LOOK: &str = "if turn_cancel_fired(&cancel.notify) { return Ok(None); }";
+        const REMOVAL: &str = "run_capture(&runtime, &[\"rm\", \"-f\", &name], DETECT_TIMEOUT)";
+        let args = [
+            "&app",
+            "&runtime",
+            "&runtime_name",
+            "&session_id",
+            "agent_name",
+            "&cancel.notify",
+        ];
+        let call = format!("crate::agent_sandbox::clean_start({},)", args.join(", "));
+        let whole = format!("let Some(()) = Box::pin({call}).await? else {{ return Ok(None); }};");
+        let check = |scan: &Scan| {
+            let starts = scan.reach("clean_start");
+            let lets = scan.nodes().kind(Kind::Local);
+            let removals = scan.calls("run_capture").filter(|call| call.is(REMOVAL));
+            let ahead_of = |name: &str| scan.ordered(&[&starts, &scan.reach(name)]);
+            let puts = ["seed_session_home", "write_owner_only", "npm_cache_dir"];
+            let own = starts.iter().all(|start| start.args_are(&args));
+            let ends = lets.iter().any(|stmt| stmt.is(&whole));
+            let checks = scan.reach("ready_workspace");
+            let stops = scan.nodes().kind(Kind::If).filter(|look| look.is(LOOK));
+            let stops = stops.iter().any(|look| {
+                let (look, start, check) = (look.at(), starts.first(), checks.first());
+                let after = start.is_some_and(|start| start.at().end < look.start);
+                after && check.is_some_and(|check| look.end < check.at().start)
+            });
+            first_failing(&[
+                (starts.len() == 1, ONE),
+                (own, OWN),
+                (ends, ENDS),
+                (scan.ordered(&[&removals, &starts]), AFTER),
+                (
+                    ahead_of("ready_workspace") && ahead_of("opencode2_container_session"),
+                    BEFORE,
+                ),
+                (puts.iter().all(|name| ahead_of(name)), FILES),
+                (stops, STOP),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let lets = scan.nodes().kind(Kind::Local);
+        let at = lets.filter(|stmt| stmt.is(&whole)).expect_one().at();
+        let without = spliced(&text, at.clone(), "");
+        flips(&check, &scan, &without, "no clean start", ONE);
+        let of = |from: &str, to: &str| {
+            let start = text[at.clone()].replacen(from, to, 1);
+            spliced(&text, at.clone(), &start)
+        };
+        for (from, to) in [
+            ("agent_name", "\"claude\""),
+            ("&runtime_name", "\"docker\""),
+        ] {
+            flips(&check, &scan, &of(from, to), from, OWN);
+        }
+        let goes_on = of(".await?", ".await.unwrap_or(Some(()))");
+        flips(&check, &scan, &goes_on, "a refusal passed over", ENDS);
+        let unstopped = of("return Ok(None);", "();");
+        flips(&check, &scan, &unstopped, "a stop passed over", ENDS);
+        for (anchor, clause) in [
+            (format!("let _ = {REMOVAL}.await;"), AFTER),
+            (
+                "let home = crate::agent_sandbox::seed_session_home".into(),
+                BEFORE,
+            ),
+            (
+                "let skills = crate::agent_sandbox::global_skills_dir();".into(),
+                BEFORE,
+            ),
+        ] {
+            let moved = without.replacen(&anchor, &format!("{whole} {anchor}"), 1);
+            flips(&check, &scan, &moved, &anchor, clause);
+        }
+        let seed = "let home = crate::agent_sandbox::seed_session_home";
+        let early =
+            "crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;";
+        let seeded_first = text.replacen(seed, "let home = again", 1);
+        let seeded_first = spliced(&seeded_first, at.start..at.start, early);
+        flips(&check, &scan, &seeded_first, "seeded first", FILES);
+        let stop = scan.nodes().kind(Kind::If);
+        let stop = stop.filter(|look| look.is(LOOK) && look.at().start > at.end);
+        let stop = stop.expect_first().at();
+        let unlooked = spliced(&text, stop, "");
+        flips(&check, &scan, &unlooked, "no look at the stop", STOP);
+        let early = spliced(&unlooked, at.start..at.start, LOOK);
+        flips(&check, &scan, &early, "looked before the start", STOP);
+        let npm = "let npm_cache = crate::agent_sandbox::npm_cache_dir";
+        let late = unlooked.replacen(npm, &format!("{LOOK} {npm}"), 1);
+        flips(&check, &scan, &late, "looked too late", STOP);
+    }
+
+    /// A stopped turn's connection removes the tools file when it closes: one written after that
+    /// would keep its secrets on the disk.
+    #[test]
+    fn a_turn_that_was_stopped_during_its_sign_in_writes_no_tools_file() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+        const STOP: &str = "a look at the stop between the sign-in and the tools file";
+        for (name, sign_in, cancel) in [
+            ("agent_session", "seeded_home", "&cancel.notify"),
+            (
+                "opencode2_container_session",
+                "opencode2_place_sign_in",
+                "&cancel",
+            ),
+        ] {
+            let look = format!("if turn_cancel_fired({cancel}) {{ return Ok(None); }}");
+            let window = |scan: &Scan| {
+                let signed_in = scan.reach(sign_in).last()?.at().end;
+                Some(signed_in..scan.reach("write_owner_only").first()?.at().start)
+            };
+            let check = |scan: &Scan| {
+                let looks = scan.nodes().kind(Kind::If).filter(|at| at.is(&look));
+                let between = window(scan).map(|window| looks.in_range(window));
+                first_failing(&[(between.is_some_and(|looks| looks.len() == 1), STOP)])
+            };
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let text = open_text(&scan);
+            let window = window(&scan).unwrap();
+            let looks = scan.nodes().kind(Kind::If).filter(|at| at.is(&look));
+            let at = looks.in_range(window).expect_one().at();
+            let without = spliced(&text, at, "");
+            flips(&check, &scan, &without, "no look at the stop", STOP);
+            let npm = "let npm_cache = crate::agent_sandbox::npm_cache_dir";
+            let late = without.replacen(npm, &format!("{look} {npm}"), 1);
+            flips(&check, &scan, &late, "looked after the tools file", STOP);
+        }
+    }
+
+    /// The clean start took the last turn's tools file, or refused this turn.
+    #[test]
+    fn no_container_turn_clears_its_home_a_second_time() {
+        use crate::source_scan::{first_failing, flips, open_text, prepended, Scan};
+        const FILE: &str = "no removal of the tools file";
+        const AGAIN: &str = "no clearing of opencode's own";
+        let check = |scan: &Scan| {
+            let none = |names: &[&str]| names.iter().all(|name| scan.reach(name).is_empty());
+            let turn_cleared = scan.label().contains("agent_session");
+            first_failing(&[
+                (
+                    none(&["remove_file", "remove_entry", "forget_tools_file"]),
+                    FILE,
+                ),
+                (turn_cleared || none(&["clean_start", "clear_home"]), AGAIN),
+            ])
+        };
+        for name in ["agent_session", "opencode2_container_session"] {
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let text = open_text(&scan);
+            let removes = "let _ = std::fs::remove_file(&config_file);";
+            let mutant = prepended(scan.label(), &text, removes);
+            flips(&check, &scan, &mutant, "the tools file removed", FILE);
+        }
+        let name = "opencode2_container_session";
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+        let clears = "crate::agent_sandbox::clean_start(&app).await?;";
+        let mutant = prepended(scan.label(), &open_text(&scan), clears);
+        flips(&check, &scan, &mutant, "cleared again", AGAIN);
+    }
+
     /// A fresh turn (agent_session's own first-turn joins and both opencode 2 paths)
     /// joins its prompts through `turn_one_prompt`, so a blank system prompt sends no
     /// leading blank lines.
@@ -21107,7 +21301,10 @@ opencode/x-preview-f-free
                 without(&block).replacen(host, &format!("{block}{host}"), 1),
                 "the note after the host env",
             ),
-            (without(FRESH_CANCEL), "the cancel-checked note"),
+            (
+                body.replacen(&block, &block.replacen(FRESH_CANCEL, "", 1), 1),
+                "the cancel-checked note",
+            ),
             (
                 without(FRESH_START).replacen(
                     RESTART_REBIND_TEXT,

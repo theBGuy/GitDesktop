@@ -5484,6 +5484,8 @@ that helps. An agent there runs one turn at a time:
   to pick it yourself.
 - It can't read a message while it works, so what you send waits for the next turn.
 - After going back or forking it starts from a summary of the conversation.
+- Settings, skills and commands it leaves for itself outside the session's folder are
+  gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
 
 GitDesktop keeps your repository's Git hooks from running on what an agent in a
 container wrote, because the agent can edit hook files:

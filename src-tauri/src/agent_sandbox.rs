@@ -11,8 +11,9 @@
 //! Auth: each CLI's credentials file is COPIED into a per-session, per-agent home
 //! mounted read-write at the CLI's dotdir (`host_creds`/`agent_dotdir`) — the
 //! container authenticates with no API key, refreshes its own token, and never
-//! sees the host's real config. The home survives a session's turns (so
-//! `--resume` works) and is removed on discard. The image's opencode (2.x) keeps
+//! sees the host's real config. Every turn starts with the home cleared of all but
+//! the agent's conversation (so `--resume` works), and a discard removes it
+//! (`clean_start`, `stays`). The image's opencode (2.x) keeps
 //! sign-ins in its own database: a 2.x host's are exported and piped into the
 //! container on the session's first turn, unless an earlier copied `auth.json`
 //! could not be removed (it would stay the active sign-in). A 1.x host's `auth.json` is
@@ -24,6 +25,7 @@
 //! Every agent runs host or container; only Codex's **MCP** support is
 //! container-only (see `mcp.rs`). Details: docs/agent-sandbox-docker.md.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
@@ -32,9 +34,11 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tokio::process::Command;
+use tokio::sync::Notify;
 
-use crate::agent::{resolve_named, run_capture, DETECT_TIMEOUT};
+use crate::agent::{resolve_named, run_capture, run_capture_parts, DETECT_TIMEOUT};
 use crate::error::{AppError, AppResult};
+use crate::fsops::off_thread;
 
 /// The managed image: a small Node base with the user-selected agent CLIs, run
 /// as non-root `node` (the CLIs refuse full-bypass as root). One fixed tag,
@@ -139,8 +143,8 @@ fn agent_dotdir(agent: &str) -> &'static str {
     match agent {
         "codex" => "/home/node/.codex",
         "opencode" => "/home/node/.local/share/opencode",
-        // Copilot keeps its session-store.db (for `--resume`) here, so the dir mounts
-        // even though there are no creds to seed.
+        // Copilot keeps its conversations here (`session-state`, with an index in
+        // `session-store.db`), so the dir mounts even though there are no creds to seed.
         "copilot" => "/home/node/.copilot",
         _ => "/home/node/.claude",
     }
@@ -358,9 +362,9 @@ fn cached_slot(i: usize) -> Option<Option<(PathBuf, String)>> {
 }
 
 /// The installed runtime in preference slot `i` as `(binary, name)`, memoized for
-/// [`CANDIDATE_TTL`]. Slots resolve INDEPENDENTLY — a hot path that settles on slot 0
-/// must never reach slot 1 — and a cold slot resolves once no matter how many callers
-/// race it.
+/// [`CANDIDATE_TTL`]. Slots resolve INDEPENDENTLY: a turn's pick that settles on slot 0
+/// never reaches slot 1, and [`clean_start`] waits only briefly for the other slot. A
+/// cold slot resolves once no matter how many callers race it.
 async fn candidate_at(i: usize) -> Option<(PathBuf, String)> {
     if i >= RUNTIME_SLOTS {
         return None;
@@ -1319,11 +1323,16 @@ fn ready_home(home: &Path, agent: &str) -> std::io::Result<()> {
 }
 
 /// Deletes the tools file `agent` got in `home`, which holds resolved secrets, and what a crash
-/// left of one. The sign-in stays.
+/// left of one. The sign-in stays. Behind a linked home or conversation folder, which a start
+/// refuses, any such file is the user's own.
 pub(crate) fn forget_tools_file(home: &Path, agent: &str) {
     let Some((name, _)) = container_mcp_config(agent) else {
         return;
     };
+    let mut folders = home.parent().into_iter().chain([home]);
+    if folders.any(|folder| real_folder(folder).is_err()) {
+        return;
+    }
     crate::fsops::own_again(home);
     let _ = std::fs::remove_file(home.join(name));
     sweep_temporaries(home, &[name]);
@@ -1375,15 +1384,23 @@ async fn copy_sign_in_from(src: &Path, home: &Path) -> std::io::Result<bool> {
     let Some(name) = src.file_name() else {
         return Ok(false);
     };
-    match std::fs::metadata(src) {
+    let gone = |e| {
+        let at = src.to_path_buf();
+        off_thread(move || known_gone(&at, e))
+    };
+    let at = src.to_path_buf();
+    match off_thread(move || std::fs::metadata(at)).await {
         Ok(there) if there.is_file() => {}
         Ok(_) => return Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return known_gone(src, e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return gone(e).await,
         Err(e) => return Err(e),
     }
-    let read = crate::fsops::while_held_open(|| std::future::ready(std::fs::read(src))).await;
-    let body = match read {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return known_gone(src, e),
+    let read = crate::fsops::while_held_open(|| {
+        let at = src.to_path_buf();
+        off_thread(move || std::fs::read(at))
+    });
+    let body = match read.await {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return gone(e).await,
         other => other?,
     };
     crate::fsops::write_owner_only(&home.join(name), &body).await?;
@@ -1465,13 +1482,7 @@ pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) ->
     crate::mcp::cleanup_host_config(&app, &session_id);
     // Sweep every installed runtime: the container names are stable, so a session
     // created under one engine must still be removed when another is preferred now.
-    // The probe and auth-import containers are swept too: killing their runtime
-    // client does not stop them.
-    let names = [
-        container_name(&session_id),
-        probe_container_name(&session_id),
-        auth_import_container_name(&session_id),
-    ];
+    let names = session_containers(&session_id);
     // One `rm -f` per name, run together: Podman's answer to a missing name in a
     // multi-name `rm -f` is unmeasured, and one `DETECT_TIMEOUT` bounds each runtime.
     let argvs = names.each_ref().map(|name| ["rm", "-f", name.as_str()]);
@@ -1492,6 +1503,432 @@ pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) ->
     Ok(())
 }
 
+// --- clean start -------------------------------------------------------------
+
+/// An installed runtime, as [`runtime_candidates`] answers it.
+type Engine = (PathBuf, String);
+
+/// What a command of an engine answered, as [`run_capture_parts`] does.
+type Answer = AppResult<(i32, String, String)>;
+
+/// How long a start waits for the engines its turn doesn't run on: many people have a second
+/// one installed and switched off.
+const OTHER_ENGINES_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a start waits for a container to go: on a busy computer one that was writing took
+/// up to 19.4 s (Docker 29.9.2, 2026-12-30). Only the last look can run past it.
+const CONTAINER_GONE_WAIT: Duration = Duration::from_secs(30);
+
+/// Between two looks for a container that was told to go. A look itself takes about 0.5 s.
+const CONTAINER_LOOK_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long a start waits for a file that another program holds open, such as a virus scanner.
+const HELD_FILE_WAIT: Duration = Duration::from_secs(2);
+
+/// Between two tries to clear a home that holds such a file.
+const HELD_FILE_PAUSE: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+struct EngineLimits {
+    /// For one command.
+    call: Duration,
+    others: Duration,
+    gone: Duration,
+    pause: Duration,
+}
+
+/// Makes sure that no container of the session is left on any engine that answers, then clears
+/// `agent`'s home of all but its conversation (see [`stays`]), or makes an empty one: settings
+/// it left there would count in a stricter turn. Call it under the session's container hold.
+/// `None` = the turn was stopped.
+pub(crate) async fn clean_start(
+    app: &AppHandle,
+    runtime: &Path,
+    runtime_name: &str,
+    session_id: &str,
+    agent: &str,
+    cancel: &Notify,
+) -> AppResult<Option<()>> {
+    crate::sessions::validate_id(session_id)?;
+    let home = session_home(app, session_id, agent)?;
+    let own = (runtime.to_path_buf(), runtime_name.to_string());
+    let limits = EngineLimits {
+        call: DETECT_TIMEOUT,
+        others: OTHER_ENGINES_WAIT,
+        gone: CONTAINER_GONE_WAIT,
+        pause: CONTAINER_LOOK_PAUSE,
+    };
+    let names = session_containers(session_id);
+    let Some(()) =
+        nothing_runs(own, runtime_candidates(), names, ask_engine, limits, cancel).await?
+    else {
+        return Ok(None);
+    };
+    clear_home(&home, agent, HELD_FILE_WAIT, cancel).await
+}
+
+async fn ask_engine(bin: PathBuf, args: Vec<String>, limit: Duration) -> Answer {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_capture_parts(&bin, &args, limit).await
+}
+
+/// Removes the containers called `names` and waits until no engine lists one. `own` runs the
+/// turn, so it has to answer; another one of `installed` that doesn't is passed over.
+/// `None` = `cancel` fired.
+async fn nothing_runs<F, Fut>(
+    own: Engine,
+    installed: impl Future<Output = Vec<Engine>> + Send + 'static,
+    names: [String; 3],
+    ask: F,
+    limits: EngineLimits,
+    cancel: &Notify,
+) -> AppResult<Option<()>>
+where
+    F: Fn(PathBuf, Vec<String>, Duration) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Answer> + Send + 'static,
+{
+    // It only looks: a removal sent late could hit a later turn's container. It is never
+    // aborted, so that a slow lookup still fills its cache for the next turn.
+    let look_at_others = {
+        let (own, names, ask) = (own.0.clone(), names.clone(), ask.clone());
+        tokio::spawn(async move {
+            let mut found = Vec::new();
+            for engine in installed.await {
+                if engine.0 != own {
+                    let listed = listed_on(&ask, &engine.0, &names, limits.call).await;
+                    found.extend(listed.map(|listed| (engine, listed)));
+                }
+            }
+            found
+        })
+    };
+    let on_own = async {
+        let Some(listed) = listed_on(&ask, &own.0, &names, limits.call).await else {
+            return Err(not_checked(&own.1));
+        };
+        until_gone(&ask, &own, &names, listed, limits).await
+    };
+    let on_others = async {
+        let found = tokio::time::timeout(limits.others, look_at_others).await;
+        for (engine, listed) in found.ok().and_then(Result::ok).unwrap_or_default() {
+            until_gone(&ask, &engine, &names, listed, limits).await?;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        () = cancel.notified() => Ok(None),
+        gone = async { tokio::try_join!(on_own, on_others) } => gone.map(|_| Some(())),
+    }
+}
+
+fn not_checked(engine: &str) -> AppError {
+    AppError::Command(format!(
+        "GitDesktop couldn't check whether a container of this session is still running, so this turn didn't start. Start or restart {}, then try again.",
+        runtime_label(engine)
+    ))
+}
+
+/// Which of `names` the engine lists, running or not. `None` = it gave no answer. Its warnings
+/// go to stderr and are no names, and the names are compared here, since Docker and Podman read
+/// a name filter differently.
+async fn listed_on<F, Fut>(
+    ask: &F,
+    bin: &Path,
+    names: &[String],
+    limit: Duration,
+) -> Option<Vec<String>>
+where
+    F: Fn(PathBuf, Vec<String>, Duration) -> Fut,
+    Fut: Future<Output = Answer>,
+{
+    let args = ["ps", "-a", "--format", "{{.Names}}"].map(String::from);
+    let Ok((0, stdout, _)) = ask(bin.to_path_buf(), args.to_vec(), limit).await else {
+        return None;
+    };
+    let printed: Vec<&str> = stdout
+        .lines()
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .collect();
+    let listed = names.iter().filter(|name| printed.contains(&name.as_str()));
+    Some(listed.cloned().collect())
+}
+
+/// Removes the containers `listed` on one engine until it lists none of `names`.
+async fn until_gone<F, Fut>(
+    ask: &F,
+    (bin, engine): &Engine,
+    names: &[String],
+    mut listed: Vec<String>,
+    limits: EngineLimits,
+) -> AppResult<()>
+where
+    F: Fn(PathBuf, Vec<String>, Duration) -> Fut,
+    Fut: Future<Output = Answer>,
+{
+    let refuse_at = Instant::now() + limits.gone;
+    while !listed.is_empty() {
+        let left = refuse_at.saturating_duration_since(Instant::now());
+        let removals = listed.iter().map(|name| {
+            let args = ["rm", "-f", name].map(String::from).to_vec();
+            ask(bin.clone(), args, limits.call.min(left))
+        });
+        // Only the next look tells: a removal that is under way makes this one fail.
+        crate::forge::futures_join_all(removals).await;
+        tokio::time::sleep(limits.pause).await;
+        let look = listed_on(ask, bin, names, limits.call).await;
+        let is_answered = look.is_some();
+        listed = look.unwrap_or(listed);
+        if let Some(name) = listed.first().filter(|_| Instant::now() >= refuse_at) {
+            // An older answer is enough for one more removal, but the container can be gone.
+            if !is_answered {
+                return Err(not_checked(engine));
+            }
+            return Err(AppError::Command(format!(
+                "A container of this session couldn't be removed, so this turn didn't start. Remove {name} in {}, then try again.",
+                runtime_label(engine)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the entry `name` of `agent`'s home belongs to its conversation. All else goes, an
+/// unknown name too: it can be a setting of a later version. Names compare exactly, and a link
+/// is no folder and no file. opencode imports its `auth.json` itself, and once only.
+fn stays(agent: &str, name: &str, there: &std::fs::Metadata) -> bool {
+    if there.is_dir() {
+        let folders: &[&str] = match agent {
+            "claude" => &["projects"],
+            "codex" => &["sessions", "generated_images", "rollout-images"],
+            "copilot" => &["session-state"],
+            "opencode" => &["storage", "shell", "tool-output", "blobs"],
+            _ => &[],
+        };
+        return folders.contains(&name);
+    }
+    // What SQLite keeps beside a database: after a run that was killed while it wrote, the
+    // database is broken or older without it.
+    let beside = ["-shm", "-wal", "-journal"];
+    let database = beside.iter().find_map(|end| name.strip_suffix(end));
+    let database = database.unwrap_or(name);
+    is_plain_file(there)
+        && match agent {
+            "codex" => is_codex_database(database),
+            "copilot" => database == "session-store.db",
+            "opencode" => name == "auth.json" || is_opencode_database(database),
+            _ => false,
+        }
+}
+
+/// Whether `name` is `state_<digits>.sqlite`, Codex's list of its conversations, or
+/// `thread_history_<digits>.sqlite`, its index of what they say: without that one Codex reads
+/// the whole transcript again in each turn. Its other databases hold more than the conversation.
+fn is_codex_database(name: &str) -> bool {
+    let name = name.strip_suffix(".sqlite").unwrap_or_default();
+    let ours = ["state_", "thread_history_"];
+    let digits = ours.iter().find_map(|start| name.strip_prefix(start));
+    digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// On Windows a pipe or socket that a container made, which would hang whoever reads it, comes
+/// as a file with the reparse attribute and length 0. The attribute alone doesn't tell: Windows
+/// Server's deduplication puts it on ordinary files, whose length is their real one.
+fn is_plain_file(there: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if there.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 && there.len() == 0 {
+            return false;
+        }
+    }
+    there.is_file()
+}
+
+/// Why a home isn't cleared, and the path to name.
+enum NotCleared {
+    Link(PathBuf),
+    Refused(PathBuf, std::io::Error),
+}
+
+impl NotCleared {
+    fn is_held(&self) -> bool {
+        let held = |e: &std::io::Error| {
+            crate::fsops::is_held_open(e) || e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+        };
+        matches!(self, NotCleared::Refused(_, e) if held(e))
+    }
+
+    fn refusal(&self) -> AppError {
+        AppError::Command(match self {
+            NotCleared::Link(path) => format!(
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start: {} is a link to another place. Put a normal folder there, then try again.",
+                path.display()
+            ),
+            NotCleared::Refused(path, _) if self.is_held() => format!(
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file of it open, then try again. ({})",
+                path.display()
+            ),
+            NotCleared::Refused(path, e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                format!(
+                    "GitDesktop couldn't clear the container's folder, so this turn didn't start: you don't have permission to change {}.",
+                    path.display()
+                )
+            }
+            NotCleared::Refused(path, e) => format!(
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Try again. ({}: {e})",
+                path.display()
+            ),
+        })
+    }
+}
+
+/// Whether a folder is at `path` itself. Through a link, whatever follows would happen in another
+/// place.
+fn real_folder(path: &Path) -> Result<(), NotCleared> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let refused = |e| Err(NotCleared::Refused(path.to_path_buf(), e));
+    match look(path) {
+        Ok(Some(there)) if there.is_symlink() => Err(NotCleared::Link(path.into())),
+        Ok(Some(there)) if there.is_dir() => Ok(()),
+        Ok(Some(_)) => refused(NotADirectory.into()),
+        Ok(None) => refused(NotFound.into()),
+        Err(e) => refused(e),
+    }
+}
+
+/// Clears `home` of all that doesn't stay, and tries again for `wait` when another program
+/// holds a file of it open. `None` = `cancel` fired while it couldn't be cleared.
+async fn clear_home(
+    home: &Path,
+    agent: &str,
+    wait: Duration,
+    cancel: &Notify,
+) -> AppResult<Option<()>> {
+    let mut give_up_at = None;
+    loop {
+        let (at, whose) = (home.to_path_buf(), agent.to_string());
+        // Awaited to its end, also after a stop: a pass left alone would go on deleting while
+        // the next turn writes.
+        let pass = tokio::task::spawn_blocking(move || clear_once(&at, &whose)).await;
+        let panicked = |e| NotCleared::Refused(home.to_path_buf(), std::io::Error::other(e));
+        let Err(left) = pass.map_err(panicked).and_then(|cleared| cleared) else {
+            return Ok(Some(()));
+        };
+        let give_up_at = *give_up_at.get_or_insert_with(|| Instant::now() + wait);
+        let ends = !left.is_held() || Instant::now() >= give_up_at;
+        let pause = if ends {
+            Duration::ZERO
+        } else {
+            HELD_FILE_PAUSE
+        };
+        tokio::select! {
+            biased;
+            () = cancel.notified() => return Ok(None),
+            () = tokio::time::sleep(pause) => {}
+        }
+        if ends {
+            return Err(left.refusal());
+        }
+    }
+}
+
+/// One pass: makes `home` where there is none, then goes over its first level, where it goes on
+/// after a failure and answers the first. The folder of all homes may be a link.
+fn clear_once(home: &Path, agent: &str) -> Result<(), NotCleared> {
+    let refused = |at: &Path, e| NotCleared::Refused(at.to_path_buf(), e);
+    let no_text = || {
+        let reason = "the path isn't valid Unicode";
+        refused(home, std::io::Error::other(reason))
+    };
+    // The engine gets this path as text, and a changed one would name another folder.
+    if home.to_str().is_none() {
+        return Err(no_text());
+    }
+    // Made instead of looked for: a drive that is away says "not found" too, and once it is back,
+    // a turn that took that for its first would run on an uncleared home.
+    let conversation = home.parent();
+    if let Some(homes) = conversation.and_then(Path::parent) {
+        std::fs::create_dir_all(homes).map_err(|e| refused(homes, e))?;
+    }
+    for folder in conversation.into_iter().chain([home]) {
+        match std::fs::create_dir(folder) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(refused(folder, e));
+            }
+            _ => real_folder(folder)?,
+        }
+    }
+    crate::fsops::own_again(home);
+    // A container can make `projects.`, which Windows reads as `projects` in a plain path. Not
+    // `canonicalize`: on some virtual drives it fails.
+    #[cfg(windows)]
+    let real = crate::fsops::verbatim_path(home).ok_or_else(no_text)?;
+    #[cfg(not(windows))]
+    let real = home.to_path_buf();
+    let (names, unread) = not_staying(&real, agent);
+    let mut first = unread.map(|e| refused(home, e));
+    for name in names {
+        match crate::fsops::remove_entry(&real.join(&name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                first.get_or_insert_with(|| refused(&home.join(&name), e));
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = first {
+        return Err(first);
+    }
+    nothing_left(home, not_staying(&real, agent))
+}
+
+/// Whether `listed`, taken after the removals, says that `home` is cleared. A removed file
+/// keeps its name while a program that allowed the removal has it open.
+fn nothing_left(home: &Path, listed: NotStaying) -> Result<(), NotCleared> {
+    match listed {
+        (_, Some(e)) => Err(NotCleared::Refused(home.to_path_buf(), e)),
+        (names, None) => names.first().map_or(Ok(()), |name| {
+            let still_there = std::io::ErrorKind::DirectoryNotEmpty.into();
+            Err(NotCleared::Refused(home.join(name), still_there))
+        }),
+    }
+}
+
+/// The names in a home that don't stay, and the first error of the listing or of an entry whose
+/// kind it doesn't tell.
+type NotStaying = (Vec<std::ffi::OsString>, Option<std::io::Error>);
+
+/// Opens no entry.
+fn not_staying(home: &Path, agent: &str) -> NotStaying {
+    let entries = match std::fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let (mut names, mut first) = (Vec::new(), None);
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The listing ends here: on Windows it could answer the same error forever.
+            Err(e) => {
+                first.get_or_insert(e);
+                break;
+            }
+        };
+        let name = entry.file_name();
+        match entry.metadata() {
+            Ok(there) if name.to_str().is_some_and(|name| stays(agent, name, &there)) => {}
+            Ok(_) => names.push(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    (names, first)
+}
+
 // --- launch ------------------------------------------------------------------
 
 pub(crate) fn container_name(session_id: &str) -> String {
@@ -1510,8 +1947,26 @@ pub(crate) fn auth_import_container_name(session_id: &str) -> String {
     format!("{}-auth", container_name(session_id))
 }
 
-/// Whether `home` is a session home opencode has never run in: no regular file
-/// named `opencode*.db` (2.x names a channel's database `opencode-<channel>.db`).
+/// Every container a session can have. Killing a container's runtime client does not stop
+/// it, so one of any of the three can be left behind.
+fn session_containers(session_id: &str) -> [String; 3] {
+    [
+        container_name(session_id),
+        probe_container_name(session_id),
+        auth_import_container_name(session_id),
+    ]
+}
+
+/// Whether `name` is that of a database of opencode's: `opencode.db`, or `opencode-<channel>.db`,
+/// as 2.x names a channel's.
+fn is_opencode_database(name: &str) -> bool {
+    let channel = name.strip_prefix("opencode-");
+    let channel = channel.and_then(|rest| rest.strip_suffix(".db"));
+    name == "opencode.db" || channel.is_some_and(|channel| !channel.is_empty())
+}
+
+/// Whether `home` is a session home opencode has never run in: none of its databases is
+/// there as a regular file.
 /// A directory that can't be listed reads as NOT fresh: the credential import runs
 /// once per home, and a home we can't list is not a first turn we can prove.
 pub(crate) fn opencode_home_is_fresh(home: &Path) -> bool {
@@ -1523,9 +1978,7 @@ pub(crate) fn opencode_home_is_fresh(home: &Path) -> bool {
             return false;
         };
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("opencode")
-            && name.ends_with(".db")
+        if is_opencode_database(&name.to_string_lossy())
             && entry.file_type().is_ok_and(|t| t.is_file())
         {
             return false;
@@ -3734,7 +4187,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The program lets go at the first wait, or never.
+    /// The program never lets go, or it does while the write runs, maybe ahead of the first try:
+    /// only the time that the first case takes shows the new tries.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_file_another_program_holds_at_the_name_is_tried_again_and_then_given_up() {
@@ -3785,8 +4239,11 @@ mod tests {
                 let closed = std::fs::Permissions::from_mode(0o000);
                 std::fs::set_permissions(seat.host(), closed).unwrap();
             }
+            let start = Instant::now();
             let copied = copy_sign_in_from(&seat.host(), &seat.home()).await;
             assert!(copied.is_err(), "{who}: {copied:?}");
+            let tried_for = Duration::from_millis(if cfg!(windows) { 71 } else { 0 });
+            assert!(start.elapsed() >= tried_for, "{who}: not tried again");
             assert_eq!(std::fs::read_to_string(seat.at()).unwrap(), "older");
         }
     }
@@ -4930,7 +5387,9 @@ mod tests {
         let home = dir.path();
         assert!(opencode_home_is_fresh(home), "empty home");
         std::fs::write(home.join("auth.json"), "{}").unwrap();
-        std::fs::write(home.join("opencode-mcp.json"), "{}").unwrap();
+        for name in ["opencode-mcp.json", "opencode-.db", "opencode_2.db"] {
+            std::fs::write(home.join(name), "{}").unwrap();
+        }
         assert!(
             opencode_home_is_fresh(home),
             "seeded files are not a database"
@@ -4952,6 +5411,1152 @@ mod tests {
             !opencode_home_is_fresh(&missing),
             "an unlistable home is not fresh"
         );
+    }
+
+    // --- clean start ---
+
+    /// A conversation's folder below the app's, and the path of `agent`'s home in it. Neither is
+    /// made yet.
+    fn home_to_clear(agent: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = private_temp_dir("gd-test-clean-start-").unwrap();
+        let home = dir.path().join("agent-home").join("abc").join(agent);
+        (dir, home)
+    }
+
+    /// Far longer than any test takes, for a wait that must not run out.
+    const NEVER: Duration = Duration::from_secs(300);
+    /// For a wait whose end is what is tested.
+    const SHORT: Duration = Duration::from_millis(400);
+
+    async fn clear(home: &Path, agent: &str) -> AppResult<Option<()>> {
+        clear_home(home, agent, NEVER, &Notify::new()).await
+    }
+
+    #[track_caller]
+    fn assert_cleared(cleared: AppResult<Option<()>>, who: &str) {
+        assert!(matches!(cleared, Ok(Some(()))), "{who}: {cleared:?}");
+    }
+
+    #[track_caller]
+    fn refusal_of(ended: AppResult<Option<()>>) -> String {
+        match ended {
+            Err(AppError::Command(said)) => said,
+            other => panic!("no refusal: {other:?}"),
+        }
+    }
+
+    /// Puts `name` into `home`: a file that holds its own name, or a folder with such a file.
+    fn put(home: &Path, name: &str, is_folder: bool) {
+        let at = home.join(name);
+        let file = if is_folder { at.join("inside") } else { at };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, name).unwrap();
+    }
+
+    const FOLDERS_OF_ALL: &[&str] = &[
+        "backups",
+        "debug",
+        "plugins",
+        "projects",
+        "session-env",
+        "sessions",
+        "shell-snapshots",
+        "skills",
+        ".tmp",
+        "tmp",
+        "cache",
+        "thread-writer-locks",
+        "shell_snapshots",
+        "generated_images",
+        "rollout-images",
+        "installed-plugins",
+        "logs",
+        "session-state",
+        "log",
+        "repos",
+        "shell",
+        "storage",
+        "tool-output",
+        "blobs",
+        "snapshot",
+        "bin",
+        "commands",
+        "agents",
+        "rules",
+        "prompts",
+        "hooks",
+    ];
+    const FILES_OF_ALL: &[&str] = &[
+        ".credentials.json",
+        ".last-cleanup",
+        "mcp.json",
+        "auth.json",
+        "config.toml",
+        "installation_id",
+        "models_cache.json",
+        ".sandbox_migration",
+        "config.json",
+        "settings.json.lock",
+        "opencode-mcp.json",
+        "settings.json",
+        "remote-settings.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "hooks.json",
+        "mcp-config.json",
+    ];
+    const DATABASES_OF_ALL: &[&str] = &[
+        "goals_1.sqlite",
+        "logs_2.sqlite",
+        "memories_1.sqlite",
+        "queue_1.sqlite",
+        "thread_history_1.sqlite",
+        "state_5.sqlite",
+        "session-store.db",
+        "opencode.db",
+        "opencode-next.db",
+    ];
+
+    /// What stays, written out by hand, in the order the names sort in.
+    const STAYING: [(&str, &[&str]); 5] = [
+        ("claude", &["projects"]),
+        (
+            "codex",
+            &[
+                "generated_images",
+                "rollout-images",
+                "sessions",
+                "state_5.sqlite",
+                "state_5.sqlite-journal",
+                "state_5.sqlite-shm",
+                "state_5.sqlite-wal",
+                "thread_history_1.sqlite",
+                "thread_history_1.sqlite-journal",
+                "thread_history_1.sqlite-shm",
+                "thread_history_1.sqlite-wal",
+            ],
+        ),
+        (
+            "copilot",
+            &[
+                "session-state",
+                "session-store.db",
+                "session-store.db-journal",
+                "session-store.db-shm",
+                "session-store.db-wal",
+            ],
+        ),
+        (
+            "opencode",
+            &[
+                "auth.json",
+                "blobs",
+                "opencode-next.db",
+                "opencode-next.db-journal",
+                "opencode-next.db-shm",
+                "opencode-next.db-wal",
+                "opencode.db",
+                "opencode.db-journal",
+                "opencode.db-shm",
+                "opencode.db-wal",
+                "shell",
+                "storage",
+                "tool-output",
+            ],
+        ),
+        ("another", &[]),
+    ];
+
+    #[tokio::test]
+    async fn a_start_leaves_each_agent_its_conversation_and_nothing_else() {
+        for (agent, staying) in STAYING {
+            let (_dir, home) = home_to_clear(agent);
+            for name in FOLDERS_OF_ALL {
+                put(&home, name, true);
+            }
+            for name in FILES_OF_ALL {
+                put(&home, name, false);
+            }
+            for name in DATABASES_OF_ALL {
+                for end in ["", "-shm", "-wal", "-journal"] {
+                    put(&home, &format!("{name}{end}"), false);
+                }
+            }
+            let put_in = FOLDERS_OF_ALL.len() + FILES_OF_ALL.len() + 4 * DATABASES_OF_ALL.len();
+            assert_eq!(names_in(&home).len(), put_in, "{agent}: premise");
+            assert_cleared(clear(&home, agent).await, agent);
+            assert_eq!(names_in(&home), staying, "{agent}");
+            for name in staying {
+                let at = home.join(name);
+                let file = if at.is_dir() { at.join("inside") } else { at };
+                let kept = std::fs::read_to_string(file).unwrap();
+                assert_eq!(kept, *name, "{agent}");
+            }
+        }
+    }
+
+    /// Each one alone in its home, since Windows takes two names for one when only the letter
+    /// case differs.
+    #[tokio::test]
+    async fn a_name_that_is_nearly_one_that_stays_goes() {
+        for (agent, name, is_folder) in [
+            ("claude", "Projects", true),
+            ("claude", "xprojects", true),
+            ("claude", "projects2", true),
+            ("codex", "Sessions", true),
+            ("codex", "State_5.sqlite", false),
+            ("codex", "state_5.sqlite.bak", false),
+            ("codex", "xstate_5.sqlite", false),
+            ("codex", "state_.sqlite", false),
+            ("codex", "state_notes.sqlite", false),
+            ("codex", "state_5b.sqlite", false),
+            ("codex", "state_5", false),
+            ("codex", "thread_history_.sqlite", false),
+            ("codex", "thread_history_notes.sqlite", false),
+            ("codex", "goals_1.sqlite", false),
+            ("codex", "logs_2.sqlite", false),
+            ("codex", "memories_1.sqlite", false),
+            ("codex", "queue_1.sqlite", false),
+            ("copilot", "session-store.db2", false),
+            ("copilot", "Session-store.db", false),
+            ("opencode", "opencode.db-old", false),
+            ("opencode", "opencode-.db", false),
+            ("opencode", "opencode2.db", false),
+            ("opencode", "opencode_next.db", false),
+            ("opencode", "OpenCode.db", false),
+            ("opencode", "opencode.DB", false),
+            ("opencode", "auth.json-wal", false),
+            ("opencode", "Auth.json", false),
+        ] {
+            let (_dir, home) = home_to_clear(agent);
+            put(&home, name, is_folder);
+            assert_cleared(clear(&home, agent).await, name);
+            assert!(names_in(&home).is_empty(), "{agent}: {name} is left");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_name_that_is_no_text_goes() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, home) = home_to_clear("opencode");
+        std::fs::create_dir_all(&home).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"opencode-\xff.db");
+        std::fs::write(home.join(name), "").unwrap();
+        assert_cleared(clear(&home, "opencode").await, "no text");
+        assert!(names_in(&home).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_staying_name_of_another_kind_goes() {
+        for (agent, staying) in STAYING.into_iter().filter(|(_, names)| !names.is_empty()) {
+            let (_dir, home) = home_to_clear(agent);
+            for name in staying {
+                put(&home, name, !FOLDERS_OF_ALL.contains(name));
+            }
+            assert_cleared(clear(&home, agent).await, agent);
+            assert!(names_in(&home).is_empty(), "{agent}: {:?}", names_in(&home));
+            // opencode's turn removes this one itself, and tells the user when it can't.
+            assert!(remove_seeded_creds(&home, agent).is_ok(), "{agent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_with_a_staying_name_goes_and_its_target_stays_whole() {
+        for (agent, staying) in STAYING {
+            let (dir, home) = home_to_clear(agent);
+            std::fs::create_dir_all(&home).unwrap();
+            put(dir.path(), "outside", true);
+            let outside = dir.path().join("outside");
+            for name in staying.iter().chain(&["skills"]) {
+                link_to_folder(&outside, &home.join(name));
+            }
+            assert_cleared(clear(&home, agent).await, agent);
+            assert!(names_in(&home).is_empty(), "{agent}: {:?}", names_in(&home));
+            #[cfg(unix)]
+            {
+                for name in staying {
+                    std::os::unix::fs::symlink(outside.join("inside"), home.join(name)).unwrap();
+                }
+                assert_cleared(clear(&home, agent).await, agent);
+                assert!(names_in(&home).is_empty(), "{agent}: {:?}", names_in(&home));
+            }
+            let kept = std::fs::read_to_string(outside.join("inside")).unwrap();
+            assert_eq!(kept, "outside", "{agent}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipe_in_a_home_goes() {
+        let (_dir, home) = home_to_clear("opencode");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in ["opencode.db", "auth.json", "pipe"] {
+            let made = std::process::Command::new("mkfifo")
+                .arg(home.join(name))
+                .status();
+            assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+        }
+        assert_cleared(clear(&home, "opencode").await, "pipes");
+        assert!(names_in(&home).is_empty(), "{:?}", names_in(&home));
+    }
+
+    #[tokio::test]
+    async fn opencodes_sign_in_keeps_its_bytes_and_its_time() {
+        let (_dir, home) = home_to_clear("opencode");
+        put(&home, "auth.json", false);
+        put(&home, "opencode.db", false);
+        put(&home, "snapshot", true);
+        let file = home.join("auth.json");
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(90_000);
+        let open = std::fs::File::options().write(true).open(&file).unwrap();
+        open.set_modified(long_ago).unwrap();
+        drop(open);
+        let before = file.metadata().unwrap().modified().unwrap();
+        assert_cleared(clear(&home, "opencode").await, "opencode");
+        assert_eq!(names_in(&home), ["auth.json", "opencode.db"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "auth.json");
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn what_lies_beside_a_home_stays() {
+        let (_dir, home) = home_to_clear("claude");
+        let conversation = home.parent().unwrap();
+        for name in ["npm", "npx-cut-off", "codex"] {
+            put(conversation, name, true);
+        }
+        put(&home, "skills", true);
+        assert_cleared(clear(&home, "claude").await, "claude");
+        assert!(names_in(&home).is_empty());
+        let there = ["claude", "codex", "npm", "npx-cut-off"];
+        assert_eq!(names_in(conversation), there);
+        for name in ["npm", "npx-cut-off", "codex"] {
+            assert_eq!(names_in(&conversation.join(name)), ["inside"], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_gets_its_empty_home() {
+        let (_dir, home) = home_to_clear("claude");
+        let conversation = home.parent().unwrap();
+        for (gone, what) in [
+            (None, "no folder of homes"),
+            (Some(conversation), "no conversation folder"),
+            (Some(home.as_path()), "no home"),
+        ] {
+            if let Some(gone) = gone {
+                std::fs::remove_dir_all(gone).unwrap();
+            }
+            assert_cleared(clear(&home, "claude").await, what);
+            assert_eq!(names_in(conversation), ["claude"], "{what}");
+            assert!(names_in(&home).is_empty(), "{what}");
+        }
+        assert_cleared(clear(&home, "claude").await, "an empty home");
+        assert!(names_in(&home).is_empty());
+    }
+
+    /// On Windows what lies below a plain file is "not found", as on a drive that is away.
+    #[tokio::test]
+    async fn a_home_that_cannot_be_made_ends_the_start() {
+        let dir = private_temp_dir("gd-test-clean-start-").unwrap();
+        put(dir.path(), "file", false);
+        let homes = dir.path().join("file").join("agent-home");
+        let home = homes.join("abc").join("claude");
+        #[cfg(windows)]
+        assert!(matches!(look(&home), Ok(None)), "premise");
+        let said = refusal_of(clear(&home, "claude").await);
+        let expected = format!("{TRY_AGAIN}({}: ", homes.display());
+        assert!(said.starts_with(&expected), "{said}");
+    }
+
+    const TRY_AGAIN: &str =
+        "GitDesktop couldn't clear the container's folder, so this turn didn't start. Try again. ";
+
+    fn link_refusal(link: &Path) -> String {
+        format!(
+            "GitDesktop couldn't clear the container's folder, so this turn didn't start: {} is a link to another place. Put a normal folder there, then try again.",
+            link.display()
+        )
+    }
+
+    /// Neither the start nor the close touches what is behind the link, a file with the name of
+    /// our own included.
+    #[tokio::test]
+    async fn a_linked_home_or_conversation_folder_ends_the_start_and_its_target_stays() {
+        for agent in ["claude", "codex", "copilot", "opencode"] {
+            for link_the_home in [true, false] {
+                let (dir, home) = home_to_clear(agent);
+                let outside = dir.path().join("outside");
+                let target = outside.join(if link_the_home { "" } else { agent });
+                let (tools, _) = container_mcp_config(agent).unwrap();
+                put(&target, "skills", true);
+                put(&target, tools, false);
+                put(&target, &crate::fsops::temp_name(tools, "tmp"), false);
+                let there = names_in(&target);
+                assert_eq!(there.len(), 3, "{agent}: premise");
+                let link = if link_the_home {
+                    home.as_path()
+                } else {
+                    home.parent().unwrap()
+                };
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                link_to_folder(&outside, link);
+                let said = refusal_of(clear(&home, agent).await);
+                assert_eq!(said, link_refusal(link), "{agent}");
+                forget_tools_file(&home, agent);
+                let at_link = link.display();
+                assert_eq!(names_in(&target), there, "{agent}: {at_link}");
+                assert_eq!(names_in(&target.join("skills")), ["inside"], "{agent}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_nothing_ends_the_start_and_its_target_is_not_made() {
+        for link_the_home in [true, false] {
+            let (dir, home) = home_to_clear("claude");
+            let link = if link_the_home {
+                home.as_path()
+            } else {
+                home.parent().unwrap()
+            };
+            let outside = dir.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            link_to_folder(&outside, link);
+            std::fs::remove_dir(&outside).unwrap();
+            let said = refusal_of(clear(&home, "claude").await);
+            assert_eq!(said, link_refusal(link));
+            assert!(matches!(look(&outside), Ok(None)), "the target was made");
+        }
+    }
+
+    #[tokio::test]
+    async fn homes_kept_through_a_link_are_cleared_as_always() {
+        let (dir, home) = home_to_clear("claude");
+        let elsewhere = dir.path().join("elsewhere");
+        let real = elsewhere.join("abc").join("claude");
+        put(&real, "skills", true);
+        put(&real, "projects", true);
+        link_to_folder(&elsewhere, &dir.path().join("agent-home"));
+        assert_cleared(clear(&home, "claude").await, "a linked folder of homes");
+        assert_eq!(names_in(&real), ["projects"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_held_for_a_moment_is_waited_for() {
+        let (_dir, home) = home_to_clear("claude");
+        put(&home, "skills", true);
+        put(&home, "projects", true);
+        put(&home, "settings.json", false);
+        let held = [
+            home.join("skills").join("inside"),
+            home.join("settings.json"),
+        ];
+        let held = held.map(|file| hold(&file));
+        let start = Instant::now();
+        let lets_go = async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+        };
+        let clearing = async { (clear(&home, "claude").await, start.elapsed()) };
+        let ((cleared, took), ()) = tokio::join!(clearing, lets_go);
+        assert_cleared(cleared, "held for a moment");
+        assert!(took >= Duration::from_millis(300), "{took:?}");
+        assert_eq!(names_in(&home), ["projects"]);
+    }
+
+    /// The other entries go all the same, those listed after the held one too.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_held_for_good_ends_the_start_and_the_conversation_stays_whole() {
+        for (agent, staying) in STAYING {
+            let (_dir, home) = home_to_clear(agent);
+            for name in staying {
+                put(&home, name, FOLDERS_OF_ALL.contains(name));
+            }
+            for name in ["a-first", "held", "z-last"] {
+                put(&home, name, true);
+            }
+            let _held = hold(&home.join("held").join("inside"));
+            let start = Instant::now();
+            let ended = clear_home(&home, agent, SHORT, &Notify::new()).await;
+            let said = refusal_of(ended);
+            assert!(start.elapsed() >= SHORT, "{agent}");
+            let expected = format!(
+                "GitDesktop couldn't clear the container's folder, so this turn didn't start. Close any program that has a file of it open, then try again. ({})",
+                home.join("held").display()
+            );
+            assert_eq!(said, expected, "{agent}");
+            let mut left = [staying, &["held"]].concat();
+            left.sort_unstable();
+            assert_eq!(names_in(&home), left, "{agent}");
+            for name in staying {
+                let at = home.join(name);
+                let file = if at.is_dir() { at.join("inside") } else { at };
+                assert_eq!(std::fs::read_to_string(file).unwrap(), *name, "{agent}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stop_while_a_held_file_is_waited_for_ends_the_start_without_a_refusal() {
+        let (_dir, home) = home_to_clear("claude");
+        put(&home, "held", false);
+        let _held = hold(&home.join("held"));
+        let cancel = Notify::new();
+        let start = Instant::now();
+        let stops = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.notify_one();
+        };
+        let (ended, ()) = tokio::join!(clear_home(&home, "claude", NEVER, &cancel), stops);
+        assert!(matches!(ended, Ok(None)), "{ended:?}");
+        assert!(start.elapsed() < NEVER);
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_a_refusal_ends_the_start_without_it() {
+        let (dir, home) = home_to_clear("claude");
+        put(dir.path(), "outside", true);
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        link_to_folder(&dir.path().join("outside"), &home);
+        let cancel = Notify::new();
+        cancel.notify_one();
+        let ended = clear_home(&home, "claude", NEVER, &cancel).await;
+        assert!(matches!(ended, Ok(None)), "{ended:?}");
+        // Without a refusal the stop is left for whoever asks next.
+        let another = home.with_file_name("codex");
+        std::fs::create_dir(&another).unwrap();
+        cancel.notify_one();
+        let cleared = clear_home(&another, "codex", NEVER, &cancel).await;
+        assert_cleared(cleared, "codex");
+        let kept = tokio::time::timeout(Duration::from_secs(5), cancel.notified()).await;
+        assert!(kept.is_ok(), "the stop was spent");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_folders_in_a_home_go_and_what_a_link_names_keeps_its_rights() {
+        for closed_home in [false, true] {
+            for seat in seats() {
+                let who = seat.who();
+                fill_with_closed(&seat, &seat.home(), true);
+                for (name, mode) in [("none", NO_RIGHTS), ("no-write", NO_WRITE)] {
+                    fill_with_closed(&seat, &seat.home().join(name), true);
+                    close(&seat.home().join(name), mode);
+                }
+                if closed_home {
+                    close(&seat.home(), NO_RIGHTS);
+                }
+                assert_cleared(clear(&seat.home(), seat.agent).await, &who);
+                assert!(seat.in_home().is_empty(), "{who}: {:?}", seat.in_home());
+                assert_outside_kept(&seat);
+            }
+        }
+    }
+
+    /// A container can make them, and in a plain path Windows takes each for another name.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn names_that_windows_reads_as_others_go() {
+        let (_dir, home) = home_to_clear("claude");
+        std::fs::create_dir_all(&home).unwrap();
+        let real = crate::fsops::verbatim_path(&home).unwrap();
+        for name in ["x.", "nul"] {
+            std::fs::write(real.join(name), "").unwrap();
+        }
+        for name in ["projects", "projects."] {
+            std::fs::create_dir(real.join(name)).unwrap();
+            std::fs::write(real.join(name).join("con"), name).unwrap();
+        }
+        let premise = ["nul", "projects", "projects.", "x."];
+        assert_eq!(names_in(&home), premise, "premise");
+        let cleared = clear(&home, "claude").await;
+        let kept = std::fs::read_to_string(real.join("projects").join("con"));
+        assert_eq!(kept.unwrap_or_default(), "projects");
+        assert_cleared(cleared, "odd names");
+        assert_eq!(names_in(&home), ["projects"]);
+    }
+
+    /// macOS refuses a name that isn't valid Unicode.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn a_home_whose_path_is_no_text_is_left_as_it_is() {
+        let dir = private_temp_dir("gd-test-clean-start-").unwrap();
+        #[cfg(windows)]
+        let odd: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xD800]);
+        #[cfg(target_os = "linux")]
+        let odd: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![b'a', 0xff]);
+        let home = dir.path().join(odd).join("abc").join("claude");
+        put(&home, "skills", true);
+        let said = refusal_of(clear(&home, "claude").await);
+        let expected = format!("GitDesktop couldn't clear the container's folder, so this turn didn't start. Try again. ({}: the path isn't valid Unicode)", home.display());
+        assert_eq!(said, expected);
+        assert_eq!(names_in(&home.join("skills")), ["inside"]);
+    }
+
+    #[test]
+    fn what_kept_a_home_from_being_cleared_is_said_with_its_path() {
+        let start = "GitDesktop couldn't clear the container's folder, so this turn didn't start";
+        let held = "Close any program that has a file of it open, then try again. (skills)";
+        let said = |e: std::io::Error| {
+            let left = NotCleared::Refused("skills".into(), e);
+            (refusal_of(Err(left.refusal())), left.is_held())
+        };
+        use std::io::ErrorKind::{DirectoryNotEmpty, PermissionDenied};
+        let not_empty = said(DirectoryNotEmpty.into());
+        assert_eq!(not_empty, (format!("{start}. {held}"), true));
+        let denied = said(PermissionDenied.into());
+        let rights = format!("{start}: you don't have permission to change skills.");
+        assert_eq!(denied, (rights, false));
+        let full = said(std::io::Error::other("no space"));
+        let other = format!("{start}. Try again. (skills: no space)");
+        assert_eq!(full, (other, false));
+        #[cfg(windows)]
+        for code in [5, 32] {
+            let raw = said(std::io::Error::from_raw_os_error(code));
+            assert_eq!(raw, (format!("{start}. {held}"), true), "{code}");
+        }
+    }
+
+    /// Turns the empty file `at` into what a pipe of a container is on NTFS: a reparse point with
+    /// WSL's tag for one, and no data.
+    #[cfg(windows)]
+    fn become_pipe(at: &Path) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_REPARSE_POINT, IO::DeviceIoControl};
+        const PIPE_TAG: u32 = 0x8000_0024;
+        let mut options = std::fs::OpenOptions::new();
+        let options = options
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(at).unwrap();
+        // The tag, then the length of the data and a reserved field, two bytes each.
+        let header = [PIPE_TAG, 0];
+        let mut written = 0;
+        // SAFETY: `file` keeps the handle open for the call, `header` is given with its own
+        // length, and without an OVERLAPPED the call is over once it returns.
+        let is_done = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                header.as_ptr().cast(),
+                std::mem::size_of_val(&header) as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(is_done, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_containers_pipe_with_a_staying_name_goes_and_an_empty_file_stays() {
+        for (agent, name) in [
+            ("codex", "state_5.sqlite"),
+            ("copilot", "session-store.db"),
+            ("opencode", "opencode.db"),
+            ("opencode", "auth.json"),
+        ] {
+            let (_dir, home) = home_to_clear(agent);
+            std::fs::create_dir_all(&home).unwrap();
+            let at = home.join(name);
+            std::fs::write(&at, "").unwrap();
+            assert_cleared(clear(&home, agent).await, name);
+            assert_eq!(names_in(&home), [name], "{agent}: an empty file");
+            become_pipe(&at);
+            let there = at.symlink_metadata().unwrap();
+            let premise = (there.is_file(), there.len());
+            assert_eq!(premise, (true, 0), "{agent}: premise");
+            assert_cleared(clear(&home, agent).await, name);
+            assert_eq!(names_in(&home), [""; 0], "{agent}: a pipe");
+        }
+    }
+
+    #[test]
+    fn a_home_is_cleared_when_the_listing_after_the_removals_says_so() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        let home = Path::new("home");
+        assert!(nothing_left(home, (Vec::new(), None)).is_ok());
+        let said = |listed| {
+            let left = nothing_left(home, listed).unwrap_err();
+            (left.is_held(), refusal_of(Err(left.refusal())))
+        };
+        let names = || vec!["skills".into(), "tmp".into()];
+        let (is_held, refusal) = said((names(), None));
+        assert!(is_held, "it is waited for: {refusal}");
+        let path = home.join("skills").display().to_string();
+        assert!(refusal.ends_with(&format!("({path})")), "{refusal}");
+        for names in [Vec::new(), names()] {
+            let (is_held, refusal) = said((names, Some(std::io::Error::other("no answer"))));
+            assert!(!is_held, "{refusal}");
+            assert!(refusal.ends_with("(home: no answer)"), "{refusal}");
+        }
+
+        const LISTED: &str = "a pass ends with what a second listing says";
+        const LAST: &str = "nothing_left(home, not_staying(&real, agent))";
+        let check = |scan: &Scan| {
+            let last = scan.stmts().last().is_some_and(|stmt| stmt.is(LAST));
+            first_failing(&[(last, LISTED)])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "clear_once");
+        assert_eq!(check(&scan), Ok(()));
+        let unlisted = open_text(&scan).replacen(LAST, "Ok(())", 1);
+        flips(&check, &scan, &unlisted, "no second listing", LISTED);
+    }
+
+    #[tokio::test]
+    async fn a_file_in_place_of_a_home_or_conversation_folder_ends_the_start() {
+        let (_dir, home) = home_to_clear("claude");
+        let conversation = home.parent().unwrap();
+        for at in [home.as_path(), conversation] {
+            let _ = std::fs::remove_dir_all(conversation);
+            let name = at.file_name().unwrap().to_str().unwrap();
+            put(at.parent().unwrap(), name, false);
+            let said = refusal_of(clear(&home, "claude").await);
+            assert_eq!(
+                said,
+                format!("{TRY_AGAIN}({}: not a directory)", at.display())
+            );
+            assert_eq!(std::fs::read_to_string(at).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_listed_is_not_taken_for_an_empty_one() {
+        let (_dir, home) = home_to_clear("claude");
+        put(home.parent().unwrap(), "claude", false);
+        let (names, unread) = not_staying(&home, "claude");
+        assert!(names.is_empty() && unread.is_some(), "{unread:?}");
+    }
+
+    const RUN: &str = "gd-agent-abc";
+    const PROBE: &str = "gd-agent-abc-probe";
+    const AUTH: &str = "gd-agent-abc-auth";
+
+    /// What an engine answers to a look.
+    #[derive(Clone)]
+    enum Look {
+        /// Exit 0 with this on stdout and on stderr.
+        Lists(String, &'static str),
+        Fails,
+        /// The command stands until its limit ends it.
+        Hangs,
+    }
+
+    /// A look's answer, by the engine and the number of its look, counted from 1.
+    type Script = dyn Fn(&str, usize) -> Look + Send + Sync;
+
+    /// Engines that answer by a script. Every `rm` answers that a removal is already under way,
+    /// or stands until its limit ends it.
+    #[derive(Clone)]
+    struct Engines {
+        script: std::sync::Arc<Script>,
+        asked: std::sync::Arc<Mutex<Vec<String>>>,
+        rm_hangs: bool,
+    }
+
+    impl Engines {
+        fn new(script: impl Fn(&str, usize) -> Look + Send + Sync + 'static) -> Self {
+            let asked = std::sync::Arc::default();
+            let script = std::sync::Arc::new(script);
+            Self {
+                script,
+                asked,
+                rm_hangs: false,
+            }
+        }
+        /// `podman` answers every look with `podmans`, Docker with nothing.
+        fn podman(podmans: impl Fn(usize) -> Look + Send + Sync + 'static) -> Self {
+            Self::new(move |engine, nth| match engine {
+                "podman" => podmans(nth),
+                _ => nothing(),
+            })
+        }
+        async fn answer(self, bin: PathBuf, args: Vec<String>, limit: Duration) -> Answer {
+            let engine = bin.to_str().unwrap().to_string();
+            let is_look = args[0] == "ps";
+            let nth = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.push(format!("{engine} {}", args.join(" ")));
+                let looks = format!("{engine} ps ");
+                asked.iter().filter(|a| a.starts_with(&looks)).count()
+            };
+            if !is_look && self.rm_hangs {
+                tokio::time::sleep(limit).await;
+                return Err(AppError::Timeout(limit.as_secs()));
+            }
+            if !is_look {
+                let under_way = "removal of container is already in progress";
+                return Ok((1, String::new(), under_way.into()));
+            }
+            match (self.script)(&engine, nth) {
+                Look::Lists(stdout, stderr) => Ok((0, stdout, stderr.into())),
+                Look::Fails => Ok((125, String::new(), "no connection".into())),
+                Look::Hangs => {
+                    tokio::time::sleep(limit).await;
+                    Err(AppError::Timeout(limit.as_secs()))
+                }
+            }
+        }
+        /// A turn on Docker, with Podman installed too, that nobody stops and no limit ends.
+        async fn start(&self) -> AppResult<Option<()>> {
+            self.start_with(both(), PATIENT, &Notify::new()).await
+        }
+        async fn start_with(
+            &self,
+            installed: impl Future<Output = Vec<Engine>> + Send + 'static,
+            limits: EngineLimits,
+            cancel: &Notify,
+        ) -> AppResult<Option<()>> {
+            let engines = self.clone();
+            let ask = move |bin, args, limit| engines.clone().answer(bin, args, limit);
+            let names = session_containers("abc");
+            nothing_runs(engine("docker"), installed, names, ask, limits, cancel).await
+        }
+        /// The removals asked for, in order.
+        fn removals(&self) -> Vec<String> {
+            let asked = self.asked.lock().unwrap();
+            let looks = |a: &&String| !a.contains(" ps ");
+            asked.iter().filter(looks).cloned().collect()
+        }
+        fn looks_at(&self, engine: &str) -> usize {
+            let asked = self.asked.lock().unwrap();
+            let look = format!("{engine} ps -a --format {{{{.Names}}}}");
+            asked.iter().filter(|a| **a == look).count()
+        }
+    }
+
+    const PATIENT: EngineLimits = EngineLimits {
+        call: NEVER,
+        others: NEVER,
+        gone: NEVER,
+        pause: Duration::from_millis(5),
+    };
+
+    async fn both() -> Vec<Engine> {
+        ["docker", "podman"].map(engine).to_vec()
+    }
+
+    fn engine(name: &str) -> Engine {
+        (name.into(), name.into())
+    }
+
+    fn nothing() -> Look {
+        Look::Lists(String::new(), "")
+    }
+
+    fn lists(name: &str) -> Look {
+        Look::Lists(format!("another\n{name}\n"), "")
+    }
+
+    fn still_there(name: &str, engine: &str) -> String {
+        format!("A container of this session couldn't be removed, so this turn didn't start. Remove {name} in {engine}, then try again.")
+    }
+
+    fn no_answer(engine: &str) -> String {
+        format!("GitDesktop couldn't check whether a container of this session is still running, so this turn didn't start. Start or restart {engine}, then try again.")
+    }
+
+    #[test]
+    fn a_session_has_three_containers() {
+        assert_eq!(session_containers("abc"), [RUN, PROBE, AUTH]);
+    }
+
+    #[tokio::test]
+    async fn a_start_without_a_leftover_container_looks_once_at_each_engine() {
+        let engines = Engines::new(|_, _| nothing());
+        assert_cleared(engines.start().await, "nothing listed");
+        assert_eq!(engines.removals(), [""; 0]);
+        assert_eq!(engines.looks_at("docker"), 1);
+        assert_eq!(engines.looks_at("podman"), 1);
+        assert_eq!(engines.asked.lock().unwrap().len(), 2);
+    }
+
+    /// A longer name that holds one of ours, another container's name in the same line, and what
+    /// an engine says on stderr.
+    #[tokio::test]
+    async fn only_a_whole_name_on_stdout_is_a_container_of_the_session() {
+        let engines = Engines::new(|_, _| {
+            let others = "gd-agent-abc2\ngd-agent-abc-probe2,xgd-agent-abc\n";
+            Look::Lists(others.into(), "gd-agent-abc\n")
+        });
+        assert_cleared(engines.start().await, "none of ours");
+        assert_eq!(engines.removals(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn each_of_the_sessions_containers_is_removed_by_its_name() {
+        for name in [RUN, PROBE, AUTH] {
+            for line in [name.to_string(), format!("web/{name},{name}\r")] {
+                let engines = Engines::new(move |engine, nth| match (engine, nth) {
+                    ("docker", 1) => lists(&line),
+                    _ => nothing(),
+                });
+                assert_cleared(engines.start().await, name);
+                assert_eq!(engines.removals(), [format!("docker rm -f {name}")]);
+                assert_eq!(engines.looks_at("docker"), 2, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_removal_is_under_way_is_waited_for() {
+        let engines = Engines::new(|engine, nth| match (engine, nth) {
+            ("docker", 1) => lists(&format!("{RUN}\n{AUTH}")),
+            ("docker", 2 | 4) => lists(RUN),
+            // The answer before this one still counts.
+            ("docker", 3) => Look::Fails,
+            _ => nothing(),
+        });
+        assert_cleared(engines.start().await, "gone in the end");
+        assert_eq!(engines.looks_at("docker"), 5);
+        let removals = [RUN, AUTH, RUN, RUN, RUN].map(|name| format!("docker rm -f {name}"));
+        assert_eq!(engines.removals(), removals);
+    }
+
+    #[tokio::test]
+    async fn a_container_that_stays_ends_the_start_with_its_name_and_engine() {
+        for (on, label) in [("docker", "Docker"), ("podman", "Podman")] {
+            let engines = Engines::new(move |engine, _| match engine == on {
+                true => lists(&format!("{AUTH}\n{PROBE}")),
+                false => nothing(),
+            });
+            let limits = EngineLimits {
+                gone: SHORT,
+                ..PATIENT
+            };
+            let start = Instant::now();
+            let ended = engines.start_with(both(), limits, &Notify::new()).await;
+            assert_eq!(refusal_of(ended), still_there(PROBE, label));
+            assert!(start.elapsed() >= SHORT, "{on}");
+            let other = if on == "docker" {
+                "podman rm"
+            } else {
+                "docker rm"
+            };
+            let elsewhere = engines.removals().iter().any(|a| a.starts_with(other));
+            assert!(!elsewhere, "{on}: {:?}", engines.removals());
+        }
+    }
+
+    /// Nobody knows then whether the container is still there.
+    #[tokio::test]
+    async fn an_engine_that_stops_answering_after_a_removal_is_named_and_no_container() {
+        for (on, label) in [("docker", "Docker"), ("podman", "Podman")] {
+            let engines = Engines::new(move |engine, nth| match (engine == on, nth) {
+                (true, 1) => lists(RUN),
+                (true, _) => Look::Fails,
+                _ => nothing(),
+            });
+            let limits = EngineLimits {
+                gone: SHORT,
+                ..PATIENT
+            };
+            let ended = engines.start_with(both(), limits, &Notify::new()).await;
+            assert_eq!(refusal_of(ended), no_answer(label));
+            assert!(engines.looks_at(on) > 1, "{on}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_left_on_the_other_engine_is_removed_there() {
+        let engines = Engines::podman(|nth| match nth {
+            1 => lists(RUN),
+            _ => nothing(),
+        });
+        assert_cleared(engines.start().await, "podman");
+        assert_eq!(engines.removals(), [format!("podman rm -f {RUN}")]);
+    }
+
+    #[tokio::test]
+    async fn a_turns_own_engine_that_gives_no_answer_ends_the_start() {
+        let engines = Engines::new(|engine, _| match engine {
+            "docker" => Look::Fails,
+            _ => nothing(),
+        });
+        let said = refusal_of(engines.start().await);
+        assert_eq!(said, no_answer("Docker"));
+        assert_eq!(engines.removals(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn another_engine_that_gives_no_answer_is_passed_over() {
+        for (look, others, what) in [(Look::Fails, NEVER, "fails"), (Look::Hangs, SHORT, "hangs")] {
+            let engines = Engines::podman(move |_| look.clone());
+            let limits = EngineLimits { others, ..PATIENT };
+            let start = Instant::now();
+            let ended = engines.start_with(both(), limits, &Notify::new()).await;
+            assert_cleared(ended, what);
+            assert!(start.elapsed() < NEVER, "{what}");
+            assert_eq!(engines.looks_at("podman"), 1, "{what}");
+            assert_eq!(engines.removals(), [""; 0], "{what}");
+        }
+    }
+
+    /// Its answer may only fill the lookup's cache: by then the next turn can run in a container
+    /// of the same name.
+    #[tokio::test]
+    async fn an_engine_found_too_late_is_still_looked_at_and_nothing_is_removed_there() {
+        let engines = Engines::podman(|_| lists(RUN));
+        let (found, lookup) = tokio::sync::oneshot::channel();
+        let late = async { lookup.await.unwrap() };
+        let limits = EngineLimits {
+            others: SHORT,
+            ..PATIENT
+        };
+        let ended = engines.start_with(late, limits, &Notify::new()).await;
+        assert_cleared(ended, "a slow lookup");
+        let released = found.send(vec![engine("podman")]);
+        assert!(released.is_ok(), "the lookup was ended with the start");
+        let looked = async {
+            while engines.looks_at("podman") == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let looked = tokio::time::timeout(NEVER, looked).await;
+        assert!(looked.is_ok(), "no look at the engine found late");
+        tokio::time::sleep(PATIENT.pause * 10).await;
+        assert_eq!(engines.removals(), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_the_engines_at_once() {
+        let hangs = Engines::new(|_, _| Look::Hangs);
+        let stays = Engines::new(|_, _| lists(RUN));
+        let stands = Engines {
+            rm_hangs: true,
+            ..Engines::new(|engine, _| match engine {
+                "docker" => lists(RUN),
+                _ => nothing(),
+            })
+        };
+        for (engines, what) in [
+            (hangs, "a look"),
+            (stays, "between two looks"),
+            (stands.clone(), "a removal"),
+        ] {
+            let cancel = Notify::new();
+            let start = Instant::now();
+            let stops = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.notify_one();
+            };
+            let (ended, ()) = tokio::join!(engines.start_with(both(), PATIENT, &cancel), stops);
+            assert!(matches!(ended, Ok(None)), "{what}: {ended:?}");
+            assert!(start.elapsed() < NEVER, "{what}");
+        }
+        assert_eq!(stands.removals(), [format!("docker rm -f {RUN}")]);
+        assert_eq!(stands.looks_at("docker"), 1, "stopped in the removal");
+        let cancel = Notify::new();
+        cancel.notify_one();
+        let engines = Engines::new(|_, _| lists(RUN));
+        let ended = engines.start_with(both(), PATIENT, &cancel).await;
+        assert!(matches!(ended, Ok(None)), "{ended:?}");
+        assert_eq!(engines.removals(), [""; 0], "stopped before the start");
+    }
+
+    #[test]
+    fn a_clean_start_asks_for_containers_before_it_clears() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const ONE: &str = "one check of the containers and one clearing";
+        const FIRST: &str = "the containers are checked before the clearing";
+        const ENDS: &str = "a refusal of the check, or a stop in it, ends the start";
+        const ANSWERS: &str = "the clearing's answer is the start's";
+        const VALID: &str = "the id is checked before it names a folder";
+        const CHECK: &str = "let Some(()) = nothing_runs(own, runtime_candidates(), names, ask_engine, limits, cancel).await? else { return Ok(None); };";
+        const CLEAR: &str = "clear_home(&home, agent, HELD_FILE_WAIT, cancel).await";
+        const ID: &str = "crate::sessions::validate_id(session_id)?;";
+        const WHOSE: &str = "the home is the one of this session and agent";
+        const HOME: &str = "let home = session_home(app, session_id, agent)?;";
+        let check = |scan: &Scan| {
+            let (runs, clears) = (scan.reach("nothing_runs"), scan.reach("clear_home"));
+            let lets = scan.nodes().kind(Kind::Local);
+            let ends = lets.iter().any(|stmt| stmt.is(CHECK));
+            let stmts = scan.stmts();
+            let ids = scan.reach("validate_id");
+            let homes = stmts.iter().filter(|stmt| stmt.is(HOME)).count();
+            first_failing(&[
+                (runs.len() == 1 && clears.len() == 1, ONE),
+                (scan.ordered(&[&runs, &clears]), FIRST),
+                (ends, ENDS),
+                (stmts.last().is_some_and(|stmt| stmt.is(CLEAR)), ANSWERS),
+                (
+                    stmts.first().is_some_and(|stmt| stmt.is(ID))
+                        && scan.ordered(&[&ids, &scan.reach("session_home")]),
+                    VALID,
+                ),
+                (homes == 1 && scan.reach("session_home").len() == 1, WHOSE),
+            ])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "clean_start");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let at = scan.nodes().kind(Kind::Local);
+        let at = at.filter(|stmt| stmt.is(CHECK)).expect_one().at();
+        let whole = &text[at.clone()];
+        let without = text.replacen(whole, "", 1);
+        flips(&check, &scan, &without, "no check", ONE);
+        let late = without.replacen(CLEAR, &format!("let done = {CLEAR}; {whole} done"), 1);
+        flips(&check, &scan, &late, "cleared first", FIRST);
+        let goes_on = text.replacen(".await?", ".await.unwrap_or(Some(()))", 1);
+        flips(&check, &scan, &goes_on, "a refusal passed over", ENDS);
+        let unstopped = text.replacen("return Ok(None);", "return Ok(Some(()));", 1);
+        flips(&check, &scan, &unstopped, "a stop passed over", ENDS);
+        let dropped = text.replacen(CLEAR, &format!("let _ = {CLEAR}; Ok(Some(()))"), 1);
+        flips(&check, &scan, &dropped, "its answer dropped", ANSWERS);
+        let any_id = text.replacen(ID, "", 1);
+        flips(&check, &scan, &any_id, "any id", VALID);
+        let another = HOME.replacen("agent)", "\"claude\")", 1);
+        let of_another = text.replacen(HOME, &another, 1);
+        flips(&check, &scan, &of_another, "another agent's home", WHOSE);
+        let twice = text.replacen(HOME, &format!("{HOME} {another}"), 1);
+        flips(&check, &scan, &twice, "a second home", WHOSE);
+    }
+
+    #[test]
+    fn a_sign_in_of_this_computer_is_read_off_the_async_thread() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        const LOOK: &str = "one look off the thread";
+        const READ: &str = "one read off the thread";
+        const GONE: &str = "one look for what is gone off the thread";
+        let off = |scan: &Scan, name: &str| {
+            let calls = scan.calls(name);
+            let mut above = calls.first().and_then(|call| call.parent());
+            while let Some(node) = above.as_ref().filter(|node| !node.is_named("off_thread")) {
+                above = node.parent();
+            }
+            calls.len() == 1 && above.is_some()
+        };
+        let check = |scan: &Scan| {
+            first_failing(&[
+                (off(scan, "metadata"), LOOK),
+                (off(scan, "read"), READ),
+                (off(scan, "known_gone"), GONE),
+            ])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "copy_sign_in_from");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        for (step, clause) in [
+            ("std::fs::metadata(at)", LOOK),
+            ("std::fs::read(at)", READ),
+            ("known_gone(&at, e)", GONE),
+        ] {
+            let on = format!("off_thread(move || {step})");
+            let mutant = text.replacen(&on, &format!("std::future::ready({step})"), 1);
+            flips(&check, &scan, &mutant, step, clause);
+        }
     }
 
     #[test]
