@@ -1,9 +1,8 @@
 name: mac-probe
 
 # A temporary measurement, removed before this pull request is ready: what the
-# test build waits for on GitHub's Macs (memory or the processor), and what it
-# takes without the second copy of the app's crate that `cargo nextest run`
-# compiles for `main`, a test program that holds no tests.
+# library's test build takes on GitHub's Macs, which are short of memory for it,
+# when it leaves out one half or the other of the 119 largest test modules.
 
 on:
   pull_request:
@@ -25,10 +24,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: today, then library tests only
-            builds: today library
-          - name: library tests only, then no tests
-            builds: library none
+          - name: first half, then second
+            builds: first second
+          - name: second half, then first
+            builds: second first
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -66,7 +65,49 @@ jobs:
           import json, math, os, re, resource, subprocess, threading, time
 
           MANIFEST = "src-tauri/Cargo.toml"
-          FORMS = {"today": [], "library": ["--lib"], "none": ["--bin", "gitdesktop"]}
+          # The test modules each half leaves out, as file:module.
+          LEFT_OUT = {
+              "first": """
+              live/actor.rs:tests live/manager.rs:tests forge/gitlab.rs:tests github/pr.rs:tests
+              git/autostash.rs:tests live/codex/mod.rs:tests live/opencode/mod.rs:tests
+              forge/gitlab.rs:attach_tests forge/mod.rs:tests git/compare.rs:tests git/commit.rs:tests
+              git/branches/update.rs:tests git/submodule/pick.rs:tests git/branches/remote_branch.rs:tests
+              github/actions.rs:tests git/branches/upstream_rewrite.rs:tests mcp_server/write_git.rs:tests
+              opencode2.rs:tests mcp_server/generate.rs:tests git/status.rs:tests git/init_folder.rs:tests
+              git/ai_ignore.rs:tests github/pr.rs:merge_message_tests git/branches/create_checkout.rs:tests
+              git/conflict.rs:tests git/branches/fast_forward.rs:tests git/remote/creds.rs:tests
+              git/branches/delete.rs:tests live/import.rs:tests mcp_server/write_projects.rs:tests
+              agent/outside.rs:tests agent.rs:child_env_tests forge/gitlab_findings.rs:tests
+              github/security_findings.rs:tests github/insights.rs:tests github/release.rs:tests
+              launch_args.rs:tests git/submodule/gitlink_conflict.rs:tests git/blob_sizes.rs:tests
+              forge/bitbucket_findings.rs:tests github/project_items.rs:tests git/update_marker.rs:tests
+              live/contract.rs:tests forge/http.rs:tests live/digest.rs:tests git/remote/remotes.rs:tests
+              forge/github.rs:tests github_link.rs:tests agent.rs:login_shell_tests
+              git/repositories_inside.rs:tests git/runner.rs:config_tests live/artifacts.rs:tests
+              live/goal.rs:tests forge/model.rs:tests git/branches/marks.rs:tests live/log.rs:tests
+              live/ignored.rs:tests agent.rs:repo_program_tests github/pr.rs:repo_label_tests
+              git/branches/unpushed.rs:tests
+              """,
+              "second": """
+              git/ops.rs:tests git/pr_checkout.rs:tests git/worktree.rs:tests git/submodule/manage.rs:tests
+              forge/bitbucket.rs:tests live/acp/mod.rs:tests git/remote/push.rs:tests git/pull_guard.rs:tests
+              git/diff.rs:tests github/runner.rs:tests pty.rs:tests forge/session.rs:tests hooks.rs:tests
+              github/pr.rs:attach_tests git/container_worktree.rs:tests agent_sandbox.rs:tests source_scan.rs:tests
+              forge/pr_content.rs:tests agy.rs:tests github/project_fields.rs:tests git/content_merged.rs:tests
+              git/history.rs:tests forge/jira.rs:tests mcp_server/write_forge.rs:tests app_data_stores.rs:tests
+              fsops.rs:tests live/one_shot.rs:tests hosted_image.rs:tests live/checkpoint.rs:tests
+              git/branches/rename.rs:tests github/project.rs:tests agent.rs:session_core_tests
+              github/project_item_edits.rs:tests mcp_server/read_git.rs:tests github/my_work.rs:tests
+              github/discussion.rs:tests git/branches/in_use.rs:tests forge/gitlab.rs:my_work_tests
+              git/remote/stderr_canaries.rs:tests forge/glab.rs:account_hosts_tests mcp.rs:tests
+              link_preview.rs:tests mcp_server/read_forge.rs:tests live/schedule.rs:tests
+              git/submodule/update.rs:tests git/branches/listing.rs:tests git/runner.rs:tree_kill_tests
+              mcp_server/read_projects.rs:tests live/mcp_resolve.rs:tests review_notes.rs:tests
+              mcp_server/write_local.rs:tests live/prompts.rs:tests github/pr_search.rs:tests
+              github/pr.rs:checkout_source_tests mcp_server/mod.rs:tests git/submodule/list.rs:tests
+              image_sniff.rs:tests forge/web_links.rs:tests git/submodule/changes.rs:tests
+              """,
+          }
           EVERY = 10
           MB = 1 << 20
           UNIT = {"B": 1, "K": 1 << 10, "M": MB, "G": 1 << 30}
@@ -197,9 +238,25 @@ jobs:
                       yield f"{unit['name']}{unit['target']} from {unit['start']:.0f}s for {unit['duration']:.0f}s"
 
 
+          def leave_out(modules):
+              subprocess.run(["git", "checkout", "--", "src-tauri/src"], check=True)
+              for module in modules:
+                  path, name = module.split(":")
+                  with open(f"src-tauri/src/{path}") as file:
+                      text = file.read()
+                  head = r"#\[cfg\(test\)\](\n(?:\s*(?:#\[|//)[^\n]*\n)*\s*(?:pub(?:\([^)]*\))?\s+)?mod " + name + r"\b)"
+                  text, count = re.subn(head, r"#[cfg(any())]\1", text)
+                  if count != 1:
+                      raise SystemExit(f"{module}: found {count} times")
+                  with open(f"src-tauri/src/{path}", "w") as file:
+                      file.write(text)
+              print(f"left out {len(modules)} test modules")
+
+
           def build(form):
               subprocess.run(["cargo", "clean", "-p", "gitdesktop", "--manifest-path", MANIFEST], check=True)
-              command = ["cargo", "test", "--manifest-path", MANIFEST, "--no-run", "--timings", *FORMS[form]]
+              leave_out(LEFT_OUT[form].split())
+              command = ["cargo", "test", "--manifest-path", MANIFEST, "--no-run", "--timings", "--lib"]
               print(f"::group::BUILD {form}: {' '.join(command)}")
               done, seen = threading.Event(), {"ours": {}, "rows": []}
               watcher = threading.Thread(target=watch, args=(done, seen))
