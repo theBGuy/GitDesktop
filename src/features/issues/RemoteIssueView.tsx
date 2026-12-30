@@ -29,7 +29,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   PlanIssueButton,
   SolveIssueButton,
@@ -42,12 +41,15 @@ import {
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
+  DescriptionReactions,
+  reactionsWaitReason,
+} from "@/features/conversations/DescriptionReactions";
+import {
   EditTitleBodyDialog,
   rereadEditedItem,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
 import { makeQuoteReply } from "@/features/conversations/quoteReply";
-import { ReactionBar } from "@/features/conversations/ReactionBar";
 import {
   detailNoticeMessage,
   offlinePendingMessage,
@@ -173,7 +175,7 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { readAnswered } from "../pulls/pr-section-answered";
-import { IssueSubIssues, sectionReadReason } from "./IssueRelations";
+import { IssueSubIssues } from "./IssueRelations";
 import {
   DeleteIssueDialog,
   ISSUE_SWITCH_LOADING_REASON,
@@ -882,14 +884,7 @@ export function RemoteIssueView({
     ? ISSUE_SWITCH_LOADING_REASON
     : undefined;
   const heldItemReason = detailsStale ? ISSUE_SWITCH_LOADING_REASON : undefined;
-  // A reactions read without an answer, asked again after a failure or parked
-  // offline, leaves the bars without counts, where a press would add a reaction
-  // the viewer already gave.
-  const reactionsWaiting =
-    canReact && reactions.data === undefined && !reactions.isError;
-  const reactionsReason =
-    staleReason ??
-    (reactionsWaiting ? sectionReadReason(reactions, "reactions") : undefined);
+  const reactionsWait = canReact ? reactionsWaitReason(reactions) : null;
   // Offline, the selected issue's reads key on its number under the previous
   // issue's paint; held, every read keys on the shown issue, so they agree.
   const feedMismatch = detailsPlaceholder;
@@ -1197,9 +1192,10 @@ export function RemoteIssueView({
   function toggleReaction(subjectId: string, content: string, active: boolean) {
     // The subject is the rendered issue's body or one of its comments, while the
     // write and its optimistic patch address `number` — GitLab routes by both, so
-    // a mismatched pair awards the wrong note or 404s. The bars disable on the
-    // same flag; this arm is the belt-and-braces behind them.
-    if (detailsStale) return;
+    // a mismatched pair awards the wrong note or 404s. The bars are disabled, or
+    // inert under a hold, then and until the reactions load; this arm is the
+    // belt-and-braces behind them.
+    if (detailsStale || reactions.data === undefined) return;
     void toggleReactionMutation
       .mutateAsync({
         reactionsKey: repoKeys.reactions(repoPath, ["issue", lens, number]),
@@ -1413,8 +1409,8 @@ export function RemoteIssueView({
               ? (content, active) => toggleReaction(c.id, content, active)
               : undefined
           }
-          reactionsHeld={detailsPlaceholder || reactionsWaiting}
-          reactionsReason={reactionsReason}
+          reactionsHeld={detailsPlaceholder || reactionsWait !== null}
+          reactionsReason={staleReason ?? reactionsWait}
           // The picker is portaled out of the hold's `inert`, so it closes then.
           reactionPickerHeld={detailsStale}
           mentions={mentions}
@@ -1865,18 +1861,12 @@ export function RemoteIssueView({
                       No description provided.
                     </p>
                   )}
-                  {canReact && !reactionsReady && (
-                    // The bar's 24px row, until its counts land.
-                    <div aria-hidden className="flex h-6 items-center">
-                      <Skeleton className="h-5 w-12" />
-                    </div>
-                  )}
-                  {canReact && reactionsReady && (
+                  {canReact && (
                     // The counts are a read and stay; only the toggles hold.
-                    <ReactionBar
-                      reactions={reactions.data?.body ?? []}
-                      disabled={detailsPlaceholder || reactionsWaiting}
-                      reason={reactionsReason}
+                    <DescriptionReactions
+                      read={reactions}
+                      disabled={detailsPlaceholder}
+                      reason={staleReason}
                       held={detailsStale}
                       onToggle={(content, active) =>
                         toggleReaction(issue.id, content, active)

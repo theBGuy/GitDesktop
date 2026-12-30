@@ -1,6 +1,6 @@
-// A comment being edited in a conversation whose timeline or reactions couldn't be read:
-// the failed read is asked again when the view comes back from under the user guide or
-// another tab, and the edit stays on screen through it.
+// A conversation whose timeline or reactions couldn't be read. The failed read is asked
+// again when the view comes back from under the user guide or another tab, and a comment
+// being edited stays on screen through it. Until reactions have loaded, their buttons wait.
 import {
   onlineManager,
   QueryClient,
@@ -8,25 +8,33 @@ import {
 } from "@tanstack/react-query";
 import {
   act,
+  fireEvent,
   render,
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useFeedLatch } from "@/features/conversations/useFeedLatch";
+import { DiscussionView } from "@/features/discussions/DiscussionView";
 import { RemoteIssueView } from "@/features/issues/RemoteIssueView";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
 import { ScreenPanel } from "@/features/repository/ScreenPanel";
 import {
+  forgeAddReaction,
   forgeIssueReactions,
   forgeIssueTimeline,
   forgePrReactions,
   forgePrTimeline,
+  forgePrView,
+  forgeRemoveReaction,
+  ghDiscussionReactions,
 } from "@/lib/git/api";
 import type {
+  DiscussionDetails,
   ForgeStatus,
   ForgeTimelineEvent,
   IssueDetails,
@@ -109,6 +117,53 @@ const seen = vi.hoisted(() => {
       comments: [comment],
       labels: [],
     } as IssueDetails,
+    discussion: {
+      id: "D_7",
+      number: 7,
+      title: "A discussion",
+      body: "",
+      url: "https://github.com/acme/app/discussions/7",
+      author: "someone",
+      createdAt: "2026-01-01T00:00:00Z",
+      categoryName: "General",
+      categoryEmoji: "",
+      isAnswerable: false,
+      isAnswered: false,
+      upvoteCount: 0,
+      viewerHasUpvoted: false,
+      locked: false,
+      activeLockReason: null,
+      closed: false,
+      stateReason: null,
+      labels: [],
+      comments: [
+        {
+          id: "C_1",
+          author: "me",
+          body: "First thoughts",
+          date: "2026-01-02T00:00:00Z",
+          url: "",
+          viewerDidAuthor: true,
+          isMinimized: false,
+          minimizedReason: "",
+          upvoteCount: 0,
+          viewerHasUpvoted: false,
+          isAnswer: false,
+          replies: [
+            {
+              id: "C_2",
+              author: "someone",
+              body: "A reply",
+              date: "2026-01-03T00:00:00Z",
+              url: "",
+              viewerDidAuthor: false,
+              isMinimized: false,
+              minimizedReason: "",
+            },
+          ],
+        },
+      ],
+    } satisfies DiscussionDetails,
   };
 });
 
@@ -131,8 +186,8 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/attachments/use-attachment-support", () => ({
   useAttachmentSupport: () => null,
 }));
-// Every api call but the reads below fails, so no other section of either view reaches
-// the wire.
+// Every api call but the reads below fails unless a test says otherwise, so no other
+// section of either view reaches the wire.
 vi.mock("@/lib/git/api", async (importOriginal) => {
   const real = await importOriginal<typeof import("@/lib/git/api")>();
   const failing = Object.fromEntries(
@@ -160,6 +215,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => {
       threads: [],
       threadsTruncated: false,
     })),
+    ghDiscussionView: vi.fn(async () => seen.discussion),
   };
 });
 
@@ -177,7 +233,10 @@ const LATE = {
   ],
   reactions: {
     body: [{ content: "ROCKET", count: 3, viewerReacted: false }],
-    comments: { C_1: [{ content: "HEART", count: 2, viewerReacted: true }] },
+    comments: {
+      C_1: [{ content: "HEART", count: 2, viewerReacted: true }],
+      C_2: [{ content: "HOORAY", count: 1, viewerReacted: true }],
+    },
   } satisfies IssueReactions,
 };
 const DRAFT = "First thoughts, and a second one";
@@ -246,10 +305,11 @@ describe("a comment edit in a conversation with a failed read", () => {
         await screen.findByRole("button", { name: "Comment actions" }),
       );
       await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
-      await user.clear(
+      fireEvent.change(
         await screen.findByRole("textbox", { name: "Edit comment" }),
+        { target: { value: DRAFT } },
       );
-      await user.type(editor() as HTMLTextAreaElement, DRAFT);
+      expect(editor()?.value).toBe(DRAFT);
 
       rerender(ui(false));
       const cache = client.getQueryCache();
@@ -287,75 +347,220 @@ describe("a comment edit in a conversation with a failed read", () => {
   );
 });
 
-describe("the issue view's open conversation", () => {
-  const { selection, view } = VIEWS["an issue"];
-  function mount() {
-    Element.prototype.scrollIntoView = vi.fn();
-    useUiStore.setState({ repoPath: REPO, repoName: "Acme app", ...selection });
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const ui = (active: boolean, shown: ReactNode = view) => (
-      <QueryClientProvider client={client}>
-        <ScreenPanel active={active}>{shown}</ScreenPanel>
-      </QueryClientProvider>
-    );
-    const { rerender } = render(ui(true));
-    return (active: boolean, shown?: ReactNode) => rerender(ui(active, shown));
+/** Renders `view` as the open tab. `show` shows or hides it, or swaps it. */
+function mount(selection: object, view: ReactNode) {
+  Element.prototype.scrollIntoView = vi.fn();
+  useUiStore.setState({ repoPath: REPO, repoName: "Acme app", ...selection });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const ui = (active: boolean, shown: ReactNode = view) => (
+    <QueryClientProvider client={client}>
+      <ScreenPanel active={active}>{shown}</ScreenPanel>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(ui(true));
+  const show = (active: boolean, shown?: ReactNode) =>
+    rerender(ui(active, shown));
+  return { client, show };
+}
+
+/** Every view with reactions: how it reads them, what a press is sent with, the
+ *  description's own id, how many comments take a reaction, and how many of those show
+ *  before the first answer: a discussion shows its comments at once. */
+const REACTING = Object.entries({
+  "an issue": {
+    ...VIEWS["an issue"],
+    sent: ["issue", 7],
+    body: "I_7",
+    comments: 1,
+    early: 0,
+  },
+  "a pull request": {
+    ...VIEWS["a pull request"],
+    sent: ["mr", 7],
+    body: "PR_7",
+    comments: 1,
+    early: 0,
+  },
+  "a discussion": {
+    selection: { repoTab: "discussions", selectedDiscussion: { number: 7 } },
+    view: <DiscussionView repoPath={REPO} number={7} />,
+    reactions: ghDiscussionReactions,
+    sent: ["discussion", 0],
+    body: "D_7",
+    comments: 2,
+    early: 2,
+  },
+});
+
+describe.each(REACTING)("reactions that don't load in %s", (_name, host) => {
+  const { selection, view, reactions, sent, body, comments, early } = host;
+  const read = vi.mocked(reactions);
+  const FAILED = "Couldn't load reactions.";
+  const OFFLINE =
+    "You're offline — reactions will load once you're back online.";
+  const adds = () => screen.queryAllByRole("button", { name: "Add reaction" });
+  const retry = () =>
+    screen.queryByRole("button", { name: "Retry loading reactions" });
+  /** Whether the row beside the description's button says `text`. */
+  const says = (text: string) =>
+    screen.getAllByRole("status").some((el) => el.textContent === text);
+  /** The description's button and the comments', or the comments' alone while the
+   *  description shows its placeholder. */
+  function expectHeld(count: number, reason: string) {
+    expect(adds()).toHaveLength(count);
+    for (const button of adds()) {
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button).toHaveAccessibleDescription(reason);
+    }
   }
-
-  it("holds a comment's reaction buttons while its reactions are asked again", async () => {
-    vi.mocked(forgeIssueTimeline).mockReset().mockResolvedValue([]);
-    const read = vi.mocked(forgeIssueReactions).mockReset();
-    read.mockRejectedValue(new Error("no answer"));
-    const show = mount();
-    await screen.findByRole("button", { name: "Comment actions" });
-    let answer: (value: IssueReactions) => void = () => undefined;
-    read.mockReturnValue(
-      new Promise((resolve) => {
-        answer = resolve;
-      }),
-    );
-    show(false);
-    show(true);
-    await act(async () => undefined);
-    const held = screen.getByRole("button", { name: "Add reaction" });
-    expect(held).toHaveAttribute("aria-disabled", "true");
-    expect(held).toHaveAccessibleDescription("Loading reactions…");
-
-    await act(async () => answer(LATE.reactions));
-    await screen.findByRole("button", { name: "rocket reaction, 3" });
+  /** Reads every loaded reaction and presses it: one already given is taken back, the
+   *  other is added, each on its own subject. */
+  async function pressLoaded() {
+    expect(retry()).toBeNull();
+    expect(says(FAILED)).toBe(false);
+    expect(adds()).toHaveLength(1 + comments);
     for (const button of screen.getAllByRole("button", { name: /reaction/ }))
       expect(button).not.toHaveAttribute("aria-disabled", "true");
-    expect(
-      screen.getByRole("button", { name: "heart reaction, 2" }),
-    ).toHaveAttribute("aria-pressed", "true");
+    const chips = [
+      ["rocket reaction, 3", false, forgeAddReaction, body, "ROCKET"],
+      ["heart reaction, 2", true, forgeRemoveReaction, "C_1", "HEART"],
+      ["hooray reaction, 1", true, forgeRemoveReaction, "C_2", "HOORAY"],
+    ] as const;
+    for (const [label, given, write, subject, content] of chips.slice(
+      0,
+      1 + comments,
+    )) {
+      const chip = await screen.findByRole("button", { name: label });
+      expect(chip).toHaveAttribute("aria-pressed", String(given));
+      fireEvent.click(chip);
+      await waitFor(() =>
+        expect(write).toHaveBeenCalledWith(REPO, ...sent, subject, content),
+      );
+    }
+    expect(forgeAddReaction).toHaveBeenCalledTimes(1);
+    expect(forgeRemoveReaction).toHaveBeenCalledTimes(comments);
+  }
+
+  beforeEach(() => {
+    vi.mocked(forgeIssueTimeline).mockReset().mockResolvedValue([]);
+    vi.mocked(forgePrTimeline).mockReset().mockResolvedValue([]);
+    read.mockReset();
+    vi.mocked(forgeAddReaction).mockReset().mockResolvedValue(undefined);
+    vi.mocked(forgeRemoveReaction).mockReset().mockResolvedValue(undefined);
   });
 
-  it("holds every reaction button while the read waits for a connection", async () => {
-    vi.mocked(forgeIssueTimeline).mockReset().mockResolvedValue([]);
-    const read = vi.mocked(forgeIssueReactions).mockReset();
+  it("has no live button before the first answer", async () => {
+    read.mockReturnValue(new Promise(() => undefined));
+    mount(selection, view);
+    const menu = await screen.findByRole("button", {
+      name: "Description actions",
+    });
+    expect(read).toHaveBeenCalled();
+    expectHeld(early, "Loading reactions…");
+    expect(retry()).toBeNull();
+    // The placeholder stands in the description, beside its own menu.
+    expect(
+      menu.closest(".group")?.querySelector("[data-slot=skeleton]"),
+    ).toBeInTheDocument();
+  });
+
+  it("holds every button through a second failure until a Retry loads them", async () => {
+    const user = userEvent.setup();
     read.mockRejectedValue(new Error("no answer"));
-    const show = mount();
-    await screen.findByRole("button", { name: "Comment actions" });
+    mount(selection, view);
+    await waitFor(() => expectHeld(1 + comments, FAILED));
+    expect(says(FAILED)).toBe(true);
+    // The line's own row holds the description's button, not the comment's.
+    const row = retry()?.closest("div")?.parentElement as HTMLElement;
+    expect(
+      within(row).getAllByRole("button", { name: "Add reaction" }),
+    ).toEqual([adds()[0]]);
+    for (const button of adds()) await user.click(button);
+    expect(screen.queryByRole("button", { name: /^React with / })).toBeNull();
+
+    let fail: (reason: Error) => void = () => undefined;
+    read.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        fail = reject;
+      }),
+    );
+    await user.click(retry() as HTMLElement);
+    await waitFor(() => expect(retry()).toBeNull());
+    expect(document.body).not.toHaveFocus();
+    expect(says(FAILED)).toBe(false);
+    expectHeld(comments, "Loading reactions…");
+    await act(async () => fail(new Error("no answer again")));
+    await waitFor(() => expect(retry()).not.toBeNull());
+    expectHeld(1 + comments, FAILED);
+
+    read.mockResolvedValue(LATE.reactions);
+    await user.click(retry() as HTMLElement);
+    await screen.findByRole("button", { name: "heart reaction, 2" });
+    await pressLoaded();
+  });
+
+  it("keeps the loaded reactions live and quiet when a refresh fails", async () => {
+    read.mockResolvedValue(LATE.reactions);
+    const { client } = mount(selection, view);
+    await screen.findByRole("button", { name: "heart reaction, 2" });
+    read.mockRejectedValue(new Error("no answer"));
+    const asked = read.mock.calls.length;
+    const [loaded] = client.getQueryCache().findAll({
+      predicate: (query) => query.queryKey.at(-1) === "reactions",
+    });
+    await act(async () =>
+      client.refetchQueries({ queryKey: loaded.queryKey, exact: true }),
+    );
+    expect(read.mock.calls.length).toBe(asked + 1);
+    await waitFor(() => expect(loaded.state.status).toBe("error"));
+    await pressLoaded();
+  });
+
+  it("holds every button while the read waits for a connection", async () => {
+    read.mockRejectedValue(new Error("no answer"));
+    const { show } = mount(selection, view);
+    await waitFor(() => expectHeld(1 + comments, FAILED));
     try {
       act(() => onlineManager.setOnline(false));
       show(false);
       show(true);
-      await waitFor(() => {
-        const held = screen.getAllByRole("button", { name: "Add reaction" });
-        // The description's and the comment's.
-        expect(held).toHaveLength(2);
-        for (const button of held) {
-          expect(button).toHaveAttribute("aria-disabled", "true");
-          expect(button).toHaveAccessibleDescription(/offline/i);
-        }
-      });
+      await waitFor(() => expectHeld(1 + comments, OFFLINE));
+      expect(says(OFFLINE)).toBe(true);
+      // It resumes by itself, and a Retry would only wait again.
+      expect(retry()).toBeNull();
     } finally {
       act(() => onlineManager.setOnline(true));
     }
   });
+});
 
+describe("a pull request that takes no reactions", () => {
+  it("says so before it says that they couldn't be loaded", async () => {
+    const { selection, view } = VIEWS["a pull request"];
+    vi.mocked(forgePrTimeline).mockReset().mockResolvedValue([]);
+    vi.mocked(forgePrReactions)
+      .mockReset()
+      .mockRejectedValue(new Error("no answer"));
+    vi.mocked(forgePrView).mockResolvedValueOnce({
+      ...seen.pr,
+      viewerCanReact: false,
+    });
+    mount(selection, view);
+    await screen.findByRole("button", { name: "Retry loading reactions" });
+    await waitFor(() => {
+      const held = screen.getAllByRole("button", { name: "Add reaction" });
+      expect(held).toHaveLength(2);
+      for (const button of held)
+        expect(button).toHaveAccessibleDescription(
+          "Reactions are turned off for this pull request.",
+        );
+    });
+  });
+});
+
+describe("the issue view's open conversation", () => {
   it("waits again for the next issue's own reads", async () => {
     vi.mocked(forgeIssueReactions).mockReset().mockResolvedValue(NO_REACTIONS);
     let answer: (value: []) => void = () => undefined;
@@ -368,7 +573,8 @@ describe("the issue view's open conversation", () => {
               answer = resolve;
             }),
       );
-    const show = mount();
+    const { selection, view } = VIEWS["an issue"];
+    const { show } = mount(selection, view);
     await screen.findByRole("button", { name: "Comment actions" });
     act(() =>
       useUiStore.setState({ selectedIssue: { kind: "remote", id: "8" } }),

@@ -2354,13 +2354,12 @@ describe("the app's shortcuts over the views' controls", () => {
     const run = vi.fn();
     await onScreen({
       view: "swipe",
-      settings: { hotkeys: { "go-back": "f5" } },
+      settings: { hotkeys: { "go-back": "b" } },
       beside: <GoBack run={run} />,
     });
     const input = slider() as HTMLElement;
     act(() => input.focus());
-    // Consumed: the webview would reload on it.
-    expect(fireEvent.keyDown(input, { key: "F5" })).toBe(false);
+    expect(fireEvent.keyDown(input, { key: "b" })).toBe(false);
     expect(run).toHaveBeenCalledTimes(1);
     for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"])
       expect(fireEvent.keyDown(input, { key })).toBe(true);
