@@ -2224,10 +2224,11 @@ mod linked_away {
         assert_linked(&link, &data);
     }
 
-    /// Dropped while the links are being cleared: with one blocking thread the task that comes
-    /// next begins once that one, and what it left behind, is over.
+    /// Dropped while the clearing waits its turn, which it still takes: the one blocking thread is
+    /// held until the drop, so the run can't get to git before that. What the thread is given last
+    /// begins once the clearing, and what it left behind, is over.
     #[test]
-    fn a_run_dropped_while_clearing_puts_back() {
+    fn a_run_dropped_before_its_links_are_cleared_puts_back() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -2237,11 +2238,14 @@ mod linked_away {
             let f = Fixture::new();
             let (link, data) = f.link("away", &f.away);
             let removal = f.removal().await;
+            let (open, gate) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || gate.recv());
             tokio::select! {
                 biased;
                 _ = removal.run(true, async { panic!("git ran") }) => panic!("not yet"),
                 () = std::future::ready(()) => {}
             }
+            open.send(()).unwrap();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert_linked(&link, &data);
         });
