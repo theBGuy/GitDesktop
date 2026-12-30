@@ -3658,6 +3658,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   querying it.
 - **Sync Tauri commands run on the main thread** — take the value under the
   lock, drop the guard, then block; prefer `try_wait`-style non-blocking.
+- **A file step in async code goes through `fsops::off_thread`** when it
+  answers an `io::Result`: the app's data can be on a slow drive or share,
+  which would hold up an async worker. Dropping the future doesn't end a step
+  that has begun: a caller that no step may outlive awaits it to its end.
 - **Command futures stay small:** the invoke handler CONSTRUCTS a
   `#[tauri::command]`'s future on the WebView2 UI-thread stack before the
   runtime polls it on a worker — a large command future overflows that stack

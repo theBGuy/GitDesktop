@@ -228,20 +228,48 @@ where
 /// removed first, once the new file is whole.
 pub(crate) async fn write_owner_only(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = new_owner_only(&path.with_file_name(temp_name(&name, "tmp")), body)?;
-    if stands_as_a_folder(path)? {
-        while_held_open(|| remove_off_thread(path)).await?;
-    }
-    let put = || while_held_open(|| std::future::ready(std::fs::rename(&temp, path)));
-    let moved = put().await;
-    // No wait helps against a file marked read-only, which Windows doesn't replace.
-    #[cfg(windows)]
-    if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
-        && take_read_only_off(path)
-    {
-        return put().await;
-    }
-    moved
+    let (new, body) = (path.with_file_name(temp_name(&name, "tmp")), body.to_vec());
+    let temp = off_thread(move || new_owner_only(&new, &body)).await?;
+    // A block of its own, so that a `?` in it still reaches the drop of the guard below.
+    let steps = async {
+        let at = path.to_path_buf();
+        if off_thread(move || stands_as_a_folder(&at)).await? {
+            while_held_open(|| remove_off_thread(path)).await?;
+        }
+        let put = || {
+            while_held_open(|| {
+                let (from, to) = (temp.to_path_buf(), path.to_path_buf());
+                off_thread(move || std::fs::rename(from, to))
+            })
+        };
+        let moved = put().await;
+        // No wait helps against a file marked read-only, which Windows doesn't replace.
+        #[cfg(windows)]
+        if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            let at = path.to_path_buf();
+            let taken_off = off_thread(move || Ok(take_read_only_off(&at))).await;
+            if taken_off.is_ok_and(|off| off) {
+                return put().await;
+            }
+        }
+        moved
+    };
+    let ended = steps.await;
+    // The guard asks the system to remove its file as it drops, also after the rename.
+    let dropped = move || {
+        drop(temp);
+        Ok(())
+    };
+    let _ = off_thread(dropped).await;
+    ended
+}
+
+/// Runs `step` on a blocking thread, since a file can be on a slow drive or share.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    step: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let done = tokio::task::spawn_blocking(step).await;
+    done.map_err(std::io::Error::other)?
 }
 
 /// Takes the read-only mark off what stands at `path`, a link's own mark for a link. Whether
@@ -2234,6 +2262,74 @@ mod tests {
         assert!(write_owner_only(&at, b"new").await.is_err());
         assert_eq!(std::fs::read_to_string(at.join("inside")).unwrap(), "old");
         assert_eq!(names_in(dir.path()), [name.as_str()]);
+    }
+
+    #[test]
+    fn an_owner_only_write_takes_each_step_off_the_async_thread() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const NEW: &str = "the new file off the thread";
+        const LOOK: &str = "the look off the thread";
+        const RENAME: &str = "the rename off the thread";
+        const MARK: &str = "the read-only mark off the thread";
+        const GUARD: &str = "the guard dropped off the thread, whatever the steps answered";
+        const DROPPED: &str = "let dropped = move || { drop(temp); Ok(()) };";
+        const LAST: [&str; 4] = [
+            "let ended = steps.await;",
+            DROPPED,
+            "let _ = off_thread(dropped).await;",
+            "ended",
+        ];
+        let off = |scan: &Scan, name: &str| {
+            let calls = scan.calls(name);
+            let mut above = calls.first().and_then(|call| call.parent());
+            while let Some(node) = above.as_ref().filter(|node| !node.is_named("off_thread")) {
+                above = node.parent();
+            }
+            calls.len() == 1 && above.is_some()
+        };
+        let guard = |scan: &Scan| {
+            let stmts = scan.stmts();
+            let first = stmts.len().saturating_sub(LAST.len());
+            let ends = stmts.iter().skip(first);
+            let ends = ends.zip(LAST).filter(|(stmt, code)| stmt.is(code)).count();
+            let steps = scan.nodes().kind(Kind::Async).first();
+            let outside = |kind| {
+                let there = scan.nodes().kind(kind);
+                let inside = steps.as_ref().map_or(0, |steps| there.within(steps).len());
+                there.len() - inside
+            };
+            // The only early end is the new file's own, which leaves no guard.
+            ends == LAST.len() && outside(Kind::Try) == 1 && outside(Kind::Return) == 0
+        };
+        let check = |scan: &Scan| {
+            first_failing(&[
+                (off(scan, "new_owner_only"), NEW),
+                (off(scan, "stands_as_a_folder"), LOOK),
+                (off(scan, "rename"), RENAME),
+                (off(scan, "take_read_only_off"), MARK),
+                (guard(scan), GUARD),
+            ])
+        };
+        let scan = Scan::of_fn("fsops.rs", include_str!("fsops.rs"), "write_owner_only");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        for (from, to) in [
+            ("off_thread(dropped).await", "dropped()"),
+            ("let _ = off_thread(dropped).await;", ""),
+            ("steps.await;", "Ok(steps.await?);"),
+        ] {
+            flips(&check, &scan, &text.replacen(from, to, 1), from, GUARD);
+        }
+        for (step, clause) in [
+            ("new_owner_only(&new, &body)", NEW),
+            ("stands_as_a_folder(&at)", LOOK),
+            ("std::fs::rename(from, to)", RENAME),
+            ("Ok(take_read_only_off(&at))", MARK),
+        ] {
+            let on = format!("off_thread(move || {step})");
+            let mutant = text.replacen(&on, &format!("std::future::ready({step})"), 1);
+            flips(&check, &scan, &mutant, step, clause);
+        }
     }
 
     /// Every rename of a file made in the folder is refused, though the old file could be
