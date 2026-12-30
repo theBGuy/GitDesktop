@@ -2006,6 +2006,21 @@ async fn a_session_tells_how_the_turn_it_was_made_for_ended() {
     }
 }
 
+/// The hook's words are for the user, whatever else the turn says.
+#[tokio::test]
+async fn whoever_asked_hears_plainly_that_a_hook_blocked_it() {
+    for more in [None, Some(note("limit"))] {
+        let rig = Rig::was_asked().await;
+        for event in more.into_iter().chain(held_back(Outcome::Failed)) {
+            rig.emit(event).await;
+        }
+        let expected = First::Failed("a hook of the user's blocked the request".into());
+        assert_eq!(rig.first().await, expected);
+        let error = rig.logged().turns[0].error.clone();
+        assert_eq!(error.as_deref(), Some("blocked by hook"), "the session's");
+    }
+}
+
 #[tokio::test]
 async fn a_stopped_session_says_so_and_a_closed_one_answers_nobody() {
     let rig = Rig::was_asked().await;

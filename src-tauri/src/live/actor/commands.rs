@@ -696,10 +696,10 @@ impl<H: Host> Actor<H> {
         if let Some(call) = &mut self.call {
             // A call that hangs must not outlast the user's Stop.
             call.closing = true;
-            self.events = None;
             if let Some(cancel) = call.cancel.take() {
                 let _ = cancel.send(());
             }
+            self.drop_events();
         } else if holds_more {
             self.close_connection();
         } else if asked && self.connection.is_some() {

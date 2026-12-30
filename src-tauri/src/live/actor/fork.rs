@@ -5,6 +5,7 @@ use super::configure::use_start_editing;
 use super::moves::{current_plan, last_point};
 use super::steers::tell;
 use super::*;
+use crate::live::goal;
 use crate::live::manager::standing::lenders;
 
 /// What a copy starts from. The caller makes its workspace, then writes it with `create`.
@@ -383,13 +384,20 @@ pub(super) fn parent_turns_at(
     })
 }
 
-/// The parent's turns up to `turn_id`, its open requests and its goal.
+/// The parent's turns up to `turn_id`, its open requests and its goal. No goal once any turn that
+/// counts for it was held back: the log says so before the goal's end, and the goal is most often
+/// that message.
 pub(super) fn turns_until(parent: &Path, turn_id: &str) -> (Vec<Turn>, Vec<Request>, Option<Goal>) {
     let Ok(Some(mut parent)) = load(parent) else {
         return Default::default();
     };
+    let is_held_back = goal::active(&parent.record).is_some_and(|goal| {
+        let mut shown = parent.turns.iter().filter(|turn| !turn.hidden);
+        shown.any(|turn| turn.withheld.is_some() && turn.index >= goal.from)
+    });
     let last = parent.turns.iter().position(|turn| turn.id == turn_id);
     parent.turns.truncate(last.map_or(0, |last| last + 1));
     parent.turns.retain(|turn| !turn.hidden);
-    (parent.turns, parent.requests, parent.record.goal)
+    let goal = parent.record.goal.filter(|_| !is_held_back);
+    (parent.turns, parent.requests, goal)
 }

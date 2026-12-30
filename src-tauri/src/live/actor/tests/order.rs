@@ -769,7 +769,6 @@ impl Rig {
 
     /// The message its agent got as number `times`, and the turns the history in it tells of.
     pub(super) async fn history(&self, times: usize) -> (String, String) {
-        self.tells_the_real_history();
         let Call::StartTurn { text, .. } = self.script.called("startTurn", times).await else {
             unreachable!()
         };
@@ -936,6 +935,85 @@ async fn is_never_told_again(loses_connection: bool) {
         assert!(!text.contains("pineapple"), "{how}: {text}");
         assert_eq!(turns, format!("### Turn 2\n{HELD_BACK}"), "{how}");
     }
+}
+
+impl Rig {
+    /// The user stops "a pineapple" while its driver has already said `events`, which nobody has
+    /// taken in yet. Either its call is under way, or the agent has ignored the interrupt.
+    async fn stopped_ahead_of(in_a_call: bool, events: Vec<DriverEvent>) -> Self {
+        let rig = Self::after_one().await;
+        rig.tells_the_real_history();
+        let id = "n1".to_string();
+        let replaces = false;
+        rig.emit(DriverEvent::NativeId { id, replaces }).await;
+        rig.look().await;
+        if in_a_call {
+            rig.script.hold("startTurn");
+        }
+        rig.send_and_forget("a pineapple");
+        rig.asked(2).await;
+        if !in_a_call {
+            rig.look().await;
+            rig.handle.stop().await.unwrap();
+            rig.script.called("interrupt", 1).await;
+            rig.host.armed(Timer::StopGrace).await;
+            rig.look().await;
+        }
+        // The actor doesn't run between these lines.
+        for event in events {
+            rig.emit(event).await;
+        }
+        match in_a_call {
+            true => rig.handle.stop().await.unwrap(),
+            false => rig.host.fire(Timer::StopGrace).await,
+        }
+        assert_eq!(rig.page.ended(2).await, (Outcome::Stopped, None));
+        rig.page.phase(Phase::Idle).await;
+        rig
+    }
+}
+
+#[tokio::test]
+async fn a_message_blocked_right_before_a_stop_is_never_told_again() {
+    // The CLI can have had a turn of its own first.
+    let clis = vec![cli_turn(Some("woke")), turn_done(Outcome::Done)];
+    for (in_a_call, before) in [(true, vec![]), (false, vec![]), (true, clis)] {
+        let case = format!("in a call: {in_a_call}, behind {} events", before.len());
+        let events = [before, held_back(Outcome::Failed).into()].concat();
+        let rig = Rig::stopped_ahead_of(in_a_call, events).await;
+        let marks = [None, Some(Withheld::Hook)];
+        assert_eq!(rig.held_back_turns(), marks, "{case}");
+        rig.send_and_forget("three");
+        let (text, turns) = rig.history(3).await;
+        assert!(!text.contains("pineapple"), "{text}");
+        assert_eq!(turns, format!("### Turn 2\n{HELD_BACK}"));
+    }
+}
+
+/// The driver was done with both when the user stopped the first.
+#[tokio::test]
+async fn a_message_blocked_behind_the_clis_turn_leaves_that_turn_unmarked_at_a_stop() {
+    let rig = Rig::after_one().await;
+    let sending = rig.on_its_way().await;
+    rig.emit(cli_turn(Some("woke"))).await;
+    rig.script.release("startTurn");
+    sending.await.unwrap().unwrap();
+    rig.look().await;
+    assert!(rig.queue().is_empty(), "its driver has it");
+    rig.emit(turn_done(Outcome::Done)).await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.handle.stop().await.unwrap();
+    rig.script.called("close", 1).await;
+    rig.page.phase(Phase::Idle).await;
+    let stopped = Some(Outcome::Stopped);
+    let told = [row("one", &[], DONE), row("woke", &[], stopped)];
+    assert_eq!(rig.told(), told);
+    assert_eq!(rig.held_back_turns(), [None, None]);
+    // Nobody is told it unless the user sends it on.
+    assert_eq!(rig.queue(), ["two"]);
+    assert_eq!(rig.logged().paused, Some(Paused::Stopped));
 }
 
 #[tokio::test]

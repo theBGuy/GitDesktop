@@ -862,6 +862,7 @@ impl<H: Host> Actor<H> {
                 self.record(SessionEvent::TurnStarted { turn })?;
             }
         }
+        let instructed = instructions.is_some();
         let input = TurnInput {
             turn_id: id.clone(),
             text: self.host.turn_text(&prompt),
@@ -870,7 +871,7 @@ impl<H: Host> Actor<H> {
             instructions,
         };
         if let Some(turn) = &mut self.turn {
-            turn.asked = true;
+            (turn.asked, turn.instructed) = (true, instructed);
         }
         self.asks.push_back(Ask::Start {
             turn_id: id,
@@ -913,6 +914,7 @@ impl<H: Host> Actor<H> {
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
+                instructed: turn.instructed,
                 has: turn.has.clone(),
             });
         }
@@ -940,6 +942,7 @@ impl<H: Host> Actor<H> {
             prompt,
             sent_at,
             by_goal,
+            instructed,
             has,
         } = undecided;
         let Some(sent) = self.turn_record(&id).cloned() else {
@@ -976,7 +979,7 @@ impl<H: Host> Actor<H> {
         }
         let mut running = Running::new(new, prompt, has);
         (running.asked, running.sent, running.by_goal) = (true, true, by_goal);
-        running.sent_at = sent_at;
+        (running.sent_at, running.instructed) = (sent_at, instructed);
         if self.turn.is_some() {
             self.behind = Some(running);
         } else {
@@ -1098,6 +1101,10 @@ impl<H: Host> Actor<H> {
         // all, and so are its words unless they are withheld. A driver that can't tell leaves it
         // at a turn that was cut short before the agent said anything.
         if unread {
+            if turn.instructed {
+                // The driver may still hold them, so the next message brings its own.
+                self.handed = None;
+            }
             let before = turn.told_before.take().unwrap_or_default();
             if turn.heard {
                 self.patch_conversation(self.agent, |c| c.last_turn_id = before.last_turn_id)?;

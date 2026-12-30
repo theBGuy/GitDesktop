@@ -390,6 +390,140 @@ async fn a_steer_refused_as_the_app_quits_is_not_sent_again() {
     assert_eq!(rig.logged().turns[1].outcome, Some(Outcome::Failed));
 }
 
+/// Until the next start the log tells the words of one that isn't marked to a side chat.
+#[tokio::test]
+async fn a_steer_refused_as_the_app_quits_is_marked_whoever_is_picked() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    rig.configure(json!({ "agent": "codex" })).await.unwrap();
+    rig.emit(refused(&id)).await;
+    rig.handle.shutdown().await;
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert!(rig.waiting().is_empty());
+}
+
+/// The driver has said it all when the failed turn ends the connection.
+#[tokio::test]
+async fn a_steer_refused_behind_a_failed_turn_is_not_sent_again() {
+    for how in ["a tool runs", "nothing runs", "the app quits"] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("go").await;
+        let id = rig.steered("quick").await;
+        if how == "a tool runs" {
+            rig.emit(tool("cmd", "running")).await;
+        }
+        rig.look().await;
+        let failed = DriverEvent::TurnDone {
+            outcome: Outcome::Failed,
+            error: Some("overloaded".into()),
+            usage: None,
+            cost_usd: None,
+            held_steers: vec![id.clone()],
+            unread: false,
+        };
+        for event in [failed, started_with(&[]), refused(&id)] {
+            rig.emit(event).await;
+        }
+        if how == "the app quits" {
+            rig.handle.shutdown().await;
+        } else {
+            rig.page.checkpointed(1).await;
+            rig.page.phase(Phase::Idle).await;
+        }
+        assert_eq!(rig.waiting(), Vec::<String>::new(), "{how}");
+        assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+        assert_eq!(rig.logged().turns[0].outcome, Some(Outcome::Failed));
+        assert_eq!(rig.prompts().len(), 1, "{how}: nothing starts any more");
+    }
+}
+
+/// It is back in the queue already, and the agent ignores the interrupt.
+#[tokio::test]
+async fn a_steer_refused_late_as_its_connection_closes_leaves_the_queue() {
+    let (rig, gate, id) = Rig::after_a_late_steer().await;
+    rig.emit(started_with(&[])).await;
+    rig.look().await;
+    rig.handle.stop().await.unwrap();
+    rig.script.called("interrupt", 1).await;
+    rig.host.armed(Timer::StopGrace).await;
+    rig.look().await;
+    rig.emit(refused(&id)).await;
+    rig.host.fire(Timer::StopGrace).await;
+    gate.add_permits(9);
+    rig.page.ended(2).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.waiting(), Vec::<String>::new());
+    rig.left_the_queue_before_it_returned();
+}
+
+/// It waits in the queue that its failed turn paused, and the user goes on with another agent.
+#[tokio::test]
+async fn a_steer_refused_as_another_agent_takes_over_leaves_the_queue_at_once() {
+    let rig = Rig::new(EDIT).await;
+    let mut conversations = rig.logged().record.conversations;
+    let own = Conversation {
+        id: new_id(),
+        ..conversations[&Agent::Claude].clone()
+    };
+    let codex = Script::register(&own.id);
+    conversations.insert(Agent::Codex, own);
+    let patch = SessionPatch {
+        conversations: Some(conversations),
+        ..SessionPatch::default()
+    };
+    rig.write_as_another(SessionEvent::SessionPatched { patch })
+        .await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    rig.emit(turn_done(Outcome::Failed)).await;
+    rig.page.checkpointed(1).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.waiting(), ["quick"]);
+    rig.configure(json!({ "agent": "codex" })).await.unwrap();
+    // The actor doesn't run between these two.
+    rig.emit(refused(&id)).await;
+    assert_eq!(rig.send("on").await, Sent::Started);
+    codex.called("startTurn", 1).await;
+    assert_eq!(rig.logged().turns[1].outcome, None, "it still runs");
+    assert_eq!(rig.waiting(), Vec::<String>::new());
+    rig.left_the_queue_before_it_returned();
+}
+
+/// Nobody knows yet whose the driver's last words are, and its call never returns.
+#[tokio::test]
+async fn a_steer_refused_among_words_that_nobody_has_taken_in_is_not_sent_again() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.emit(done_holding(&[])).await;
+    rig.page.checkpointed(1).await;
+    rig.page.phase(Phase::Idle).await;
+    rig.script.hold("startTurn");
+    rig.send_and_forget("mine");
+    rig.asked(2).await;
+    rig.emit(cli_turn(Some("woke"))).await;
+    rig.look().await;
+    rig.send_and_forget("quick");
+    let steered = |event: &SessionEvent| match event {
+        SessionEvent::ItemUpserted {
+            item: Item::Steer { id, .. },
+            ..
+        } => Some(native_id(id).to_string()),
+        _ => None,
+    };
+    let id = rig.page.see("the steer", 1, steered).await;
+    rig.emit(done_holding(&[&id])).await;
+    rig.host.armed(Timer::HeldSteer).await;
+    let (code, text) = ("x".to_string(), "x".to_string());
+    rig.emit(DriverEvent::Note { code, text }).await;
+    rig.emit(refused(&id)).await;
+    rig.host.fire(Timer::HeldSteer).await;
+    rig.asked(3).await;
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert_eq!(rig.waiting(), Vec::<String>::new());
+    assert_eq!(rig.prompts().pop().unwrap().0, "mine");
+}
+
 /// The first of the two turns waits for its plan when the app quits.
 #[tokio::test]
 async fn a_steer_read_behind_a_plan_as_the_app_quits_is_not_sent_again() {

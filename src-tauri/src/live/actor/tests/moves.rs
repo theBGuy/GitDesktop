@@ -2,6 +2,7 @@
 
 use super::steers::{plan, question};
 use super::*;
+use crate::live::contract::GoalState;
 
 fn native(id: &str, replaces: bool) -> DriverEvent {
     let id = id.to_string();
@@ -910,6 +911,53 @@ async fn a_side_chat_beside_a_blocked_goal_isnt_told_it() {
             expected += &format!("\n\n### Turn 2\n{HELD_BACK}");
         }
         assert_eq!(turns, expected);
+    }
+}
+
+/// The app was killed between the two lines, or the chat reads its parent's log just then.
+#[tokio::test]
+async fn a_blocked_goal_isnt_told_before_its_end_is_written() {
+    for is_of_the_goal in [true, false] {
+        let rig = Rig::new(EDIT).await;
+        let first = rig.turned("one").await;
+        let goal = json!({ "goal": { "text": "All tests pass", "state": "active" } });
+        let blocked = match is_of_the_goal {
+            true => {
+                rig.configure(goal).await.unwrap();
+                rig.asked(2).await
+            }
+            false => {
+                let blocked = rig.started("two").await;
+                rig.configure(goal).await.unwrap();
+                blocked
+            }
+        };
+        for event in held_back(Outcome::Failed) {
+            rig.emit(event).await;
+        }
+        rig.page.ended(2).await;
+        rig.handle.shutdown().await;
+
+        let log = std::fs::read_to_string(rig.root.path().join("s1").join("log.jsonl")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        let is_end = |line: &&str| line.contains(r#""kind":"turnEnded""#);
+        let ends: Vec<_> = (0..lines.len()).filter(|at| is_end(&lines[*at])).collect();
+        let parent = rig.root.path().join("cut");
+        std::fs::create_dir(&parent).unwrap();
+        let cut = lines[..=ends[1]].join("\n") + "\n";
+        std::fs::write(parent.join("log.jsonl"), cut).unwrap();
+        let session = load(&parent).unwrap().unwrap();
+        let state = session.record.goal.as_ref().map(|goal| goal.state);
+        assert_eq!(state, Some(GoalState::Active), "its end isn't there");
+        assert_eq!(session.turns[1].withheld, Some(Withheld::Hook));
+
+        for (at, turns) in [(&blocked, 2), (&first, 1)] {
+            let (told, _, goal) = crate::live::actor::fork::turns_until(&parent, at);
+            assert_eq!(told.len(), turns);
+            let goal = goal.map(|goal| goal.text);
+            let expected = (!is_of_the_goal).then(|| "All tests pass".to_string());
+            assert_eq!(goal, expected, "{is_of_the_goal} {turns}");
+        }
     }
 }
 

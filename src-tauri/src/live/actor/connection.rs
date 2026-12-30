@@ -234,10 +234,36 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// Ends the connection. What it still has to say is dropped with its receiver.
+    /// Gives up what the driver still has to say, but for the words that a hook of the user's
+    /// refused: told again, they would be refused with every later message.
+    pub(super) fn drop_events(&mut self) {
+        let mut left = std::mem::take(&mut self.kept);
+        if let Some(mut events) = self.events.take() {
+            // First, since its driver may never pause.
+            events.close();
+            left.extend(std::iter::from_fn(|| events.try_recv().ok()));
+        }
+        let running = self.turn.as_ref().filter(|turn| turn.takes_events());
+        let running = running.and_then(|turn| self.turn_record(&turn.id));
+        let is_ours = running.is_some_and(|turn| turn.trigger != Trigger::Agent);
+        for event in left {
+            match event {
+                // Its driver has one message of ours at a time, and says it only of that one. While
+                // the CLI's own turn runs, ours waits behind it and isn't the one to mark.
+                DriverEvent::Withheld { why } if is_ours => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.withheld = Some(why);
+                    }
+                }
+                DriverEvent::SteerRefused { item_id } => self.refused.push(item_id),
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends the connection, and hears nothing more from it.
     pub(super) fn close_connection(&mut self) {
-        self.events = None;
-        self.kept.clear();
+        self.drop_events();
         self.undecided = None;
         self.give_up_asks();
         if let Some(call) = &mut self.call {
@@ -623,9 +649,12 @@ impl<H: Host> Actor<H> {
     /// end with it.
     pub(super) fn end_of_connection(&mut self) -> AppResult<()> {
         self.close_requests(ClosedBy::Lost, is_blocking)?;
-        if self.turn.is_none() {
-            self.give_back(self.unread(), true)?;
-        }
+        // One that a hook refused doesn't wait for the end of a turn that is there by now.
+        let unread = match self.turn {
+            Some(_) => Vec::new(),
+            None => self.unread(),
+        };
+        self.give_back(unread, true)?;
         let mut left = Vec::new();
         for turn in &self.session.turns {
             if !self.is_current(&turn.id) {

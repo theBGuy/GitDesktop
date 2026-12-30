@@ -131,6 +131,11 @@ impl<H: Host> Actor<H> {
     /// after a Stop, when a hook refused one, and when another agent is picked by now than the
     /// one that was to read them. The queue would give it words that were never for it.
     pub(super) fn give_back(&mut self, ids: Vec<String>, to_queue: bool) -> AppResult<()> {
+        // First, so that none of these counts as unread below.
+        for id in self.refused.clone() {
+            self.refuse_steer(id)?;
+        }
+        self.refused.clear();
         self.held.retain(|id| !ids.contains(id));
         let picked = self.session.record.agent;
         let mut unread = Vec::new();
@@ -176,17 +181,19 @@ impl<H: Host> Actor<H> {
         }
         for (id, ..) in &unread {
             self.set_steer(id, SteerState::Returned)?;
+            self.take_from_asks(id);
         }
-        // One its driver hasn't got yet must not reach it now.
+        Ok(())
+    }
+
+    /// One its driver hasn't got yet must not reach it now.
+    fn take_from_asks(&mut self, given: &str) {
         for ask in std::mem::take(&mut self.asks) {
             match ask {
-                Ask::Steer { id, sender, .. } if unread.iter().any(|(given, ..)| *given == id) => {
-                    self.steered(&id, sender, false);
-                }
+                Ask::Steer { id, sender, .. } if id == given => self.steered(&id, sender, false),
                 ask => self.asks.push_back(ask),
             }
         }
-        Ok(())
     }
 
     /// The agent has these. One that had already gone back to the queue leaves it again, and one
@@ -204,16 +211,21 @@ impl<H: Host> Actor<H> {
         Ok(())
     }
 
-    /// A hook of the user's refused it, so it is theirs again. One that had gone back to the queue
-    /// leaves that first, as the page shows no message above the box that still waits there.
+    /// A hook of the user's refused it, so it is theirs again, whichever agent is picked. One that
+    /// had gone back to the queue leaves that first, as the page shows no message above the box
+    /// that still waits there.
     pub(super) fn refuse_steer(&mut self, id: String) -> AppResult<()> {
-        let Some((_, prompt, SteerState::Returned, _)) = self.find_steer(&id) else {
-            return self.give_back(vec![id], false);
+        self.held.retain(|held| *held != id);
+        let Some((_, prompt, state @ (SteerState::Sent | SteerState::Returned), _)) =
+            self.find_steer(&id)
+        else {
+            return Ok(());
         };
-        match self.unqueue_steer(&id, &prompt)? {
-            true => self.set_steer(&id, SteerState::Returned),
-            false => Ok(()),
+        if self.unqueue_steer(&id, &prompt)? || state == SteerState::Sent {
+            self.set_steer(&id, SteerState::Returned)?;
         }
+        self.take_from_asks(&id);
+        Ok(())
     }
 
     /// Whether the steer still waited there. One the user rewrote stays: it has the id, but no

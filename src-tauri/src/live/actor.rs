@@ -846,6 +846,7 @@ pub(crate) fn spawn<H: Host>(
         ahead: HashSet::new(),
         until_failure: HashSet::new(),
         held: Vec::new(),
+        refused: Vec::new(),
         allowed: Vec::new(),
         allowed_paths: Vec::new(),
         others: Others::default(),
@@ -1256,6 +1257,8 @@ struct Running {
     on_its_way: bool,
     /// The driver has it, or the CLI started it.
     sent: bool,
+    /// Its message brings instructions.
+    instructed: bool,
     /// The agent has said or done something in it, so it has read the message.
     heard: bool,
     /// What the agent had been told before this turn, once `heard` moved that on.
@@ -1291,6 +1294,7 @@ impl Running {
             asked: false,
             on_its_way: false,
             sent: false,
+            instructed: false,
             heard: false,
             told_before: None,
             by_goal: false,
@@ -1360,6 +1364,7 @@ struct Undecided {
     prompt: Prompt,
     sent_at: Option<i64>,
     by_goal: bool,
+    instructed: bool,
     has: Has,
 }
 
@@ -1419,7 +1424,8 @@ struct Actor<H> {
     cli_has: Option<Has>,
     /// What the instructions are for that the agent goes by: those it was last handed with a start,
     /// and before the first one those of a new conversation or of what a resumed one has read
-    /// (`goes_by`). `None` = no connection, or nobody knows, as after a refused start with some.
+    /// (`goes_by`). `None` = no connection, or nobody knows, as after a message that brought some
+    /// and was refused or never read.
     handed: Option<Mode>,
     /// The changes whose `Ask::Adjust` has no answer yet, in order.
     changing: Vec<Arc<SessionPatch>>,
@@ -1476,6 +1482,9 @@ struct Actor<H> {
     until_failure: HashSet<String>,
     /// Unread steers the CLI still has between two turns. It is about to start one with them.
     held: Vec<String>,
+    /// Steers a hook of the user's refused, as a connection that was given up still had to say.
+    /// `give_back` marks them.
+    refused: Vec<String>,
     /// What the user allowed for the whole session.
     allowed: Vec<Allowed>,
     /// The paths on the cards the user allowed, each with the turn of its card.
