@@ -1084,7 +1084,7 @@ export function isDirtyTreeRefusal(e: unknown): boolean {
 /** Why git refused a commit for want of an author, or null for any other error:
  *  `missing` when it has no name or email, `unusable` when the name it was given is
  *  blank or has nothing git keeps, which it says without the "tell me" line.
- *  Whole lines, never substrings: a commit message or a path can quote them.
+ *  A whole line or its start, never mid-line: a commit message or a path can quote them.
  *  `TELL_ME` and `UNUSABLE` in src-tauri/src/git/init_folder.rs hold the same three
  *  lines, matched before a repository is made, and the two must stay the same. */
 function identityRefusal(error: unknown): "missing" | "unusable" | null {
@@ -1123,8 +1123,9 @@ const NAME_PLACES = `Settings changes user.name in your global Git config. Git c
   GIT_AUTHOR_NAME and GIT_COMMITTER_NAME, set as environment variables
   author.name and committer.name, in any Git config file
   user.name, in this repository's own Git config or an included file
+  the author of the commit you're amending, cherry-picking or rebasing, which Git keeps
 To see what your config files hold, run this in the repository:
-  git config --show-origin --get-regexp "(user|author|committer)\\.name"`;
+  git config --show-origin --get-regexp "^(user|author|committer)\\.name"`;
 
 /** First lines from `git/ops.rs` that say where the user's work stands (edits put
  *  aside, a branch or checkout not put back, a rebase left in progress). Only their

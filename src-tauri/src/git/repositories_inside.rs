@@ -249,7 +249,7 @@ fn unopened(root: &Path, path: &Path, error: &io::Error) -> Option<AppError> {
         return None;
     }
     Some(match error.kind() {
-        io::ErrorKind::PermissionDenied => closed(path),
+        io::ErrorKind::PermissionDenied => closed(path, path == root),
         _ => broken_off(path, path == root, error),
     })
 }
@@ -893,8 +893,18 @@ mod tests {
         assert_eq!(told(lost()), as_text(broken_off(&at, false, &lost())));
         let itself = unopened(&root, &root, &lost()).map(|e| e.to_string());
         assert_eq!(itself, as_text(broken_off(&root, true, &lost())));
-        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        assert_eq!(told(denied), as_text(closed(&at)));
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let closed = |at: &Path, way_out: &str| {
+            as_text(AppError::Command(format!(
+                "Git can't open the folder {}, so GitDesktop can't tell whether it holds a \
+                 repository. Give yourself access to it, {way_out}",
+                at.display()
+            )))
+        };
+        let way_out = "or leave it out with a .gitignore file.";
+        assert_eq!(told(denied()), closed(&at, way_out));
+        let itself = unopened(&root, &root, &denied()).map(|e| e.to_string());
+        assert_eq!(itself, closed(&root, "then try again."));
         let gone = io::Error::from(io::ErrorKind::NotFound);
         assert_eq!(told(gone), None);
     }

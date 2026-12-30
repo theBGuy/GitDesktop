@@ -124,7 +124,8 @@ pub enum CommitIdentity {
     Unknown {
         per_folder: bool,
     },
-    /// Git can't use a name that comes before `user.name`, so giving one there can't help.
+    /// Git can't use a name that comes before `user.name`, whatever is there: giving one there
+    /// can't help until the other is put right.
     Outranked,
 }
 
@@ -541,12 +542,12 @@ fn refuse_unread(folder: &Path, stderr: &str, until: Instant) -> AppResult<()> {
             )));
         };
         let at = folder.join(name);
-        // Git puts a `?` for some characters, and what isn't text got lost on the way here: nothing
-        // is found under such a name.
+        // Git puts a `?` for some characters, and what isn't text got lost on the way here: what is
+        // found under such a name, or isn't, says nothing about the folder.
         let is_exact = !name.contains(['?', char::REPLACEMENT_CHARACTER]);
         let at = tidied(&at);
-        if !is_link(&at) && !(is_exact && is_gone(&at, until)) {
-            return Err(closed(&at));
+        if !(is_exact && (is_link(&at) || is_gone(&at, until))) {
+            return Err(closed(&at, name == "."));
         }
     }
     Ok(())
@@ -565,11 +566,16 @@ pub(super) fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
 }
 
-/// A repository could be in `folder`, which nobody may list.
-pub(super) fn closed(folder: &Path) -> AppError {
+/// A repository could be in `folder`, which nobody may list. No rule can leave out the chosen folder
+/// itself (`is_root`).
+pub(super) fn closed(folder: &Path, is_root: bool) -> AppError {
+    let way_out = match is_root {
+        true => "then try again.",
+        false => "or leave it out with a .gitignore file.",
+    };
     AppError::Command(format!(
         "Git can't open the folder {}, so GitDesktop can't tell whether it holds a repository. Give \
-         yourself access to it, or leave it out with a .gitignore file.",
+         yourself access to it, {way_out}",
         shown(folder)
     ))
 }
@@ -975,9 +981,10 @@ pub(super) async fn identity_git_dir(repo_path: Option<&str>) -> AppResult<Strin
 /// Why git can't name the author or the committer of a commit.
 #[derive(Debug)]
 pub(super) enum IdentityRefusal {
-    /// Git's own error.
+    /// Git's own error: a good name and email of the user's would do, or that can't be told.
     Unknown(AppError),
-    /// It can't use a name that comes before `user.name`. The error says where that one is.
+    /// It can't use a name that comes before `user.name`, whatever is there. The error says where
+    /// that one is.
     Outranked(AppError),
 }
 
@@ -1004,42 +1011,56 @@ pub(super) async fn identity_refusal(
     traced_refusal(git_dir, config.as_ref().map_or(&[], |config| config), &[]).await
 }
 
-/// [`refusal_with`], and whether another name than `user.name` is to blame.
+/// A name and an email that git takes, as the user's. They win over those in any config file.
+const GOOD_USER: [&str; 4] = ["-c", "user.name=x", "-c", "user.email=x@x"];
+
+/// [`refusal_with`], and whether a name ahead of `user.name` is to blame, also when the user's own
+/// is missing or no good and git complains about that first.
 async fn traced_refusal(
     git_dir: &str,
     config: &[&str],
     envs: &[(&str, &str)],
 ) -> AppResult<Option<IdentityRefusal>> {
-    let Some((role, error)) = refusal_with(git_dir, config, envs).await? else {
+    let Some((_, error)) = refusal_with(git_dir, config, envs).await? else {
         return Ok(None);
     };
-    let Some(line) = unusable_name(&error).map(String::from) else {
-        return Ok(Some(IdentityRefusal::Unknown(error)));
-    };
-    let Some((place, way_out)) = outranking_place(git_dir, role, config, envs).await else {
-        return Ok(Some(IdentityRefusal::Unknown(error)));
-    };
-    Ok(Some(IdentityRefusal::Outranked(AppError::Command(
-        format!(
-            "Git can't use the name in {place}, which comes before yours: it's blank or has only \
-             punctuation that Git leaves out. {way_out}\n{line}"
-        ),
-    ))))
+    Ok(Some(
+        match outranking_refusal(git_dir, config, envs).await {
+            Some(ours) => IdentityRefusal::Outranked(ours),
+            None => IdentityRefusal::Unknown(error),
+        },
+    ))
 }
 
-/// Git's line about a name that it was given and can't use. For one it made up itself it says
-/// "tell me who you are" as well.
+/// Our own error about the name that git still refuses beside [`GOOD_USER`]. `None` when it refuses
+/// none then, or when that can't be told.
+async fn outranking_refusal(
+    git_dir: &str,
+    config: &[&str],
+    envs: &[(&str, &str)],
+) -> Option<AppError> {
+    let config = [config, &GOOD_USER].concat();
+    let (role, error) = refusal_with(git_dir, &config, envs).await.ok()??;
+    // For an empty name git says whose it is, by the address it was given here.
+    let line = unusable_name(&error)?.replace(" (for <x@x>)", "");
+    let (place, way_out) = outranking_place(git_dir, role, &config, envs).await?;
+    Some(AppError::Command(format!(
+        "Git can't use the name in {place}, which comes before yours: it's blank or has only \
+         punctuation that Git leaves out. {way_out}\n{line}"
+    )))
+}
+
+/// Git's line about a name that it was given and can't use.
 fn unusable_name(error: &AppError) -> Option<&str> {
     let AppError::Git { stderr, .. } = error else {
         return None;
     };
-    let is_missing = stderr.lines().any(|line| line == TELL_ME);
     let mut lines = stderr.lines();
-    lines.find(|line| !is_missing && UNUSABLE.iter().any(|start| line.starts_with(start)))
+    lines.find(|line| UNUSABLE.iter().any(|start| line.starts_with(start)))
 }
 
-/// What gives git the unusable name of `role` ahead of `user.name`, and what to do about it. `None`
-/// when nothing does, or when that can't be told.
+/// What gives git the unusable name of `role`, which it refuses with [`GOOD_USER`] in `config`, and
+/// what to do about it. `None` when the variable and the setting can't be told apart.
 async fn outranking_place(
     git_dir: &str,
     role: &str,
@@ -1063,38 +1084,42 @@ async fn outranking_place(
         // It says nothing about the variable.
         Err(_) => return None,
     }
-    // For a git dir that isn't there yet `git config` passes over the `includeIf "gitdir:…"` rules,
-    // and `var` doesn't (measured, git 2.47.3 and 2.51.1), so `var` says which value counts.
     let key = format!("{role}.name");
-    let args = [config, &[git_dir.as_str(), "var", "-l"]].concat();
-    let all = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await;
-    let all = all.ok()?.exit_verdict().ok()?;
-    let lead = format!("{key}=");
-    let values = all.stdout.split(|b| *b == b'\n');
-    let value = values
-        .filter_map(|line| line.strip_prefix(lead.as_bytes()))
-        .next_back()?;
-    // Git goes on to `user.name` then.
-    if value.is_empty() {
-        return None;
-    }
-    let file = file_of(&key, value, &git_dir, config, envs).await;
-    let way_out = match file {
+    let way_out = match file_of(&key, &git_dir, config, envs).await {
         Some(file) => format!("Change or remove it in {}, then try again.", shown(&file)),
         None => "Change or remove that setting, then try again.".into(),
     };
     Some((key, way_out))
 }
 
-/// The file that gives `key` its `value`, when `git config` finds it: git's own path with the
-/// system's separators. A `..` stays, since after a link it leads elsewhere than its letters say.
+/// The last value of `key` that `git var -l` prints. For a git dir that isn't there yet `git config`
+/// passes over the `includeIf "gitdir:…"` rules, and `var` doesn't (measured, git 2.47.3 and 2.51.1).
+/// A line break in another value can fake such a line, so it is only good for a comparison.
+async fn listed_value(
+    key: &str,
+    git_dir: &str,
+    config: &[&str],
+    envs: &[(&str, &str)],
+) -> Option<Vec<u8>> {
+    let args = [config, &[git_dir, "var", "-l"]].concat();
+    let all = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await;
+    let all = all.ok()?.exit_verdict().ok()?;
+    let lead = format!("{key}=");
+    let lines = all.stdout.split(|b| *b == b'\n');
+    let mut values = lines.filter_map(|line| line.strip_prefix(lead.as_bytes()));
+    values.next_back().map(<[u8]>::to_vec)
+}
+
+/// The file that gives `key` its value, when `git config` finds the one that counts: git's own path
+/// with the system's separators. A `..` stays, since after a link it leads elsewhere than its
+/// letters say.
 async fn file_of(
     key: &str,
-    value: &[u8],
     git_dir: &str,
     config: &[&str],
     envs: &[(&str, &str)],
 ) -> Option<PathBuf> {
+    let value = listed_value(key, git_dir, config, envs).await?;
     let asked = [git_dir, "config", "--show-origin", "-z", "--get", key];
     let args = [config, &asked].concat();
     let set = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await;
@@ -1103,7 +1128,7 @@ async fn file_of(
     let mut fields = set.stdout.split(|b| *b == 0);
     let (origin, found) = (fields.next()?, fields.next()?);
     let file = origin.strip_prefix(b"file:")?;
-    (found == value).then(|| path_of(file).components().collect())
+    (found == value.as_slice()).then(|| path_of(file).components().collect())
 }
 
 /// `author` alone, for git to judge: these four win over every config, over a name the
@@ -2517,7 +2542,7 @@ mod tests {
             &'static str,
             usize,
         );
-        let cases: [Case; 8] = [
+        let cases: [Case; 9] = [
             (&[(".gitignore", 4 * MB + 1)], &[], ".gitignore", 0),
             (&[(".gitignore", 4 * MB + 1)], &["a"], ".gitignore", 0),
             (&[(".GitIgnore", 5 * MB)], &[], ".GitIgnore", 0),
@@ -2559,6 +2584,13 @@ mod tests {
                 &[],
                 "b/.gitignore",
                 1,
+            ),
+            // A folder without rules lies between the two.
+            (
+                &[(".gitignore", 3 * MB), ("a/b/.gitignore", 2 * MB)],
+                &["a/b/c"],
+                ".gitignore",
+                2,
             ),
         ];
         for (files, folders, largest, asked) in cases {
@@ -2946,6 +2978,18 @@ mod tests {
         }
     }
 
+    /// Windows takes no name with a `?`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_under_the_name_that_git_gives_is_not_the_folder() {
+        for name in ["a?b", "a\u{fffd}b"] {
+            let p = place();
+            link(&p.folder.join(name), &p.home);
+            let read = refuse_unread(&p.folder, &unread(name), in_good_time());
+            assert!(read.is_err(), "{name}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_folder_git_could_not_open_is_looked_for_under_its_own_name() {
@@ -2973,10 +3017,12 @@ mod tests {
         match read(&(unread("My Music") + &unread("a/closed"))) {
             Err(AppError::Command(message)) => {
                 let closed = s(&p.folder.join("a").join("closed"));
-                assert!(
-                    message.starts_with(&format!("Git can't open the folder {closed}, so")),
-                    "{message}"
+                let expected = format!(
+                    "Git can't open the folder {closed}, so GitDesktop can't tell whether it holds \
+                     a repository. Give yourself access to it, or leave it out with a .gitignore \
+                     file."
                 );
+                assert_eq!(message, expected);
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -3026,7 +3072,13 @@ mod tests {
         let p = place();
         let stderr = "warning: could not open directory '.': Permission denied\n";
         let refused = refuse_unread(&p.folder, stderr, in_good_time()).unwrap_err();
-        assert_eq!(refused.to_string(), closed(&p.folder).to_string());
+        let expected = format!(
+            "Git can't open the folder {}, so GitDesktop can't tell whether it holds a repository. \
+             Give yourself access to it, then try again.",
+            s(&p.folder)
+        );
+        let expected = AppError::Command(expected).to_string();
+        assert_eq!(refused.to_string(), expected);
     }
 
     #[test]
@@ -3826,6 +3878,10 @@ mod tests {
             };
             let unusable =
                 format!("[user]\n\tname = ,\n\temail = sam@example.invalid\n{good_author}");
+            let no_email = format!("{NOBODY}\tname = Sam\n");
+            let bad = format!("[{role}]\n\tname = ,\n");
+            // `git var -l` prints the value's second line like a setting of its own.
+            let faked = |value: &str| format!("[alias]\n\tx = \"one\\n{role}.name={value}\"\n");
             std::fs::create_dir(p.root.join("sub")).unwrap();
             let on_the_line = vec![
                 ("GIT_CONFIG_COUNT", "1"),
@@ -3859,6 +3915,53 @@ mod tests {
                     format!("{unusable}[{role}]\n\tname =\n"),
                     vec![],
                     Plain,
+                ),
+                (
+                    "the user's beside a faked line",
+                    unusable.clone() + &faked(","),
+                    vec![],
+                    Plain,
+                ),
+                (
+                    "a comma beside a faked name",
+                    named(",") + &faked("Ann"),
+                    vec![],
+                    Setting,
+                ),
+                (
+                    "a comma beside a faked empty name",
+                    named(",") + &faked(""),
+                    vec![],
+                    Setting,
+                ),
+                (
+                    "a comma without an email",
+                    no_email.clone() + &bad,
+                    vec![],
+                    In(global.clone()),
+                ),
+                (
+                    "a comma beside the user's",
+                    format!("[user]\n\tname = ,\n\temail = sam@example.invalid\n{bad}"),
+                    vec![],
+                    In(global.clone()),
+                ),
+                ("a variable without an email", no_email, env(","), Variable),
+                (
+                    "a variable beside the user's",
+                    "[user]\n\tname = ,\n\temail = sam@example.invalid\n".into(),
+                    env(","),
+                    Variable,
+                ),
+                // Git reads the date with the committer, and in `var -l`.
+                (
+                    "a comma beside a bad date",
+                    named(","),
+                    vec![("GIT_COMMITTER_DATE", "invalid-date")],
+                    match role {
+                        "author" => Setting,
+                        _ => Plain,
+                    },
                 ),
                 ("nobody", NOBODY.into(), vec![], Plain),
             ];
@@ -3912,31 +4015,57 @@ mod tests {
                 );
                 assert_eq!(first, expected, "{role}, {case}");
                 assert!(rest.starts_with("fatal: "), "{role}, {case}: {rest}");
+                // The address that git is asked with is nobody's.
+                assert!(!message.contains("x@x"), "{role}, {case}: {message}");
                 assert_eq!(rest.lines().count(), 1, "{role}, {case}: {rest}");
             }
         }
     }
 
-    /// The config can't be read while git is asked with a good name there, and can again after.
-    #[tokio::test]
-    async fn nothing_is_blamed_when_the_question_with_a_good_name_fails() {
+    /// The refusal of a bad `author.name` when git can't read the config in the runs that
+    /// `is_broken` picks.
+    async fn refused_while(is_broken: fn(&[&str]) -> bool) -> IdentityRefusal {
         let p = place();
         let git_dir = identity_git_dir(None).await.unwrap();
         let config = format!("{SAM}[author]\n\tname = ,\n");
         let (global, whole) = (p.root.join("global.config"), config.clone());
         let hook = move |args: &[&str]| {
-            let is_broken = args.contains(&"author.name=x");
-            write(global.clone(), if is_broken { "[" } else { &whole });
+            write(global.clone(), if is_broken(args) { "[" } else { &whole });
         };
         let question = logged(hook, traced_refusal(&git_dir, &[], &[]));
         let (refusal, runs) = with_global(&p, &config, question).await;
-        let is_asked = runs.iter().flatten().any(|arg| arg == "author.name=x");
-        assert!(is_asked, "{runs:?}");
-        let refusal = refusal.unwrap();
-        assert!(
-            matches!(&refusal, Some(IdentityRefusal::Unknown(error)) if unusable_name(error).is_some()),
-            "{refusal:?}"
-        );
+        let has_met = |run: &Vec<String>| {
+            let run: Vec<&str> = run.iter().map(String::as_str).collect();
+            is_broken(&run)
+        };
+        assert!(runs.iter().any(has_met), "{runs:?}");
+        refusal.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn nothing_is_blamed_when_a_question_with_a_good_name_fails() {
+        let with_the_users: fn(&[&str]) -> bool =
+            |args| args.contains(&"user.name=x") && !args.contains(&"author.name=x");
+        let with_the_role: fn(&[&str]) -> bool = |args| args.contains(&"author.name=x");
+        for is_broken in [with_the_users, with_the_role] {
+            let refusal = refused_while(is_broken).await;
+            assert!(
+                matches!(&refusal, IdentityRefusal::Unknown(error) if unusable_name(error).is_some()),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_setting_is_named_without_a_file_when_the_values_cannot_be_listed() {
+        let refusal = refused_while(|args| args.ends_with(&["var", "-l"])).await;
+        let IdentityRefusal::Outranked(AppError::Command(message)) = refusal else {
+            panic!("expected our own error, got {refusal:?}");
+        };
+        let expected = "Git can't use the name in author.name, which comes before yours: it's blank \
+                        or has only punctuation that Git leaves out. Change or remove that setting, \
+                        then try again.";
+        assert_eq!(message.lines().next(), Some(expected));
     }
 
     /// `git config` passes over such a rule while the folder isn't there, and git's commit won't.

@@ -6,7 +6,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
     blocking, first_branch, gitignore_template, identity_git_dir, identity_refusal,
-    init_repository, is_link, write_new, Initialized,
+    init_repository, is_link, is_there, write_new, Initialized,
 };
 use crate::git::runner::{
     run_git, run_git_raw, toplevel_from, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
@@ -773,8 +773,9 @@ fn occupied(root: &Path) -> AppError {
 }
 
 /// Everything after `git init`: the author, the description, the chosen files and the first
-/// commit. A file that another program put there meanwhile is kept, and only those written here
-/// are staged: with none there is no commit.
+/// commit. A file that another program put there meanwhile is kept, and only those written here are
+/// staged and committed: with none there is no commit. What is staged by then, by another program or
+/// in the user's template folder, stays staged.
 async fn set_up_repo(
     state: &AppState,
     root: &Path,
@@ -835,14 +836,14 @@ async fn set_up_repo(
     }
 
     let root = root.to_path_buf();
-    let written = blocking(move || {
+    let (written, has_index) = blocking(move || {
         let mut written = Vec::new();
         for (name, text) in files {
             if write_new(&root.join(name), &text)? {
                 written.push(name);
             }
         }
-        Ok(written)
+        Ok((written, is_there(&root.join(".git").join("index"))?))
     })
     .await?;
 
@@ -850,13 +851,15 @@ async fn set_up_repo(
         // The user chose them, so a global ignore file that covers one doesn't count.
         let add = [&["add", "-f", "--"], &written[..]].concat();
         crate::git::runner::run_git_mutating(state, &root_str, &add, DEFAULT_TIMEOUT).await?;
-        crate::git::runner::run_git_mutating(
-            state,
-            &root_str,
-            &["commit", "-m", "Initial commit"],
-            WORKTREE_OP_TIMEOUT,
-        )
-        .await?;
+        // Not without need: after a hook that formats a file and stages it, `--only` leaves the old
+        // text staged.
+        let only = match has_index {
+            true => [&["--only", "--"], &written[..]].concat(),
+            false => Vec::new(),
+        };
+        let commit = [&["commit", "-m", "Initial commit"], &only[..]].concat();
+        crate::git::runner::run_git_mutating(state, &root_str, &commit, WORKTREE_OP_TIMEOUT)
+            .await?;
     }
 
     Ok(())
@@ -1423,7 +1426,7 @@ mod create_repo_tests {
     use super::validate_repo_tests::outside_any_repo;
     use super::*;
     use crate::git::init_folder::test_support::{link, put_at_git, snapshot, THINGS};
-    use crate::git::runner::{GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
+    use crate::git::runner::{TestGitEnv, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
     use std::sync::{Arc, Mutex};
 
     /// `useConfigOnly`: without it git makes up `user@host` on a machine whose name has a dot.
@@ -1807,10 +1810,19 @@ mod create_repo_tests {
             &self,
             arrive: impl Fn(&Path) + Send + Sync + 'static,
         ) -> (CreatedRepo, Vec<Vec<String>>) {
+            self.create_before("init", arrive).await
+        }
+
+        /// [`Fx::create_while`] with `arrive` run ahead of the git run that has the argument `verb`.
+        async fn create_before(
+            &self,
+            verb: &'static str,
+            arrive: impl Fn(&Path) + Send + Sync + 'static,
+        ) -> (CreatedRepo, Vec<Vec<String>>) {
             let runs = Arc::new(Mutex::new(Vec::new()));
             let (log, root) = (runs.clone(), self.root.clone());
             let hook = move |args: &[&str]| {
-                if args.starts_with(&["init", "-b"]) {
+                if args.contains(&verb) {
                     arrive(&root);
                 }
                 let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -1870,6 +1882,68 @@ mod create_repo_tests {
         }
     }
 
+    /// Stages a new file `name` in the repository `at`, as another program does.
+    fn stage(at: &Path, name: &str) {
+        std::fs::write(at.join(name), "theirs\n").unwrap();
+        let mut add = std::process::Command::new("git");
+        add.current_dir(at).args(["add", name]).test_git_env();
+        assert!(add.status().unwrap().success());
+    }
+
+    fn commits(runs: &[Vec<String>]) -> Vec<&Vec<String>> {
+        let is_commit = |run: &&Vec<String>| run.iter().any(|arg| arg == "commit");
+        runs.iter().filter(is_commit).collect()
+    }
+
+    #[tokio::test]
+    async fn what_another_program_staged_stays_staged_and_is_not_committed() {
+        let fx = fx(SAM);
+        // The first run after the init.
+        let arrive = |root: &Path| stage(root, "theirs.txt");
+        let (made, _) = fx.create_before("symbolic-ref", arrive).await;
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        fx.assert_committed(&OURS, "staged by another").await;
+        let status = fx.git(&["status", "--porcelain"]).await;
+        assert_eq!(status, "A  theirs.txt");
+    }
+
+    /// Git copies the template's index as it is.
+    #[tokio::test]
+    async fn what_the_users_template_has_staged_is_not_committed() {
+        let mut fx = fx(SAM);
+        fx.name_template("ref: refs/heads/main\n", false);
+        let other = fx.parent.join("other");
+        let path = other.to_string_lossy().into_owned();
+        run_git_raw(None, &["init", "-q", &path], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        stage(&other, "private.txt");
+        let index = fx.parent.join("template").join("index");
+        std::fs::copy(other.join(".git").join("index"), index).unwrap();
+        let made = fx.create(fx.with_every_file()).await.unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        fx.assert_committed(&OURS, "staged in the template").await;
+        let status = fx.git(&["status", "--porcelain"]).await;
+        assert_eq!(status, "AD private.txt");
+    }
+
+    /// A hook that formats a file and stages it would leave the file changed after a commit of
+    /// named files.
+    #[tokio::test]
+    async fn an_ordinary_first_commit_names_no_files() {
+        for has_template in [false, true] {
+            let mut fx = fx(SAM);
+            if has_template {
+                fx.name_template("ref: refs/heads/main\n", false);
+            }
+            let (made, runs) = fx.create_while(|_| ()).await;
+            assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+            assert_eq!(commits(&runs), [&["commit", "-m", "Initial commit"]]);
+            fx.assert_committed(&OURS, "ordinary").await;
+            assert_eq!(fx.git(&["status", "--porcelain"]).await, "");
+        }
+    }
+
     #[tokio::test]
     async fn nothing_is_committed_when_every_chosen_file_came_late() {
         let fx = fx(SAM);
@@ -1884,8 +1958,7 @@ mod create_repo_tests {
             assert_eq!(String::from_utf8_lossy(&kept), format!("my {name}\r\n"));
         }
         assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
-        let has_committed = runs.iter().flatten().any(|arg| arg == "commit");
-        assert!(!has_committed, "{runs:?}");
+        assert!(commits(&runs).is_empty(), "{runs:?}");
         let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
         assert_eq!(fx.git(&head).await, "");
         assert_eq!(
