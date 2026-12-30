@@ -26707,7 +26707,7 @@ mod tests {
             .expect("the allowing mergeoptions join the histories");
     }
 
-    /// The mergeoptions tokens, split and parsed as `git merge` does (measured, git 2.51.1).
+    /// The last word on `--autostash` counts, and options that git refuses say nothing.
     #[test]
     fn merge_options_tell_of_gits_own_stash() {
         for (value, expected) in [
@@ -26726,6 +26726,7 @@ mod tests {
         }
     }
 
+    /// The mergeoptions tokens, split and parsed as `git merge` does (measured, git 2.51.1).
     #[test]
     fn merge_options_follow_gits_own_parse() {
         let parse =

@@ -13,7 +13,7 @@ use crate::git::ignored_guard::{
     check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
     subtree_refusal, up_to_date_is_settled, FastForward, SUBTREE_MERGE_REASON,
 };
-use crate::git::junction_guard::{self, Ff, OwnStash, Writes};
+use crate::git::junction_guard::{self, Ff, Junctions, OwnStash, Writes};
 use crate::git::ops::merge_config_names_subtree;
 use crate::git::remote::{redact_url_userinfo, run_git_with_creds_once};
 use crate::git::runner::{
@@ -2085,8 +2085,9 @@ pub(crate) async fn worktree_checkout_core(
 
 /// The look for junctions ahead of gh's own git, which switches the existing worktree at
 /// `resolved` to `local` and then fast-forwards it to the PR's head `oid`, or with `force` resets
-/// it there. It can wait for a fetch, so the caller runs it ahead of its last check of the
-/// worktree, never between that check and gh.
+/// it there. A head that isn't here, or that gh didn't name (`oid` None), is fetched first when the
+/// worktree holds a junction, so the caller runs this ahead of its last check of the worktree,
+/// never between that check and gh.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn refuse_gh_worktree_over_links(
     state: &AppState,
@@ -2103,15 +2104,19 @@ pub(crate) async fn refuse_gh_worktree_over_links(
     }
     // Without a worktree there gh makes the folder.
     let git_entry = std::path::Path::new(resolved).join(".git");
-    let (Some(oid), Err(_) | Ok(true)) = (oid, git_entry.try_exists()) else {
+    if matches!(git_entry.try_exists(), Ok(false)) {
         return Ok(());
-    };
-    let peeled = format!("{oid}^{{commit}}");
-    let asked = ["rev-parse", "--verify", "--quiet", peeled.as_str()];
-    let found = run_git_raw(Some(repo_path), &asked, DEFAULT_TIMEOUT).await?;
-    let mut tip = oid.to_string();
-    if found.code != 0 {
-        if !junction_guard::holds_a_way_out(resolved, "Checkout").await? {
+    }
+    let mut tip = None;
+    if let Some(oid) = oid {
+        let peeled = format!("{oid}^{{commit}}");
+        let asked = ["rev-parse", "--verify", "--quiet", peeled.as_str()];
+        let found = run_git_raw(Some(repo_path), &asked, DEFAULT_TIMEOUT).await?;
+        tip = (found.code == 0).then(|| oid.to_string());
+    }
+    if tip.is_none() {
+        let links = junction_guard::junctions_in("Checkout", resolved.as_ref()).await?;
+        if links == Junctions::None {
             return Ok(());
         }
         let fetched = async {
@@ -2122,10 +2127,17 @@ pub(crate) async fn refuse_gh_worktree_over_links(
             )
             .await
         };
-        // gh's own fetch comes next and can still bring it, over a link that nobody looked at.
-        let fetched = fetched.await;
-        (tip, _) = fetched.map_err(|e| junction_guard::unanswered("Checkout", e))?;
+        // Gh's own fetch comes next and can still bring it, over a link that nobody looked at.
+        // Only one that leads out stops it over that: pnpm makes many that don't.
+        tip = match fetched.await {
+            Ok((tip, _)) => Some(tip),
+            Err(_) if links == Junctions::Inside => None,
+            Err(e) => return Err(junction_guard::unanswered("Checkout", e)),
+        };
     }
+    let Some(tip) = tip else {
+        return Ok(());
+    };
     let local = qualified_head_ref(local)?;
     if force {
         let reset = Writes::Reset {

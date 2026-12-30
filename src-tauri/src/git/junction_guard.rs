@@ -5,8 +5,9 @@
 //! of a folder, it writes and deletes through it (measured, 2.51.1 and 2.56.0). So each route asks
 //! here first, with what its git call will write: [`refuse`] stops the route and names the link,
 //! [`take_out`] deletes only the link, for a route whose user wants the changes gone. The caller
-//! holds the working-tree lock from the look until git has ended. Symbolic links are safe, and so
-//! is every link on macOS and Linux: nothing is looked at there.
+//! holds the working-tree lock from the look until git has ended; only the checkout through gh
+//! holds none. Symbolic links are safe, and so is every link on macOS and Linux: nothing is looked
+//! at there.
 //!
 //! A junction that git tracks files through, both in HEAD and in the tree that the call moves to,
 //! is no obstacle: git works in it as in a folder. For a call that never reads HEAD the index is
@@ -15,6 +16,10 @@
 //! Not covered:
 //! - A junction made between the look and git's own write.
 //! - Commits that a bare `git pull` brings in by its own transfer, and what `pull.ff` makes of it.
+//!   Nor those that `git submodule update --remote` and gh bring in by a fetch of their own after
+//!   the look.
+//! - A stash of git's own by the `branch.<name>.mergeoptions` of a branch that a list only moves to
+//!   first, or of a submodule's.
 //! - Renames of whole folders that a merge follows, a file that both sides of it renamed and one
 //!   edited, and a conflict in a renamed file that a sparse checkout leaves out.
 //! - A conflict of a rebase in a file that a sparse checkout leaves out.
@@ -233,7 +238,8 @@ pub(crate) async fn take_out_with(
 }
 
 /// The refusal over a junction that leads out of `folder`, a submodule's that git may fill, with no
-/// commit to say what it writes there. None = there is no such junction.
+/// commit to say what it writes there. None = there is no such junction: one that leads to a folder
+/// inside is passed.
 pub(crate) async fn refusal_to_fill(op: &str, folder: &Path) -> AppResult<Option<AppError>> {
     platform::refusal_to_fill(op, folder).await
 }
@@ -242,6 +248,15 @@ pub(crate) async fn refusal_to_fill(op: &str, folder: &Path) -> AppResult<Option
 /// An error that isn't about that reading, as of a git that isn't there, stays as it is.
 pub(crate) fn unanswered(op: &str, e: AppError) -> AppError {
     platform::unanswered(op, e)
+}
+
+/// What every [`unanswered`] refusal says behind its `op`.
+const NO_ANSWER: &str = " stopped: couldn't check for links that Git would write through, so \
+                         nothing was changed. Try again in a moment.\n";
+
+/// Whether `e` is a refusal for a look without an answer, not one over a junction.
+pub(crate) fn is_unanswered(e: &AppError) -> bool {
+    matches!(e, AppError::Command(said) if said.contains(NO_ANSWER))
 }
 
 /// For a route that failed with its links out: makes them again, and gives its error with what
@@ -385,9 +400,24 @@ pub(crate) async fn refuse_bare_pull(
     .await
 }
 
-/// Whether `dir`, a folder a look is still to come for, holds a junction that leads out of it.
-pub(crate) async fn holds_a_way_out(dir: &str, op: &str) -> AppResult<bool> {
-    platform::holds_a_way_out(dir, op).await
+/// Where the junctions in a folder lead, however deep they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "only Windows has junctions to tell apart")
+)]
+pub(crate) enum Junctions {
+    /// There is none.
+    None,
+    /// To folders inside it, all of them, as pnpm makes them.
+    Inside,
+    /// At least one leads out.
+    Out,
+}
+
+/// The junctions in `folder`, which a look is still to come for.
+pub(crate) async fn junctions_in(op: &str, folder: &Path) -> AppResult<Junctions> {
+    platform::junctions_in(op, folder).await
 }
 
 impl OwnStash {
@@ -787,7 +817,7 @@ fn patches_after(notes: &Path) -> AppResult<Vec<String>> {
 mod elsewhere {
     use std::path::Path;
 
-    use super::{Git, Named, Writes};
+    use super::{Git, Junctions, Named, Writes};
     use crate::error::{AppError, AppResult};
     use crate::git::junctions::TakenOut;
 
@@ -811,8 +841,8 @@ mod elsewhere {
         Ok(None)
     }
 
-    pub(super) async fn holds_a_way_out(_dir: &str, _op: &str) -> AppResult<bool> {
-        Ok(false)
+    pub(super) async fn junctions_in(_op: &str, _folder: &Path) -> AppResult<Junctions> {
+        Ok(Junctions::None)
     }
 
     pub(super) async fn refuse(
@@ -842,11 +872,11 @@ mod on_windows {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use super::{merge_never_forwards, Ff, Git, InFolder, Named, Writes};
+    use super::{merge_never_forwards, Ff, Git, InFolder, Junctions, Named, Writes, NO_ANSWER};
     use crate::error::{AppError, AppResult};
     use crate::git::ignored_guard::name_paths;
     use crate::git::junctions::{
-        is_junction, links_out_of, target_of, Disk, TakenOut, REAL, WAITS_MS,
+        is_junction, links_of, links_out_of, target_of, Disk, TakenOut, REAL, WAITS_MS,
     };
     use crate::git::pathspec::literal;
     use crate::git::runner::worktree_toplevel;
@@ -1077,16 +1107,16 @@ mod on_windows {
         })
     }
 
-    pub(super) async fn holds_a_way_out(dir: &str, op: &str) -> AppResult<bool> {
-        let folder = PathBuf::from(dir);
-        let walk = tokio::task::spawn_blocking(move || links_out_of(&REAL, &folder));
-        let links = match walk.await {
-            Ok(links) => links.map_err(unread),
-            Err(e) => Err(broke_off(e)),
-        };
-        links
-            .map(|links| !links.is_empty())
-            .map_err(|e| unanswered(op, e))
+    pub(super) async fn junctions_in(op: &str, folder: &Path) -> AppResult<Junctions> {
+        let folder = verbatim(&folder.to_string_lossy()).unwrap_or_else(|_| folder.to_path_buf());
+        let walk = tokio::task::spawn_blocking(move || links_of(&REAL, &folder).map_err(unread));
+        let found = walk.await.map_err(broke_off).and_then(|found| found);
+        let (out, met) = found.map_err(|e| unanswered(op, e))?;
+        Ok(match (out.is_empty(), met) {
+            (false, _) => Junctions::Out,
+            (true, true) => Junctions::Inside,
+            (true, false) => Junctions::None,
+        })
     }
 
     pub(super) async fn refusal_to_fill(op: &str, folder: &Path) -> AppResult<Option<AppError>> {
@@ -1117,10 +1147,7 @@ mod on_windows {
         if !matches!(e, Git { .. } | Command(_) | Timeout(_)) {
             return e;
         }
-        Command(format!(
-            "{op} stopped: couldn't check for links that Git would write through, so nothing was \
-             changed. Try again in a moment.\n{e}"
-        ))
+        Command(format!("{op}{NO_ANSWER}{e}"))
     }
 
     fn broke_off(e: tokio::task::JoinError) -> AppError {
@@ -1618,11 +1645,30 @@ mod on_windows {
         Ok(found.try_into().expect("one for each"))
     }
 
+    /// Git takes `A...B` as the one merge base of the two where a branch starts or a rebase gets
+    /// its new base, and refuses it itself when there is none or more than one (measured, 2.51.1
+    /// and 2.56.0). A side that is empty is HEAD.
     async fn commits_of(git: &impl Git, revs: &[&str]) -> AppResult<Vec<Option<String>>> {
+        let mut found = named_by(git, revs).await?;
+        for (rev, commit) in revs.iter().zip(&mut found) {
+            let Some((a, b)) = rev.split_once("...") else {
+                continue;
+            };
+            let sides = [a, b].map(|side| if side.is_empty() { "HEAD" } else { side });
+            if let [Some(a), Some(b)] = named_by(git, &sides).await?.as_slice() {
+                let mut bases = merge_bases(git, a, b).await?;
+                *commit = bases.pop().filter(|_| bases.is_empty());
+            }
+        }
+        Ok(found)
+    }
+
+    async fn named_by(git: &impl Git, revs: &[&str]) -> AppResult<Vec<Option<String>>> {
         let names: Vec<_> = revs.iter().map(|rev| format!("{rev}^{{commit}}")).collect();
         let said = match objects(git, "%(objectname)", &names).await {
             // Over some names git ends the whole batch: `@{upstream}` of a branch without one or
-            // on a detached HEAD, and a stash that isn't there (measured, 2.51.1 and 2.56.0).
+            // on a detached HEAD, and `stash@{3}` with fewer stashes. Asked alone, a missing name
+            // gives exit 1, and such a stash 128 without a word (measured, 2.51.1 and 2.56.0).
             Err(AppError::Git { .. }) => {
                 let mut said = Vec::new();
                 for name in &names {
@@ -1630,7 +1676,14 @@ mod on_windows {
                     let out = git.run(&asked, None).await?;
                     said.push(match out.code {
                         0 => out.stdout_lossy().trim().to_string(),
-                        _ => String::new(),
+                        1 => String::new(),
+                        128 if out.stderr.trim().is_empty() => String::new(),
+                        code => {
+                            return Err(AppError::Git {
+                                code,
+                                stderr: out.full_failure_text(),
+                            })
+                        }
                     });
                 }
                 said
@@ -2175,7 +2228,8 @@ mod on_windows {
     }
 
     /// Git merges what a step brings into what is there, and doesn't write a path that this has the
-    /// same way already (measured, 2.51.1 and 2.56.0).
+    /// same way already (measured, 2.51.1 and 2.56.0). The index has to have it too, since the step
+    /// that stopped can have deleted it, and no earlier one of `steps` may touch it.
     async fn drop_had_already(
         git: &impl Git,
         steps: &[Step],
@@ -2185,9 +2239,15 @@ mod on_windows {
             let (Some(into), After::Tree(brings)) = (&step.into, &step.after) else {
                 continue;
             };
-            let of_step = hits.iter().filter(|hit| hit.step == number);
-            let paths: BTreeSet<_> = of_step.map(|hit| literal(&hit.path)).collect();
-            if paths.is_empty() {
+            // No commit has what is only staged.
+            let of_step = hits
+                .iter()
+                .filter(|hit| hit.step == number && !step.staged.contains(&hit.path));
+            let mut had: BTreeSet<_> = of_step.map(|hit| hit.path.clone()).collect();
+            for (path, _) in steps[..number].iter().flat_map(|step| &step.paths) {
+                had.remove(path);
+            }
+            if had.is_empty() {
                 continue;
             }
             let commit = match into {
@@ -2201,23 +2261,22 @@ mod on_windows {
                     found
                 }
             };
-            let (verb, first) = match &commit {
-                Some(commit) => ("diff-tree", commit.as_str()),
-                None => ("diff-index", "--cached"),
-            };
-            let what = ["--ignore-submodules=none", first, brings, "--"];
-            let lead = [&[verb], &RAW[..], &what].concat();
-            let paths: Vec<_> = paths.into_iter().collect();
-            let mut differ = HashSet::new();
-            for args in in_portions(&lead, &paths) {
-                let lines = raw_lines(&ask(git, &args, None).await?)?;
-                differ.extend(lines.into_iter().map(|line| line.path));
+            let in_commit = commit.as_deref().map(|commit| ("diff-tree", commit));
+            for (verb, first) in in_commit.into_iter().chain([("diff-index", "--cached")]) {
+                // Without a path git would list them all.
+                if had.is_empty() {
+                    break;
+                }
+                let what = ["--ignore-submodules=none", first, brings, "--"];
+                let lead = [&[verb], &RAW[..], &what].concat();
+                let specs: Vec<_> = had.iter().map(|path| literal(path)).collect();
+                for args in in_portions(&lead, &specs) {
+                    for line in raw_lines(&ask(git, &args, None).await?)? {
+                        had.remove(&line.path);
+                    }
+                }
             }
-            // No commit has what is only staged.
-            hits.retain(|hit| {
-                let is_of_it = hit.step == number && !step.staged.contains(&hit.path);
-                !is_of_it || differ.contains(&hit.path)
-            });
+            hits.retain(|hit| hit.step != number || !had.contains(&hit.path));
         }
         Ok(())
     }

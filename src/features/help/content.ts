@@ -934,10 +934,12 @@ the last list up, with a line above it saying it couldn't refresh.
   and another GitDesktop action started meanwhile waits for it: if the discard is still
   going after ten seconds, that action stops with *A discard is still running — try
   again when it finishes.* rather than landing partway through. On Windows, a junction (a
-  link to another folder) that stands where Git puts a file back, or whose files Git lists
-  as new, is removed as a link, and the folder it leads to keeps its files. If a new file
-  sits behind any other link, or has a path part ending in a dot, a space, or
-  \`.{GUID}\`, nothing is discarded and the message names that file.
+  link to another folder) that stands where Git puts something else back, or whose files
+  Git lists as new, is removed as a link, and the folder it leads to keeps its files. A
+  junction that Git tracks files through stays, and those files are put back where they
+  are. If a new file sits behind such a junction or any other link, or has a path part
+  ending in a dot, a space, or \`.{GUID}\`, nothing is discarded and the message names
+  that file.
 
 ## The diff viewer
 
@@ -2089,12 +2091,16 @@ fetch straight into your local branches, say), the check covers your upstream br
 was last fetched, and commits that arrive during that pull aren't checked. No stash prompt
 appears for this, because the stash GitDesktop makes leaves ignored files where they are.
 
-On Windows, GitDesktop also looks for junctions, which are links to another folder. Where a
-branch, commit or stash has files in the place of a junction, Git can empty the folder the
-junction leads to. So before a switch, merge, pull, rebase, cherry-pick, revert, reset,
-stash, pull request checkout or submodule update, GitDesktop stops and names the junction
-and that folder, and your branch and files stay as they are. Delete the junction itself, not
-the folder it leads to, then run it again. **Discard** removes only the junction and goes on.
+On Windows, GitDesktop also looks for junctions, which are links to another folder. Where
+a branch, commit or stash has files in the place of a junction, Git can empty the folder
+the junction leads to. So before a switch, merge, pull, rebase, cherry-pick, revert,
+reset, stash, pull request checkout or submodule update that would do so, GitDesktop stops
+and names the junction and that folder, and your branch and files stay as they are. If
+only the submodules of a finished pull are in the way, the message says that the pull is
+done. A junction that Git already tracks files through stops nothing as long as those
+files stay tracked, unless you stash a new file that sits behind it. Delete the junction
+itself, not the folder it leads to, then run it again. **Discard** removes only the
+junction and goes on.
 
 When your Git settings choose a subtree merge (\`pull.twohead\`, or a subtree strategy or
 option in the branch's merge options), GitDesktop can't tell which files that merge would

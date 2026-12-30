@@ -324,6 +324,14 @@ impl Bench {
         self.block(Shape::File).await;
     }
 
+    /// A junction where [`Shape::File`] puts its file in the checkout `folder`, to a folder inside
+    /// that, which is the one behind from now on.
+    async fn block_from_inside(&mut self, folder: &str) {
+        self.behind = outside(folder.as_ref(), "own");
+        self.ignore(folder, "node_modules\nown").await;
+        self.link(folder, "node_modules");
+    }
+
     /// `sub`, a submodule whose clone also has the commit this gives, which tracks the file the
     /// junction in it is in the way of.
     async fn submodule(&self) -> String {
@@ -668,6 +676,44 @@ async fn creating_a_tracking_branch_with_a_file_where_the_junction_is() {
     b.block(Shape::File).await;
     b.refused("Checkout", async |b| create_at_other(b, true, false).await)
         .await;
+}
+
+/// The one merge base of `main` and `side` has the file that the junction is in the way of, and
+/// neither of the last two commits of `main` has.
+async fn past_the_merge_base() -> Bench {
+    let b = Bench::new().await;
+    Shape::File.put(&b.repo);
+    commit(&b.repo, "adds").await;
+    run(&b.repo, &["switch", "-qc", "side"]).await;
+    write(&b.repo, "side.txt", "side\n");
+    commit(&b.repo, "side").await;
+    run(&b.repo, &["switch", "-q", "main"]).await;
+    run(&b.repo, &["rm", "-q", "node_modules"]).await;
+    commit(&b.repo, "deletes").await;
+    b.own_commit().await;
+    b.block(Shape::File).await;
+    b
+}
+
+#[tokio::test]
+async fn creating_a_branch_at_a_merge_base_with_a_file_where_the_junction_is() {
+    let b = past_the_merge_base().await;
+    b.refused("Checkout", async |b| {
+        let (repo, start) = (b.repo.clone(), Some("main...side".to_string()));
+        branches::git_create_branch_core(&b.state, repo, "new".into(), true, start, true).await
+    })
+    .await;
+    assert_eq!(read(&b.repo, "node_modules"), "tracked\n");
+}
+
+#[tokio::test]
+async fn moving_commits_onto_a_merge_base_with_a_file_where_the_junction_is() {
+    let b = past_the_merge_base().await;
+    b.refused("Rebase", async |b| {
+        ops::rebase_onto(&b.state, &b.repo, "main...side", "main~1").await
+    })
+    .await;
+    assert_eq!(read(&b.repo, "node_modules"), "tracked\n");
 }
 
 #[tokio::test]
@@ -2228,6 +2274,44 @@ async fn continuing_a_cherry_pick_to_a_file_where_the_junction_is() {
     refused_paused(&b, "Continue", "cherry-pick").await;
 }
 
+/// `x` is in HEAD, the step that stopped has deleted it, and the one still to come brings the same
+/// `x` back.
+async fn go_on_to_bring_back_x(op: &str) {
+    let b = Bench::new().await;
+    write(&b.repo, "x", "x\n");
+    commit(&b.repo, "x").await;
+    run(&b.repo, &["switch", "-qc", "other"]).await;
+    write(&b.repo, "f.txt", "other\n");
+    run(&b.repo, &["rm", "-q", "x"]).await;
+    let first = commit(&b.repo, "deletes").await;
+    write(&b.repo, "x", "x\n");
+    let second = commit(&b.repo, "brings back").await;
+    run(&b.repo, &["switch", "-q", "main"]).await;
+    write(&b.repo, "f.txt", "main\n");
+    commit(&b.repo, "main").await;
+    match op {
+        "rebase" => stops(&b.repo, &["rebase", "main", "other"]).await,
+        _ => stops(&b.repo, &["cherry-pick", &first, &second]).await,
+    }
+    b.resolve().await;
+    assert_eq!(run(&b.repo, &["ls-files", "--", "x"]).await, "");
+    assert_ne!(run(&b.repo, &["ls-tree", "HEAD", "x"]).await, "");
+    b.ignore(&b.repo, "x").await;
+    b.link(&b.repo, "x");
+    refused_paused(&b, "Continue", op).await;
+    assert_eq!(read(&b.repo, "x"), "x\n");
+}
+
+#[tokio::test]
+async fn continuing_a_cherry_pick_that_brings_back_a_deleted_file_where_the_junction_is() {
+    go_on_to_bring_back_x("cherry-pick").await;
+}
+
+#[tokio::test]
+async fn continuing_a_rebase_that_brings_back_a_deleted_file_where_the_junction_is() {
+    go_on_to_bring_back_x("rebase").await;
+}
+
 #[tokio::test]
 async fn continuing_a_revert_to_a_file_where_the_junction_is() {
     let b = Bench::new().await;
@@ -2474,6 +2558,21 @@ async fn discarding_everything_with_a_new_file_behind_a_junction_git_tracks_file
 }
 
 /// Git lists such a junction itself as new, and nothing that is behind it.
+#[tokio::test]
+async fn discarding_everything_puts_back_a_file_behind_a_junction_git_tracks_files_through() {
+    let b = Bench::new().await;
+    write(&b.repo, "away/kept.txt", "kept\n");
+    write(&b.repo, "away/sub/deep.txt", "deep\n");
+    commit(&b.repo, "away").await;
+    std::fs::remove_dir_all(Path::new(&b.repo).join("away")).unwrap();
+    b.link(&b.repo, "away");
+    let data = link_data(&Path::new(&b.repo).join("away"));
+    write(&b.repo, "away/kept.txt", "edited\n");
+    discard_all(&b).await.unwrap();
+    assert_linked(&Path::new(&b.repo).join("away"), &data);
+    assert_eq!(run(&b.repo, &["status", "--porcelain"]).await, "");
+}
+
 #[tokio::test]
 async fn discarding_everything_with_a_junction_to_a_repository() {
     let b = Bench::new().await;
@@ -2856,8 +2955,17 @@ async fn switching_a_worktree_to_a_pull_request_with_a_file_where_the_junction_i
 
 /// The look ahead of gh's checkout into `folder`, of the commit `oid`.
 async fn look_for_gh(b: &Bench, folder: &str, oid: &str, is_forced: bool) -> AppResult<()> {
+    look_for_gh_at(b, folder, Some(oid), is_forced).await
+}
+
+/// [`look_for_gh`] with None for a pull request that gh names no commit of.
+async fn look_for_gh_at(
+    b: &Bench,
+    folder: &str,
+    oid: Option<&str>,
+    is_forced: bool,
+) -> AppResult<()> {
     let (wt, source) = (b.beside(folder), feat());
-    let oid = Some(oid);
     pr_checkout::refuse_gh_worktree_over_links(
         &b.state, &b.repo, &wt, "feat", oid, is_forced, 7, &source,
     )
@@ -2947,13 +3055,66 @@ async fn ghs_checkout_of_a_commit_that_isnt_here_yet_is_fetched_for_the_look() {
 }
 
 #[tokio::test]
+async fn ghs_checkout_without_a_named_commit_is_looked_at_by_the_pull_requests_own_tip() {
+    for is_forced in [false, true] {
+        let b = Bench::new().await;
+        let tip = feat_moved(&b).await;
+        let wt = b.worktree("feat").await;
+        b.block_in(&wt, Shape::File).await;
+        b.refused_in("wt", "Checkout", async |b| {
+            look_for_gh_at(b, "wt", None, is_forced).await
+        })
+        .await;
+        assert!(is_here(&b, &tip).await);
+    }
+}
+
+/// Git empties the folder that the junction leads to wherever that is.
+#[tokio::test]
+async fn ghs_checkout_with_a_file_where_a_junction_to_a_folder_inside_is() {
+    for (is_named, is_forced) in [(true, false), (true, true), (false, false), (false, true)] {
+        println!("named: {is_named}, forced: {is_forced}");
+        let mut b = Bench::new().await;
+        let tip = feat_moved(&b).await;
+        let wt = b.worktree("feat").await;
+        b.block_from_inside(&wt).await;
+        let oid = is_named.then_some(tip.as_str());
+        b.refused_in("wt", "Checkout", async |b| {
+            look_for_gh_at(b, "wt", oid, is_forced).await
+        })
+        .await;
+    }
+}
+
+/// Gh's own fetch and message come next.
+#[tokio::test]
+async fn ghs_checkout_past_a_junction_to_a_folder_inside_leaves_a_missing_commit_to_gh() {
+    let mut b = Bench::new().await;
+    let tip = feat_moved(&b).await;
+    let wt = b.worktree("feat").await;
+    b.block_from_inside(&wt).await;
+    let nowhere = b.beside("nowhere");
+    run(&b.repo, &["remote", "set-url", "origin", &nowhere]).await;
+    for oid in [Some(tip.as_str()), None] {
+        for is_forced in [false, true] {
+            look_for_gh_at(&b, "wt", oid, is_forced).await.unwrap();
+        }
+    }
+    b.assert_untouched("");
+}
+
+#[tokio::test]
 async fn ghs_checkout_without_a_junction_fetches_nothing_for_the_look() {
     let b = Bench::new().await;
     let tip = feat_moved(&b).await;
     b.worktree("feat").await;
     b.ignored_elsewhere().await;
-    look_for_gh(&b, "wt", &tip, false).await.unwrap();
-    assert!(!is_here(&b, &tip).await);
+    for oid in [Some(tip.as_str()), None] {
+        look_for_gh_at(&b, "wt", oid, false).await.unwrap();
+        // Gh makes that folder.
+        look_for_gh_at(&b, "none", oid, false).await.unwrap();
+        assert!(!is_here(&b, &tip).await);
+    }
 }
 
 /// Gh fetches next, and could then bring it over the link.
@@ -2965,9 +3126,10 @@ async fn ghs_checkout_stops_over_a_junction_when_the_fetch_for_the_look_fails() 
     b.block_in(&wt, Shape::File).await;
     let nowhere = b.beside("nowhere");
     run(&b.repo, &["remote", "set-url", "origin", &nowhere]).await;
-    for is_forced in [false, true] {
-        let said = look_for_gh(&b, "wt", &tip, is_forced).await.unwrap_err();
-        let said = said.to_string();
+    let named = Some(tip.as_str());
+    for (oid, is_forced) in [(named, false), (named, true), (None, false), (None, true)] {
+        let looked = look_for_gh_at(&b, "wt", oid, is_forced).await;
+        let said = looked.unwrap_err().to_string();
         let (lead, why) = said.split_once('\n').expect(&said);
         assert_eq!(lead, cant_check("Checkout"));
         assert!(why.contains("nowhere"), "{said}");
@@ -3671,6 +3833,7 @@ async fn refused_update(b: &Bench, folder: &str, updating: impl AsyncFn(&Bench) 
     let state = async || [held(&b.repo, "HEAD").await, held(&b.sub(), "HEAD").await];
     let before = state().await;
     let answer = updating(b).await;
+    b.assert_untouched(&answer);
     assert!(answer.is_err());
     assert_eq!(state().await, before);
     b.refused_in(folder, "Submodule update", updating).await;
@@ -3799,10 +3962,7 @@ async fn submodules_without_a_junction_or_a_move_cost_the_look_no_git_run_each()
     println!("runs: {at_theirs} at their commits, {off} with one off it");
     assert_eq!([at_theirs, off], [2, 2]);
     // One that leads inside the submodule may be in the way too.
-    b.ignore(&sub, "own").await;
-    write(&sub, "own/a/a.txt", "own\n");
-    let (link, target) = (format!("{sub}/own/link"), format!("{sub}/own/a"));
-    link_inside(b.dir.path(), link.as_ref(), target.as_ref());
+    inner_link(&b).await;
     let with_a_link = runs_of_the_look(&b).await;
     println!("runs: {with_a_link} with a junction in that one");
     assert!(with_a_link > off);
@@ -3819,7 +3979,7 @@ async fn own_fetches(updating: impl std::future::Future<Output = AppResult<()>>)
 }
 
 #[tokio::test]
-async fn updating_a_submodule_without_a_junction_that_leads_out_fetches_nothing_ahead() {
+async fn updating_a_submodule_without_a_junction_fetches_nothing_ahead() {
     for remote in [false, true] {
         let b = Bench::new().await;
         let tip = b.submodule_behind(Shape::Folder).await;
@@ -3827,11 +3987,79 @@ async fn updating_a_submodule_without_a_junction_that_leads_out_fetches_nothing_
         b.record(&b.repo, "sub", &tip).await;
         b.ignore(&sub, "own").await;
         write(&sub, "own/a/a.txt", "own\n");
-        let (link, target) = (format!("{sub}/own/link"), format!("{sub}/own/a"));
-        link_inside(b.dir.path(), link.as_ref(), target.as_ref());
         assert_eq!(own_fetches(update(&b, None, remote)).await, 0);
         assert_eq!(run(&sub, &["rev-parse", "HEAD"]).await, tip);
+        assert_eq!(read(&sub, "own/a/a.txt"), "own\n");
+    }
+}
+
+/// Makes a junction in `sub` that is in nobody's way and leads to a folder inside it, as pnpm's do.
+async fn inner_link(b: &Bench) {
+    let sub = b.sub();
+    b.ignore(&sub, "own").await;
+    write(&sub, "own/a/a.txt", "own\n");
+    let (link, target) = (format!("{sub}/own/link"), format!("{sub}/own/a"));
+    link_inside(b.dir.path(), link.as_ref(), target.as_ref());
+}
+
+/// `sub`, which is to go to a commit that isn't there yet, with an [`inner_link`].
+async fn past_an_inner_link(b: &Bench) -> String {
+    let tip = b.submodule_behind(Shape::Folder).await;
+    b.record(&b.repo, "sub", &tip).await;
+    inner_link(b).await;
+    tip
+}
+
+#[tokio::test]
+async fn updating_a_submodule_with_a_junction_to_a_folder_inside_fetches_for_the_look() {
+    for remote in [false, true] {
+        let b = Bench::new().await;
+        let tip = past_an_inner_link(&b).await;
+        assert_eq!(own_fetches(update(&b, None, remote)).await, 1);
+        assert_eq!(run(&b.sub(), &["rev-parse", "HEAD"]).await, tip);
+        assert_eq!(read(&b.sub(), "own/link/a.txt"), "own\n");
+    }
+}
+
+/// Git's own fetch and message come next.
+#[tokio::test]
+async fn an_update_past_a_junction_to_a_folder_inside_leaves_a_missing_commit_to_git() {
+    for remote in [false, true] {
+        let b = Bench::new().await;
+        past_an_inner_link(&b).await;
+        let (sub, nowhere) = (b.sub(), b.beside("nowhere"));
+        run(&sub, &["remote", "set-url", "origin", &nowhere]).await;
+        let said = update(&b, None, remote).await.unwrap_err().to_string();
+        assert!(!said.contains("stopped: "), "{said}");
+        assert!(said.contains("nowhere"), "{said}");
         assert_eq!(read(&sub, "own/link/a.txt"), "own\n");
+    }
+    // The app takes no remote of such a name to fetch from, and git does.
+    let b = Bench::new().await;
+    let (tip, sub) = (past_an_inner_link(&b).await, b.sub());
+    let url = run(&sub, &["remote", "get-url", "origin"]).await;
+    run(&sub, &["config", "remote.-none.url", &url]).await;
+    let refs = "+refs/heads/*:refs/remotes/none/*";
+    run(&sub, &["config", "remote.-none.fetch", refs]).await;
+    run(&sub, &["config", "branch.main.remote", "-none"]).await;
+    update(&b, None, false).await.unwrap();
+    assert_eq!(run(&sub, &["rev-parse", "HEAD"]).await, tip);
+}
+
+/// Git empties the folder that the junction leads to wherever that is.
+#[tokio::test]
+async fn updating_a_submodule_to_a_file_where_a_junction_to_a_folder_inside_is() {
+    for remote in [false, true] {
+        println!("remote: {remote}");
+        let mut b = Bench::new().await;
+        let tip = b.submodule_behind(Shape::File).await;
+        let sub = b.sub();
+        if !remote {
+            b.record(&b.repo, "sub", &tip).await;
+        }
+        b.block_from_inside(&sub).await;
+        refused_update(&b, "repo/sub", async |b| update(b, None, remote).await).await;
+        assert_eq!(run(&sub, &["rev-parse", "HEAD"]).await, tip);
     }
 }
 
@@ -3884,6 +4112,118 @@ async fn updating_a_submodule_with_a_staged_move_of_the_one_inside_it() {
     b.record(&b.sub(), "deep", &deep_tip).await;
     refused_update(&b, "repo/sub/deep", async |b| update(b, None, false).await).await;
     assert_eq!(run(&deep, &["rev-parse", "HEAD"]).await, deep_tip);
+}
+
+/// Git reads the file on disk first, then the index's copy.
+#[tokio::test]
+async fn updating_a_submodule_by_the_gitmodules_that_git_reads() {
+    for case in ["gone from disk", "changed on disk", "only on disk"] {
+        println!("{case}");
+        let b = Bench::new().await;
+        let (tip, deep_tip) = nested(&b).await;
+        let sub = b.sub();
+        let file = Path::new(&sub).join(".gitmodules");
+        identify(&sub).await;
+        run(&sub, &["checkout", "-q", &tip]).await;
+        let update_is = |mode: &str| {
+            let said = std::fs::read_to_string(&file).unwrap();
+            let kept = said.lines().filter(|line| !line.contains("update"));
+            let kept: Vec<_> = kept.collect();
+            let said = format!("{}\n\tupdate = {mode}\n", kept.join("\n"));
+            std::fs::write(&file, said).unwrap();
+        };
+        match case {
+            "gone from disk" => std::fs::remove_file(&file).unwrap(),
+            "changed on disk" => {
+                update_is("none");
+                run(&sub, &["commit", "-qm", "none", ".gitmodules"]).await;
+                update_is("checkout");
+            }
+            _ => {
+                run(&sub, &["rm", "-q", "--cached", ".gitmodules"]).await;
+                run(&sub, &["commit", "-qm", "without"]).await;
+            }
+        }
+        let at = run(&sub, &["rev-parse", "HEAD"]).await;
+        b.record(&b.repo, "sub", &at).await;
+        refused_update(&b, "repo/sub/deep", async |b| update(b, None, false).await).await;
+        let deep = format!("{sub}/deep");
+        assert_eq!(run(&deep, &["rev-parse", "HEAD"]).await, deep_tip);
+    }
+}
+
+/// Only the user's own commit moves the nested one, and that commit stays in the result.
+#[tokio::test]
+async fn updating_a_submodule_by_rebase_or_merge_that_keeps_a_move_of_the_one_inside_it() {
+    for mode in ["merge", "rebase"] {
+        println!("{mode}");
+        let b = Bench::new().await;
+        let (_, deep_tip) = nested(&b).await;
+        let (mid, sub) = (b.beside("mid"), b.sub());
+        run(&mid, &["switch", "-qc", "other", "HEAD~1"]).await;
+        write(&mid, "theirs.txt", "theirs\n");
+        run(&mid, &["add", "theirs.txt"]).await;
+        run(&mid, &["commit", "-qm", "theirs"]).await;
+        let tip = run(&mid, &["rev-parse", "HEAD"]).await;
+        run(&sub, &["fetch", "-q", "origin"]).await;
+        identify(&sub).await;
+        b.record(&sub, "deep", &deep_tip).await;
+        run(&sub, &["commit", "-qm", "own"]).await;
+        b.record(&b.repo, "sub", &tip).await;
+        run(&b.repo, &["config", "submodule.sub.update", mode]).await;
+        refused_update(&b, "repo/sub/deep", async |b| update(b, None, false).await).await;
+        assert_eq!(read(&sub, "theirs.txt"), "theirs\n");
+        let deep = format!("{sub}/deep");
+        assert_eq!(run(&deep, &["rev-parse", "HEAD"]).await, deep_tip);
+    }
+}
+
+/// The names in a commit are anybody's text, and Windows signs the user in to a server that it is
+/// asked to open a path on. The hook fails the test before anything is opened.
+#[tokio::test]
+async fn a_nested_submodule_named_as_a_network_path_never_reaches_the_disk() {
+    let b = Bench::new().await;
+    b.submodule_behind(Shape::File).await;
+    let sub = b.sub();
+    identify(&sub).await;
+    let base = run(&sub, &["rev-parse", "HEAD"]).await;
+    let given = async |args: &[&str], input: &str| {
+        let made = run_git_raw_input(Some(&sub), args, Some(input), TEST_GIT_HANG_GUARD).await;
+        let made = made.unwrap();
+        assert_eq!(made.code, 0, "{}", made.stderr);
+        made.stdout_lossy().trim().to_string()
+    };
+    let name = r"\\server.invalid\share\x";
+    let modules = "[submodule \"plain\"]\n\tpath = plain\n\turl = ./plain\n";
+    let modules = given(&["hash-object", "-w", "--stdin"], modules).await;
+    let mut tree = format!("100644 blob {modules}\t.gitmodules\0");
+    for path in [name, "plain"] {
+        tree.push_str(&format!("160000 commit {base}\t{path}\0"));
+    }
+    let tree = given(&["mktree", "-z"], &tree).await;
+    let crafted = ["commit-tree", &tree, "-p", &base, "-m", "crafted"];
+    let crafted = run(&sub, &crafted).await;
+    let listed = run(&sub, &["ls-tree", "-z", &crafted]).await;
+    assert!(listed.contains(name), "{listed:?}");
+    b.record(&b.repo, "sub", &crafted).await;
+    b.block_in(&sub, Shape::File).await;
+
+    let looked = Arc::new(Mutex::new(Vec::new()));
+    let log = looked.clone();
+    let hook = move |path: &str| {
+        assert!(!path.contains("server.invalid"), "about to open {path}");
+        log.lock().unwrap().push(path.to_string());
+    };
+    let update = submodule::SubmoduleUpdate {
+        spec: None,
+        inits: true,
+        is_remote: false,
+        mode: None,
+    };
+    let looking = submodule::refuse_update_over_links(&b.repo, &update);
+    let answer = submodule::LOOK_HOOK.scope(Box::new(hook), looking).await;
+    answer.unwrap();
+    assert_eq!(*looked.lock().unwrap(), ["sub", "plain"]);
 }
 
 #[tokio::test]
@@ -4056,6 +4396,21 @@ async fn updating_a_submodule_whose_clone_lacks_the_trees() {
     b.assert_untouched(&said);
     let what = "and Git would delete everything in that folder to put its own file there.";
     assert!(said.contains(what), "{said}");
+
+    for is_there in [true, false] {
+        let b = Bench::new().await;
+        let tip = treeless_submodule(&b).await;
+        inner_link(&b).await;
+        if is_there {
+            update(&b, None, false).await.unwrap();
+            assert_eq!(run(&b.sub(), &["rev-parse", "HEAD"]).await, tip);
+        } else {
+            std::fs::rename(b.beside("lib"), b.beside("nowhere")).unwrap();
+            let said = update(&b, None, false).await.unwrap_err().to_string();
+            assert!(!said.contains("stopped: "), "{said}");
+        }
+        assert_eq!(read(&b.sub(), "own/link/a.txt"), "own\n");
+    }
 }
 
 /// What git leaves alone, or answers for itself, is as before with the junction in it.

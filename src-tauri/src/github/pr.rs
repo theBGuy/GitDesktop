@@ -7079,7 +7079,8 @@ pub async fn gh_pr_checkout_worktree(
     validate_branch(local)?;
     let argv = worktree_checkout_args(&version, &n, &slug, path, local, force)?;
     // Without a well-formed oid nothing is classified: gh still runs, and its own
-    // error is the answer.
+    // error is the answer. Only the look for junctions can stop it, by a tip that it
+    // fetches itself.
     let oid = head_oid(&pr.view);
     let resolved = crate::git::worktree::resolve_worktree_path(&repo_path, path);
     let mode = force_mode(force, expected_head.as_deref())?;

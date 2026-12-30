@@ -1,7 +1,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
-use crate::git::junction_guard::{refusal_to_fill, refuse_with, unanswered, Ff, Git, Writes};
+use crate::git::junction_guard::{
+    is_unanswered, junctions_in, refusal_to_fill, refuse_with, unanswered, Ff, Git, Junctions,
+    Writes,
+};
+#[cfg(windows)]
+use crate::git::nested_git::names_network;
 use crate::git::runner::worktree_toplevel;
 
 /// Initializes (when needed) and updates submodules, recursing into nested ones.
@@ -273,7 +278,7 @@ async fn update_mode(parent: Parent<'_>, entry: &ModuleEntry) -> AppResult<Strin
 
 /// Whose submodules an update sets: those of the open repository, or of a submodule.
 #[derive(Clone, Copy)]
-enum Parent<'a> {
+pub(super) enum Parent<'a> {
     Open(&'a str),
     /// The open repository too, for the update itself: a setting that can't be read is named.
     Updating(&'a str),
@@ -281,7 +286,7 @@ enum Parent<'a> {
 }
 
 impl Parent<'_> {
-    async fn read(self, args: &[&str]) -> AppResult<GitOutput> {
+    pub(super) async fn read(self, args: &[&str]) -> AppResult<GitOutput> {
         match self {
             Parent::Open(repo_path) | Parent::Updating(repo_path) => {
                 run_git_raw(Some(repo_path), args, DEFAULT_TIMEOUT).await
@@ -303,7 +308,7 @@ impl Parent<'_> {
         Ok(said.map(|out| single_value(&out.stdout_lossy()).to_string()))
     }
 
-    fn folder_of(self, path: &str) -> PathBuf {
+    pub(super) fn folder_of(self, path: &str) -> PathBuf {
         match self {
             Parent::Open(repo_path) | Parent::Updating(repo_path) => {
                 Path::new(repo_path).join(path)
@@ -348,7 +353,7 @@ pub(crate) struct SubmoduleUpdate<'a> {
 ///
 /// Not looked into: a submodule that git skips, a folder that is missing or empty, and one that is
 /// a link itself or behind one, the user's own checkout. A checkout without a junction that leads
-/// out of it never stops an update over what the app can't read or find there: git answers.
+/// out of it never stops an update over a commit that the app can't read or fetch: git answers.
 pub(crate) async fn refuse_update_over_links(
     dir: &str,
     update: &SubmoduleUpdate<'_>,
@@ -367,9 +372,11 @@ pub(crate) async fn refuse_update_over_links(
             is_remote: false,
             ..*update
         };
-        while let Some((child, at)) = set.pop() {
-            for sub in &or_gits_answer(set_in_child(&child, &at, &within).await)? {
-                set.extend(look_into(Parent::Child(&child), sub, false).await?);
+        while let Some((child, commits)) = set.pop() {
+            for at in &commits {
+                for sub in &or_gits_answer(set_in_child(&child, at, &within).await)? {
+                    set.extend(look_into(Parent::Child(&child), sub, false).await?);
+                }
             }
         }
         Ok(())
@@ -414,30 +421,36 @@ async fn set_in_open(
 }
 
 /// The submodules that `update` sets in `child` once that is at the commit `at`. Git reads its
-/// index then, which holds the user's staged changes too when the checkout doesn't move.
+/// index then, which holds the user's staged changes too when the checkout doesn't move, and the
+/// `.gitmodules` that [`gitmodules_source`] finds.
 async fn set_in_child(
     child: &ChildRepo,
     at: &str,
     update: &SubmoduleUpdate<'_>,
 ) -> AppResult<Vec<SetSubmodule>> {
     let parent = Parent::Child(child);
-    let (args, modules) = match commit_named(child, "HEAD").await?.as_deref() == Some(at) {
-        true => (vec!["ls-files", "-s", "-z"], ":.gitmodules".to_string()),
-        false => (
-            vec!["ls-tree", "-r", "-z", "--full-tree", at],
-            format!("{at}:.gitmodules"),
-        ),
+    let stays = commit_named(child, "HEAD").await?.as_deref() == Some(at);
+    let args = match stays {
+        true => vec!["ls-files", "-s", "-z"],
+        false => vec!["ls-tree", "-r", "-z", "--full-tree", at],
     };
     let listing = parent.read(&args).await?.exit_verdict()?.stdout_lossy();
-    if !listing.contains("\t.gitmodules\0") {
+    if !stays && !listing.contains("\t.gitmodules\0") {
         return Ok(Vec::new());
     }
     let recorded = to_look_into(parent, recorded_in(&listing), update.is_remote).await?;
     if recorded.is_empty() {
         return Ok(Vec::new());
     }
+    let source = match stays {
+        true => gitmodules_source(parent).await?,
+        false => Some(["--blob".into(), format!("{at}:.gitmodules")]),
+    };
+    let Some([flag, modules]) = source else {
+        return Ok(Vec::new());
+    };
     let named = r"^submodule\..*\.path$";
-    let args = ["--blob", &modules, "-z", "--get-regexp", named];
+    let args = [&flag, &modules, "-z", "--get-regexp", named];
     let paths = parent.config(&args).await?.unwrap_or_default();
     let mut entries = HashMap::new();
     for record in paths.split_terminator('\0') {
@@ -451,7 +464,7 @@ async fn set_in_child(
         }
         let key = format!("submodule.{name}.update");
         let entry = ModuleEntry {
-            update: parent.config(&["--blob", &modules, "--get", &key]).await?,
+            update: parent.config(&[&flag, &modules, "--get", &key]).await?,
             url: String::new(),
             branch: None,
             name,
@@ -469,18 +482,37 @@ async fn to_look_into(
     recorded: Vec<(String, String)>,
     is_remote: bool,
 ) -> AppResult<Vec<(String, String)>> {
-    use crate::git::junctions::may_hold_a_junction;
-    let one = |(path, commit): (String, String)| (parent.folder_of(&path), path, commit);
-    let all: Vec<_> = recorded.into_iter().map(one).collect();
+    #[cfg(test)]
+    for (path, _) in &recorded {
+        let _ = LOOK_HOOK.try_with(|hook| hook(path));
+    }
+    let top = parent.folder_of("");
     let looking = tokio::task::spawn_blocking(move || {
-        let counts = |(folder, path, commit): (PathBuf, String, String)| {
-            let stays = !is_remote && stays_at(&folder, &commit);
-            (!stays && may_hold_a_junction(&folder)).then_some((path, commit))
+        let counts = |(path, commit): &(String, String)| {
+            let stays_at = (!is_remote).then_some(commit.as_str());
+            may_be_written_over(&top, path, stays_at)
         };
-        all.into_iter().filter_map(counts).collect()
+        recorded.into_iter().filter(counts).collect()
     });
     let broke_off = |e| AppError::Command(format!("The look at the disk broke off: {e}"));
     looking.await.map_err(broke_off)
+}
+
+/// Whether the submodule at `path` below `top` holds a junction and git doesn't leave it for being
+/// at `recorded` already. Never opens one that is a link or behind one, which the look
+/// leaves to git: a link out of a commit can lead to the network.
+#[cfg(windows)]
+fn may_be_written_over(top: &Path, path: &str, recorded: Option<&str>) -> bool {
+    let mut folder = top.to_path_buf();
+    for part in path.split('/') {
+        folder.push(part);
+        let there = folder.symlink_metadata();
+        if there.is_ok_and(|there| there.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    !recorded.is_some_and(|commit| stays_at(&folder, commit))
+        && crate::git::junctions::may_hold_a_junction(&folder)
 }
 
 /// Links are junctions on Windows alone.
@@ -494,32 +526,48 @@ async fn to_look_into(
 }
 
 /// Whether the submodule in `folder` is at `commit`, by its own `HEAD` file, and has none inside
-/// it. Git's update then leaves it. In doubt it isn't.
+/// it: neither a `.gitmodules` on disk nor, as git also reads the index's copy, a clone of one in
+/// its git folder. Git's update then leaves it. In doubt it isn't.
 #[cfg(windows)]
 fn stays_at(folder: &Path, commit: &str) -> bool {
-    let dot_git = folder.join(".git");
-    let git_dir = match std::fs::read_to_string(&dot_git) {
-        Ok(said) => match said.trim_end().strip_prefix("gitdir: ") {
-            Some(named) => folder.join(named),
-            None => return false,
-        },
-        Err(_) => dot_git,
+    let Some(git_dir) = own_git_dir(folder) else {
+        return false;
     };
     let is_there = std::fs::read_to_string(git_dir.join("HEAD"));
-    let modules = folder.join(".gitmodules").try_exists();
-    is_there.is_ok_and(|head| head.trim_end() == commit) && modules.is_ok_and(|there| !there)
+    let nested = [folder.join(".gitmodules"), git_dir.join("modules")];
+    let has_none = |place: &PathBuf| place.try_exists().is_ok_and(|there| !there);
+    is_there.is_ok_and(|head| head.trim_end() == commit) && nested.iter().all(has_none)
+}
+
+/// The git folder of the submodule in `folder`, by its `.git`. None = that names no folder, or a
+/// place on the network, which to open would sign the user in there.
+#[cfg(windows)]
+fn own_git_dir(folder: &Path) -> Option<PathBuf> {
+    let dot_git = folder.join(".git");
+    let Ok(said) = std::fs::read_to_string(&dot_git) else {
+        return Some(dot_git);
+    };
+    let named = said.trim_end().strip_prefix("gitdir: ")?;
+    (!names_network(named)).then(|| folder.join(named))
 }
 
 /// The gitlinks, path and commit, that `ls-files -s -z` or `ls-tree -z` lists. Git skips a
-/// submodule with a merge conflict.
+/// submodule with a merge conflict, and refuses a path that leads out of the checkout. A commit can
+/// hold any name, one of a network place too, so no such path may reach the disk.
 fn recorded_in(listing: &str) -> Vec<(String, String)> {
+    // Windows reads a colon as a stream of a file.
+    let is_plain = |path: &str| {
+        validate_repo_relative(path, "submodule path").is_ok()
+            && !path.contains(':')
+            && !path.split('/').any(str::is_empty)
+    };
     let gitlink = |record: &str| {
         let (what, path) = record.split_once('\t')?;
         let commit = match what.split(' ').collect::<Vec<_>>()[..] {
             ["160000", "commit", commit] | ["160000", commit, "0"] => commit,
             _ => return None,
         };
-        Some((path.to_string(), commit.to_string()))
+        is_plain(path).then(|| (path.to_string(), commit.to_string()))
     };
     listing.split('\0').filter_map(gitlink).collect()
 }
@@ -563,13 +611,13 @@ async fn set_among(
     Ok(set)
 }
 
-/// Looks into the checkout of one submodule. Gives it with the commit that git will set it to, or
-/// None when git answers for what is inside.
+/// Looks into the checkout of one submodule. Gives it with the commits whose nested submodules git
+/// can set then, or None when git answers for what is inside.
 async fn look_into(
     parent: Parent<'_>,
     sub: &SetSubmodule,
     is_remote: bool,
-) -> AppResult<Option<(ChildRepo, String)>> {
+) -> AppResult<Option<(ChildRepo, Vec<String>)>> {
     let folder = parent.folder_of(&sub.path);
     let child = match parent.child_in(&folder).await {
         Ok(child) => child,
@@ -591,50 +639,84 @@ async fn look_into(
     if let Some(known) = &known {
         let git = InChild::new(&child, &NO_LAZY_FETCH);
         match git.refuse_set(known, &sub.mode).await {
-            Ok(()) => return Ok(Some((child, sub.recorded.clone()))),
+            Ok(()) => {
+                let ends = ends_at(&child, known, &sub.mode).await.map_err(unread)?;
+                return Ok(Some((child, ends)));
+            }
             Err(e) if !git.has_failed.load(Ordering::Relaxed) => return Err(e),
             // A partial clone lacks what git would fetch as it goes.
             Err(_) => {}
         }
     }
-    if refusal_to_fill(OP, &folder).await?.is_none() {
+    let links = junctions_in(OP, &folder).await?;
+    if links == Junctions::None {
         return Ok(None);
     }
-    // Git's own fetch comes next and can still bring what this one didn't.
-    let to = match (known, parent) {
-        (None, Parent::Open(repo_path)) if is_remote => {
-            fetch_as_update(&child, None).await.map_err(unread)?;
-            // The picker's cut list can lack the branch that git follows.
-            let refs = submodule_refs_capped(repo_path, &sub.path, usize::MAX).await;
-            let Some(followed) = refs.map_err(unread)?.default_rev else {
-                let said = format!("It isn't clear which commit {} goes to.", sub.path);
-                return Err(unread(AppError::Command(said)));
-            };
-            commit_named(&child, &followed).await.map_err(unread)?
-        }
-        (None, _) => {
-            // The commit can be there by its name although the branches didn't come.
-            let _ = fetch_as_update(&child, None).await;
-            let mut fetched = commit_named(&child, &sub.recorded).await.map_err(unread)?;
-            if fetched.is_none() {
-                let by_name = fetch_as_update(&child, Some(&sub.recorded)).await;
-                by_name.map_err(unread)?;
-                fetched = commit_named(&child, &sub.recorded).await.map_err(unread)?;
-            }
-            fetched
-        }
-        (known, _) => known,
+    // Git's own fetch comes next and can still bring what this one didn't. Only a junction that
+    // leads out stops it over that: pnpm makes many that don't.
+    let is_gits = links == Junctions::Inside;
+    let fetched = match known {
+        Some(known) => Ok(known),
+        None => fetched_for(parent, &child, sub, is_remote).await,
     };
-    let Some(to) = to else {
-        let (path, commit) = (&sub.path, &sub.recorded);
-        let said = match is_remote {
-            true => format!("The commit that {path} goes to isn't there."),
-            false => format!("The commit {commit} of the submodule {path} isn't there."),
+    let to = match fetched {
+        Err(_) if is_gits => return Ok(None),
+        fetched => fetched.map_err(unread)?,
+    };
+    let git = InChild::new(&child, &[]);
+    match git.refuse_set(&to, &sub.mode).await {
+        // What a partial clone lacks couldn't be fetched either.
+        Err(e) if is_gits && is_unanswered(&e) && git.has_failed.load(Ordering::Relaxed) => {
+            return Ok(None)
+        }
+        looked => looked?,
+    }
+    let ends = ends_at(&child, &to, &sub.mode).await.map_err(unread)?;
+    Ok(Some((child, ends)))
+}
+
+/// The commit that the update sets `sub` to, one that isn't there yet, by the fetch that the
+/// update would run. Err = it didn't bring it.
+async fn fetched_for(
+    parent: Parent<'_>,
+    child: &ChildRepo,
+    sub: &SetSubmodule,
+    is_remote: bool,
+) -> AppResult<String> {
+    let (path, commit) = (&sub.path, &sub.recorded);
+    let (to, missing) = if let (true, Parent::Open(repo_path)) = (is_remote, parent) {
+        fetch_as_update(child, None).await?;
+        // The picker's cut list can lack the branch that git follows.
+        let refs = submodule_refs_capped(repo_path, path, usize::MAX).await?;
+        let Some(followed) = refs.default_rev else {
+            let said = format!("It isn't clear which commit {path} goes to.");
+            return Err(AppError::Command(said));
         };
-        return Err(unread(AppError::Command(said)));
+        let missing = format!("The commit that {path} goes to isn't there.");
+        (commit_named(child, &followed).await?, missing)
+    } else {
+        // The commit can be there by its name although the branches didn't come.
+        let _ = fetch_as_update(child, None).await;
+        let mut to = commit_named(child, commit).await?;
+        if to.is_none() {
+            fetch_as_update(child, Some(commit)).await?;
+            to = commit_named(child, commit).await?;
+        }
+        let missing = format!("The commit {commit} of the submodule {path} isn't there.");
+        (to, missing)
     };
-    InChild::new(&child, &[]).refuse_set(&to, &sub.mode).await?;
-    Ok(Some((child, to)))
+    to.ok_or(AppError::Command(missing))
+}
+
+/// The commits whose nested submodules git can set once a submodule went to `to`. A merge or a
+/// rebase can keep those that HEAD has now.
+async fn ends_at(child: &ChildRepo, to: &str, mode: &str) -> AppResult<Vec<String>> {
+    let mut ends = vec![to.to_string()];
+    if matches!(mode, "merge" | "rebase") {
+        let head = commit_named(child, "HEAD").await?;
+        ends.extend(head.filter(|head| head != to));
+    }
+    Ok(ends)
 }
 
 /// The commit that `rev` names in the submodule, None for one that isn't there.
@@ -827,6 +909,12 @@ tokio::task_local! {
     static UPDATE_SETTLE_HOOK: PickLandedHook;
 }
 
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    /// Gets the path of each submodule right before the look goes there.
+    pub(crate) static LOOK_HOOK: Box<dyn Fn(&str) + Send + Sync>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,6 +924,92 @@ mod tests {
         abs_git_path, commit_in, exists, git, head_of, host_with_submodule, link_dir,
         nested_fixture, point_gitfile, seed_repo, sub_dir, submodule_config, temp,
     };
+
+    #[test]
+    fn only_a_plain_path_inside_the_checkout_is_a_recorded_submodule() {
+        let id = "1".repeat(40);
+        let bad = [
+            r"\\server.invalid\share\x",
+            "//server.invalid/share/x",
+            "C:/x",
+            "a:b",
+            "a/b:c",
+            "../x",
+            "a/../x",
+            "a//b",
+            "a/",
+            ".",
+            "",
+        ];
+        for path in bad {
+            let listings = [
+                format!("160000 commit {id}\t{path}\0"),
+                format!("160000 {id} 0\t{path}\0"),
+            ];
+            for listing in listings {
+                assert_eq!(recorded_in(&listing), [], "{path:?}");
+            }
+        }
+        for path in ["libs/dep", "a b/c"] {
+            let listing = format!("160000 commit {id}\t{path}\0");
+            assert_eq!(recorded_in(&listing), [(path.to_string(), id.clone())]);
+        }
+    }
+
+    /// The name alone decides: the first assertion fails before anything is opened there.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_folder_on_the_network_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        for named in [
+            r"\\server.invalid\share\git",
+            "//server.invalid/share/git",
+            r"\??\UNC\server.invalid\share\git",
+        ] {
+            std::fs::write(dir.path().join(".git"), format!("gitdir: {named}\n")).unwrap();
+            assert_eq!(own_git_dir(dir.path()), None, "{named}");
+            assert!(!stays_at(dir.path(), "HEAD"));
+        }
+    }
+
+    /// A commit can hold a link to anywhere where the next one has a submodule.
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_behind_a_link_is_never_opened() {
+        use crate::git::junctions::test_support::link_inside;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for folder in ["real/x", "away"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        link_inside(base, &base.join("real/x/in"), &base.join("away"));
+        link_inside(base, &base.join("link"), &base.join("real"));
+        for (path, is_opened) in [("real/x", true), ("link/x", false), ("link", false)] {
+            assert_eq!(may_be_written_over(base, path, None), is_opened, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_stays_only_with_nothing_inside() {
+        let id = "1".repeat(40);
+        for (own, stays) in [
+            (None, true),
+            (Some(".gitmodules"), false),
+            (Some("git/modules/x/HEAD"), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path();
+            std::fs::create_dir(folder.join("git")).unwrap();
+            std::fs::write(folder.join(".git"), "gitdir: git\n").unwrap();
+            std::fs::write(folder.join("git/HEAD"), format!("{id}\n")).unwrap();
+            if let Some(own) = own {
+                std::fs::create_dir_all(folder.join(own).parent().unwrap()).unwrap();
+                std::fs::write(folder.join(own), "").unwrap();
+            }
+            assert_eq!(stays_at(folder, &id), stays, "{own:?}");
+        }
+    }
 
     /// host → mid → leaf: the leaf only materializes when the update recurses.
     #[tokio::test]

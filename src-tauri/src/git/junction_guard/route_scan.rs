@@ -219,7 +219,10 @@ fn judged(verb: &str, rest: &[&str]) -> Does {
         }
         "read-tree" => {
             let is_dry = has("--dry-run") || has_short('n');
-            writes(has_short('u') && !is_dry)
+            // One word alone never writes: `-u` needs a tree and the word that tells how (measured,
+            // 2.51.1 and 2.56.0).
+            let can_update = has_short('u') || has("") && rest.len() > 1;
+            writes(can_update && !is_dry)
         }
         // With any other word right behind it, it is a push.
         "stash" => match rest.first().copied() {
@@ -597,6 +600,7 @@ fn is_used(look: &Node) -> bool {
     chain.iter().any(|link| link == "?")
         || match whole.parent() {
             Some(up) if up.kind() == Kind::Stmt => !up.has_semi(),
+            Some(up) if up.kind() == Kind::Call => up.name() != "drop",
             Some(up) if up.kind() == Kind::Local => {
                 up.pat().is_some_and(|pat| !pat.starts_with('_'))
             }
@@ -710,7 +714,8 @@ fn is_for_tests(files: &[(String, String)], file: &str) -> bool {
 fn app_files() -> Vec<(String, String)> {
     let mut files = sources();
     let is_app = |(file, text): &(String, String)| {
-        (is_ours(file) || text.contains("run_git")) && !is_for_tests(&files, file)
+        let runs = ["run_git", "run_gh"].iter().any(|run| text.contains(run));
+        (is_ours(file) || runs) && !is_for_tests(&files, file)
     };
     let keep: Vec<_> = files.iter().map(is_app).collect();
     let mut keep = keep.into_iter();
@@ -803,6 +808,8 @@ fn a_look_that_cant_stop_git_is_none() {
         format!("let _ = {look}; {git}"),
         format!("{look}.ok(); {git}"),
         format!("{look}.unwrap_or_default(); {git}"),
+        format!("drop({look}); {git}"),
+        format!("std::mem::drop({look}); {git}"),
         // Another fn of that name.
         format!("refuse(d, \"Switch\", &[w]).await?; {git}"),
         format!("other::refuse(d, \"Switch\", &[w]).await?; {git}"),
@@ -818,6 +825,7 @@ fn a_look_that_cant_stop_git_is_none() {
         format!("match a {{ 1 => {{ {look}?; {git} }} _ => {{}} }}"),
         format!("if let Err(e) = {look} {{ return Err(e); }} {git}"),
         format!("let looked = {look}; looked?; {git}"),
+        format!("drop({look}?); {git}"),
         format!("crate::git::{look}?; {git}"),
     ] {
         assert_eq!(f(&code), Vec::<String>::new(), "{code}");
@@ -846,6 +854,8 @@ fn every_writing_verb_needs_a_look() {
         ("restore", r#""restore", "--", "--staged""#),
         ("read-tree", r#""read-tree", "-m", "-u", n"#),
         ("read-tree", r#""read-tree", "-mu", n"#),
+        ("read-tree", r#""read-tree", "-m", flag, n"#),
+        ("read-tree", r#""read-tree", flags, n"#),
         ("merge", r#""merge", n"#),
         ("merge", r#""merge", "--abort""#),
         ("rebase", r#""rebase", "--continue""#),
@@ -912,6 +922,8 @@ fn what_writes_no_file_needs_none() {
         r#""restore", "--staged", "--", n"#,
         r#""read-tree", n"#,
         r#""read-tree", "-n", "-m", "-u", n"#,
+        r#""read-tree", "-m", "HEAD""#,
+        r#""read-tree", "-m", "--", n"#,
         r#""rebase", "--quit""#,
         r#""stash", "list""#,
         r#""submodule", "--quiet", "status""#,
@@ -1056,6 +1068,8 @@ fn only_the_apps_own_files_are_read() {
     let has = |file: &str| files.iter().any(|(name, _)| name == file);
     assert!(!has("git/junction_guard/route_scan.rs") && !has("git/junction_guard/look_tests.rs"));
     assert!(has(GUARD) && has("git/ops.rs") && has("git/submodule/mod.rs"));
+    // It runs GitHub's tool, and no git itself.
+    assert!(has("github/release.rs"));
     let mut all = Vec::new();
     let git = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/git");
     read_all(&git, &git, &mut all);

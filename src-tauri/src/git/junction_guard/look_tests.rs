@@ -1186,11 +1186,13 @@ async fn what_the_commit_there_has_already_isnt_written() {
         .await;
     b.link("away");
     b.head_is(&ours).await;
-    b.git(&["update-index", "--add", "--cacheinfo", &{
-        let blob = b.git(&["rev-parse", "HEAD:ours"]).await;
-        format!("{FILE},{blob},ours")
-    }])
-    .await;
+    let blob = b.git(&["rev-parse", "HEAD:ours"]).await;
+    let stage = async |name: &str| {
+        let entry = format!("{FILE},{blob},{name}");
+        b.git(&["update-index", "--add", "--cacheinfo", &entry])
+            .await;
+    };
+    stage("ours").await;
     let commits = [theirs.clone()];
     let picks = Writes::Picks {
         commits: &commits,
@@ -1198,6 +1200,8 @@ async fn what_the_commit_there_has_already_isnt_written() {
         mainline: None,
     };
     let found = [hit("away", What::File)];
+    assert_eq!(b.look(picks).await, found, "not in the index");
+    stage("away").await;
     assert_eq!(b.look(picks).await, []);
     // The checkout moves to one that lacks it before the pick.
     let answer = b.answer(&[moving(&without), picks]).await;
@@ -1207,6 +1211,28 @@ async fn what_the_commit_there_has_already_isnt_written() {
     // Or to one that has it: then the move is what writes it.
     let answer = b.answer(&[moving(&ours), picks]).await;
     assert_eq!(answer.unwrap(), found);
+}
+
+#[tokio::test]
+async fn what_an_earlier_pick_deletes_counts_where_a_later_one_brings_it_back() {
+    let b = Bench::new().await;
+    write(&b.repo, "away", "tracked\n");
+    let ours = commit_all(&b.repo, "away").await;
+    let goes = b.commit(&[&ours], &[(GONE, "away")]).await;
+    let back = b.commit(&[&goes], &[(FILE, "away")]).await;
+    std::fs::remove_file(b.at("away")).unwrap();
+    b.link("away");
+    let looks = async |commits: &[String]| {
+        let (is_revert, mainline) = (false, None);
+        b.look(Writes::Picks {
+            commits,
+            is_revert,
+            mainline,
+        })
+        .await
+    };
+    assert_eq!(looks(std::slice::from_ref(&back)).await, []);
+    assert_eq!(looks(&[goes, back]).await, [hit("away", What::File)]);
 }
 
 #[tokio::test]
@@ -1332,12 +1358,12 @@ async fn new_files_that_go_count_behind_every_link() {
 const CANT_CHECK: &str = "Switch stopped: couldn't check for links that Git would write through, \
                           so nothing was changed. Try again in a moment.\n";
 
-/// A runner whose git fails over one word.
-struct Failing<'a>(&'a str, &'a str);
+/// A runner whose git fails over each of these words.
+struct Failing<'a>(&'a str, &'a [&'a str]);
 
 impl Git for Failing<'_> {
     async fn run(&self, args: &[&str], input: Option<&str>) -> AppResult<GitOutput> {
-        if args.contains(&self.1) {
+        if self.1.iter().any(|word| args.contains(word)) {
             return Ok(GitOutput {
                 stdout: Vec::new(),
                 stderr: "fatal: no such luck".into(),
@@ -1353,19 +1379,19 @@ async fn a_listing_that_fails_is_no_answer() {
     let b = Bench::new().await;
     let data = b.link("away");
     let to = b.commit(&[&b.base], &[(FILE, "away/x")]).await;
-    for word in ["cat-file", "diff-tree"] {
-        let git = Failing(&b.repo, word);
+    for words in [&["cat-file"], &["diff-tree"]] {
+        let git = Failing(&b.repo, words);
         let said = refuse_with(&git, &b.repo, "Switch", &[moving(&to)]).await;
         let said = said.unwrap_err().to_string();
         let why = said.strip_prefix(CANT_CHECK).expect(&said);
         assert!(why.contains("fatal: no such luck"), "{said}");
     }
     // Neither setting says anything, so the link is in the way all the same.
-    for word in ["config", "sparse-checkout"] {
-        let git = Failing(&b.repo, word);
+    for words in [&["config"], &["sparse-checkout"]] {
+        let git = Failing(&b.repo, words);
         let said = refuse_with(&git, &b.repo, "Switch", &[moving(&to)]).await;
         let said = said.unwrap_err().to_string();
-        assert!(said.contains(" is a link to "), "{word}: {said}");
+        assert!(said.contains(" is a link to "), "{words:?}: {said}");
     }
     // A runner of the caller's own is for the top folder.
     let below = b.at("below");
@@ -1400,6 +1426,50 @@ async fn a_revision_that_isnt_there_is_gits_to_refuse() {
             assert!(answer.is_ok(), "{write:?}: {answer:?}");
         }
     }
+}
+
+/// As a start point and a new base git takes `A...B` for the one merge base of the two.
+#[tokio::test]
+async fn two_revisions_with_three_dots_name_their_one_merge_base() {
+    let b = Bench::new().await;
+    let base = b.commit(&[&b.base], &[(FILE, "away")]).await;
+    let side = b.commit(&[&base], &[(FILE, "side")]).await;
+    let mine = b.commit(&[&base], &[(GONE, "away")]).await;
+    // Each has merged the other.
+    let ours = b.commit(&[&mine, &side], &[(FILE, "ours")]).await;
+    let theirs = b.commit(&[&mine, &side], &[(FILE, "theirs")]).await;
+    let alien = b.commit(&[], &[(FILE, "away")]).await;
+    b.head_is(&mine).await;
+    b.git(&["branch", "side", &side]).await;
+    b.link("away");
+    let found = [hit("away", What::File)];
+    for name in ["HEAD...side", "...side", "side...", "main...side~0"] {
+        assert_eq!(b.look(moving(name)).await, found, "{name}");
+        assert_eq!(b.look(rebasing(name, "HEAD")).await, found, "{name}");
+    }
+    // Git refuses these itself (measured, 2.51.1 and 2.56.0).
+    for name in [
+        &format!("{ours}...{theirs}"),
+        &format!("{alien}...side"),
+        "HEAD...nope",
+        "nope...side",
+        "HEAD...side...side",
+        "HEAD....side",
+    ] {
+        assert_eq!(b.look(moving(name)).await, [], "{name}");
+    }
+}
+
+/// Only git's own word that nothing has that name is one, and a failed read says nothing.
+#[tokio::test]
+async fn a_name_that_cant_be_read_is_no_answer() {
+    let b = Bench::new().await;
+    b.link("away");
+    let to = b.commit(&[&b.base], &[(FILE, "away")]).await;
+    let git = Failing(&b.repo, &["cat-file", "--verify"]);
+    let said = refuse_with(&git, &b.repo, "Switch", &[moving(&to)]).await;
+    let expected = format!("{CANT_CHECK}fatal: no such luck");
+    assert_eq!(said.unwrap_err().to_string(), expected);
 }
 
 // Git ends the whole batch of questions over each of these names, and its own command fails over

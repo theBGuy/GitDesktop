@@ -45,6 +45,7 @@ pub use list::*;
 pub use manage::*;
 pub use pick::*;
 pub use refs::*;
+use update::Parent;
 pub use update::*;
 
 /// Belongs on EVERY `status --porcelain` probe here whose emptiness is read as
@@ -126,7 +127,7 @@ type SectionFields = (Option<String>, String, Option<String>, Option<String>);
 /// Every `.gitmodules` section by name, as [`gitmodules_entries`] reads them, before it
 /// keys them by path.
 async fn gitmodules_sections(repo_path: &str) -> AppResult<HashMap<String, SectionFields>> {
-    let Some([flag, source]) = gitmodules_source(repo_path).await? else {
+    let Some([flag, source]) = gitmodules_source(Parent::Open(repo_path)).await? else {
         return Ok(HashMap::new());
     };
     let out = run_git_raw(
@@ -218,14 +219,14 @@ fn section_names_for(by_name: &HashMap<String, SectionFields>, path: &str) -> Ve
 /// GITMODULES_INDEX, &oid) >= 0 || repo_get_oid(repo, GITMODULES_HEAD, &oid) >= 0)
 /// config_source.blob = ...`. `file_exists` is an lstat, so anything at the path takes
 /// the file arm; an unstaged deletion reads the index copy. None when no source has one.
-async fn gitmodules_source(repo_path: &str) -> AppResult<Option<[String; 2]>> {
-    let file = Path::new(repo_path).join(".gitmodules");
+async fn gitmodules_source(parent: Parent<'_>) -> AppResult<Option<[String; 2]>> {
+    let file = parent.folder_of(".gitmodules");
     if tokio::fs::symlink_metadata(&file).await.is_ok() {
         return Ok(Some(["-f".into(), ".gitmodules".into()]));
     }
     for name in [":.gitmodules", "HEAD:.gitmodules"] {
         let args = ["rev-parse", "--verify", "-q", name];
-        let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        let out = parent.read(&args).await?;
         // `-q` turns an unresolvable name into a silent exit 1 (measured, git 2.51.1).
         if out.code == 1 && out.stderr.trim().is_empty() {
             continue;

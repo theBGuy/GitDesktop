@@ -53,7 +53,7 @@ pub(crate) use elsewhere::{leads_to_a_clone, Removal, TakenOut};
 #[cfg(windows)]
 pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal, TakenOut};
 #[cfg(windows)]
-pub(super) use on_windows::{links_out_of, target_of, Disk, REAL, WAITS_MS};
+pub(super) use on_windows::{links_of, links_out_of, target_of, Disk, REAL, WAITS_MS};
 
 /// What git's own check says of an unforced `worktree remove`, asked before anything was touched.
 /// After [`Self::Refuses`], which holds git's stderr for it, no `worktree remove` runs: without a
@@ -717,15 +717,23 @@ mod on_windows {
         disk: &Disk,
         folder: &Path,
     ) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+        links_of(disk, folder).map(|(out, _)| out)
+    }
+
+    /// [`links_out_of`], and whether `folder` holds any junction at all.
+    pub(in crate::git) fn links_of(
+        disk: &Disk,
+        folder: &Path,
+    ) -> Result<(Vec<PathBuf>, bool), (PathBuf, io::Error)> {
         let resolved = std::fs::canonicalize(folder);
         let is_resolved = resolved.is_ok();
         let root = resolved.unwrap_or_else(|_| folder.to_path_buf());
-        let (links, _) = leading_out(disk, &root, is_resolved)?;
+        let (links, met) = leading_out(disk, &root, is_resolved)?;
         let as_given = |link: PathBuf| match link.strip_prefix(&root) {
             Ok(inside) => folder.join(inside),
             Err(_) => link,
         };
-        Ok(links.into_iter().map(as_given).collect())
+        Ok((links.into_iter().map(as_given).collect(), met))
     }
 
     /// The junctions in `root` that lead out of it, and whether it holds any at all.
