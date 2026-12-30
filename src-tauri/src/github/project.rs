@@ -623,6 +623,7 @@ pub async fn gh_delete_project(repo_path: String, project_id: String) -> AppResu
     ))
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -30,6 +30,7 @@ use crate::agent::{
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::state::AppState;
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 

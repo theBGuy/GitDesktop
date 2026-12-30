@@ -909,6 +909,7 @@ pub(crate) async fn resolve_for_test(repo: &str, path: &str, content: &str) {
     .unwrap();
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -927,6 +927,7 @@ fn stem_age(
     Some(now.duration_since(newest).unwrap_or(Duration::ZERO))
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

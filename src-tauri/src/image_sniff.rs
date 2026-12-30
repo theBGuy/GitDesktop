@@ -434,6 +434,7 @@ fn webp_extended_fixture(width: u32, height: u32) -> Vec<u8> {
     webp_fixture(b"VP8X", &payload)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

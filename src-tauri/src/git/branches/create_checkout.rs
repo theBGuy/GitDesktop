@@ -689,6 +689,7 @@ fn branch_section_keys(list_output: &str, name: &str) -> Vec<String> {
     keys
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

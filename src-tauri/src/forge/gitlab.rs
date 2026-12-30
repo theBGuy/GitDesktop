@@ -4946,6 +4946,7 @@ pub async fn post_note_with_images(
     Ok(crate::attachments::CommentOutcome::default())
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod attach_tests {
     use super::*;
@@ -18348,6 +18349,7 @@ pub async fn fork_activity(repo_path: &str) -> AppResult<ForgeForkActivity> {
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod my_work_tests {
     use super::{
@@ -19323,6 +19325,7 @@ mod my_work_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

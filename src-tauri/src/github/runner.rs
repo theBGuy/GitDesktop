@@ -1684,6 +1684,7 @@ async fn rate_limit_probe(gh: &std::path::Path, host: &Option<String>) -> Option
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::tree_fixture::Wrapper;

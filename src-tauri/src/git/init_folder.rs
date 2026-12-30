@@ -1131,6 +1131,7 @@ pub(super) mod test_support {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]

@@ -1326,6 +1326,7 @@ pub async fn pipeline_findings(repo_path: &str, limit: Option<u32>) -> AppResult
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

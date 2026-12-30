@@ -1595,6 +1595,7 @@ async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod attach_tests {
     use super::*;
@@ -14511,6 +14512,7 @@ pub(crate) fn scrape_pr_ref(stdout: &str) -> (u64, String) {
     (number, url)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::hostile_input::hostile_text;
@@ -22594,6 +22596,7 @@ github.acme.com
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod checkout_source_tests {
     use super::*;
@@ -23181,6 +23184,7 @@ pub(crate) mod hostile_input {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod merge_message_tests {
     use super::*;
@@ -25340,6 +25344,7 @@ mod merge_message_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod repo_label_tests {
     use super::*;

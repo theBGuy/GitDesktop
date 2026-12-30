@@ -2274,6 +2274,7 @@ fn committed_fallback_empty_message(
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

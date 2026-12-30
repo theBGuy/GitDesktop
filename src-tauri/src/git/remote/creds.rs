@@ -278,6 +278,7 @@ async fn repair_lost_upstream(repo_path: &str, remote: &str, branch: &str, out: 
     .await;
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

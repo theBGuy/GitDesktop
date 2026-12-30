@@ -440,6 +440,7 @@ pub(super) fn summary(session: &LoadedSession) -> Option<GoalSummary> {
     })
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};

@@ -465,6 +465,7 @@ pub(super) async fn ensure_remote_exists(repo_path: &str, remote: &str) -> AppRe
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

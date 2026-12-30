@@ -13393,6 +13393,7 @@ pub(crate) async fn remote_of_rev(dir: &str, rev: &str) -> Option<String> {
         .max_by_key(String::len)
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::approval_fixtures::{
@@ -27478,13 +27479,21 @@ mod tests {
         );
     }
 
-    /// One file's production half, CRLF read as LF.
+    /// One file's production half, CRLF read as LF. Further attributes of the test module
+    /// go with it: syn refuses an attribute no item follows.
     fn production_half(text: &str) -> String {
         let text = text.replace("\r\n", "\n");
         let end = text
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("the test module");
-        text[..end].to_string()
+        let mut production = &text[..end];
+        while let Some((rest, last)) = production.rsplit_once('\n') {
+            if !last.starts_with("#[") {
+                break;
+            }
+            production = rest;
+        }
+        production.to_string()
     }
 
     /// `WORKTREE_OP_TIMEOUT` itself, or `<budget>.max(WORKTREE_OP_TIMEOUT)`.

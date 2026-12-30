@@ -1399,6 +1399,7 @@ pub async fn gh_project_fields(
     Ok(parse_project_fields(&value))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

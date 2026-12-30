@@ -1348,6 +1348,7 @@ pub async fn git_keep_local_hook_remove(repo_path: String) -> AppResult<KeepLoca
     keep_local_hook_remove_core(&repo_path).await
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -595,5 +595,6 @@ pub(crate) fn written(schedules: &[Kept]) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&file)
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;

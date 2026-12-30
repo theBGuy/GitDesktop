@@ -14,6 +14,7 @@ mod list;
 mod schedules;
 pub(crate) mod standing;
 mod start;
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests;
 

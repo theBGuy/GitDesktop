@@ -6412,6 +6412,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
     })
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

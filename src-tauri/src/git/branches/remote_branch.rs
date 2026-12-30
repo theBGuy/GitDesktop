@@ -1399,6 +1399,7 @@ async fn remote_rename_phase(phase: RemoteRenamePhase) {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

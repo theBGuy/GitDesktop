@@ -208,6 +208,7 @@ async fn submodule_log(child: &ChildRepo, range: &str) -> Option<Vec<SubmoduleCo
     )
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;
