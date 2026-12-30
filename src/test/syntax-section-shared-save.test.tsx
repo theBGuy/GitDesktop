@@ -1,0 +1,433 @@
+// Settings > Syntax, "This repository": each change writes .gitdesktop/syntax.json at once, so
+// typed text stays until that write is through, and a late answer touches only its own form.
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { SyntaxSection } from "@/features/settings/SyntaxSection";
+import { settingsFormOpts } from "@/features/settings/settings-form";
+import { useAppForm } from "@/lib/form";
+import { readRepoSyntax, writeRepoSyntax } from "@/lib/git/api";
+import { useUiStore } from "@/lib/stores/ui";
+import { useSaveSharedSyntax } from "@/lib/syntax/queries";
+import type { SyntaxConfig } from "@/lib/syntax/store";
+import { toastError } from "@/lib/toast";
+
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  readRepoSyntax: vi.fn(),
+  writeRepoSyntax: vi.fn(),
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
+}));
+
+// The language picker lists every grammar, which jsdom takes long over on a busy machine.
+vi.setConfig({ testTimeout: 20_000 });
+
+const REFUSED = new Error("The file is a link out of the repository.");
+/** Each repository's file, by the repository's path. */
+let disk: Record<string, string>;
+/** The answers of the writes that still run, oldest first. */
+let running: { land: () => void; refuse: () => void }[];
+let draft: () => typeof settingsFormOpts.defaultValues;
+
+beforeEach(() => {
+  disk = {};
+  running = [];
+  vi.mocked(toastError).mockClear();
+  vi.mocked(readRepoSyntax).mockImplementation(
+    async (repo) => disk[repo] ?? null,
+  );
+  vi.mocked(writeRepoSyntax)
+    .mockReset()
+    .mockImplementation(
+      (repo, contents) =>
+        new Promise<void>((resolve, reject) => {
+          running.push({
+            land: () => {
+              disk[repo] = contents;
+              resolve();
+            },
+            refuse: () => reject(REFUSED),
+          });
+        }),
+    );
+  useUiStore.setState({ repoPath: "/repo", repoName: "repo" });
+});
+
+function Host() {
+  const form = useAppForm(settingsFormOpts);
+  draft = () => form.state.values;
+  return <SyntaxSection form={form} />;
+}
+
+async function show(
+  scope: "Just me" | "This repository",
+  client = new QueryClient(),
+) {
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={client}>
+      <Host />
+    </QueryClientProvider>,
+  );
+  await user.click(screen.getByRole("button", { name: scope }));
+  return user;
+}
+
+const answer = (how: "land" | "refuse") =>
+  act(async () => {
+    running.shift()?.[how]();
+    // The answer, the re-read after it and react-query's batched notices.
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
+type User = ReturnType<typeof userEvent.setup>;
+async function typeLanguage(user: User, name: string) {
+  await user.click(screen.getByRole("button", { name: "Add custom language" }));
+  const dialog = await screen.findByRole("dialog");
+  await user.type(within(dialog).getByLabelText("Name"), name);
+  await user.type(within(dialog).getByLabelText("Keywords"), "fn let");
+}
+const saveButton = () => screen.getByRole("button", { name: /Add language$/ });
+const nameField = () => screen.getByLabelText("Name");
+
+async function pickLanguage(user: User, picker: HTMLElement, id: string) {
+  await user.click(picker);
+  fireEvent.change(await screen.findByPlaceholderText("Search languages…"), {
+    target: { value: id },
+  });
+  await user.click(
+    screen.getAllByRole("button", {
+      name: new RegExp(`^${id}\\s*${id}$`, "i"),
+    })[0],
+  );
+}
+async function typeMapping(user: User) {
+  await user.type(screen.getByLabelText("File extension"), "dbj");
+  const picker = screen.getByRole("button", { name: "Pick a language" });
+  await pickLanguage(user, picker, "javascript");
+}
+const onDisk = (repo = "/repo") => JSON.parse(disk[repo]) as SyntaxConfig;
+const NIP = {
+  id: "nip",
+  name: "Nip",
+  keywords: "fn",
+  lineComment: "",
+  blockCommentStart: "",
+  blockCommentEnd: "",
+  stringDelimiters: "",
+  caseInsensitive: false,
+};
+/** The file as another program or an earlier session left it. */
+const leaveOnDisk = (config: Partial<SyntaxConfig>, repo = "/repo") => {
+  disk[repo] = JSON.stringify({
+    syntaxMap: {},
+    customLanguages: [],
+    ...config,
+  });
+};
+const extension = () => screen.getByLabelText("File extension");
+const addButton = () => screen.getByRole("button", { name: "Add" });
+
+describe("a custom language for the repository", () => {
+  it("stays in its dialog when the save is refused, and closes once one lands", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    await answer("refuse");
+
+    expect(vi.mocked(toastError).mock.calls).toEqual([[REFUSED]]);
+    expect(nameField()).toHaveValue("Nip");
+    expect(screen.getByLabelText("Keywords")).toHaveValue("fn let");
+
+    await user.click(saveButton());
+    await answer("land");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Edit Nip" })).toBeVisible();
+  });
+
+  it("holds Save with its focus while the write runs, and writes once", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    const save = saveButton();
+    await user.click(save);
+
+    expect(saveButton()).toBe(save);
+    expect(save).toHaveFocus();
+    expect(save).toHaveAttribute("aria-disabled", "true");
+    expect(save).toHaveAccessibleDescription("Saving…");
+    expect(within(save).getByRole("status")).toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    fireEvent.click(save);
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+
+    await answer("refuse");
+    expect(save).toHaveFocus();
+    expect(save).not.toHaveAttribute("aria-disabled", "true");
+    // An Enter still down from the press is no second try.
+    expect(fireEvent.keyDown(save, { key: "Enter", repeat: true })).toBe(false);
+  });
+
+  it("leaves a dialog opened after Escape alone when the first save lands", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await typeLanguage(user, "Second");
+    // Save is held while a write runs.
+    await user.click(saveButton());
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+    await answer("land");
+    expect(nameField()).toHaveValue("Second");
+
+    await user.click(saveButton());
+    await answer("land");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const names = onDisk().customLanguages.map((l) => l.name);
+    expect(names).toEqual(["Nip", "Second"]);
+  });
+
+  it("leaves the dialog alone when another repository shows by then", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    act(() =>
+      useUiStore.setState((s) => ({
+        repoPath: "/other",
+        repoVisit: s.repoVisit + 1,
+      })),
+    );
+    await answer("land");
+    expect(nameField()).toHaveValue("Nip");
+  });
+});
+
+describe("an extension mapping for the repository", () => {
+  it("keeps its fields when the save is refused, and empties them once one lands", async () => {
+    const user = await show("This repository");
+    await typeMapping(user);
+    const add = addButton();
+    await user.click(add);
+    expect(add).toHaveFocus();
+    expect(add).toHaveAccessibleDescription("Saving…");
+    expect(within(add).getByRole("status")).toBeInTheDocument();
+    fireEvent.click(add);
+    fireEvent.keyDown(extension(), { key: "Enter" });
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+    await answer("refuse");
+
+    expect(vi.mocked(toastError).mock.calls).toEqual([[REFUSED]]);
+    expect(extension()).toHaveValue("dbj");
+    expect(
+      screen.queryByRole("button", { name: "Pick a language" }),
+    ).toBeNull();
+
+    await user.click(add);
+    await answer("land");
+    expect(extension()).toHaveValue("");
+    // Add is off over empty fields, so its focus moves to the first of them.
+    expect(extension()).toHaveFocus();
+    expect(
+      screen.getByRole("button", { name: "Remove .dbj mapping" }),
+    ).toBeVisible();
+  });
+
+  it("leaves fields that changed meanwhile as they are", async () => {
+    const user = await show("This repository");
+    await typeMapping(user);
+    await user.click(addButton());
+    await user.type(extension(), "x");
+    await answer("land");
+    expect(extension()).toHaveValue("dbjx");
+  });
+
+  it("leaves the fields as they are under the other scope", async () => {
+    const user = await show("This repository");
+    await typeMapping(user);
+    await user.click(addButton());
+    await user.click(screen.getByRole("button", { name: "Just me" }));
+    await answer("land");
+    expect(extension()).toHaveValue("dbj");
+  });
+});
+
+describe("two changes to the repository's file at once", () => {
+  it("keeps an Add and what a row's picker set", async () => {
+    leaveOnDisk({ syntaxMap: { nim: "python" } });
+    const user = await show("This repository");
+    const row = await screen.findByRole("button", { name: /python/i });
+    await typeMapping(user);
+    await user.click(addButton());
+    await pickLanguage(user, row, "ruby");
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+    await answer("land");
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(2);
+    await answer("land");
+    expect(onDisk().syntaxMap).toEqual({ nim: "ruby", dbj: "javascript" });
+  });
+
+  it("keeps an Add and what a remove button took away", async () => {
+    leaveOnDisk({
+      syntaxMap: { nim: "python", nip: "nip" },
+      customLanguages: [NIP],
+    });
+    const user = await show("This repository");
+    await screen.findByRole("button", { name: "Edit Nip" });
+    await typeMapping(user);
+    await user.click(addButton());
+    await user.click(
+      screen.getByRole("button", { name: "Remove .nim mapping" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Remove Nip" }));
+    for (let i = 0; i < 3; i += 1) await answer("land");
+    expect(onDisk()).toEqual({
+      syntaxMap: { dbj: "javascript" },
+      customLanguages: [],
+    });
+  });
+
+  it("writes the second from the file as it is when the first is refused", async () => {
+    leaveOnDisk({ syntaxMap: { nim: "python", old: "python" } });
+    const user = await show("This repository");
+    await screen.findByRole("button", { name: "Remove .nim mapping" });
+    await typeMapping(user);
+    await user.click(addButton());
+    await user.click(
+      screen.getByRole("button", { name: "Remove .nim mapping" }),
+    );
+    // Another program changes the file meanwhile.
+    leaveOnDisk({ syntaxMap: { nim: "python", other: "go" } });
+    await answer("refuse");
+    await answer("land");
+    expect(onDisk().syntaxMap).toEqual({ other: "go" });
+    expect(vi.mocked(toastError).mock.calls).toEqual([[REFUSED]]);
+    expect(extension()).toHaveValue("dbj");
+  });
+
+  it("keeps both new languages when the page was left and opened again", async () => {
+    const client = new QueryClient();
+    let user = await show("This repository", client);
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    cleanup();
+    user = await show("This repository", client);
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+    await answer("land");
+    await answer("land");
+    expect(onDisk().customLanguages.map((l) => l.id)).toEqual(["nip", "nip-2"]);
+  });
+
+  it("writes the one that waits to its own repository when the page moves to another", async () => {
+    leaveOnDisk({ syntaxMap: { nim: "python" } });
+    leaveOnDisk({ syntaxMap: { other: "go" } }, "/other");
+    const client = new QueryClient();
+    const mount = () =>
+      renderHook(({ repo }) => useSaveSharedSyntax(repo), {
+        initialProps: { repo: "/repo" },
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+    const [first, second] = [mount(), mount()];
+    const map = (ext: string) => (c: SyntaxConfig) => ({
+      ...c,
+      syntaxMap: { ...c.syntaxMap, [ext]: "go" },
+    });
+    await act(async () => {
+      void first.result.current.mutateAsync(map("a"));
+      void second.result.current.mutateAsync(map("b"));
+    });
+    for (const page of [first, second]) page.rerender({ repo: "/other" });
+    await answer("land");
+    await answer("land");
+    expect(onDisk().syntaxMap).toEqual({ nim: "python", a: "go", b: "go" });
+    expect(onDisk("/other").syntaxMap).toEqual({ other: "go" });
+  });
+});
+
+it.each([
+  [
+    "with conflict markers",
+    `<<<<<<< HEAD
+{ "syntaxMap": { "nim": "python" } }
+=======
+{ "syntaxMap": { "nim": "ruby" } }
+>>>>>>> other
+`,
+  ],
+  ["that holds no object", "[]\n"],
+])("a file %s is never replaced, and what was typed stays", async (_, text) => {
+  disk["/repo"] = text;
+  const user = await show("This repository");
+  const refused = (times: number) =>
+    waitFor(() =>
+      expect(
+        vi.mocked(toastError).mock.calls.map(([e]) => (e as Error).message),
+      ).toEqual(
+        Array(times).fill(
+          "GitDesktop didn't change .gitdesktop/syntax.json: it isn't valid JSON. Fix the file, then try again.",
+        ),
+      ),
+    );
+  await typeLanguage(user, "Nip");
+  await user.click(saveButton());
+  // Lands a write if there is one.
+  await answer("land");
+  expect(disk["/repo"]).toBe(text);
+  await refused(1);
+  expect(nameField()).toHaveValue("Nip");
+  expect(screen.getByLabelText("Keywords")).toHaveValue("fn let");
+  await user.keyboard("{Escape}");
+
+  await typeMapping(user);
+  await user.click(addButton());
+  await refused(2);
+  expect(extension()).toHaveValue("dbj");
+  expect(screen.queryByRole("button", { name: "Pick a language" })).toBeNull();
+
+  expect(writeRepoSyntax).not.toHaveBeenCalled();
+  expect(disk).toEqual({ "/repo": text });
+});
+
+it("a held Enter doesn't open the language dialog again", async () => {
+  leaveOnDisk({ customLanguages: [NIP] });
+  await show("This repository");
+  const openers = [
+    await screen.findByRole("button", { name: "Edit Nip" }),
+    screen.getByRole("button", { name: "Add custom language" }),
+  ];
+  for (const opener of openers) {
+    const held = { key: "Enter", repeat: true };
+    expect(fireEvent.keyDown(opener, held)).toBe(false);
+    expect(fireEvent.keyDown(opener, { key: "Enter" })).toBe(true);
+  }
+});
+
+it("Just me takes both into the draft at once and writes no file", async () => {
+  const user = await show("Just me");
+  await typeLanguage(user, "Nip");
+  fireEvent.click(saveButton());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(draft().customLanguages.map((l) => l.name)).toEqual(["Nip"]);
+  await typeMapping(user);
+  fireEvent.click(addButton());
+  expect(extension()).toHaveValue("");
+  expect(draft().syntaxMap).toEqual({ dbj: "javascript" });
+  expect(writeRepoSyntax).not.toHaveBeenCalled();
+});

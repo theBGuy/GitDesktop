@@ -6231,12 +6231,12 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
   when you select it shows the reason and a **Retry**. **Save**, **Disable** and
   **Enable** stop with a notice when the terminal push guard was added or removed since
   the list loaded. **Enable** and **Disable** on a hook that is a link stop and say so, as
-  does **Save** when the active hook is a link. When \`core.hooksPath\` names a folder in
-  your repository, all three and **Delete** also stop if a link takes that folder out of
-  the repository, into its Git folder or to a place that can't be found. A hooks folder
-  linked to another place in the repository works as usual. **Delete** removes a hook's
-  active and disabled copies together. A copy that is a link is removed as a link, so a
-  file it points to elsewhere stays.
+  does **Save** when the active hook is a link. When \`core.hooksPath\` names a folder
+  among your project's files, all three and **Delete** also stop if a link takes that
+  folder out of the repository, into its Git folder or to a place that can't be found. A
+  hooks folder linked to another place in the repository works as usual, and so does a
+  linked \`.git/hooks\`. **Delete** removes a hook's active and disabled copies together.
+  A copy that is a link is removed as a link, so a file it points to elsewhere stays.
 
 ## Hook managers
 

@@ -4568,6 +4568,8 @@ pub(crate) async fn replace_file_lines(
             "file_path resolves outside the repository: {file_path}"
         )));
     }
+    // A link that stays inside can still lead into the git folder.
+    refuse_off_thread(refuse_linked_file, repo_path, rel).await?;
     let meta = tokio::fs::metadata(&canon_target)
         .await
         .map_err(AppError::Io)?;
@@ -29450,6 +29452,73 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// On Windows git looks into a junction as into a folder. On unix it adds nothing from behind
+    /// a linked folder, so that case asks for no staging.
+    #[tokio::test]
+    async fn replace_lines_follows_a_link_only_to_a_place_in_the_working_tree() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, snapshot, Room};
+        const OUT: &str = "repo-other/place";
+        const INTO_GIT: &str = "repo/.git/place";
+        let mut links = vec![("cur", "cur/src.txt")];
+        if cfg!(unix) {
+            links.push(("src.txt", "src.txt"));
+        }
+        let mut wrong = Vec::new();
+        for (at, file) in links {
+            for place in [OUT, INTO_GIT, "repo/shared"] {
+                let room = Room::empty();
+                let (repo, folder) = (room.base.join("repo"), room.base.join(place));
+                let place_file = folder.join("src.txt");
+                put(&place_file, "a\nb\n");
+                let target = if at == file { &place_file } else { &folder };
+                link(&repo.join(at), target);
+                let repo = slashed(&repo);
+                git(&repo, &["init", "-q", "-b", "main"]).await;
+                git(&repo, &["config", "user.email", "t@t"]).await;
+                git(&repo, &["config", "user.name", "t"]).await;
+                git(&repo, &["add", "."]).await;
+                git(&repo, &["commit", "-q", "-m", "seed"]).await;
+
+                let case = format!("{at} linked to {place}");
+                let state = AppState::default();
+                let (old, new) = (lines(&["b"]), lines(&["B"]));
+                let stage = cfg!(windows) || at == file;
+                let apply = replace_file_lines(&state, &repo, "main", file, 2, &old, &new, stage);
+                if place == INTO_GIT {
+                    let answer = async { apply.await.map(drop) };
+                    wrong.extend(room.wrong_refusal(&case, file, answer).await);
+                    continue;
+                }
+                let before = snapshot(&room.base);
+                let answer = apply.await.map_err(|e| e.to_string());
+                let answer = answer.map(|done| (done.staged, done.had_local_changes));
+                let expected = match place {
+                    OUT => Err(format!(
+                        "invalid argument: file_path resolves outside the repository: {file}"
+                    )),
+                    _ => Ok((stage, false)),
+                };
+                if answer != expected {
+                    wrong.push(format!("{case}: answered {answer:?}, not {expected:?}"));
+                }
+                if place == OUT {
+                    if snapshot(&room.base) != before {
+                        wrong.push(format!("{case}: something changed"));
+                    }
+                    continue;
+                }
+                let holds = std::fs::read_to_string(&place_file).unwrap();
+                // For a linked file the index holds the link itself, which is as it was.
+                let staged = git(&repo, &["diff", "--cached", "--name-only"]).await;
+                let expected = if cfg!(windows) { "cur/src.txt\n" } else { "" };
+                if (holds.as_str(), staged.as_str()) != ("a\nB\n", expected) {
+                    wrong.push(format!("{case}: holds {holds:?}, staged {staged:?}"));
+                }
+            }
+        }
+        assert_all_right(&wrong);
     }
 
     /// The refusal of a write that named `branch`.

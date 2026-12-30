@@ -1037,8 +1037,8 @@ pub(crate) async fn resolve_session_image(
 pub struct CustomImageStatus {
     /// "none" (no Dockerfile), "invalid" (one that can't be used), "needsBuild", or "built".
     pub state: &'static str,
-    /// The Dockerfile's contents, for the View Dockerfile affordance (present for every
-    /// state except "none" and an "invalid" one that couldn't be read).
+    /// The Dockerfile's contents, for the review in Settings (present for every state
+    /// except "none" and an "invalid" one that couldn't be read).
     pub dockerfile: Option<String>,
     /// A human explanation for the "invalid" state.
     pub error: Option<String>,
@@ -1850,8 +1850,8 @@ pub(crate) async fn container_shell_command(
                 return Err(refusal);
             }
             let args = vec!["exec".into(), "-it".into(), name.clone(), "bash".into()];
-            let tip = "Tip: reconnected to the container that is still running - your server and ports are unchanged. Use Stop test container to shut it down.".to_string();
-            return Ok((bin_path.to_string_lossy().to_string(), args, tip));
+            let bin = bin_path.to_string_lossy().to_string();
+            return Ok((bin, args, RECONNECTED_TIP.to_string()));
         }
     }
 
@@ -1886,9 +1886,18 @@ pub(crate) async fn container_shell_command(
 
     // Use the repo's per-repo custom image when it's built, else the managed base — so the
     // Test shell matches the environment a container session for this repo runs in.
-    let (image, _) = resolve_session_image(&bin_path, worktree_path).await;
+    let (image, unusable) = resolve_session_image(&bin_path, worktree_path).await;
     let args = shell_run_args(&rt, &workspace, name, port_args, image);
-    let tip = if host_ports.is_empty() {
+    let tip = new_shell_tip(&host_ports, unusable.is_some());
+    Ok((bin, args, tip))
+}
+
+const RECONNECTED_TIP: &str = "Tip: reconnected to the container that is still running - your server and ports are unchanged. Use Stop test container to shut it down.";
+
+/// What a new test shell says first. A script echoes it as it is, so why the Dockerfile can't be
+/// used stays out: that text holds quotes and the system's own words.
+fn new_shell_tip(host_ports: &[u16], dockerfile_unusable: bool) -> String {
+    let mut tip = if host_ports.is_empty() {
         "Tip: no ports were published - re-open with a port to reach a dev server from your browser.".to_string()
     } else {
         let urls = host_ports
@@ -1900,7 +1909,10 @@ pub(crate) async fn container_shell_command(
             "Tip: bind your dev server to 0.0.0.0 - e.g. pnpm dev --host - then open {urls} in your browser."
         )
     };
-    Ok((bin, args, tip))
+    if dockerfile_unusable {
+        tip.push_str(" The agent Dockerfile of this repository cannot be used, so this shell runs in the base image.");
+    }
+    tip
 }
 
 /// The `-p` arguments for these specs, and the ports they take on this computer. An engine
@@ -5483,6 +5495,60 @@ mod tests {
             script.trim_end_matches("\r\n").rsplit("\r\n").next(),
             Some("(goto) 2>nul & del \"%~f0\" & exit")
         );
+    }
+
+    /// A tip goes into the launch scripts as it is.
+    #[test]
+    fn every_tip_of_a_test_shell_is_plain_text() {
+        const NO_PORTS: &str = "Tip: no ports were published - re-open with a port to reach a dev server from your browser.";
+        const PORTS: &str = "Tip: bind your dev server to 0.0.0.0 - e.g. pnpm dev --host - then open localhost:3000 / localhost:65535 in your browser.";
+        const UNUSED: &str = "The agent Dockerfile of this repository cannot be used, so this shell runs in the base image.";
+        let ports = [3000, 65535];
+        let tips = [
+            new_shell_tip(&[], false),
+            new_shell_tip(&ports, false),
+            new_shell_tip(&[], true),
+            new_shell_tip(&ports, true),
+        ];
+        let expected = [
+            NO_PORTS.to_string(),
+            PORTS.to_string(),
+            format!("{NO_PORTS} {UNUSED}"),
+            format!("{PORTS} {UNUSED}"),
+        ];
+        assert_eq!(tips, expected);
+        for tip in tips.iter().map(String::as_str).chain([RECONNECTED_TIP]) {
+            let odd = |c: char| !matches!(c, ' '..='~') || "'\"`%&<>|^!$\\".contains(c);
+            assert_eq!(tip.find(odd), None, "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_new_test_shell_is_told_of_an_unusable_dockerfile() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        const IMAGE: &str = "one image, with why the Dockerfile isn't used";
+        const TOLD: &str = "the tip knows whether there is a reason";
+        const LEFT: &str = "a container that runs already has its own tip";
+        const RESOLVED: &str =
+            "let (image, unusable) = resolve_session_image(&bin_path, worktree_path).await;";
+        const KNOWS: &str = "new_shell_tip(&host_ports, unusable.is_some())";
+        let check = |scan: &Scan| {
+            let image = scan.stmts().filter(|stmt| stmt.is(RESOLVED));
+            let tips = scan.reach("new_shell_tip");
+            let told = tips.len() == 1 && tips.expect_one().is(KNOWS);
+            let own = scan.paths("RECONNECTED_TIP").len() == 1;
+            first_failing(&[(image.len() == 1, IMAGE), (told, TOLD), (own, LEFT)])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "container_shell_command");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let dropped = text.replacen("(image, unusable)", "(image, _)", 1);
+        flips(&check, &scan, &dropped, "the reason dropped", IMAGE);
+        let quiet = text.replacen("unusable.is_some()", "false", 1);
+        flips(&check, &scan, &quiet, "never told", TOLD);
+        let other = text.replacen("RECONNECTED_TIP.to_string()", "String::new()", 1);
+        flips(&check, &scan, &other, "another tip", LEFT);
     }
 
     #[test]

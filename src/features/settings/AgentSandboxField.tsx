@@ -1,7 +1,8 @@
 import { CheckCircleIcon, WarningCircleIcon } from "@phosphor-icons/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -23,6 +24,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   buildCustomImage,
   type ContainerStatus,
+  type CustomImageStatus,
   customImageStatus,
   OPENCODE_IMAGE_OUTDATED_DETAIL,
   prepareContainerSandbox,
@@ -97,9 +99,13 @@ export function AgentSandboxField({
     try {
       await prepareContainerSandbox(nodeVersion, providers, force);
       toast.success(force ? "Agent image rebuilt" : "Agent image built");
-      await queryClient.invalidateQueries({
-        queryKey: ["agentContainerStatus"],
-      });
+      // A repo's custom image is tagged by the base image's id, so a new base can
+      // leave it behind.
+      await Promise.all(
+        ["agentContainerStatus", "agentCustomImage"].map((key) =>
+          queryClient.invalidateQueries({ queryKey: [key] }),
+        ),
+      );
     } catch (e) {
       toastError(e);
     } finally {
@@ -325,21 +331,25 @@ function ActionButton({
   busyLabel,
   loading,
   disabled,
+  reason,
   onClick,
 }: {
   label: string;
   busyLabel?: string;
   loading?: boolean;
   disabled?: boolean;
+  /** Why it is disabled. With one it keeps its focus. */
+  reason?: string | null;
   onClick: () => void;
 }) {
   return (
-    <Button
+    <DisabledReasonButton
       type="button"
       size="xs"
       variant="outline"
-      className="ml-2 shrink-0"
+      wrapperClassName="ml-2"
       disabled={disabled}
+      reason={reason}
       onClick={onClick}
     >
       {loading ? (
@@ -350,7 +360,7 @@ function ActionButton({
       ) : (
         label
       )}
-    </Button>
+    </DisabledReasonButton>
   );
 }
 
@@ -370,19 +380,25 @@ function CustomImageSection({
   basePresent: boolean;
 }) {
   const queryClient = useQueryClient();
-  const status = useQuery({
-    queryKey: ["agentCustomImage", repoPath],
+  const queryKey = ["agentCustomImage", repoPath];
+  const read = queryOptions({
+    queryKey,
     queryFn: () => customImageStatus(repoPath),
     staleTime: 30_000,
     // A local file + container-runtime probe: react-query's default "online" mode
     // would park it offline.
     networkMode: "always",
   });
-  const [busy, setBusy] = useState<"scaffold" | "build" | null>(null);
+  const status = useQuery(read);
+  // "check" reads the status again after a failed build. It asks the container
+  // engine several times, which can take minutes, so it holds the build alone.
+  const [busy, setBusy] = useState<"scaffold" | "build" | "check" | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
+  // The status the review shows: taken as it opens, so a later read never puts
+  // another text above the build button, and kept while the dialog closes.
+  const [reviewed, setReviewed] = useState<CustomImageStatus | null>(null);
 
-  const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: ["agentCustomImage", repoPath] });
+  const refresh = () => queryClient.invalidateQueries({ queryKey });
 
   async function scaffold() {
     setBusy("scaffold");
@@ -401,17 +417,34 @@ function CustomImageSection({
     }
   }
 
-  async function build(force: boolean) {
+  async function build(shown: CustomImageStatus) {
+    // The closing dialog still takes a press.
+    if (busy !== null || !reviewOpen) return;
+    const force = shown.state === "built";
     setBusy("build");
     try {
       // Pass the reviewed contents so the backend refuses to build if the file changed on
       // disk since the dialog opened (only ever build what the user actually saw).
-      await buildCustomImage(repoPath, status.data?.dockerfile ?? "", force);
+      await buildCustomImage(repoPath, shown.dockerfile ?? "", force);
       toast.success(force ? "Custom image rebuilt" : "Custom image built");
       setReviewOpen(false);
       await refresh();
     } catch (e) {
       toastError(e);
+      setBusy("check");
+      // A read that was already running may have seen the file before it changed.
+      await queryClient.cancelQueries({ queryKey });
+      // Only an answer proves the text is still the reviewed one. A failed read
+      // leaves the old text in the cache, so that goes too.
+      const now = await queryClient
+        .fetchQuery({ ...read, staleTime: 0 })
+        .catch(() => null);
+      if (!now) void queryClient.resetQueries({ queryKey });
+      if (now && isBuildable(now) && now.dockerfile === shown.dockerfile) {
+        setReviewed(now);
+      } else {
+        setReviewOpen(false);
+      }
     } finally {
       setBusy(null);
     }
@@ -420,96 +453,126 @@ function CustomImageSection({
   const data = status.data;
   if (!data) return null; // first load — the base line above already carries the state
 
-  if (data.state === "none") {
-    return (
-      <Row tone="muted">
-        This repo uses the base image. Add a custom Dockerfile to layer extra
-        tools (e.g. Playwright) into its container sessions.
-        <ActionButton
-          label="Add custom tools…"
-          busyLabel="Adding…"
-          loading={busy === "scaffold"}
-          disabled={busy !== null}
-          onClick={scaffold}
-        />
-      </Row>
-    );
-  }
-
-  const built = data.state === "built";
-  const invalid = data.state === "invalid";
-  const canBuild = !invalid; // "needsBuild" or "built"
-
+  const shown = reviewed ?? data;
   return (
     <>
-      <Row tone={built ? "ok" : invalid ? "warn" : "muted"}>
-        {invalid
-          ? "This repo's .gitdesktop/agent.Dockerfile can't be used as-is — open it to see why."
-          : built
-            ? "Container sessions for this repo run in its custom image."
-            : "This repo has a custom Dockerfile that isn't built yet."}
-        <ActionButton
-          label={
-            invalid
-              ? "View Dockerfile"
-              : built
-                ? "View / Rebuild…"
-                : "Review & build…"
-          }
-          disabled={busy !== null}
-          onClick={() => setReviewOpen(true)}
+      {data.state === "none" ? (
+        <Row tone="muted">
+          This repo uses the base image. Add a custom Dockerfile to layer extra
+          tools (e.g. Playwright) into its container sessions.
+          <ActionButton
+            label="Add custom tools…"
+            busyLabel="Adding…"
+            loading={busy === "scaffold"}
+            disabled={busy !== null}
+            onClick={scaffold}
+          />
+        </Row>
+      ) : (
+        <Row tone={DOCKERFILE_COPY[data.state].tone}>
+          {DOCKERFILE_COPY[data.state].line}
+          <ActionButton
+            label={DOCKERFILE_COPY[data.state].action}
+            disabled={busy !== null}
+            reason={busy === "check" ? CHECKING : null}
+            onClick={() => {
+              setReviewed(data);
+              setReviewOpen(true);
+            }}
+          />
+        </Row>
+      )}
+      {/* Beside the row, not in one of its states: a file that is gone after a
+          refused build still lets the review close the usual way. */}
+      {shown.state !== "none" && (
+        <ReviewDialog
+          open={reviewOpen}
+          onOpenChange={(o) => {
+            if (busy !== "build") setReviewOpen(o);
+          }}
+          title={DOCKERFILE_COPY[shown.state].title}
+          dockerfile={shown.dockerfile ?? ""}
+          error={shown.error}
+          canBuild={isBuildable(shown)}
+          basePresent={basePresent}
+          built={shown.state === "built"}
+          building={busy === "build"}
+          checking={busy === "check"}
+          onBuild={() => build(shown)}
         />
-      </Row>
-      <ReviewDialog
-        open={reviewOpen}
-        onOpenChange={(o) => {
-          if (busy !== "build") setReviewOpen(o);
-        }}
-        dockerfile={data.dockerfile ?? ""}
-        error={data.error}
-        canBuild={canBuild}
-        basePresent={basePresent}
-        built={built}
-        building={busy === "build"}
-        onBuild={() => build(built)}
-      />
+      )}
     </>
   );
 }
 
+const CHECKING = "Checking the Dockerfile again…";
+
+const isBuildable = (s: CustomImageStatus) =>
+  s.state === "needsBuild" || s.state === "built";
+
+/** What the row and the review say about a repo's agent Dockerfile, by its state. */
+const DOCKERFILE_COPY: Record<
+  Exclude<CustomImageStatus["state"], "none">,
+  { tone: Tone; line: string; action: string; title: string }
+> = {
+  invalid: {
+    tone: "warn",
+    line: "This repo's .gitdesktop/agent.Dockerfile can't be used.",
+    action: "See why",
+    title: "This Dockerfile can't be used",
+  },
+  needsBuild: {
+    tone: "muted",
+    line: "This repo has a custom Dockerfile that isn't built yet.",
+    action: "Review & build…",
+    title: "Build custom agent image",
+  },
+  built: {
+    tone: "ok",
+    line: "Container sessions for this repo run in its custom image.",
+    action: "View / Rebuild…",
+    title: "Rebuild custom agent image",
+  },
+};
+
 /** The confirm-to-build review dialog: shows the Dockerfile (read-only) + a trust caution
- *  before running its build commands. The build action is omitted for an invalid file. */
+ *  before running its build commands. For a file that can't be used it says why and what
+ *  happens meanwhile, and nothing about building. */
 function ReviewDialog({
   open,
   onOpenChange,
+  title,
   dockerfile,
   error,
   canBuild,
   basePresent,
   built,
   building,
+  checking,
   onBuild,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  title: string;
   dockerfile: string;
   error: string | null;
   canBuild: boolean;
   basePresent: boolean;
   built: boolean;
   building: boolean;
+  /** The status is read again after a failed build: only the build is held. */
+  checking: boolean;
   onBuild: () => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle className="pr-8">
-            {built ? "Rebuild custom agent image" : "Build custom agent image"}
-          </DialogTitle>
+          <DialogTitle className="pr-8">{title}</DialogTitle>
           <DialogDescription>
-            This builds a per-repo image from .gitdesktop/agent.Dockerfile and
-            runs the commands in it. Only build repositories you trust.
+            {canBuild
+              ? "This builds a per-repo image from .gitdesktop/agent.Dockerfile and runs the commands in it. Only build repositories you trust."
+              : "Container sessions for this repo run in the base image until it's fixed."}
           </DialogDescription>
         </DialogHeader>
         {error && (
@@ -548,13 +611,14 @@ function ReviewDialog({
             disabled={building}
             onClick={() => onOpenChange(false)}
           >
-            Cancel
+            {canBuild ? "Cancel" : "Close"}
           </Button>
           {canBuild && (
-            <Button
+            <DisabledReasonButton
               type="button"
               size="sm"
-              disabled={building || !basePresent}
+              disabled={building || checking || !basePresent}
+              reason={checking ? CHECKING : null}
               onClick={onBuild}
             >
               {building ? (
@@ -567,7 +631,7 @@ function ReviewDialog({
               ) : (
                 "Build image"
               )}
-            </Button>
+            </DisabledReasonButton>
           )}
         </DialogFooter>
       </DialogContent>

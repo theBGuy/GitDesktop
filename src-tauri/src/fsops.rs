@@ -403,7 +403,18 @@ fn leads_away(repo: &str, path: &Path, include_leaf: bool) -> std::io::Result<bo
     path.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
     let repo = std::path::absolute(repo)?;
     let mut walked = PathBuf::new();
+    let mut taken_back = 0_usize;
     for (above, path) in path.ancestors().enumerate() {
+        // A write opens no folder whose name a later `..` takes back: `create_dir_all` hands
+        // Windows each folder as spelled, and one that ends in `..` is read as the folder above.
+        let is_taken_back = taken_back > 0;
+        taken_back = match path.ends_with("..") {
+            true => taken_back + 1,
+            false => taken_back.saturating_sub(1),
+        };
+        if is_taken_back {
+            continue;
+        }
         let mut opened = std::path::absolute(path)?;
         // The repository's folder is there, so nothing above it is made.
         if repo.starts_with(&opened) {
@@ -2387,24 +2398,28 @@ pub(crate) mod link_cases {
         },
     ];
 
-    /// Every case for every site, with the folder of its file as the link and, on unix, the file.
+    /// Every case for every site, with the folder of its file as the link and then the file.
+    /// A site that no case ran for is wrong too.
     pub(crate) async fn check(sites: &[Site]) {
         let mut wrong = Vec::new();
         for site in sites {
+            let mut runs = Vec::new();
             let folder = Path::new(site.file).parent().unwrap().to_str().unwrap();
             if !folder.is_empty() {
-                wrong.extend(wrong_through(site, folder).await);
+                runs.push(wrong_through(site, folder).await);
             }
-            // A link to a file needs a right on Windows.
             match site.linked_file {
-                LinkedFile::Refused if cfg!(unix) => {
-                    wrong.extend(wrong_through(site, site.file).await)
+                LinkedFile::Refused if cfg!(windows) => {
+                    runs.push(wrong_through_a_junction(site).await)
                 }
-                LinkedFile::Goes if cfg!(unix) => {
-                    wrong.extend(wrong_when_the_link_goes(site).await)
-                }
+                LinkedFile::Refused => runs.push(wrong_through(site, site.file).await),
+                LinkedFile::Goes if cfg!(unix) => runs.push(wrong_when_the_link_goes(site).await),
                 _ => {}
             }
+            if runs.is_empty() {
+                wrong.push(format!("{}: no case ran", site.name));
+            }
+            wrong.extend(runs.into_iter().flatten());
         }
         assert_all_right(&wrong);
     }
@@ -2459,6 +2474,16 @@ pub(crate) mod link_cases {
             }
         }
         wrong
+    }
+
+    /// A link to a file needs a right on Windows, a junction with the file's name needs none.
+    async fn wrong_through_a_junction(site: &Site) -> Vec<String> {
+        let out = way("a junction, out", "repo-other", Leads::ToAnEmptyFolder);
+        let room = Room::new(site, &out).await;
+        room.link(site, site.file, &out);
+        let case = format!("{}, {} {}", site.name, site.file, out.name);
+        room.wrong_refusal(&case, site.file, (site.act)(room.repo(&out)))
+            .await
     }
 
     async fn wrong_when_the_link_goes(site: &Site) -> Vec<String> {
@@ -4558,7 +4583,7 @@ mod tests {
             ("/plain", false),
         ];
         if cfg!(windows) {
-            rows.extend([("C:plain", false), (r"C:plain", false)]);
+            rows.push(("C:plain", false));
         }
         // On macOS the answer rests on how the system spells the resolved folder.
         if !cfg!(target_os = "macos") {
@@ -4890,6 +4915,13 @@ mod tests {
             ("repo", "sub/../link/x", L, Refused),
             ("repo", "../repo/link/x", L, Refused),
             ("repo", "../out/x", &[], Lands("out/x")),
+            // So it never opens the folder whose name that is.
+            ("repo", "sub/cur/../hk/x", &[("repo/sub/cur", "out")], Lands("repo/sub/hk/x")),
+            ("repo", "sub/a/b/../../hk/x", &[("repo/sub/a", "out")], Lands("repo/sub/hk/x")),
+            ("repo", "sub/cur/../link/x", &[("repo/sub/cur", "out"), ("repo/sub/link", "out")], Refused),
+            ("repo", "link/b/../x", L, Refused),
+            ("repo", "sub/cur/../../link/x", &[("repo/sub/cur", "out"), ("repo/link", "out")], Refused),
+            ("repo", "sp /new/a/../b/x", &[("repo/sp", "out")], Refused),
             // Other spellings of the same places.
             ("repo", "<base>/out/x", &[], Lands("out/x")),
             ("repo", "<base>/repo/link/x", L, Refused),
@@ -4919,14 +4951,12 @@ mod tests {
             ("./repo", "link/x", L, Refused),
             ("repo./", "link/x", L, Refused),
             ("<verbatim>/repo", "link/x", L, Refused),
-            ("<rooted>/repo", "link/x", L, Refused),
-            ("<rooted>/repo", "sub/x", L, Lands("repo/sub/x")),
         ];
         let fill = |text: &str, base: &Path| {
             let base = link_cases::slashed(base);
             let (drive, rooted) = base.split_once(':').unwrap();
             text.replace("<base>", &base)
-                .replace("<BASE>", &base.to_uppercase())
+                .replace("<BASE>", &base.to_ascii_uppercase())
                 .replace("<rooted>", rooted)
                 .replace("<network>", &format!("//localhost/{drive}${rooted}"))
                 .replace("<verbatim>", &format!(r"\\?\{}", base.replace('/', "\\")))

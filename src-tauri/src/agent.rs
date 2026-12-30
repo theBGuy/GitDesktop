@@ -2112,7 +2112,7 @@ const NOTICE_NO_SIGN_INS: &str = "noSignIns";
 const NOTICE_NO_INSTRUCTIONS: &str = "instructionsMissing";
 
 /// Code of the notice that the repository's agent Dockerfile is there and can't be used.
-const NOTICE_CUSTOM_IMAGE_UNUSED: &str = "customImageUnused";
+pub(crate) const NOTICE_CUSTOM_IMAGE_UNUSED: &str = "customImageUnused";
 
 /// Code of the notice that a permission rule blocked an Antigravity step.
 pub(crate) const NOTICE_AGY_TOOL_BLOCKED: &str = "agyToolBlocked";

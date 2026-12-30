@@ -3885,8 +3885,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `fsops::write_owner_only`, which replaces the link. A repository file the app
   writes itself (`.gitignore`, `.gitdesktop`, `.github`, a report) is checked
   first with `fsops::refuse_linked_file`, or `refuse_linked_folder` where the
-  entry itself is removed or replaced, before the first read or
-  `create_dir_all` and off the async thread (`refuse_off_thread`). A hooks folder
+  entry itself is removed or replaced, before anything is written, a folder
+  included, and off the async thread (`refuse_off_thread`). `git/conflict.rs`,
+  the discard of lines and the move to the recycle bin have stricter checks of
+  their own (`refuse_linked_path`, `linked_component`, `refuse_linked`), and
+  `replace_file_lines` has a check of its own and this one. A hooks folder
   or an ignore file that a Git setting names goes through the same check with
   its path as it stands, absolute or with a `..`: the check walks the path as the
   system opens it, so never sort such a path into "ours" or "the user's" first.

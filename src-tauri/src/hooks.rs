@@ -279,7 +279,9 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
 
 #[tauri::command]
 pub async fn git_hooks_list(repo_path: String) -> AppResult<HooksInfo> {
-    let (hooks_dir, custom, _) = resolve_hooks_dir(&repo_path).await?;
+    let (hooks_dir, custom, empty) = resolve_hooks_dir(&repo_path).await?;
+    // Git runs no hook from the folder it prints for an empty path, so a file there is none.
+    let holds = |file: &str| !empty && hooks_dir.join(file).is_file();
     let detected = detect_manager(&repo_path, &hooks_dir);
     let manager = detected.as_ref().map(|(m, _)| m.clone());
     let manager_config = detected
@@ -288,9 +290,9 @@ pub async fn git_hooks_list(repo_path: String) -> AppResult<HooksInfo> {
     let mut entries: Vec<HookEntry> = KNOWN_HOOKS
         .iter()
         .map(|(name, desc)| {
-            let active = hooks_dir.join(name).is_file();
-            let disabled = hooks_dir.join(format!("{name}.disabled")).is_file();
-            let has_sample = hooks_dir.join(format!("{name}.sample")).is_file();
+            let active = holds(name);
+            let disabled = holds(&format!("{name}.disabled"));
+            let has_sample = holds(&format!("{name}.sample"));
             let state = if active {
                 HookState::Active
             } else if disabled {
@@ -514,11 +516,15 @@ pub async fn git_run_hook_manager(
 }
 
 /// The hook's script contents — the active file if installed, else the disabled
-/// twin, else git's `.sample` as a starting point, else None.
+/// twin, else git's `.sample` as a starting point, else None. None too for an empty
+/// `core.hooksPath`, as in the list.
 #[tauri::command]
 pub async fn git_hook_read(repo_path: String, name: String) -> AppResult<Option<String>> {
     validate_hook_name(&name)?;
-    let (dir, _, _) = resolve_hooks_dir(&repo_path).await?;
+    let (dir, _, empty) = resolve_hooks_dir(&repo_path).await?;
+    if empty {
+        return Ok(None);
+    }
     for candidate in [
         dir.join(&name),
         dir.join(format!("{name}.disabled")),
@@ -586,6 +592,17 @@ impl HookWriteOutcome {
     }
 }
 
+/// The folder in which hook `name` is to be changed. Refused where git answers with the
+/// repository's own folder and runs no hook from it ([`resolve_hooks_dir`]).
+async fn hooks_dir_to_change(repo_path: &str, name: &str) -> AppResult<PathBuf> {
+    match resolve_hooks_dir(repo_path).await? {
+        (_, _, true) => Err(AppError::Command(format!(
+            "GitDesktop didn't change the {name} hook: core.hooksPath is set to an empty value, so Git runs no hooks from this repository."
+        ))),
+        (dir, _, false) => Ok(dir),
+    }
+}
+
 /// Writes (creating or replacing) a hook's script and makes it active: the file
 /// is written as `<name>` and marked executable, and any disabled twin removed (a link
 /// there, a junction included, is removed itself, never followed; a failed removal is
@@ -602,7 +619,7 @@ pub async fn git_hook_write(
     expected_managed: Option<bool>,
 ) -> AppResult<HookWriteOutcome> {
     validate_hook_name(&name)?;
-    let (dir, _, _) = resolve_hooks_dir(&repo_path).await?;
+    let dir = hooks_dir_to_change(&repo_path, &name).await?;
     if let Some(managed) =
         managed_changed(&repo_path, &dir, &name, expected_managed, "saved").await?
     {
@@ -643,7 +660,7 @@ pub async fn git_hook_set_enabled(
     expected_managed: Option<bool>,
 ) -> AppResult<HookWriteOutcome> {
     validate_hook_name(&name)?;
-    let (dir, _, _) = resolve_hooks_dir(&repo_path).await?;
+    let dir = hooks_dir_to_change(&repo_path, &name).await?;
     let (verb, act) = if enabled {
         ("enabled", "enable it")
     } else {
@@ -717,7 +734,7 @@ async fn hook_delete_core(
     trash: impl Fn(&Path) -> std::io::Result<()> + Send + 'static,
 ) -> AppResult<HookDeleteOutcome> {
     validate_hook_name(name)?;
-    let (dir, _, _) = resolve_hooks_dir(repo_path).await?;
+    let dir = hooks_dir_to_change(repo_path, name).await?;
     if let Some(managed) =
         managed_changed(repo_path, &dir, name, expected_managed, "deleted").await?
     {
@@ -4635,6 +4652,7 @@ mod tests {
             if at.is_dir() {
                 std::fs::rename(&at, &target).unwrap();
             }
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::create_dir_all(&target).unwrap();
             link(&at, &target);
         }
@@ -4665,6 +4683,70 @@ mod tests {
             assert_hooks_land(&case, &repo, &room.base.join(folder)).await;
             assert!(room.base.join("repo-other/kept").is_file(), "{case}");
         }
+    }
+
+    /// Windows takes the link's name off with the `..` after it, and never opens it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_hooks_folder_past_a_link_that_a_climb_takes_back_works() {
+        const VALUE: &str = "tools/current/../hooks";
+        let (room, repo) = room_with_hooks(VALUE, &[("repo/tools/current", "repo-other")]).await;
+        let other = room.base.join("repo-other");
+        let before = link_cases::snapshot(&other);
+        assert_hooks_land(VALUE, &repo, &room.base.join("repo/tools/hooks")).await;
+        assert_eq!(link_cases::snapshot(&other), before);
+    }
+
+    /// Git answers with the repository's own folder then, and runs no hook from it.
+    #[tokio::test]
+    async fn an_empty_hooks_path_shows_no_hook_and_refuses_a_change() {
+        const REFUSAL: &str = "GitDesktop didn't change the pre-commit hook: core.hooksPath is set to an empty value, so Git runs no hooks from this repository.";
+        let (room, repo) = room_with_hooks("", &[]).await;
+        for file in [
+            "pre-commit",
+            "pre-push",
+            "commit-msg.disabled",
+            "pre-rebase.sample",
+        ] {
+            link_cases::put(&room.base.join("repo").join(file), "the user's own");
+        }
+        let before = link_cases::snapshot(&room.base);
+        let mut wrong = Vec::new();
+        let info = git_hooks_list(repo.clone()).await.unwrap();
+        assert!(same_hooks_dir(
+            Path::new(&info.hooks_path),
+            Path::new(&repo)
+        ));
+        assert_eq!(info.entries.len(), KNOWN_HOOKS.len());
+        for entry in info.entries {
+            if !matches!(entry.state, HookState::Inactive) || entry.has_sample || entry.managed {
+                wrong.push(format!("listed: {entry:?}"));
+            }
+        }
+        for name in ["pre-commit", "commit-msg", "pre-rebase"] {
+            let read = git_hook_read(repo.clone(), name.into()).await.unwrap();
+            if read.is_some() {
+                wrong.push(format!("read {name}: {read:?}"));
+            }
+        }
+        let answers: [(&str, link_cases::Later<AppResult<()>>); 4] = [
+            ("save", Box::pin(save(repo.clone()))),
+            ("disable", Box::pin(switch(repo.clone(), false))),
+            ("enable", Box::pin(switch(repo.clone(), true))),
+            ("delete", Box::pin(delete(repo.clone()))),
+        ];
+        for (act, answer) in answers {
+            let answer = answer.await;
+            if !matches!(&answer, Err(AppError::Command(text)) if text == REFUSAL) {
+                wrong.push(format!("{act}: answered {answer:?}, not {REFUSAL:?}"));
+            }
+            let after = link_cases::snapshot(&room.base);
+            if after != before {
+                let file = after.get(Path::new("repo/pre-commit"));
+                wrong.push(format!("{act}: changed something, pre-commit is {file:?}"));
+            }
+        }
+        link_cases::assert_all_right(&wrong);
     }
 
     #[tokio::test]
