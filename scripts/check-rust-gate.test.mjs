@@ -15,7 +15,6 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   copyFileSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -3224,7 +3223,7 @@ const MATRIX_ROWS = [
   "macos-26: half=1 cache",
   "macos-26: half=2",
   "ubuntu-24.04: unsharded clippy cache",
-  "ubuntu-26.04: unsharded clippy cache fmt",
+  "ubuntu-26.04: unsharded clippy cache fmt halves",
   "ubuntu-26.04 aarch64-apple-darwin: clippy",
 ];
 // Each step that tests or lints, with the matrix key that turns it on and the env it sets.
@@ -3251,6 +3250,11 @@ const MATRIX_STEPS = [
     `cargo nextest run ${MANIFEST} --no-fail-fast -E 'test(/^git::runner::/)'`,
   ],
   ["Run tests", "matrix.unsharded", `cargo test ${MANIFEST}`],
+  [
+    "Compare the macOS halves with the full list of tests",
+    "matrix.halves",
+    "bash src-tauri/compare-test-halves.sh",
+  ],
   [
     "Run clippy",
     "matrix.clippy",
@@ -3476,7 +3480,9 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       text
         .split("\n")
         .filter((line) =>
-          / (?:clippy|cache|unsharded|launcher|fmt|target|half): /.test(line),
+          / (?:clippy|cache|unsharded|launcher|fmt|target|half|halves): /.test(
+            line,
+          ),
         )
         .map((line) => [
           edit(text, swap(text, `${line}\n`, "")),
@@ -3673,9 +3679,6 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
 
 const HALF_TAG = /^#\[cfg\(not\(test_half = "([12])"\)\)\]$/;
 const TESTS_MOD = /^(?:pub(?:\([^)]*\))? )?mod \w*tests(?: \{|;)$/;
-// lib.rs's test that the build script leaves a half out only when asked.
-const HALF_CHECK =
-  '        let left_out = [cfg!(test_half = "1"), cfg!(test_half = "2")];';
 
 /** Every source file of the app's crate, by its path under src-tauri/src. */
 function crateSources() {
@@ -3690,24 +3693,19 @@ function crateSources() {
   );
 }
 
-/** Each macOS row leaves out the test modules tagged for it. A test is lost when
- *  both rows leave it out, by two tags on one module or by a tag inside a module
- *  that has the other one, so a tag has one shape and place: at column 0, right
- *  above the `#[cfg(test)]` of a module whose name ends in `tests`, in a file
- *  whose path holds no such name, since a tagged module's own files do. The rows
- *  also pass `--lib`, so only the library's tests run there, and a Cargo config
- *  that set `GD_TEST_HALF` would give both the same half. Not seen: a file that
- *  a tagged module takes in by `include!` or `#[path]`. */
-function pinHalfTags(files, manifest, configs = "") {
-  assert.ok(!/gd_test_half/i.test(configs), "half set in a Cargo config");
-  const lib = (files.get("lib.rs") ?? "").split(/\r?\n/);
-  assert.ok(lib.includes(HALF_CHECK), "half check: not in lib.rs");
+/** Each macOS row leaves out the test modules tagged for it, and a test that both
+ *  leave out is lost. src-tauri/compare-test-halves.sh finds one by building both
+ *  halves on Linux, so this holds the tags to one shape and place for the tests
+ *  that Linux doesn't compile: at column 0, right above the `#[cfg(test)]` of a
+ *  module whose name ends in `tests`, in a file whose path holds no such name,
+ *  since a tagged module's own files do. The programs under bin/ hold no tests:
+ *  no job turns on the feature that builds them for `cargo test`. */
+function pinHalfTags(files) {
   const tagged = new Set();
   for (const [path, text] of files) {
     const lines = text.split(/\r?\n/);
     for (const [i, line] of lines.entries()) {
       if (!/\btest_half\b/.test(line) || /^\s*\/\//.test(line)) continue;
-      if (path === "lib.rs" && line === HALF_CHECK) continue;
       const at = `${path}:${i + 1}`;
       const tag = HALF_TAG.exec(line);
       assert.ok(tag, `half tag shape: ${at}: ${line}`);
@@ -3719,72 +3717,31 @@ function pinHalfTags(files, manifest, configs = "") {
         !/tests(?:\/|\.rs$)/.test(path),
         `half tag place: ${at}: in a test module's file`,
       );
-      let above = i;
-      while (/^(?:#|\/\/)/.test(lines[above - 1] ?? "")) above -= 1;
-      assert.ok(
-        !/\bpath\s*=/.test(lines.slice(above, i).join("\n")),
-        `half tag place: ${at}: on a #[path] module`,
-      );
       tagged.add(tag[1]);
     }
   }
   assert.deepEqual([...tagged].sort(), ["1", "2"], "half tags: both halves");
-  const code = (path) =>
-    (files.get(path) ?? "").replace(/^\s*\/\/.*$/gm, "").replaceAll("\r", "");
-  assert.ok(
-    !/\b(?:mod|include|test)\b/.test(code("main.rs")),
-    "tests outside the library: main.rs",
-  );
-  for (const path of [...files.keys()].filter((p) => p.startsWith("bin/"))) {
-    assert.ok(
-      !/\btest\b/.test(code(path)),
-      `tests outside the library: ${path}`,
-    );
+  for (const [path, text] of files) {
+    if (!path.startsWith("bin/")) continue;
+    const code = text.replace(/^\s*\/\/.*$/gm, "");
+    assert.ok(!/\btest\b/.test(code), `tests that no job runs: ${path}`);
   }
-  assert.ok(
-    !/^\s*\[\[test\]\]/m.test(manifest),
-    "tests outside the library: [[test]] in Cargo.toml",
-  );
 }
 
-test("P13 a half tag never drops a test from both macOS rows", () => {
-  const sources = crateSources();
-  const crate = new URL("../src-tauri/", import.meta.url);
-  const configs = ["../.cargo/", ".cargo/"]
-    .flatMap((dir) => [`${dir}config.toml`, `${dir}config`])
-    .map((path) => new URL(path, crate))
-    .filter((path) => existsSync(path))
-    .map((path) => readFileSync(path, "utf8"));
-  pinHalfTags(
-    sources,
-    readFileSync(new URL("Cargo.toml", crate), "utf8"),
-    configs.join("\n"),
-  );
-  assert.ok(sources.has("main.rs"), "main.rs is read");
-  assert.ok(!readdirSync(crate).includes("tests"), "src-tauri/tests");
+test("P13 a half tag has one shape and place", () => {
+  pinHalfTags(crateSources());
   const tag = (half) => `#[cfg(not(test_half = "${half}"))]\n`;
   const mod = "#[cfg(test)]\nmod tests {\n}\n";
   const base = {
     "a.rs": `fn a() {}\n${tag(1)}${mod}`,
     "b/mod.rs": `// on test_half\n${tag(2)}#[cfg(test)]\npub(crate) mod tests;\n`,
     "b/tests/mod.rs": "mod inner;\nfn test_half_way() {}\n",
-    "bin/x.rs": "fn main() {}\n",
-    "lib.rs": `mod a;\n${HALF_CHECK}\n`,
-    "main.rs": "// A test.\nfn main() {}\n",
+    "bin/x.rs": "// A test.\nfn main() {}\n",
   };
-  const pin = (change, manifest = "[lib]\n", configs = "") =>
-    pinHalfTags(
-      new Map(Object.entries({ ...base, ...change })),
-      manifest,
-      configs,
-    );
+  const pin = (change) =>
+    pinHalfTags(new Map(Object.entries({ ...base, ...change })));
   pin({});
   pin({ "a.rs": base["a.rs"].replaceAll("\n", "\r\n") });
-  assert.throws(() => pin({}, "[[test]]\n"), /Cargo\.toml/);
-  assert.throws(
-    () => pin({}, undefined, '[env]\nGD_TEST_HALF = "1"\n'),
-    /in a Cargo config/,
-  );
   for (const [path, text, pattern] of [
     ["a.rs", `#[cfg(test_half = "1")]\n${mod}`, /^half tag shape: a\.rs:1/],
     ["a.rs", `${tag(3)}${mod}`, /^half tag shape/],
@@ -3799,32 +3756,73 @@ test("P13 a half tag never drops a test from both macOS rows", () => {
     ["a.rs", `${tag(1)}mod live {\n}\n`, /: not above/],
     ["a.rs", `${tag(1)}#[cfg(test)]\nfn tests() {}\n`, /: not above/],
     ["a.rs", `${tag(1)}#[cfg(test)]\nmod fixtures {\n}\n`, /: not above/],
-    // Inside a tagged module, however its file is reached.
     ["b/tests/mod.rs", `${tag(1)}${mod}`, /: in a test module's file$/],
     ["b/tests.rs", `${tag(1)}${mod}`, /: in a test module's file$/],
     ["a/tests/big.rs", `${tag(2)}${mod}`, /: in a test module's file$/],
-    ["a/lib/more_tests.rs", `${tag(2)}${mod}`, /: in a test module's file$/],
-    [
-      "a.rs",
-      `#[path = "y.rs"]\n// note\n${tag(1)}${mod}`,
-      /^half tag place: a\.rs:3: on a #\[path\] module$/,
-    ],
-    [
-      "a.rs",
-      `#[cfg_attr(test, path = "y.rs")]\n${tag(1)}${mod}`,
-      /: on a #\[path\] module$/,
-    ],
     ["a.rs", "fn a() {}\n", /^half tags: both halves/],
-    ["lib.rs", "mod a;\n", /^half check/],
-    ["main.rs", "mod cli;\nfn main() {}\n", /library: main\.rs$/],
-    ["main.rs", 'include!("t.rs");\nfn main() {}\n', /library: main\.rs$/],
-    ["main.rs", "#[test]\nfn t() {}\n", /library: main\.rs$/],
-    ["bin/x.rs", "#[tokio::test]\nasync fn t() {}\n", /library: bin\/x\.rs$/],
+    [
+      "bin/x.rs",
+      "#[tokio::test]\nasync fn t() {}\n",
+      /^tests that no job runs/,
+    ],
   ]) {
     assert.throws(
       () => pin({ [path]: text }),
       (err) => pattern.test(err.message),
       `${path}: ${text}`,
     );
+  }
+});
+
+const COMPARE = fileURLToPath(
+  new URL("../src-tauri/compare-test-halves.sh", import.meta.url),
+);
+// Lists the names in ALL, HALF_1 or HALF_2, as the build asked for would.
+const LISTING_CARGO = `#!/bin/bash
+list=ALL want="--lib --bins --tests"
+if [ -n "$GD_TEST_HALF" ]; then list=HALF_$GD_TEST_HALF want=--lib; fi
+[ "$*" = "test --manifest-path Cargo.toml $want -- --list --format terse" ] || exit 9
+[ "\${!list}" != fail ] || exit 101
+for name in \${!list}; do echo "$name: test"; done
+echo "0 tests, 0 benchmarks"
+`;
+
+test("P14 the comparison refuses a test that neither macOS half holds", {
+  skip: process.platform !== "linux" && "needs bash for a fake cargo",
+}, () => {
+  const bin = join(root, "listing-cargo");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "cargo"), LISTING_CARGO, { mode: 0o755 });
+  const compare = (ALL, HALF_1, HALF_2, more) => {
+    const { status, stdout } = spawnSync("bash", [COMPARE, "Cargo.toml"], {
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        ALL,
+        HALF_1,
+        HALF_2,
+        ...more,
+      },
+      encoding: "utf8",
+    });
+    return { status, stdout };
+  };
+  assert.deepEqual(compare("b a c", "a c", "c b"), {
+    status: 0,
+    stdout: "tests: 3 in all, 2 in half 1, 2 in half 2\n",
+  });
+  assert.equal(compare("a b c", "a c", "b c", { GD_TEST_HALF: "1" }).status, 0);
+  for (const [lists, status, pattern] of [
+    [["a b c d", "a c", "b c"], 1, /^in neither half: d$/m],
+    // main's own `a`, beside the library's.
+    [["a a b c", "a c", "b c"], 1, /^in neither half: a$/m],
+    [["a c", "a", "b c"], 1, /^only in a half: b$/m],
+    [["a b", "a b", "a b"], 1, /^::error::half 1 leaves no test out$/m],
+    [["", "", ""], 1, /^::error::half 2 leaves no test out$/m],
+    [["fail", "a", "b"], 101, /^$/],
+    [["a b", "a", "fail"], 101, /^$/],
+  ]) {
+    const result = compare(...lists);
+    assert.equal(result.status, status, lists.join(" | "));
+    assert.match(result.stdout, pattern);
   }
 });

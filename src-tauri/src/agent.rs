@@ -10380,7 +10380,7 @@ mod child_env_tests {
 
 #[cfg(not(test_half = "2"))]
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::source_scan::{first_failing, spliced, stripped_code, stripped_fn_body};
 

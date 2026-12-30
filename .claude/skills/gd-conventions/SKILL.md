@@ -169,8 +169,9 @@ the length of the run; its exit code is the suite's.
   a new test module of 500 lines or more a tag for either half, unless a module
   around it has one; without a tag it runs on both Macs, which costs time and
   drops nothing. A helper that tests elsewhere in the crate use belongs outside a
-  tagged module, or the other half doesn't compile, and no job but a macOS one
-  builds the halves. To build one, from Git Bash or on a Mac:
+  tagged module, or the other half doesn't compile. The ubuntu-26.04 job builds
+  both halves and fails on a test that neither holds
+  (`src-tauri/compare-test-halves.sh`). To build one, from Git Bash or on a Mac:
   `GD_TEST_HALF=1 cargo test --manifest-path src-tauri/Cargo.toml --lib <module>::`.
 
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,

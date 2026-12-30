@@ -204,6 +204,7 @@ jobs:
             clippy: true
             cache: true
             fmt: true
+            halves: true
           - platform: ubuntu-26.04
             name: lint (macOS code, on ubuntu-26.04)
             target: aarch64-apple-darwin
@@ -374,3 +375,8 @@ jobs:
       - name: Run clippy (release-gated code)
         if: matrix.clippy
         run: cargo clippy --release ${{ matrix.target && format('--target {0} ', matrix.target) || '' }}--manifest-path src-tauri/Cargo.toml --features terminal-launcher -- -D warnings
+
+      # Last, so that a difference doesn't hide what clippy says.
+      - name: Compare the macOS halves with the full list of tests
+        if: matrix.halves
+        run: bash src-tauri/compare-test-halves.sh

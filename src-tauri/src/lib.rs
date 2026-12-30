@@ -991,15 +991,3 @@ pub fn run() {
             }
         });
 }
-
-#[cfg(test)]
-mod half_switch_tests {
-    /// A half is left out only when `GD_TEST_HALF` asked for it: a default in the build
-    /// script, or the cfg set another way, would drop the tagged test modules unseen.
-    #[test]
-    fn a_half_is_left_out_only_when_asked() {
-        let left_out = [cfg!(test_half = "1"), cfg!(test_half = "2")];
-        let asked = option_env!("GD_TEST_HALF");
-        assert_eq!(left_out, [asked == Some("1"), asked == Some("2")]);
-    }
-}
