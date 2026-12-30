@@ -3678,7 +3678,9 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
 });
 
 const HALF_TAG = /^#\[cfg\(not\(test_half = "([12])"\)\)\]$/;
-const NAMED_FILE = /^\s*(?:#!?\[(?:path|cfg_attr\b[^\]]*\bpath)\s*=|include!)/m;
+const NAMED_FILE =
+  /^\s*(?:#!?\[(?:path|cfg_attr\b[^\]]*\bpath)\b[^\]"]*=|(?:[\w:]+::)?include!)/m;
+const LAUNCHER = "bin/gitdesktop-cli.rs";
 const TESTS_MOD = /^(?:pub(?:\([^)]*\))? )?mod \w*tests(?: \{|;)$/;
 
 /** Every source file of the app's crate, by its path under src-tauri/src. */
@@ -3731,13 +3733,16 @@ function pinHalfTags(files) {
 /** The macOS jobs run the library's tests alone, so the crate holds none elsewhere.
  *  Its programs are main.rs and the launcher in bin/, which no job builds for
  *  `cargo test`; it has no tests folder, and main.rs declares no module, whose
- *  file would pass for one of the library's here. */
+ *  file would pass for one of the library's here. This and the check above read
+ *  text, for plain mistakes: a layout made to hide a test can still pass them. */
 function pinLibraryTests(files, manifest, folder) {
   const targets = manifest.match(
     /^[ \t]*(?:\[[ \t]*\[|(?:bin|test)[ \t]*=).*$/gm,
   );
   assert.deepEqual(targets, ["[[bin]]"], "programs beside the launcher");
   assert.ok(!folder.includes("tests"), "a tests folder");
+  const programs = [...files.keys()].filter((path) => path.startsWith("bin/"));
+  assert.deepEqual(programs, [LAUNCHER], "programs beside the launcher");
   for (const [path, text] of files) {
     if (path !== "main.rs" && !path.startsWith("bin/")) continue;
     const code = text.replace(/^\s*\/\/.*$/gm, "");
@@ -3790,6 +3795,12 @@ test("P13 a half tag has one shape and place", () => {
       /^a file named by hand: c\.rs$/,
     ],
     ["c.rs", 'include!("x.rs");\n', /^a file named by hand: c\.rs$/],
+    ["c.rs", 'std::include!("x.rs");\n', /^a file named by hand: c\.rs$/],
+    [
+      "c.rs",
+      '#[path /* note */ = "x.rs"]\nmod x;\n',
+      /^a file named by hand: c\.rs$/,
+    ],
   ]) {
     assert.throws(
       () => pin({ [path]: text }),
@@ -3808,7 +3819,7 @@ test("P13 the crate's tests are the library's", () => {
   );
   const base = {
     "a.rs": "#[test]\nfn t() {}\n",
-    "bin/x.rs": "// A test.\nmod a;\nfn main() {}\n",
+    [LAUNCHER]: "// A test.\nmod a;\nfn main() {}\n",
     "main.rs": "// A test.\nuse x_lib::run;\nfn main() {}\n",
   };
   const launcher = '[lib]\nname = "x_lib"\n[[bin]]\nname = "x"\n';
@@ -3830,8 +3841,12 @@ test("P13 the crate's tests are the library's", () => {
       /^tests outside the library: main\.rs$/,
     ],
     [
-      [{ "bin/x.rs": "#[tokio::test]\nasync fn t() {}\n" }],
-      /^tests outside the library: bin\/x\.rs$/,
+      [{ [LAUNCHER]: "#[tokio::test]\nasync fn t() {}\n" }],
+      /^tests outside the library: bin\/gitdesktop-cli\.rs$/,
+    ],
+    [
+      [{ "bin/probe.rs": '#[path = "../a.rs"]\nmod a;\nfn main() {}\n' }],
+      /^programs beside/,
     ],
     [[{}, `${launcher}[[ test ]]\nname = "t"\n`], /^programs beside/],
     [[{}, `${launcher}  [[bin]]\nname = "y"\n`], /^programs beside/],
