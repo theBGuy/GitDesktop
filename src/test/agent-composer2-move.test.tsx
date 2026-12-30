@@ -325,7 +325,7 @@ describe("“Use another agent”", () => {
       drawComposer([planSession("a", { record: { permission } })]);
 
     it.each(["askAll", "editFreely", "auto"] as const)(
-      "asks once on Windows at %s, and says only that it stays offline",
+      "asks once on Windows at %s, and shows only the note about going offline",
       async (permission) => {
         const { user } = await at(permission);
         agentsSay(windows);

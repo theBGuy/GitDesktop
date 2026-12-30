@@ -392,7 +392,8 @@ fn not_begun(
 }
 
 /// Whether settings outside GitDesktop's hand can skip a question. In a container they are
-/// out of reach, so they count as doing it.
+/// out of reach, so they count as doing it. The repository's count only at Edit: everywhere
+/// else `launch_args` starts Claude with the user's alone.
 async fn has_own_rules(launch: &Launch, settings: &TurnSettings) -> bool {
     if launch.container.is_some() {
         return true;
@@ -405,10 +406,11 @@ async fn has_own_rules(launch: &Launch, settings: &TurnSettings) -> bool {
     let moved = moved.or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR"));
     let user = moved
         .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
+        // Claude looks a relative one up from its own folder (measured on 2.1.354).
+        .map(|folder| settings.cwd.join(folder))
         .or_else(|| Some(dirs::home_dir()?.join(".claude")));
-    let cwd = settings.cwd.clone();
-    let search = move || own_rules::may_skip_asking(&cwd, user.as_deref());
+    let cwd = (settings.access == Access::Edit).then(|| settings.cwd.clone());
+    let search = move || own_rules::may_skip_asking(cwd.as_deref(), user.as_deref());
     tokio::task::spawn_blocking(search).await.unwrap_or(true)
 }
 

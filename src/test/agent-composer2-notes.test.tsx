@@ -284,7 +284,7 @@ describe("what Codex says about its sandbox", () => {
     },
   );
 
-  it("keeps only the part about lowering it at Never asks", async () => {
+  it("leaves out the notes about the sandbox at Never asks", async () => {
     const { user } = await form("full");
     for (const text of [OFFLINE, SLOW, STOPS, RULES])
       expect(screen.queryByText(text)).toBeNull();
@@ -293,7 +293,7 @@ describe("what Codex says about its sandbox", () => {
   });
 
   it.each(["Research", "Plan"])(
-    "in %s says only that it stays offline, whatever was picked before",
+    "in %s shows only the note about going offline, whatever was picked before",
     async (level) => {
       const { user } = await form("full");
       await press(user, level);
