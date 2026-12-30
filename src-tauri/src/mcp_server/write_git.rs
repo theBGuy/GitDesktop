@@ -1283,7 +1283,9 @@ impl GitDesktopMcp {
         description = "Merge a branch INTO the current branch in the bound repository. `squash` \
                        leaves the combined changes staged (no merge commit); `no_ff` forces a \
                        merge commit; `strategy` (\"ours\"/\"theirs\") auto-resolves conflicting \
-                       hunks. Real conflicts leave the repo in a normal merge-conflict state. \
+                       hunks. Real conflicts leave the merge in progress; it can't be aborted \
+                       through these tools, so ask the user to abort it in GitDesktop. With \
+                       `squash` they leave conflicted files but no merge in progress. \
                        Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -1330,7 +1332,9 @@ impl GitDesktopMcp {
         description = "Revert a commit by SHA in the bound repository — creates a new commit that \
                        undoes it (history is preserved, nothing is lost). A merge commit needs \
                        `mainline`: the 1-based parent whose side is kept (git's `-m`; 1 is the \
-                       usual choice). Without it git refuses a merge. Requires --allow-git-write.",
+                       usual choice). Without it git refuses a merge. A conflict leaves the \
+                       revert in progress; it can't be aborted through these tools, so ask the \
+                       user to abort it in GitDesktop. Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn revert_commit(
@@ -1357,8 +1361,9 @@ impl GitDesktopMcp {
                        present is skipped and returns false; a skip that itself fails returns \
                        an error). A merge commit needs `mainline`: \
                        the 1-based parent its changes are taken relative to (git's `-m`; 1 is \
-                       the usual choice). Without it git refuses a merge. Requires \
-                       --allow-git-write.",
+                       the usual choice). Without it git refuses a merge. A conflict leaves the \
+                       cherry-pick in progress; it can't be aborted through these tools, so ask \
+                       the user to abort it in GitDesktop. Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn cherry_pick(
@@ -1533,7 +1538,15 @@ impl GitDesktopMcp {
     #[tool(
         description = "Discard EVERY uncommitted change in the bound repository — tracked changes \
                        are hard-reset to HEAD and untracked files go to the OS recycle bin. All \
-                       uncommitted work is LOST. Requires --allow-git-write AND --allow-destructive.",
+                       uncommitted work is LOST. Refused, with nothing changed, while a merge, \
+                       rebase (one paused at an edit included), cherry-pick or revert is in \
+                       progress, or while git am is applying patches (finish or abort it first — \
+                       retrying won't help). Staging the resolved files and committing them \
+                       finishes a merge, or a cherry-pick or revert of one commit (unless the \
+                       resolution leaves nothing to commit); anything else is continued or \
+                       aborted in GitDesktop or with git in a terminal, for git am in a terminal \
+                       only. Also refuses, discarding nothing, when Git's folder can't be \
+                       resolved. Requires --allow-git-write AND --allow-destructive.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn discard_all_changes(&self) -> Result<CallToolResult, McpError> {
@@ -2409,6 +2422,47 @@ mod tests {
         git(repo, &["config", "core.autocrlf", "false"]).await;
         git(repo, &["config", "user.email", "t@t.local"]).await;
         git(repo, &["config", "user.name", "T"]).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_changes_is_refused_during_a_merge() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-mcp-discard-merge-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let file = dir.path().join("a.txt");
+        git(repo, &["init", "-q", "-b", "main"]).await;
+        configure(repo).await;
+        std::fs::write(&file, "base\n").unwrap();
+        git(repo, &["add", "a.txt"]).await;
+        git(repo, &["commit", "-qm", "base"]).await;
+        git(repo, &["switch", "-qc", "side"]).await;
+        std::fs::write(&file, "side\n").unwrap();
+        git(repo, &["commit", "-qam", "side"]).await;
+        git(repo, &["switch", "-q", "main"]).await;
+        std::fs::write(&file, "main\n").unwrap();
+        git(repo, &["commit", "-qam", "main"]).await;
+        let hang_guard = crate::git::runner::TEST_GIT_HANG_GUARD;
+        crate::git::runner::run_git_raw(Some(repo), &["merge", "side"], hang_guard)
+            .await
+            .unwrap();
+        let merge_head = dir.path().join(".git/MERGE_HEAD");
+        let read = || [&merge_head, &file].map(|path| std::fs::read(path).unwrap());
+        let before = read();
+        let status = git(repo, &["status", "--porcelain"]).await;
+        assert_eq!(status, "UU a.txt\n");
+
+        let h = GitDesktopMcp::with_options(repo.to_string(), false, false, true, true);
+        let err = h
+            .discard_all_changes()
+            .await
+            .expect_err("a merge in progress must refuse the discard");
+        let refusal =
+            "Can't discard all changes while a merge is in progress. Finish or abort it first.";
+        assert!(err.message.contains(refusal), "{}", err.message);
+        assert_eq!(read(), before);
+        assert_eq!(git(repo, &["status", "--porcelain"]).await, status);
     }
 
     #[tokio::test]

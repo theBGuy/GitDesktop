@@ -73,6 +73,7 @@ const REBASE_STOP_TEXT: Record<RebaseStop, string> = {
   break: "Rebase paused at a break — Continue when you're ready.",
   edit: REBASE_STOPPED,
   merge: REBASE_STOPPED,
+  am: REBASE_STOPPED,
   other: REBASE_STOPPED,
 };
 
