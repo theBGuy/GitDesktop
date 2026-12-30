@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { KeptRepositoryView } from "@/features/repository/KeptRepositoryView";
 import { RepositoryView } from "@/features/repository/RepositoryView";
@@ -9,9 +10,25 @@ import { useUiStore } from "@/lib/stores/ui";
 
 /** A module whose every export is an inert component or hook; `sidebar`
  *  holds the setting the view reads. */
-const { stub, sidebar, mounts } = vi.hoisted(() => ({
+const { stub, sidebar, mounts, running, watcher } = vi.hoisted(() => ({
   sidebar: { collapsed: true },
   mounts: { count: 0, box: 0, dialog: 0, header: 0 },
+  /** The pollers and sweeps running now, one entry per instance. */
+  running: [] as string[],
+  /** A module like `stub`'s whose hook `name` counts itself while it runs. */
+  watcher: (name: string) =>
+    new Proxy(
+      {},
+      {
+        get: (_, key) => {
+          if (key === name) return () => useRunning(name);
+          return key === "then" || typeof key === "symbol"
+            ? undefined
+            : () => null;
+        },
+        has: () => true,
+      },
+    ),
   stub: () =>
     new Proxy(
       {},
@@ -49,7 +66,9 @@ vi.mock("@/features/actions/run-slots", async () => {
     },
   };
 });
-vi.mock("@/features/actions/useRunNotifications", stub);
+vi.mock("@/features/actions/useRunNotifications", () =>
+  watcher("useRunNotifications"),
+);
 vi.mock("@/features/code-todos/CodeTodoDetailView", stub);
 vi.mock("@/features/code-todos/CodeTodosPanel", stub);
 vi.mock("@/features/commit/CommitBox", async () => {
@@ -115,8 +134,10 @@ vi.mock("@/features/pulls/CreateLocalPrDialog", stub);
 vi.mock("@/features/pulls/LocalPrView", stub);
 vi.mock("@/features/pulls/PullRequestsPanel", stub);
 vi.mock("@/features/pulls/RemotePrView", stub);
-vi.mock("@/features/pulls/useCleanupResolveWorktrees", stub);
-vi.mock("@/features/pulls/useWatchPrHeads", stub);
+vi.mock("@/features/pulls/useCleanupResolveWorktrees", () =>
+  watcher("useCleanupResolveWorktrees"),
+);
+vi.mock("@/features/pulls/useWatchPrHeads", () => watcher("useWatchPrHeads"));
 vi.mock("@/features/scripts/RunTaskPicker", stub);
 vi.mock("@/features/scripts/TaskRunConfirm", stub);
 vi.mock("@/features/scripts/TaskRunView", stub);
@@ -141,9 +162,22 @@ vi.mock("@/features/repository/RepoHeader", async () => {
   };
 });
 vi.mock("@/features/repository/use-nav-lens-sync", stub);
-vi.mock("@/features/repository/usePrNotifications", stub);
-vi.mock("@/features/repository/useRepoVisibilityProbe", stub);
+vi.mock("@/features/repository/usePrNotifications", () =>
+  watcher("usePrNotifications"),
+);
+vi.mock("@/features/repository/useRepoVisibilityProbe", () =>
+  watcher("useRepoVisibilityProbe"),
+);
 vi.mock("@/features/repository/WorktreeRemovalBanner", stub);
+
+function useRunning(name: string) {
+  useEffect(() => {
+    running.push(name);
+    return () => {
+      running.splice(running.indexOf(name), 1);
+    };
+  }, [name]);
+}
 
 const A = "C:/Repos/A";
 const B = "C:/Repos/B";
@@ -244,7 +278,7 @@ describe("RepositoryView: the commit surfaces per repository visit", () => {
 });
 
 describe("RepositoryView: under the user guide and back", () => {
-  it("starts the header over and keeps the open tab's panels", () => {
+  function openKept() {
     act(() => {
       useUiStore.setState({
         view: "repo",
@@ -259,6 +293,26 @@ describe("RepositoryView: under the user guide and back", () => {
         <KeptRepositoryView />
       </QueryClientProvider>,
     );
+  }
+
+  it("runs each poller and sweep once while shown, and none meanwhile", () => {
+    const each = [
+      "useCleanupResolveWorktrees",
+      "usePrNotifications",
+      "useRepoVisibilityProbe",
+      "useRunNotifications",
+      "useWatchPrHeads",
+    ];
+    openKept();
+    expect([...running].sort()).toEqual(each);
+    act(() => useUiStore.getState().openHelp());
+    expect(running).toEqual([]);
+    act(() => useUiStore.getState().closeHelp());
+    expect([...running].sort()).toEqual(each);
+  });
+
+  it("starts the header over and keeps the open tab's panels", () => {
+    openKept();
     const slots = screen.getByTestId("run-slots");
     const header = Number(screen.getByTestId("header").textContent);
     act(() => useUiStore.getState().openHelp());

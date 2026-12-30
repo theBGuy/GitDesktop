@@ -9,8 +9,8 @@ import { useRepoVisibilityProbe } from "./useRepoVisibilityProbe";
  * The open repository's pollers and start-up sweeps, one instance across repository
  * switches. Mounted beside the repository screen while it is shown, never inside the
  * part the user guide keeps: each takes a mount for a fresh start (a poll's baseline,
- * the branch tips it may act on), so a kept one would report everything that happened
- * under the guide at once. Renders nothing.
+ * the branch tips it may act on, a sweep's one run). With a kept baseline, everything
+ * that happened under the guide would be reported at once. Renders nothing.
  */
 export function RepositoryWatchers() {
   const repoPath = useUiStore((s) => s.repoPath);

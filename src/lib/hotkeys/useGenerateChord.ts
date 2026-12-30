@@ -54,8 +54,8 @@ export interface GenerateAction {
  *
  * Two kinds of rebind are declined rather than swallowed, mirroring the guards
  * the global listener applies to the same keystroke. In a text field: any
- * binding `firesInEditable` refuses (a bare or shift-only key other than a
- * function key, a native editing combo such as mod+z). In a menu, menubar, or
+ * binding `firesInEditable` refuses (Shift+F10, any other bare or shift-only key
+ * but a function key, an editing combo such as mod+z). In a menu, menubar, or
  * select trigger: a binding carrying no real modifier whose key is a character,
  * which is all those surfaces consume. Nothing generates behind a
  * dialog in either case, because the global listener declines exactly the same

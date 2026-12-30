@@ -768,10 +768,10 @@ export function RepositoryView({ stay = 0 }: { stay?: number }) {
       <WorktreeRemovalBanner repoPath={repoPath} />
       <PublishPendingBanner repoPath={repoPath} />
       <PrCreateBanner repoPath={repoPath} />
-      {/* Outside every TabPanel: a hidden tab's <Activity> pauses effects, and
-          the log must follow HEAD for readers on whichever tab is shown. */}
+      {/* Outside the tabs' own panels: a hidden tab's <Activity> pauses effects,
+          and the log must follow HEAD for readers on whichever tab is shown. */}
       <StatusLogSync key={repoPath} repoPath={repoPath} />
-      {/* Outside every TabPanel, so a hidden tab never drops the app-level
+      {/* Outside the tabs' own panels, so a hidden tab never drops the app-level
           create entries; their fallback tier, not this position, lets a
           panel's own enabled entry take the action. */}
       <AppCreateHotkeys repoPath={repoPath} />

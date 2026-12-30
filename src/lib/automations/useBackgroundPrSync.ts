@@ -35,8 +35,9 @@ import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
  * behind an explicit rule and an empty-recents early-exit.
  *
  * Active-repo exclusion: the repo open in the app is SKIPPED, because
- * RepositoryWatchers' `usePrNotifications` poller already covers it (with the OS
- * notifications this hook deliberately omits).
+ * RepositoryWatchers' `usePrNotifications` poller covers it (with the OS
+ * notifications this hook deliberately omits) while its screen is shown. Under
+ * another screen (Settings, the guide) nothing polls it until the return.
  *
  * Hidden-tab hand-off: a repo whose hidden-tab watcher's PR poll answered within
  * `WATCH_COVER_MS` stands down here only when the watcher's folder, looked up as

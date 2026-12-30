@@ -1447,7 +1447,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   rendering is reported through `setNavHiddenTabs`. The history is a list of
   segments, one per stretch of one repository under one lens, and
   `useNavLensSync` re-seeds the current segment alone when the live lens
-  differs. A repository change
+  differs from the one that segment was recorded under. A repository change
   empties it, unless the landing re-points the departing repository tab or
   restores a tab's saved place (both below), or is a navigator landing
   that passes `carryHistory: true` (the board's card opens, the Activity
@@ -1638,7 +1638,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   unmounting it (`KeptRepositoryView`), so a half-written comment survives F1;
   any other screen, and a return to another visit, unmounts it. The header
   mounts anew on the return; the banners and the hoisted dialogs get the same
-  `<Activity>` hide as the panels. A poller or sweep that takes a mount for a
+  `<Activity>` hide as the panels, but their floating UI stays at `<body>`
+  (`ScreenPanel` publishes no portal target), so a raw `Popover.Portal` in the
+  header needs no container. A poller or sweep that takes a mount for a
   fresh start goes in `RepositoryWatchers`, which the guide unmounts, never in
   `RepositoryView`. A panel tells repository visits apart through
   `UiState.repoVisit`, which every `crossRepoReset` advances, read

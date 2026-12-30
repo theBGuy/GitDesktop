@@ -402,6 +402,23 @@ describe("Settings → Keyboard recording ignores a held key", () => {
     },
   );
 
+  // The recorder stops the press short of the reload guard, so it prevents it itself.
+  it.each([
+    ["F5", "{F5}", "f5"],
+    ["Ctrl+R", "{Control>}r{/Control}", "mod+r"],
+  ])("%s is recorded without reloading the app", async (_, keys, binding) => {
+    await recordGoBack();
+    const pressed: KeyboardEvent[] = [];
+    const record = (e: KeyboardEvent) => pressed.push(e);
+    document.addEventListener("keydown", record, true);
+    window.addEventListener("keydown", record, true);
+    await userEvent.setup().keyboard(keys);
+    document.removeEventListener("keydown", record, true);
+    window.removeEventListener("keydown", record, true);
+    expect(pressed.at(-1)?.defaultPrevented).toBe(true);
+    expect(hotkeys()["go-back"]).toBe(binding);
+  });
+
   it("a fresh Escape cancels and a fresh Backspace unbinds", async () => {
     const row = await recordGoBack();
     expect(fireEvent.keyDown(row, { key: "Escape" })).toBe(false);

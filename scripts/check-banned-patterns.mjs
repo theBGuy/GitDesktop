@@ -6548,7 +6548,12 @@ export const CHECKS = [
     // allowlist works per file rather than per occurrence.
     appliesTo: () => true,
     scan: perLine(ACTIVITY_JSX_RE),
-    allowlist: ["src/features/repository/TabPanel.tsx"],
+    allowlist: [
+      "src/features/repository/TabPanel.tsx",
+      // The whole repository screen under the user guide, not a tab: it pairs with
+      // PanelActivityBoundary alone, so its floating UI stays at <body>.
+      "src/features/repository/ScreenPanel.tsx",
+    ],
     message:
       "a tab panel's <Activity> must be paired with PanelPortalBoundary and PanelActivityBoundary, or its dialogs and popups strand over the wrong tab — render TabPanel (src/features/repository/TabPanel.tsx) rather than a second <Activity>, or extend the allowlist deliberately for a non-tab Activity",
   },

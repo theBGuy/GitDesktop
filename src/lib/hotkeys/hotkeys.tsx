@@ -129,8 +129,9 @@ export function useHotkeysListener() {
   const owners = useChordOwners();
 
   const onKeyDown = useEffectEvent((e: KeyboardEvent) => {
-    // A key the input method owns is neither consumed nor dispatched, F7
-    // included: its default is the composition's.
+    // A key the input method owns is neither consumed nor dispatched here, F7
+    // included: its default is the composition's (but a reload's, which
+    // preventComposingReload has prevented by now).
     if (isImeKeydown(e)) return;
     // Bare F7 would open WebView2's "Turn on caret browsing?" prompt (measured,
     // WebView2 156): consume it app-wide outside a composition, text fields and
@@ -188,8 +189,8 @@ export function useHotkeysListener() {
     // focused button, checkbox or scroller. A chord that NOTHING on screen owns
     // (the action exists in the registry but no component registered it — e.g.
     // Ctrl+W on the repositories list, where RepositoryView is unmounted) keeps
-    // its native meaning, except the find and reload keys the guards above
-    // consume on Windows.
+    // its native meaning, except the keys the guards above consume: bare F7,
+    // and on Windows the find and reload keys.
     if (id && hasLiveHandler(id)) {
       const ran = dispatchShortcut(id);
       if (ran || !consumeRequiresDispatch(binding)) e.preventDefault();

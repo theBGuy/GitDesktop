@@ -216,8 +216,8 @@ export const KeyboardSection = withForm({
         return;
       }
       // The assignment always stands; a modifier-less binding only earns a note
-      // about where it stays quiet, and never over the steal message. (Chords
-      // and function keys are exempt: they fire while typing too.)
+      // about where it stays quiet, and never over the steal message. (A chord,
+      // or a key that fires while typing too, is exempt.)
       const { stole, sig } = setBinding(id, binding);
       if (!stole && !hasModifier(binding) && !firesInEditable(binding)) {
         setNote({ text: consequenceNote(binding), sig });

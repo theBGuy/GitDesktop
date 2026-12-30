@@ -259,7 +259,7 @@ function App() {
   // screen that never renders, surfacing only after Retry.
   useHotkeyAction("open-settings", openSettings, gitInstalled.isSuccess);
   // App owns the three repo actions outright: they must work on every screen
-  // (Settings/Help/Explore mount neither the welcome list nor the repo
+  // (Settings/Help/Explore show neither the welcome list nor the repo
   // switcher), and duplicate registrations would shadow by mount order.
   // Disabled until git resolves — the dialogs render below the early returns,
   // so a click before then would stash a stale `open` that pops later. Under an

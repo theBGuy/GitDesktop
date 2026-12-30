@@ -778,12 +778,13 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // opened in, dropped by every close. A repo switch closes the confirm in render
   // and the first effect below drops the session marked `switched`, so a delete
   // waiting on a read or the fallback checkout stops even after a switch back.
-  // An unmount (leaving the repo view, or closing the repo) closes the confirm
-  // with the switcher, so the second drops it unmarked and that delete stops as
-  // dismissed, even once the same repo is open again. The confirm is dismissible
-  // mid-delete and this switcher outlives repo switches, so a settle closes only
-  // the confirm it was fired from, never one reopened on a same-named branch here
-  // or in another repo, and a confirm answered after a switch refuses.
+  // An unmount (leaving the repo view, or closing the repo) or a hide under the
+  // user guide closes the confirm, so the second drops it unmarked and that
+  // delete stops as dismissed, even once the same repo is open again. The confirm
+  // is dismissible mid-delete and this switcher outlives repo switches, so a
+  // settle closes only the confirm it was fired from, never one reopened on a
+  // same-named branch here or in another repo, and a confirm answered after a
+  // switch refuses.
   const deleteSessionRef = useRef<{ repo: string; switched: boolean } | null>(
     null,
   );

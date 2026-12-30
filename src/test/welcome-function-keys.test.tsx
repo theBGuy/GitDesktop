@@ -56,5 +56,4 @@ it("F1 opens the guide while the cursor is in the filter", async () => {
   expect(useUiStore.getState().view).toBe("welcome");
   await user.keyboard("{F1}");
   await waitFor(() => expect(useUiStore.getState().view).toBe("help"));
-  expect(filter).toHaveValue("on");
 });

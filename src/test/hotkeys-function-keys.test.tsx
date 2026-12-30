@@ -1,7 +1,7 @@
 // Function keys in a text field, through the real window listener, and the guard
 // that keeps the webview's reload keys from dropping what was typed.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import {
@@ -361,6 +361,21 @@ describe("the webview's reload keys on Windows", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it("Ctrl+R in a field runs the shortcut it is bound to, once", async () => {
+    const run = vi.fn();
+    await mount(
+      <>
+        <Action id="create-pr" run={run} />
+        <Fields />
+      </>,
+      "create-pr",
+      "mod+r",
+    );
+    const event = press(screen.getByLabelText("input"), "r", { ctrl: true });
+    expect(event.defaultPrevented).toBe(true);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   // Off Windows nothing but the shortcut itself keeps the key.
   it.each([true, false])(
     "F5 in a field is prevented while Fetch is disabled (Windows: %s)",
@@ -407,12 +422,27 @@ describe("the webview's reload keys on Windows", () => {
     expect(press(stopper, "F5", composing).defaultPrevented).toBe(true);
     const input = screen.getByLabelText("input");
     expect(press(input, "F5", composing).defaultPrevented).toBe(true);
+    for (const shiftKey of [false, true])
+      expect(
+        press(stopper, "r", { ...composing, ctrl: true, shiftKey })
+          .defaultPrevented,
+      ).toBe(true);
     // Controls: the input method's own key, and another key it composes with.
     expect(
       press(input, "F5", { isComposing: true, keyCode: 229 }).defaultPrevented,
     ).toBe(false);
     expect(press(input, "F6", composing).defaultPrevented).toBe(false);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it("leaves every reload chord alone once the app's listener is gone", async () => {
+    await mount(<Fields />);
+    cleanup();
+    for (const [, key, init] of RELOADS)
+      for (const isComposing of [false, true])
+        expect(
+          press(document.body, key, { ...init, isComposing }).defaultPrevented,
+        ).toBe(false);
   });
 
   it.each([

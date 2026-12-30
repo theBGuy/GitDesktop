@@ -3,5 +3,5 @@
   message, an open dialog or unsaved settings stay as you left them. F1 opens the
   guide, and a comment you haven't sent yet is still there when you come back. F5
   fetches, F7 and Shift+F7 move between conflicts, and any function key you bind
-  runs its action, also while the cursor is in a text box. Shift+F10 still opens
-  the text box's own menu, and programs in the terminal keep their function keys.
+  runs its action, also while the cursor is in a text box. Shift+F10 works as it
+  did, and programs in the terminal keep their function keys.

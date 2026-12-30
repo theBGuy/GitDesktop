@@ -122,8 +122,8 @@ describe("app-wide bare-F7 guard", () => {
     expect(nextConflict).toHaveBeenCalledTimes(1);
   });
 
-  // The guard precedes the editable-target return: with F7 bound to nothing,
-  // only the guard keeps the caret browsing prompt away from the field.
+  // With no live handler for F7, only the guard keeps the caret browsing prompt
+  // away from the field.
   it("bare F7 in a text field is consumed with no live handler", () => {
     const { getByLabelText } = renderHost(
       <>
