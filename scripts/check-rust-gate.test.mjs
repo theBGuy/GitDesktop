@@ -3678,6 +3678,7 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
 });
 
 const HALF_TAG = /^#\[cfg\(not\(test_half = "([12])"\)\)\]$/;
+const NAMED_FILE = /^\s*(?:#!?\[(?:path|cfg_attr\b[^\]]*\bpath)\s*=|include!)/m;
 const TESTS_MOD = /^(?:pub(?:\([^)]*\))? )?mod \w*tests(?: \{|;)$/;
 
 /** Every source file of the app's crate, by its path under src-tauri/src. */
@@ -3698,8 +3699,8 @@ function crateSources() {
  *  halves on Linux, so this holds the tags to one shape and place for the tests
  *  that Linux doesn't compile: at column 0, right above the `#[cfg(test)]` of a
  *  module whose name ends in `tests`, in a file whose path holds no such name,
- *  since a tagged module's own files do. The programs under bin/ hold no tests:
- *  no job turns on the feature that builds them for `cargo test`. */
+ *  since a tagged module's own files do. `#[path]` and `include!` would give them
+ *  another. */
 function pinHalfTags(files) {
   const tagged = new Set();
   for (const [path, text] of files) {
@@ -3722,9 +3723,26 @@ function pinHalfTags(files) {
   }
   assert.deepEqual([...tagged].sort(), ["1", "2"], "half tags: both halves");
   for (const [path, text] of files) {
-    if (!path.startsWith("bin/")) continue;
+    if (path.startsWith("bin/")) continue;
+    assert.ok(!NAMED_FILE.test(text), `a file named by hand: ${path}`);
+  }
+}
+
+/** The macOS jobs run the library's tests alone, so the crate holds none elsewhere.
+ *  Its programs are main.rs and the launcher in bin/, which no job builds for
+ *  `cargo test`; it has no tests folder, and main.rs declares no module, whose
+ *  file would pass for one of the library's here. */
+function pinLibraryTests(files, manifest, folder) {
+  const targets = manifest.match(
+    /^[ \t]*(?:\[[ \t]*\[|(?:bin|test)[ \t]*=).*$/gm,
+  );
+  assert.deepEqual(targets, ["[[bin]]"], "programs beside the launcher");
+  assert.ok(!folder.includes("tests"), "a tests folder");
+  for (const [path, text] of files) {
+    if (path !== "main.rs" && !path.startsWith("bin/")) continue;
     const code = text.replace(/^\s*\/\/.*$/gm, "");
-    assert.ok(!/\btest\b/.test(code), `tests that no job runs: ${path}`);
+    const own = path === "main.rs" ? /\b(?:test|mod|include)\b/ : /\btest\b/;
+    assert.ok(!own.test(code), `tests outside the library: ${path}`);
   }
 }
 
@@ -3736,7 +3754,8 @@ test("P13 a half tag has one shape and place", () => {
     "a.rs": `fn a() {}\n${tag(1)}${mod}`,
     "b/mod.rs": `// on test_half\n${tag(2)}#[cfg(test)]\npub(crate) mod tests;\n`,
     "b/tests/mod.rs": "mod inner;\nfn test_half_way() {}\n",
-    "bin/x.rs": "// A test.\nfn main() {}\n",
+    "bin/x.rs": '#[path = "../a.rs"]\nmod a;\nfn main() {}\n',
+    "c.rs": '/// #[path = "x.rs"]\nconst S: &str = "include!(1)";\n',
   };
   const pin = (change) =>
     pinHalfTags(new Map(Object.entries({ ...base, ...change })));
@@ -3761,15 +3780,68 @@ test("P13 a half tag has one shape and place", () => {
     ["a/tests/big.rs", `${tag(2)}${mod}`, /: in a test module's file$/],
     ["a.rs", "fn a() {}\n", /^half tags: both halves/],
     [
-      "bin/x.rs",
-      "#[tokio::test]\nasync fn t() {}\n",
-      /^tests that no job runs/,
+      "a.rs",
+      `#[path = "x.rs"]\n/* note */\n\n${tag(1)}#[cfg(test)]\nmod big_tests;\n`,
+      /^a file named by hand: a\.rs$/,
     ],
+    [
+      "c.rs",
+      '#[cfg_attr(\n    target_os = "macos",\n    path = "x.rs"\n)]\nmod x;\n',
+      /^a file named by hand: c\.rs$/,
+    ],
+    ["c.rs", 'include!("x.rs");\n', /^a file named by hand: c\.rs$/],
   ]) {
     assert.throws(
       () => pin({ [path]: text }),
       (err) => pattern.test(err.message),
       `${path}: ${text}`,
+    );
+  }
+});
+
+test("P13 the crate's tests are the library's", () => {
+  const crate = fileURLToPath(new URL("../src-tauri/", import.meta.url));
+  pinLibraryTests(
+    crateSources(),
+    readFileSync(join(crate, "Cargo.toml"), "utf8"),
+    readdirSync(crate),
+  );
+  const base = {
+    "a.rs": "#[test]\nfn t() {}\n",
+    "bin/x.rs": "// A test.\nmod a;\nfn main() {}\n",
+    "main.rs": "// A test.\nuse x_lib::run;\nfn main() {}\n",
+  };
+  const launcher = '[lib]\nname = "x_lib"\n[[bin]]\nname = "x"\n';
+  const pin = (change, manifest = launcher, folder = ["src"]) =>
+    pinLibraryTests(
+      new Map(Object.entries({ ...base, ...change })),
+      manifest,
+      folder,
+    );
+  pin({});
+  for (const [args, pattern] of [
+    [
+      [{ "main.rs": '#[cfg(target_os = "macos")]\n#[test]\nfn t() {}\n' }],
+      /^tests outside the library: main\.rs$/,
+    ],
+    [[{ "main.rs": "mod cli;\n" }], /^tests outside the library: main\.rs$/],
+    [
+      [{ "main.rs": 'include!("cli.rs");\n' }],
+      /^tests outside the library: main\.rs$/,
+    ],
+    [
+      [{ "bin/x.rs": "#[tokio::test]\nasync fn t() {}\n" }],
+      /^tests outside the library: bin\/x\.rs$/,
+    ],
+    [[{}, `${launcher}[[ test ]]\nname = "t"\n`], /^programs beside/],
+    [[{}, `${launcher}  [[bin]]\nname = "y"\n`], /^programs beside/],
+    [[{}, `test = [{ name = "t" }]\n${launcher}`], /^programs beside/],
+    [[{}, launcher, ["src", "tests"]], /^a tests folder$/],
+  ]) {
+    assert.throws(
+      () => pin(...args),
+      (err) => pattern.test(err.message),
+      JSON.stringify(args),
     );
   }
 });

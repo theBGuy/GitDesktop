@@ -171,7 +171,10 @@ the length of the run; its exit code is the suite's.
   drops nothing. A helper that tests elsewhere in the crate use belongs outside a
   tagged module, or the other half doesn't compile. The ubuntu-26.04 job builds
   both halves and fails on a test that neither holds
-  (`src-tauri/compare-test-halves.sh`). To build one, from Git Bash or on a Mac:
+  (`src-tauri/compare-test-halves.sh`). It can't see a test that only a Mac
+  compiles, so P13 also refuses `#[path]` and `include!` in the library, and any
+  test outside the library: in `main.rs`, `bin/`, another program or a `tests`
+  folder. To build a half, from Git Bash or on a Mac:
   `GD_TEST_HALF=1 cargo test --manifest-path src-tauri/Cargo.toml --lib <module>::`.
 
 ⚠ **Formatting fixes stay in scope:** implementers format only their own files,
