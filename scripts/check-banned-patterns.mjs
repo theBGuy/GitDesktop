@@ -6771,9 +6771,9 @@ export const CHECKS = [
       // falls through to restoring the pre-write snapshot, and the original
       // rejection is always rethrown.
       "src/lib/plugin-store-rollback.ts",
-      // Re-homing runs outside the feature modules' write queues and writes back
-      // unconditionally, so a tolerate-vs-rethrow decision it does not make is not
-      // the guard it needs (its own comment records the orphan-on-throw residual).
+      // Re-homing writes back unconditionally, so a tolerate-vs-rethrow decision it
+      // does not make is not the guard it needs (its own comment records the
+      // orphan-on-throw residual).
       "src/lib/repo-data-migration.ts",
     ],
     message:

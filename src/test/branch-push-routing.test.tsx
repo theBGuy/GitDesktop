@@ -57,6 +57,7 @@ import type {
 } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -101,6 +102,10 @@ const SIBLING = "C:/repos/route-wt";
 /** One table answers both identity reads, so they never disagree; a path absent
  *  from it peeks undefined and its strict read never settles. */
 const IDENTITIES = new Map<string, string>();
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
+}));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => IDENTITIES.get(path),
@@ -260,6 +265,7 @@ beforeEach(() => {
   vi.mocked(readRepoBranchRules).mockResolvedValue(null);
   vi.mocked(getSecret).mockResolvedValue(null);
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitRemoteUrl).mockResolvedValue(URL_);
   vi.mocked(gitRemotePushUrl).mockResolvedValue(URL_);

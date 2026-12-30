@@ -83,7 +83,7 @@ const PR: LocalPr = {
 };
 const STORED = JSON.stringify({ [REPO]: [PR] });
 const UNREADABLE =
-  "This pull request's saved record couldn't be read, so nothing was merged, updated or published. Try again. If that doesn't help, press Approve, which saves the record again.";
+  "This pull request's saved record couldn't be read, so nothing was merged, updated or published. Try again. If that doesn't help, edit the title or description, which saves the record again.";
 const file = putFile("local-prs.json", STORED);
 /** Every read and save of the file so far, under the lock or not. */
 const seen = () => ({

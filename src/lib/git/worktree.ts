@@ -42,16 +42,18 @@ export interface UserWorktree {
 }
 
 /** Lists the repo's *user* worktrees for the worktree manager — every checkout
- *  except the agent-session ones, which are app-internal and protected. The
- *  backend prunes stale entries first; `prune: false` skips that for a passive
- *  read. Only that case sends the key: every other call sends `{ repoPath }`. */
+ *  except the agent-session ones, which are app-internal and protected.
+ *  `prune: true` first removes the records of worktrees whose folder is missing,
+ *  one on an unplugged drive included, so only a surface or a press that acts on
+ *  branches or worktrees passes it. Required, so a passive read can't prune by
+ *  omission. Only `false` is sent: the backend prunes without the key. */
 export const listUserWorktrees = (
   repoPath: string,
-  opts?: { prune?: boolean },
+  { prune }: { prune: boolean },
 ) =>
   invoke<UserWorktree[]>(
     "git_worktree_list_user",
-    opts?.prune === false ? { repoPath, prune: false } : { repoPath },
+    prune ? { repoPath } : { repoPath, prune: false },
   );
 
 /** Creates a user worktree at `path`. `newBranch` branches a fresh `branch` off
@@ -120,14 +122,17 @@ export interface WorktreeRemoveOutcome {
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
- *  string, so a caller without a pin sends no `expectedBranchTip`. The deleted
- *  branch's Keep local mark is normalized like a plain delete's. */
+ *  string, so a caller without a pin sends no `expectedBranchTip`. `secondTry`
+ *  finishes a removal whose first try a file in use stopped: the backend then asks
+ *  nothing over what is left of an unlisted folder. The deleted branch's Keep local
+ *  mark is normalized like a plain delete's. */
 export const removeWorktree = async (
   repoPath: string,
   path: string,
   branch: string | null,
   force: boolean,
   expectedBranchTip?: string | null,
+  secondTry = false,
 ): Promise<WorktreeRemoveOutcome> => {
   const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
     repoPath,
@@ -135,6 +140,7 @@ export const removeWorktree = async (
     branch,
     force,
     ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
+    ...(secondTry ? { secondTry } : {}),
   });
   const facts = deleteFactsOf({
     keptLocal: out.branchKeptLocal,
@@ -147,10 +153,11 @@ export const removeWorktree = async (
   };
 };
 
-/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`, without its
- *  `leftover`: then every axis is null, which reads as doubt. Each axis is one of
- *  git's own unforced `worktree remove` refusals; null means that axis couldn't be read. A refusal is certain only when some axis is `true`. git's
- *  `validate_worktree` check, between the lock and submodules, has no axis. */
+/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`. Each axis is
+ *  one of git's own unforced `worktree remove` refusals; null means that axis
+ *  couldn't be read. A refusal is certain only when some axis is `true`, or over a
+ *  `leftover` with files, which the app refuses by itself. git's `validate_worktree`
+ *  check, between the lock and submodules, has no axis. */
 export interface WorktreeRemoveRefusal {
   locked: boolean | null;
   /** What git prints after "lock reason: " ("" for a lock without one); null
@@ -158,11 +165,16 @@ export interface WorktreeRemoveRefusal {
   lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
+  /** What a folder that git lists as no worktree holds; absent for a listed one.
+   *  Every axis is then null. */
+  leftover?: "empty" | "files";
 }
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
- *  refuse the linked worktree at `path` (its own folder). Rejects when `path` is
- *  no linked worktree, or is one of another repository. */
+ *  refuse the linked worktree at `path` (its own folder). A folder there without a
+ *  record, or whose record lost its `gitdir`, answers with `leftover`, and a copied
+ *  worktree folder, whose `.git` names this repository's record, with every axis null.
+ *  Anything else that is no linked worktree of this repository rejects. */
 export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
   invoke<WorktreeRemoveRefusal>("git_worktree_remove_refusal", {
     repoPath,
@@ -201,7 +213,11 @@ function gitError(raw: string, code: number): AppError {
   };
 }
 
+/** The backend's removal answers these words by itself over an unlisted folder with
+ *  files (`remove_worktree_after`, git/worktree.rs), so both sides change together. */
 const UNCOMMITTED = "contains modified or untracked files";
+const uncommittedText = (path: string) =>
+  `fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`;
 
 /** Whether a refusal of {@link worktreeRemoveRefusalError} is about files that no commit
  *  has, for a caller that has better words for it than git. */
@@ -215,13 +231,20 @@ export const isUncommittedRefusal = (refusal: AppError): boolean =>
  *  axis refuses, or when an axis git checks first couldn't be read, since git may
  *  refuse there in other words. A locked axis also needs the read's `lockReason`
  *  (never the list's, which before git 2.36 is the plain listing's quoted text);
- *  without it the refusal is null. */
+ *  without it the refusal is null. A folder with files that git doesn't list answers
+ *  as a dirty one, as the backend's own unforced removal does: git can't check it. */
 export function worktreeRemoveRefusalError(
   path: string,
   refusal: WorktreeRemoveRefusal,
 ): AppError | null {
   const { lockReason } = refusal;
   const refused = (text: string): AppError => gitError(`${text}\n`, 128);
+  // Ours, not git's: the backend's filter would drop it for a path that reads like a
+  // line-ending advisory.
+  if (refusal.leftover === "files") {
+    const message = uncommittedText(path);
+    return { kind: "git", message, code: 128, stderr: message };
+  }
   if (refusal.locked !== false)
     return refusal.locked === true && lockReason !== null
       ? refused(
@@ -236,9 +259,7 @@ export function worktreeRemoveRefusalError(
           "fatal: working trees containing submodules cannot be moved or removed",
         )
       : null;
-  return refusal.dirty === true
-    ? refused(`fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`)
-    : null;
+  return refusal.dirty === true ? refused(uncommittedText(path)) : null;
 }
 
 /** Prunes stale worktree admin entries (e.g. after a crash). */

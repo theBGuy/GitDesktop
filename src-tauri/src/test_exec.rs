@@ -212,8 +212,8 @@ mod tests {
         ),
         (
             "git/ops.rs",
-            2,
-            "a worktree directory made read-only, then restored",
+            3,
+            "a worktree directory made read-only, then restored, and an empty one opened again",
         ),
         (
             "git/worktree.rs",

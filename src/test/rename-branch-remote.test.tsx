@@ -37,6 +37,7 @@ import type {
 } from "@/lib/git/types";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
+import { openMoves } from "@/lib/open-moves";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { commitDraftKey, useUiStore } from "@/lib/stores/ui";
@@ -165,6 +166,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   promote.on = false;
+  openMoves.clear();
   onlineManager.setOnline(true);
   for (const s of Object.values(spies)) s.mockRestore();
 });
@@ -480,6 +482,77 @@ async function refetchRepo(queryClient: QueryClient, repo = REPO) {
 const readCalls = () =>
   vi.mocked(gitRemoteRenameCheck).mock.calls.length +
   vi.mocked(forgePrsOnRemoteBranch).mock.calls.length;
+
+describe("while a relocate still has records to bring to the repository", () => {
+  const MOVING =
+    "Local pull requests may still be on their way to this repository's new location. Try again in a minute.";
+  const startMove = (to = REPO) =>
+    openMoves.add({ from: "C:/repos/before", to });
+  /** How often each rename command was sent: here, and on the remote too. */
+  const sent = () => [
+    vi.mocked(gitRenameBranch).mock.calls.length,
+    gitRenameBranchRemote.mock.calls.length,
+  ];
+
+  it.each([
+    ["here", false, [1, 0]],
+    ["on the remote too", true, [0, 1]],
+  ])(
+    "refuses a rename %s, keeps the name, and makes it once that is over",
+    async (_where, isRemote, once) => {
+      const { user, onClose } = renderDialog();
+      await rename(user);
+      if (isRemote) await tickClear(user);
+      // The refusal waits for no read, which a rename on the remote makes at its press.
+      vi.mocked(forgePrsOnRemoteBranch).mockReturnValue(
+        new Promise(() => undefined),
+      );
+      startMove();
+      await user.click(submit());
+      await waitFor(() => expect(spies.info).toHaveBeenCalledWith(MOVING));
+      expect(sent()).toEqual([0, 0]);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(nameField()).toHaveValue("feat2");
+      openMoves.clear();
+      vi.mocked(forgePrsOnRemoteBranch).mockResolvedValue(none);
+      await user.click(submit());
+      await waitFor(() => expect(sent()).toEqual(once));
+      expect(spies.info).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("refuses a rename on the remote when that begins during the press's own read", async () => {
+    const { user, onClose } = renderDialog();
+    await rename(user);
+    await tickClear(user);
+    const read = deferred<RemoteBranchPulls>();
+    vi.mocked(forgePrsOnRemoteBranch).mockClear();
+    vi.mocked(forgePrsOnRemoteBranch).mockReturnValue(read.promise);
+    await user.click(submit());
+    await waitFor(() => expect(forgePrsOnRemoteBranch).toHaveBeenCalled());
+    startMove();
+    await act(async () => read.resolve(none));
+    await waitFor(() => expect(spies.info).toHaveBeenCalledWith(MOVING));
+    expect(sent()).toEqual([0, 0]);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(nameField()).toHaveValue("feat2");
+    await waitFor(() =>
+      expect(submit()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    openMoves.clear();
+    await user.click(submit());
+    await waitFor(() => expect(sent()).toEqual([0, 1]));
+  });
+
+  it("renames while the records of another repository are brought to it", async () => {
+    const { user } = renderDialog();
+    await rename(user);
+    startMove(OTHER);
+    await user.click(submit());
+    await waitFor(() => expect(sent()).toEqual([1, 0]));
+    expect(spies.info).not.toHaveBeenCalled();
+  });
+});
 
 describe("the tick and the reads belong to one open dialog", () => {
   it("runs no read once the dialog is cancelled", async () => {

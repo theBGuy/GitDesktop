@@ -15,8 +15,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RenameWorktreeDialog } from "@/features/repository/WorktreesDialog";
 import type { FolderRelease } from "@/features/terminal/session-shells";
 import { releaseFolder } from "@/features/terminal/session-shells";
-import { useMoveUserWorktree } from "@/lib/git/queries";
-import { moveUserWorktree, type UserWorktree } from "@/lib/git/worktree";
+import {
+  cleanedUserWorktreesOptions,
+  useMoveUserWorktree,
+} from "@/lib/git/queries";
+import {
+  listUserWorktrees,
+  moveUserWorktree,
+  type UserWorktree,
+} from "@/lib/git/worktree";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
@@ -46,6 +53,7 @@ vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
   moveUserWorktree: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/stores/worktree-removal", async (importOriginal) => ({
@@ -158,8 +166,7 @@ afterEach(() => {
 });
 
 describe("useMoveUserWorktree stops what runs inside before the move", () => {
-  const renderMove = () => {
-    const qc = client();
+  const renderMove = (qc = client()) => {
     return renderHook(() => useMoveUserWorktree(REPO), {
       wrapper: ({ children }) => (
         <QueryClientProvider client={qc}>{children}</QueryClientProvider>
@@ -195,6 +202,65 @@ describe("useMoveUserWorktree stops what runs inside before the move", () => {
     expect(forgetSpy).toHaveBeenCalledWith(WT);
     expect(forgetSpy).not.toHaveBeenCalledWith(NEW_WT);
     expect(releaseFolder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["lands", "fails"] as const)(
+    "stops and moves nothing before its own cleanup, sent once a running one %s",
+    async (end) => {
+      const clean = deferred<UserWorktree[]>();
+      const own = deferred<UserWorktree[]>();
+      vi.mocked(listUserWorktrees).mockClear().mockReturnValueOnce(own.promise);
+      const qc = client();
+      void qc.prefetchQuery({
+        ...cleanedUserWorktreesOptions(REPO),
+        queryFn: () => clean.promise,
+      });
+      const { result } = renderMove(qc);
+      let done!: Promise<void>;
+      act(() => {
+        done = result.current.mutateAsync({ from: WT, to: NEW_WT });
+      });
+      const waits = async (sent: number) => {
+        await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+        expect(listUserWorktrees).toHaveBeenCalledTimes(sent);
+        expect(releaseFolder).not.toHaveBeenCalled();
+        expect(moveUserWorktree).not.toHaveBeenCalled();
+      };
+      await waits(0);
+      await act(async () => {
+        if (end === "lands") clean.resolve([]);
+        else clean.reject(new Error("prune failed"));
+      });
+      await waits(1);
+      await act(async () => {
+        own.resolve([]);
+        await done;
+      });
+      expect(releaseFolder).toHaveBeenCalledTimes(1);
+      expect(moveUserWorktree).toHaveBeenCalledWith(REPO, WT, NEW_WT);
+    },
+  );
+
+  it("sends its own cleanup over a fresh one, and stops nothing before it", async () => {
+    const clean = deferred<UserWorktree[]>();
+    vi.mocked(listUserWorktrees).mockClear().mockReturnValueOnce(clean.promise);
+    const qc = client();
+    qc.setQueryData(cleanedUserWorktreesOptions(REPO).queryKey, []);
+    const { result } = renderMove(qc);
+    let done!: Promise<void>;
+    act(() => {
+      done = result.current.mutateAsync({ from: WT, to: NEW_WT });
+    });
+    await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+    expect(vi.mocked(listUserWorktrees).mock.calls).toEqual([
+      [REPO, { prune: true }],
+    ]);
+    expect(releaseFolder).not.toHaveBeenCalled();
+    await act(async () => {
+      clean.resolve([]);
+      await done;
+    });
+    expect(moveUserWorktree).toHaveBeenCalledWith(REPO, WT, NEW_WT);
   });
 
   it("a rejected release never moves and rejects with that error", async () => {

@@ -33,13 +33,14 @@ import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { gitFetchRemote, gitStatus } from "@/lib/git/api";
 import {
   branchesOptions,
+  cleanedUserWorktreesOptions,
   remoteBranchesOptions,
   repoKeys,
   repoStatusOptions,
   useCheckoutBranch,
   useCheckoutRemoteBranch,
-  userWorktreesOptions,
   useSwitchAutostash,
+  worktreeCleanupSettled,
 } from "@/lib/git/queries";
 import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
 import type { RepoStatus } from "@/lib/git/types";
@@ -332,11 +333,16 @@ function Asked({
           staleTime: 0,
           retry: false,
         }),
-        queryClient.fetchQuery({
-          ...userWorktreesOptions(repoPath),
-          staleTime: 0,
-          retry: false,
-        }),
+        // Its own cleanup: one from before the press can have skipped the prune. A
+        // question that ended meanwhile forgets no worktree.
+        worktreeCleanupSettled(queryClient, repoPath).then(() =>
+          isCurrent()
+            ? queryClient.fetchQuery({
+                ...cleanedUserWorktreesOptions(repoPath),
+                staleTime: 0,
+              })
+            : [],
+        ),
         readStatus(),
       ]);
       if (!isCurrent()) return;

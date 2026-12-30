@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -21,6 +22,12 @@ import {
   vi,
 } from "vitest";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
+import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import { branchRulesOptions } from "@/lib/branch-rules/queries";
+import {
+  type BranchRulesConfig,
+  EMPTY_BRANCH_RULES,
+} from "@/lib/branch-rules/types";
 import {
   type DeletedBranchEntry,
   forgetDeletedBranch,
@@ -36,6 +43,7 @@ import {
   gitCreateBranch,
   gitDefaultBranch,
   gitDeleteBranch,
+  gitFetch,
   gitKeepLocalHookStatus,
   gitObjectsPresent,
   gitRemoteBranches,
@@ -44,11 +52,23 @@ import {
   gitStashCount,
   gitStatus,
   readRepoBranchRules,
+  validateRepo,
 } from "@/lib/git/api";
+import { cleanedUserWorktreesOptions, publishRepoKey } from "@/lib/git/queries";
+import { branchPushKey } from "@/lib/git/queries/push-writes";
 import type { Branch, BranchHead, KeepLocalHookStatus } from "@/lib/git/types";
-import { listUserWorktrees } from "@/lib/git/worktree";
+import {
+  listUserWorktrees,
+  lockWorktree,
+  moveUserWorktree,
+  removeWorktree,
+  type UserWorktree,
+} from "@/lib/git/worktree";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useMutation } from "@/lib/started-mutation";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -70,6 +90,12 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   getSecret: vi.fn(),
   gitKeepLocalHookStatus: vi.fn(),
+  // Clean up branches' content check, which these cases never need answered.
+  gitContentCheckBase: vi.fn(() => new Promise(() => undefined)),
+  // The promote dialog's read, which its case never needs answered.
+  gitOpState: vi.fn(() => new Promise(() => undefined)),
+  // What a write started beside a delete calls; it never answers.
+  gitFetch: vi.fn(),
   // The delete, and the reads and writes a Restore makes.
   gitCheckoutBranch: vi.fn(),
   gitDeleteBranch: vi.fn(),
@@ -78,10 +104,28 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
   gitCreateBranch: vi.fn(),
+  // A pick of a branch another folder holds opens that folder.
+  validateRepo: vi.fn(),
 }));
+vi.mock(
+  "@/features/repository/repo-shell-prefetch",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/features/repository/repo-shell-prefetch")
+    >()),
+    warmRepoShell: vi.fn(async () => undefined),
+  }),
+);
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   listUserWorktrees: vi.fn(),
+  lockWorktree: vi.fn(),
+  moveUserWorktree: vi.fn(),
+  removeWorktree: vi.fn(),
+}));
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
@@ -208,6 +252,7 @@ beforeEach(() => {
   vi.mocked(readRepoBranchRules).mockResolvedValue(null);
   vi.mocked(getSecret).mockResolvedValue(null);
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitKeepLocalHookStatus).mockResolvedValue(HOOK);
   vi.mocked(gitCheckoutBranch).mockResolvedValue(undefined);
@@ -255,7 +300,7 @@ function renderSwitcher() {
       useUiStore.setState({ repoPath: repo });
       rerender(view(repo));
     });
-  return { user, switchTo, unmount };
+  return { user, switchTo, unmount, queryClient };
 }
 
 type User = ReturnType<typeof userEvent.setup>;
@@ -337,6 +382,591 @@ const recorded = () =>
     string,
     DeletedBranchEntry[],
   ];
+
+describe("a dialog that names a worktree, as another repository lands", () => {
+  const FEAT: UserWorktree = {
+    path: "D:/wt/feat",
+    branch: "feat",
+    head: TIP,
+    isMain: false,
+    isDetached: false,
+    isLocked: false,
+    lockReason: "",
+    lastActivityMs: null,
+  };
+  const writes = [removeWorktree, moveUserWorktree, lockWorktree, validateRepo];
+
+  it.each<[string, RegExp, string]>([
+    ["Delete", /^Delete worktree/, "Delete this worktree?"],
+    ["Rename", /^Rename worktree/, "Rename worktree"],
+    ["Lock", /^Lock/, "Lock worktree"],
+    ["Promote", /^Promote/, "Promote to main workspace?"],
+  ])("%s closes and sends nothing", async (_name, item, title) => {
+    reads.branches = [
+      trackedRow("main", { isCurrent: true }),
+      trackedRow("feat"),
+    ];
+    vi.mocked(listUserWorktrees).mockImplementation(async (repo) => [
+      { ...FEAT, path: repo, branch: "main", isMain: true },
+      FEAT,
+    ]);
+    const { user, switchTo } = renderSwitcher();
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await screen.findByPlaceholderText("Filter branches");
+    await waitFor(async () =>
+      expect(await rowButton("feat")).toHaveTextContent(/worktree/i),
+    );
+    await user.pointer({
+      keys: "[MouseRight]",
+      target: await rowButton("feat"),
+    });
+    await user.click(await screen.findByRole("menuitem", { name: item }));
+    await screen.findByRole("dialog", { name: title });
+    switchTo(OTHER_REPO);
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: title })).toBeNull(),
+    );
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+  });
+});
+
+describe("the branch menu's cleanup of missing worktrees", () => {
+  type Rows = Awaited<ReturnType<typeof listUserWorktrees>>;
+  // `gone` is held by a worktree whose folder is away: a branch, never a row.
+  const ROWS: Rows = [
+    {
+      path: REPO,
+      branch: "main",
+      head: TIP,
+      isMain: true,
+      isDetached: false,
+      isLocked: false,
+      lockReason: "",
+      lastActivityMs: null,
+    },
+  ];
+  /** The reads that clean up first, and those that only look. */
+  const cleaning = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
+  const looking = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => !o.prune);
+  const tick = () => act(() => new Promise<void>((r) => setTimeout(r, 30)));
+
+  beforeEach(() => {
+    reads.branches = [
+      trackedRow("main", { isCurrent: true }),
+      branchRow({ name: "gone" }),
+    ];
+    vi.mocked(listUserWorktrees).mockResolvedValue(ROWS);
+  });
+
+  async function openMenu(user: User) {
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await screen.findByPlaceholderText("Filter branches");
+  }
+
+  it("runs once as the menu opens, and not on a reopen within 30 s", async () => {
+    const { user } = renderSwitcher();
+    await tick();
+    expect(listUserWorktrees).not.toHaveBeenCalled();
+    await openMenu(user);
+    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText("Filter branches")).toBeNull(),
+    );
+    await openMenu(user);
+    await tick();
+    expect(cleaning()).toHaveLength(1);
+  });
+
+  it("runs once as Clean up branches opens", async () => {
+    renderSwitcher();
+    await tick();
+    act(() => {
+      dispatchAction("cleanup-branches");
+    });
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
+  });
+
+  type Settle = (held: ReturnType<typeof deferred<Rows>>) => void;
+  it.each<[string, Settle, boolean]>([
+    ["lands", (held) => held.resolve(ROWS), false],
+    ["fails", (held) => held.reject(new Error("prune failed")), false],
+    ["lands beside a failed list", (held) => held.resolve(ROWS), true],
+  ])(
+    "a branch picked while it runs is checked out once it %s",
+    async (_name, settle, rowsFail) => {
+      const held = deferred<Rows>();
+      vi.mocked(listUserWorktrees).mockImplementation(async (_repo, opts) => {
+        if (opts.prune) return held.promise;
+        if (rowsFail) throw new Error("list failed");
+        return ROWS;
+      });
+      const { user } = renderSwitcher();
+      await openMenu(user);
+      await waitFor(() => expect(looking()).toHaveLength(1));
+      await tick();
+      await user.click(await rowButton("gone"));
+      await tick();
+      expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      await act(async () => settle(held));
+      await waitFor(() =>
+        expect(gitCheckoutBranch).toHaveBeenCalledWith(REPO, "gone"),
+      );
+      await tick();
+      expect(gitCheckoutBranch).toHaveBeenCalledTimes(1);
+      // The click joined the menu's own read.
+      expect(cleaning()).toHaveLength(1);
+    },
+  );
+
+  it("checks nothing out for a pick that waited through a switch away and back", async () => {
+    const held = holdCleaning(REPO);
+    const { user, switchTo } = renderSwitcher();
+    await openMenu(user);
+    await waitFor(() => expect(looking()).toHaveLength(1));
+    await tick();
+    await user.click(await rowButton("gone"));
+    for (const repo of [OTHER_REPO, REPO]) {
+      await switchTo(repo);
+      act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 1 })));
+    }
+    await tick();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() =>
+      expect(info).toHaveBeenCalledWith(
+        "You switched repositories before the switch started — no branch was checked out.",
+      ),
+    );
+    await tick();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
+
+  it("a branch picked while it runs opens the folder its answer names", async () => {
+    const holder = { root: "C:/repos/keep-gone", name: "keep-gone" };
+    const { openRepo } = useUiStore.getState();
+    onTestFinished(() => useUiStore.setState({ openRepo }));
+    const opened = vi.fn();
+    useUiStore.setState({ openRepo: opened });
+    vi.mocked(validateRepo).mockResolvedValue(holder);
+    const held = deferred<Rows>();
+    vi.mocked(listUserWorktrees).mockImplementation(async (_repo, opts) =>
+      opts.prune ? held.promise : ROWS,
+    );
+    const { user } = renderSwitcher();
+    await openMenu(user);
+    await waitFor(() => expect(looking()).toHaveLength(1));
+    await tick();
+    await user.click(await rowButton("gone"));
+    await tick();
+    expect(opened).not.toHaveBeenCalled();
+    await act(async () =>
+      held.resolve([
+        ...ROWS,
+        { ...ROWS[0], path: holder.root, branch: "gone", isMain: false },
+      ]),
+    );
+    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    expect(opened.mock.calls[0][0]).toBe(holder);
+    expect(vi.mocked(validateRepo).mock.calls).toEqual([[holder.root]]);
+    await tick();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
+
+  /** Holds every cleaning read of `repo` until the test settles it. */
+  function holdCleaning(repo: string) {
+    const held = deferred<Rows>();
+    vi.mocked(listUserWorktrees).mockImplementation(async (path, opts) =>
+      opts.prune && path === repo ? held.promise : ROWS,
+    );
+    return held;
+  }
+  const cleaned = () => cleaning().map(([path]) => path);
+
+  it("doesn't run for a repository that landed under the open menu, until it is opened there", async () => {
+    const { user, switchTo } = renderSwitcher();
+    await openMenu(user);
+    await waitFor(() => expect(cleaned()).toEqual([REPO]));
+    await switchTo(OTHER_REPO);
+    await tick();
+    expect(screen.getByPlaceholderText("Filter branches")).toBeVisible();
+    expect(looking().map(([path]) => path)).toContain(OTHER_REPO);
+    expect(cleaned()).toEqual([REPO]);
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText("Filter branches")).toBeNull(),
+    );
+    await openMenu(user);
+    await waitFor(() => expect(cleaned()).toEqual([REPO, OTHER_REPO]));
+  });
+
+  it("runs for Clean up branches opened from a menu carried over", async () => {
+    const { user, switchTo } = renderSwitcher();
+    await openMenu(user);
+    await switchTo(OTHER_REPO);
+    await tick();
+    act(() => {
+      dispatchAction("cleanup-branches");
+    });
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(cleaned()).toEqual([REPO, OTHER_REPO]));
+  });
+
+  it("runs before the checkout of a branch picked in a menu carried over", async () => {
+    const held = holdCleaning(OTHER_REPO);
+    const { user, switchTo } = renderSwitcher();
+    await openMenu(user);
+    await switchTo(OTHER_REPO);
+    await tick();
+    await user.click(await rowButton("gone"));
+    await tick();
+    expect(cleaned()).toEqual([REPO, OTHER_REPO]);
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() =>
+      expect(gitCheckoutBranch).toHaveBeenCalledWith(OTHER_REPO, "gone"),
+    );
+    expect(cleaned()).toEqual([REPO, OTHER_REPO]);
+  });
+
+  /** Opens `gone`'s delete confirm from the menu that is open. */
+  async function confirmFromOpenMenu(user: User) {
+    await user.pointer({
+      keys: "[MouseRight]",
+      target: await rowButton("gone"),
+    });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Delete branch…" }),
+    );
+    return screen.findByRole("dialog", { name: "Delete branch?" });
+  }
+
+  it("runs before the delete of a branch picked in a menu carried over", async () => {
+    const held = holdCleaning(OTHER_REPO);
+    const { user, switchTo } = renderSwitcher();
+    await openMenu(user);
+    await switchTo(OTHER_REPO);
+    await tick();
+    await pressDelete(user, await confirmFromOpenMenu(user));
+    await tick();
+    expect(cleaned()).toEqual([REPO, OTHER_REPO]);
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() =>
+      expect(gitDeleteBranch).toHaveBeenCalledWith(OTHER_REPO, "gone", TIP),
+    );
+  });
+
+  it("doesn't run for a repository that landed under Clean up branches, until its delete is confirmed", async () => {
+    vi.mocked(gitBranchDivergence).mockResolvedValue([
+      { name: "gone", ahead: 0, behind: 3 },
+    ]);
+    const held = holdCleaning(OTHER_REPO);
+    const { user, switchTo } = renderSwitcher();
+    await tick();
+    act(() => {
+      dispatchAction("cleanup-branches");
+    });
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(cleaned()).toEqual([REPO]));
+    await switchTo(OTHER_REPO);
+    await tick();
+    await user.click(within(dialog).getByRole("button", { name: /^delete$/i }));
+    const primary = await within(dialog).findByRole("button", {
+      name: "Delete 1 branch",
+    });
+    await waitFor(() =>
+      expect(primary).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(cleaned()).toEqual([REPO]);
+    await user.click(primary);
+    const confirm = await screen.findByRole("dialog", {
+      name: "Delete branch?",
+    });
+    expect(cleaned()).toEqual([REPO]);
+    await user.click(
+      within(confirm).getByRole("button", { name: /^Delete 1 branch/ }),
+    );
+    await tick();
+    expect(cleaned()).toEqual([REPO, OTHER_REPO]);
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() =>
+      expect(gitDeleteBranch).toHaveBeenCalledWith(OTHER_REPO, "gone", TIP),
+    );
+  });
+
+  it.each<[string, Settle]>([
+    ["lands", (held) => held.resolve(ROWS)],
+    ["fails", (held) => held.reject(new Error("prune failed"))],
+  ])(
+    "a delete pressed while it runs sends its own once it %s",
+    async (_name, settle) => {
+      const held = holdCleaning(REPO);
+      const { user } = renderSwitcher();
+      await openMenu(user);
+      await pressDelete(user, await confirmFromOpenMenu(user));
+      await tick();
+      expect(gitDeleteBranch).not.toHaveBeenCalled();
+      expect(cleaned()).toEqual([REPO]);
+      await act(async () => settle(held));
+      await waitFor(() => expect(gitDeleteBranch).toHaveBeenCalledTimes(1));
+      expect(cleaned()).toEqual([REPO, REPO]);
+    },
+  );
+
+  it("runs again ahead of a row click over an older one", async () => {
+    const { user, queryClient } = renderSwitcher();
+    await openMenu(user);
+    await waitFor(() => expect(cleaned()).toEqual([REPO]));
+    await tick();
+    act(() => {
+      queryClient.setQueryData(
+        cleanedUserWorktreesOptions(REPO).queryKey,
+        ROWS,
+        { updatedAt: Date.now() - 31_000 },
+      );
+    });
+    const held = holdCleaning(REPO);
+    await user.click(await rowButton("gone"));
+    await tick();
+    expect(cleaned()).toEqual([REPO, REPO]);
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() =>
+      expect(gitCheckoutBranch).toHaveBeenCalledWith(REPO, "gone"),
+    );
+  });
+
+  it("runs once for a batch of Clean up branches, over a fresh one", async () => {
+    reads.branches.push(branchRow({ name: "gone-2" }));
+    vi.mocked(gitBranchDivergence).mockResolvedValue([
+      { name: "gone", ahead: 0, behind: 3 },
+      { name: "gone-2", ahead: 0, behind: 3 },
+    ]);
+    const { user } = renderSwitcher();
+    await tick();
+    act(() => {
+      dispatchAction("cleanup-branches");
+    });
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: /^delete$/i }));
+    const primary = await within(dialog).findByRole("button", {
+      name: "Delete 2 branches",
+    });
+    await waitFor(() =>
+      expect(primary).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    const held = holdCleaning(REPO);
+    await user.click(primary);
+    const confirm = await screen.findByRole("dialog", {
+      name: "Delete branches?",
+    });
+    expect(cleaned()).toEqual([REPO]);
+    await user.click(
+      within(confirm).getByRole("button", { name: /^Delete 2 branches/ }),
+    );
+    await tick();
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
+    await act(async () => held.resolve(ROWS));
+    await waitFor(() => expect(gitDeleteBranch).toHaveBeenCalledTimes(2));
+    expect(cleaned()).toEqual([REPO, REPO]);
+  });
+
+  /** The two waits of a delete, and the pruning reads sent by then. */
+  const WAITS = [
+    ["the menu's cleanup", [REPO]],
+    ["its own read", [REPO, REPO]],
+  ] as const;
+  type Wait = (typeof WAITS)[number][0];
+
+  /** `name`'s delete, pressed and held in `wait`. */
+  async function pressDuring(wait: Wait, name: "gone" | "main" = "gone") {
+    let held = holdCleaning(REPO);
+    const rendered = renderSwitcher();
+    const { user } = rendered;
+    const confirm = await openDeleteConfirm(user, name);
+    if (wait === "its own read") {
+      await act(async () => held.resolve(ROWS));
+      await tick();
+      held = holdCleaning(REPO);
+    }
+    await pressDelete(user, confirm);
+    await tick();
+    const land = () => act(async () => held.resolve(ROWS));
+    return { ...rendered, confirm, held, land };
+  }
+  const CLOSED =
+    "You closed the confirmation before the delete started — gone was kept.";
+  const LEFT =
+    "You switched repositories before the delete started — nothing was deleted in keep.";
+  const SWITCHED =
+    "You switched repositories before the delete started — nothing was deleted.";
+  type Pressed = Awaited<ReturnType<typeof pressDuring>>;
+
+  describe.each(WAITS)("a delete held in %s", (wait, sentByThen) => {
+    /** Nothing was written, and the wait's end sent no further pruning read. */
+    async function expectStopped() {
+      await tick();
+      expect(cleaned()).toEqual(sentByThen);
+      expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      expect(gitDeleteBranch).not.toHaveBeenCalled();
+    }
+
+    it.each<[string, (p: Pressed) => Promise<unknown>, string]>([
+      [
+        "Cancel",
+        ({ user, confirm }) =>
+          user.click(within(confirm).getByRole("button", { name: "Cancel" })),
+        CLOSED,
+      ],
+      ["Escape", ({ user }) => user.keyboard("{Escape}"), CLOSED],
+      [
+        "a repository switch",
+        async ({ switchTo }) => switchTo(OTHER_REPO),
+        LEFT,
+      ],
+      [
+        "a repository switch not yet rendered",
+        // The store moves first, so the confirm's session is still open.
+        async () => act(() => useUiStore.setState({ repoPath: OTHER_REPO })),
+        LEFT,
+      ],
+      [
+        "a repository switch and back",
+        async ({ switchTo }) => {
+          await switchTo(OTHER_REPO);
+          await switchTo(REPO);
+        },
+        SWITCHED,
+      ],
+    ])("is stopped by %s", async (_name, stop, words) => {
+      const pressed = await pressDuring(wait);
+      await stop(pressed);
+      await pressed.land();
+      await waitFor(() => expect(info).toHaveBeenCalledWith(words));
+      await expectStopped();
+    });
+
+    it("is stopped by a promote", async () => {
+      const { land } = await pressDuring(wait);
+      promote.on = true;
+      await land();
+      await waitFor(() =>
+        expect(info).toHaveBeenCalledWith(PROMOTION_BLOCKS_CHECKOUT),
+      );
+      await expectStopped();
+    });
+
+    it.each<[string, readonly unknown[], unknown, string]>([
+      [
+        "push of the branch",
+        branchPushKey(REPO),
+        { setUpstream: false, branch: "gone" },
+        "A push is already running — wait for it to finish.",
+      ],
+      [
+        "publish of the branch",
+        publishRepoKey(REPO),
+        { provider: "github", name: "keep", branch: "gone" },
+        "A publish to GitHub is running — wait for it to finish.",
+      ],
+    ])("is stopped by a %s", async (_name, mutationKey, variables, words) => {
+      const { land, queryClient } = await pressDuring(wait);
+      vi.mocked(gitFetch).mockReturnValue(new Promise(() => undefined));
+      const { result } = renderHook(
+        () =>
+          useMutation({
+            mutationKey,
+            mutationFn: (_: unknown) => gitFetch(REPO),
+          }),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              {children}
+            </QueryClientProvider>
+          ),
+        },
+      );
+      act(() => void result.current.mutateAsync(variables));
+      await land();
+      await waitFor(() => expect(info).toHaveBeenCalledWith(words));
+      await expectStopped();
+    });
+
+    it.each(["gone", "main"] as const)(
+      "is stopped by a protection of %s",
+      async (name) => {
+        const error = vi.spyOn(toast, "error");
+        onTestFinished(() => error.mockRestore());
+        const { queryClient, held } = await pressDuring(wait, name);
+        // One turn, so no render shows the rule before the wait ends.
+        await act(async () => {
+          queryClient.setQueryData<BranchRulesConfig>(
+            branchRulesOptions(REPO).queryKey,
+            {
+              ...EMPTY_BRANCH_RULES,
+              protections: [
+                {
+                  id: "p1",
+                  pattern: name,
+                  blockDeletion: true,
+                  blockForcePush: false,
+                  requirePr: false,
+                  allowedMergeMethods: [],
+                },
+              ],
+            },
+          );
+          held.resolve(ROWS);
+        });
+        await waitFor(() =>
+          expect(error).toHaveBeenCalledWith(
+            `${name} is protected from deletion by a branch rule`,
+          ),
+        );
+        await expectStopped();
+        expect(screen.queryByRole("dialog", { name: "Delete branch?" })).toBe(
+          null,
+        );
+      },
+    );
+  });
+
+  it.each([
+    ["gone", []],
+    ["main", [[REPO, "gone"]]],
+  ] as const)(
+    "a delete of %s is sent after its own read, over a fresh cleanup",
+    async (name, switches) => {
+      const { land } = await pressDuring("its own read", name);
+      expect(cleaned()).toEqual([REPO, REPO]);
+      expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      expect(gitDeleteBranch).not.toHaveBeenCalled();
+      await land();
+      await waitFor(() => expect(gitDeleteBranch).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(gitCheckoutBranch).mock.calls).toEqual(switches);
+      expect(cleaned()).toEqual([REPO, REPO]);
+    },
+  );
+
+  it.each(["open-main-workspace", "promote-worktree-to-main"] as const)(
+    "%s only looks",
+    async (action) => {
+      renderSwitcher();
+      await tick();
+      act(() => {
+        dispatchAction(action);
+      });
+      await waitFor(() => expect(info).toHaveBeenCalled());
+      expect(looking()).toEqual([[REPO, { prune: false }]]);
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 describe("deleting a branch from the branch menu", () => {
   it("pins the delete to the tip its confirm read, records the tip and offers Restore for 15 s", async () => {
@@ -525,6 +1155,72 @@ describe("deleting a branch from the branch menu", () => {
     );
     expect(gitDeleteBranch).not.toHaveBeenCalled();
   });
+
+  it.each<[string, (queryClient: QueryClient) => void, string]>([
+    [
+      "a protection that lands",
+      (queryClient) =>
+        queryClient.setQueryData<BranchRulesConfig>(
+          branchRulesOptions(REPO).queryKey,
+          {
+            ...EMPTY_BRANCH_RULES,
+            protections: [
+              {
+                id: "p1",
+                pattern: "feat",
+                blockDeletion: true,
+                blockForcePush: false,
+                requirePr: false,
+                allowedMergeMethods: [],
+              },
+            ],
+          },
+        ),
+      "feat is protected from deletion by a branch rule",
+    ],
+    [
+      "rules still on their first read",
+      (queryClient) =>
+        queryClient.removeQueries({
+          queryKey: branchRulesOptions(REPO).queryKey,
+        }),
+      "Branch rules are still loading — try again in a moment",
+    ],
+  ])(
+    "says where HEAD went when %s during its switch stops a current-branch delete",
+    async (_name, change, words) => {
+      reads.head = headOn("feat");
+      reads.branches = [
+        trackedRow("feat", { isCurrent: true }),
+        trackedRow("main"),
+      ];
+      const error = vi.spyOn(toast, "error");
+      onTestFinished(() => error.mockRestore());
+      const { user, queryClient } = renderSwitcher();
+      const confirm = await openDeleteConfirm(user, "feat", "feat");
+      const held = deferred<void>();
+      vi.mocked(gitCheckoutBranch).mockImplementation(() => held.promise);
+      await pressDelete(user, confirm);
+      await waitFor(() =>
+        expect(gitCheckoutBranch).toHaveBeenCalledWith(REPO, "main"),
+      );
+      // One turn, so no render shows the change before the switch ends.
+      await act(async () => {
+        change(queryClient);
+        held.resolve();
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Delete branch?" })).toBe(
+          null,
+        ),
+      );
+      expect(gitDeleteBranch).not.toHaveBeenCalled();
+      expect(recordDeletedBranches).not.toHaveBeenCalled();
+      expect(error.mock.calls).toEqual([
+        [words, { description: "Switched to main; feat was kept." }],
+      ]);
+    },
+  );
 
   it("keeps a branch that moved since its confirm opened and records nothing", async () => {
     vi.mocked(gitDeleteBranch).mockResolvedValue({

@@ -147,6 +147,12 @@ const NONE: WorktreeRemoveRefusal = {
   dirty: false,
   submodules: false,
 };
+const UNREAD: WorktreeRemoveRefusal = {
+  locked: null,
+  lockReason: null,
+  dirty: null,
+  submodules: null,
+};
 /** A certain refusal: git refuses a dirty tree. */
 const DIRTY: WorktreeRemoveRefusal = { ...NONE, dirty: true };
 const DIRTY_REFUSAL = new Error(
@@ -413,16 +419,16 @@ const READS: [string, boolean, () => void][] = [
     () => h.refusal.mockResolvedValue({ ...NONE, submodules: true }),
   ],
   ["every axis false", false, () => h.refusal.mockResolvedValue(NONE)],
+  ["every axis unreadable", false, () => h.refusal.mockResolvedValue(UNREAD)],
   [
-    "every axis unreadable",
+    "a folder with files that git doesn't list",
+    true,
+    () => h.refusal.mockResolvedValue({ ...UNREAD, leftover: "files" }),
+  ],
+  [
+    "a folder without a file that git doesn't list",
     false,
-    () =>
-      h.refusal.mockResolvedValue({
-        locked: null,
-        lockReason: null,
-        dirty: null,
-        submodules: null,
-      }),
+    () => h.refusal.mockResolvedValue({ ...UNREAD, leftover: "empty" }),
   ],
   [
     "the status axis unreadable, the rest false",

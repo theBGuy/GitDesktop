@@ -166,3 +166,29 @@ export function useEffectiveBranchRulesSettling(repo: string): boolean {
   const shared = useSharedBranchRules(repo);
   return isFirstRead(personal) || isFirstRead(shared);
 }
+
+/** Fire-time twin of {@link useEffectiveBranchRules} and
+ *  {@link useEffectiveBranchRulesSettling}, for a handler past an await: a render
+ *  follows the cache a notify batch later, and a rule counts from the cache on. */
+export function effectiveBranchRulesNow(
+  queryClient: QueryClient,
+  repo: string,
+): { config: BranchRulesConfig; isSettling: boolean } {
+  const read = (queryKey: readonly unknown[]) => {
+    const state = queryClient.getQueryState<BranchRulesConfig>(queryKey);
+    return {
+      data: state?.data,
+      errorUpdateCount: state?.errorUpdateCount ?? 0,
+      isPending: state === undefined || state.status === "pending",
+    };
+  };
+  const personal = read(branchRulesKey(repo));
+  const shared = read(sharedBranchRulesKey(repo));
+  return {
+    config: mergeBranchRules(
+      shared.data ?? EMPTY_BRANCH_RULES,
+      personal.data ?? EMPTY_BRANCH_RULES,
+    ),
+    isSettling: isFirstRead(personal) || isFirstRead(shared),
+  };
+}

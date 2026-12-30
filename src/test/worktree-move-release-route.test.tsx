@@ -34,6 +34,7 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
 });
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
   moveUserWorktree: vi.fn(),
 }));
 

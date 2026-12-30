@@ -82,6 +82,7 @@ import {
   RUN_WRITES_KEY,
   runWriteKey,
 } from "./run-writes";
+import { clearMissingWorktrees } from "./worktrees";
 
 // The run-write lookups the CI surfaces read beside `usePendingRunWrites`,
 // published through the barrel with it.
@@ -1257,6 +1258,7 @@ export function useCheckoutPr(repo: string) {
   return useRepoMutation(
     repo,
     async (args: { number: number; lens: RemoteLens }) => {
+      await clearMissingWorktrees(queryClient, repo);
       const landed = await api.nativePrCheckout(repo, args.number, args.lens);
       // Part of the write: until the status names the new branch, the plan for the old
       // one still agrees with it and would offer this checkout again. A failed read
