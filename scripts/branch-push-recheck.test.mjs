@@ -111,16 +111,30 @@ const PINS = [
     file: `${R}BranchSwitcher.tsx`,
     anchor: "async function doDelete() {",
     seq: [
-      "isDeletionBlocked(rulesConfig, deleteTarget)",
+      "const rules = effectiveBranchRulesNow(queryClient, repoPath);",
+      "if (rules.isSettling) {",
+      "isDeletionBlocked(rules.config, deleteTarget)",
+      "if (refusedByRules()) {",
       "if (refuseWhileRowPushes(deleteTarget)) return;",
-      "try {",
-      "promotionBlocksCheckout(repoPath)",
-      "await listUserWorktrees(repoPath)",
+      "publishHoldsTarget() && refuseWhilePublishing(queryClient, repoPath)",
+      // The shared refusals, asked after each of the two waits, on both routes.
+      "const refusedAfterWait = () => {",
       '"before the delete started"',
-      "if (refuseWhileRowPushes(deleteTarget)) return;",
+      "if (refuseIfSwitched(deleteIn, outcome, when)) return true;",
+      "if (deleteSessionRef.current !== session) {",
+      "if (refusedByRules() || refuseWhileRowPushes(deleteTarget)) return true;",
+      "publishHoldsTarget() && refuseWhilePublishing(queryClient, repoPath)",
       "promotionBlocksCheckout(repoPath)",
+      "try {",
+      "await worktreeCleanupSettled(queryClient, repoPath);",
+      "if (refusedAfterWait()) return;",
+      "...cleanedUserWorktreesOptions(repoPath),",
+      "if (refusedAfterWait()) return;",
+      "if (deleteTarget === currentName) {",
       "await checkout.mutateAsync(fallback)",
       "`before ${deleteTarget} was deleted`",
+      "if (deleteSessionRef.current !== session) {",
+      "refusedByRules({",
       "refuseWhileRowPushes(",
       DERIVED,
       DERIVED_ELSEWHERE,
@@ -129,7 +143,19 @@ const PINS = [
     ],
     mutate: [
       "if (refuseWhileRowPushes(deleteTarget)) return;",
+      "publishHoldsTarget() && refuseWhilePublishing(queryClient, repoPath)",
       "promotionBlocksCheckout(repoPath)",
+      "await worktreeCleanupSettled(queryClient, repoPath);",
+      "if (refuseIfSwitched(deleteIn, outcome, when)) return true;",
+      "if (deleteSessionRef.current !== session) {",
+      "const rules = effectiveBranchRulesNow(queryClient, repoPath);",
+      "if (rules.isSettling) {",
+      "isDeletionBlocked(rules.config, deleteTarget)",
+      "if (refusedByRules()) {",
+      "if (refusedByRules() || refuseWhileRowPushes(deleteTarget)) return true;",
+      "refusedByRules({",
+      "if (refusedAfterWait()) return;",
+      "...cleanedUserWorktreesOptions(repoPath),",
       DERIVED,
       DERIVED_ELSEWHERE,
     ],
@@ -1609,11 +1635,12 @@ test("mutants with a check removed fail", () => {
       }
     }
   }
-  // doDelete's and both doResetToUpstream's second boundaries, doDelete's and
-  // Clean up's repeated promotion checks, Clean up's per-row check, the
-  // stash-reapply helper's branchless arm, the late boundaries of undo,
-  // Edit dates and Edit history, and the rename submit's post-read boundary.
-  assert.equal(doubled, 11, "doubled needles");
+  // Both doResetToUpstream's second boundaries, doDelete's two askings after a
+  // wait and its repeated session check, its and Clean up's promotion checks,
+  // Clean up's per-row check, the stash-reapply helper's branchless arm, the
+  // late boundaries of undo, Edit dates and Edit history, and the rename
+  // submit's post-read boundary.
+  assert.equal(doubled, 13, "doubled needles");
 });
 
 test("an amend pin that drops its amend gate or its pin expression fails", () => {

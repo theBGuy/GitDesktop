@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::junction_guard::{self, Ff, OwnStash, Writes};
 
 /// Updates `branch` with the latest commits from `base` WITHOUT switching to it, so
 /// the user's working tree — and any watchers (vite, `tsc --watch`) — never change.
@@ -264,6 +265,13 @@ pub(crate) async fn update_branch_from(
                 {
                     return Err(ignored_guard::subtree_refusal("Update"));
                 }
+                let merge = Writes::Merge {
+                    from: &incoming_sha,
+                    ff: Ff::Unsaid,
+                    recurses: false,
+                };
+                junction_guard::refuse_stashing(repo_path, "Update", &[merge], OwnStash::Merge)
+                    .await?;
                 let paths = ignored_files_in_the_way(repo_path, &incoming_sha, DEFAULT_TIMEOUT)
                     .await
                     .map_err(|e| ignored_guard::check_failed("Update", e))?;
@@ -711,6 +719,19 @@ async fn update_in_holder(
             return Err(branch_held("failed", holder, branch, message));
         }
         Err(e) => return Err(check_failed(e)),
+    }
+
+    // The checkout has no change to a tracked file here, so git makes no stash of its own.
+    let incoming = Writes::Merge {
+        from: base_sha,
+        ff: match merge {
+            HolderMerge::FastForward => Ff::Can,
+            HolderMerge::Merge { .. } => Ff::Unsaid,
+        },
+        recurses: false,
+    };
+    if let Err(e) = junction_guard::refuse_elsewhere(holder, "Update", &[incoming]).await {
+        return Err(branch_held("failed", holder, branch, e.to_string()));
     }
 
     // An ignored file is local data its owner can't see being consumed, and neither merge

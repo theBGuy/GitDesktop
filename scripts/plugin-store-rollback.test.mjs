@@ -43,7 +43,8 @@ class FakeStore {
     this.tailSaveCalls = 0;
     this.entriesCalls = 0;
     this.inWrite = false;
-    this.restoring = false;
+    // The keys in memory after each change a rollback made.
+    this.restores = [];
   }
 
   async entries() {
@@ -56,16 +57,18 @@ class FakeStore {
   }
 
   async set(key, value) {
-    if (this.restoring && key === "counter" && this.restoreSetError) {
+    if (!this.inWrite && key === "counter" && this.restoreSetError) {
       throw this.restoreSetError;
     }
     this.mem.set(key, value);
+    if (!this.inWrite) this.restores.push([...this.mem.keys()]);
   }
 
-  async clear() {
+  async delete(key) {
     if (this.restoreError) throw this.restoreError;
-    this.restoring = true;
-    this.mem.clear();
+    const had = this.mem.delete(key);
+    if (!this.inWrite) this.restores.push([...this.mem.keys()]);
+    return had;
   }
 
   async save() {
@@ -121,7 +124,8 @@ async function assertRestored(store, expected) {
   assert.equal(await store.get("added"), undefined);
   assert.equal(store.reloadCalls, 1);
   assert.deepEqual(store.reloadOptions, [{ ignoreDefaults: true }]);
-  assert.equal(store.entriesCalls, 1);
+  // Once more for the keys the write added, when the file can't say.
+  assert.equal(store.entriesCalls, store.reloadError ? 2 : 1);
 }
 
 const cases = [
@@ -211,14 +215,14 @@ const cases = [
     },
   },
   {
-    name: "failed reload and clear preserve the original rejection without a tail save",
+    name: "failed reload and delete preserve the original rejection without a tail save",
     async run(implementation) {
       const store = new FakeStore();
       const error = new Error("save failed");
       store.saveError = error;
       store.saveErrorOnce = true;
       store.reloadError = new Error("reload failed");
-      store.restoreError = new Error("clear failed");
+      store.restoreError = new Error("delete failed");
       await assert.rejects(
         execute(implementation, store, async () => {
           await mutate(store);
@@ -230,6 +234,29 @@ const cases = [
       assert.equal(store.reloadCalls, 1);
       assert.equal(store.saveCalls, 1);
       assert.equal(store.tailSaveCalls, 0);
+    },
+  },
+  {
+    name: "a snapshot restore never leaves memory without a key it holds again",
+    async run(implementation) {
+      const store = new FakeStore();
+      const error = new Error("save failed");
+      store.saveError = error;
+      store.reloadError = new Error("unreadable disk");
+      await assert.rejects(
+        execute(implementation, store, async () => {
+          await store.delete("settings");
+          await store.set("added", 1);
+          await store.save();
+        }),
+        (e) => e === error,
+      );
+      await assertRestored(store, seed());
+      assert.deepEqual(store.restores, [
+        ["counter", "added", "settings"],
+        ["counter", "added", "settings"],
+        ["counter", "settings"],
+      ]);
     },
   },
   {
@@ -285,7 +312,7 @@ const cases = [
         (e) => e === error,
       );
       assert.deepEqual(store.disk, seed());
-      assert.deepEqual([...store.mem.keys()], ["settings"]);
+      assert.deepEqual([...store.mem.keys()], ["settings", "counter", "added"]);
       assert.equal(store.reloadCalls, 1);
       assert.equal(store.saveCalls, 0);
       assert.equal(store.tailSaveCalls, 0);
@@ -293,46 +320,54 @@ const cases = [
   },
 ];
 
-const keptCase = {
-  name: "failed reload restores the snapshot as kept maps it and writes that in the tail save",
+// What the re-read after a refused save can end in; null: it works.
+const DESERIALIZE = "Failed to deserialize store. EOF while parsing";
+const REREADS = [
+  null,
+  "The process cannot access the file. (os error 32)",
+  "The system cannot find the file specified. (os error 2)",
+  "The system cannot find the path specified. (os error 3)",
+  `${DESERIALIZE} a value at line 1 column 0`,
+  `${DESERIALIZE} an object at line 1 column 1`,
+];
+const markedCases = REREADS.map((reloadError) => ({
+  name: `a store that is saved whole isn't saved after a refused save: ${reloadError ?? "readable"}`,
   async run(implementation) {
     const store = new FakeStore();
-    const error = new Error("save failed once");
+    store.isSavedWhole = true;
+    const error = new Error("save refused once");
     store.saveError = error;
     store.saveErrorOnce = true;
-    store.reloadError = new Error("unreadable disk");
-    const kept = (entries) =>
-      entries.map(([key, value]) => [
-        key,
-        key === "settings" ? { ...value, theme: "none" } : value,
-      ]);
+    store.reloadError = reloadError ?? undefined;
+    const theirs = new Map([["settings", { theme: "theirs" }]]);
+    store.disk = structuredClone(theirs);
     await assert.rejects(
-      implementation(
-        store,
-        async () => {
-          await mutate(store);
-          store.disk.clear();
-          await store.save();
-        },
-        kept,
-      ),
+      execute(implementation, store, async () => {
+        await mutate(store);
+        await store.save();
+      }),
       (e) => e === error,
     );
-    await assertRestored(store, new Map(kept([...seed()])));
-    assert.equal(store.saveCalls, 2);
+    assert.equal(store.saveCalls, 1);
+    assert.deepEqual(store.disk, theirs);
+    assert.deepEqual(store.mem, reloadError === null ? theirs : seed());
+    assert.deepEqual(store.reloadOptions, [{ ignoreDefaults: true }]);
   },
-};
+}));
 
-for (const scenario of [...cases, keptCase]) {
+for (const scenario of [...cases, ...markedCases]) {
   test(scenario.name, () => scenario.run(writeWithRollback));
 }
 
-test(`mutation control: an ignored argument fails ${keptCase.name}`, async () => {
-  await assert.rejects(
-    keptCase.run((store, write) => writeWithRollback(store, write)),
-    { name: "AssertionError" },
-  );
-});
+const withoutMark = (store, write) => {
+  store.isSavedWhole = undefined;
+  return writeWithRollback(store, write);
+};
+for (const scenario of markedCases) {
+  test(`mutation control: an ignored mark fails ${scenario.name}`, async () => {
+    await assert.rejects(scenario.run(withoutMark), { name: "AssertionError" });
+  });
+}
 
 const withoutRollback = async (_store, write) => {
   const out = await write();
@@ -357,8 +392,9 @@ const withBareReload = async (store, write) => {
       restored = true;
     } catch {
       try {
-        await store.clear();
         for (const [key, value] of snapshot) await store.set(key, value);
+        for (const [key] of await store.entries())
+          if (!snapshot.some(([kept]) => kept === key)) await store.delete(key);
         restored = true;
       } catch {
         // Unrestored memory must not reach the tail save.
@@ -374,7 +410,7 @@ const withBareReload = async (store, write) => {
     throw error;
   }
 };
-for (const scenario of [cases[1], cases[2], cases[6]]) {
+for (const scenario of [cases[1], cases[2], cases[7]]) {
   test(`mutation control: bare reload fails ${scenario.name}`, async () => {
     await assert.rejects(scenario.run(withBareReload), {
       name: "AssertionError",
@@ -484,7 +520,7 @@ function writingLockSites(text, file) {
   // casts, parenthesized, `?.` and `!.`), copied: importing it would re-register
   // that file's tests.
   const writes =
-    /(?<![\w$.])store(?:\s+as\s+[^;,)]+)?\s*\)*\s*(?:\?\.|!\.|\.)\s*(?:set|delete|clear|save|reset)\s*\(|\bfoldIdentityKey\s*(?:<[^;]*?>)?\s*\(/g;
+    /(?<![\w$.])store(?:\s+as\s+[^;,)]+)?\s*\)*\s*(?:\?\.|!\.|\.)\s*(?:set|delete|clear|save|reset)\s*\(|\b(?:foldIdentityKey|moveToIdentityKey)\s*(?:<[^;]*?>)?\s*\(/g;
 
   function inspect(body, protectedByCaller = false, seen = new Set()) {
     const code = masked.slice(body.start, body.end);
@@ -596,6 +632,19 @@ test("mutation control: removing one history wrap fails its lock site", () => {
     text.slice(0, start) +
     text.slice(body.start, body.end) +
     text.slice(end).replace(/^;/, "");
+  assert.throws(() => assertAdoption(mutant, file), /writing lock must return/);
+});
+
+test("mutation control: a move of an old key outside the rollback fails its lock site", () => {
+  const file = "src/lib/pulls/local.ts";
+  const text = source(file);
+  const before = "      return writeWithRollback(store, async () => {";
+  assert.ok(text.includes(before));
+  const mutant = text.replace(
+    before,
+    () => `      await keyFor(repo, identity);\n${before}`,
+  );
+  assertAdoption(text, file);
   assert.throws(() => assertAdoption(mutant, file), /writing lock must return/);
 });
 

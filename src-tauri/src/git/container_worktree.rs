@@ -1626,8 +1626,9 @@ mod tests {
         run_git_raw, run_git_raw_env, run_git_raw_input_env, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD,
     };
     use crate::git::worktree::{
-        create_session_worktree, git_worktree_list, remove_worktree, repair_worktrees,
-        resume_session_worktree, worktree_remove_refusal, BranchCleanup, WorktreeRemoveOutcome,
+        create_session_worktree, git_worktree_list, remove_worktree, remove_worktree_after,
+        repair_worktrees, resume_session_worktree, worktree_remove_refusal, BranchCleanup, Caller,
+        WorktreeRemoveOutcome,
     };
     use crate::live::commit_turn;
     use crate::state::AppState;
@@ -3043,8 +3044,15 @@ mod tests {
         unmark(&host.wt);
         std::fs::write(host.file("unsaved.txt"), "u\n").unwrap();
         std::fs::remove_file(host.file(".git")).unwrap();
-        let gone = discard(&host, false).await;
-        println!("control, without the repair: {:?}", gone.map(|_| "removed"));
+        let refused = discard(&host, false)
+            .await
+            .expect_err("no .git to say what is unsaved");
+        assert!(refused.to_string().contains(words), "{refused}");
+        assert!(host.file("unsaved.txt").is_file());
+        let (state, second) = (AppState::default(), Caller::SecondTry);
+        let gone = remove_worktree_after(&state, &host.repo, &host.wt, None, false, None, second);
+        let gone = gone.await.map(|_| "removed");
+        println!("control, without the repair: {gone:?}");
         assert!(!host.file("unsaved.txt").exists(), "control");
     }
 

@@ -36,6 +36,8 @@ import {
 } from "@/components/ui/dialog";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { runningTasksUnder } from "@/features/terminal/session-shells";
+import { isDeletionBlocked } from "@/lib/branch-rules/match";
+import { effectiveBranchRulesNow } from "@/lib/branch-rules/queries";
 import { clipTitleFromText } from "@/lib/clip-title";
 import {
   cleanupRestorableTail,
@@ -59,6 +61,7 @@ import { FULL_OID_RE } from "@/lib/git/oid";
 import { normPath } from "@/lib/git/path";
 import {
   type ContentCheckOffReason,
+  clearMissingWorktrees,
   refuseWhileBranchPushes,
   refuseWhilePushRuns,
   repoKeys,
@@ -208,8 +211,9 @@ export type WorktreeCheckState = "pending" | "failed" | "checked";
  *  pending: nothing will resolve it on its own, so the list must paint with the
  *  caveat instead of waiting out the session. `userWorktreesOptions` sets
  *  `networkMode: "always"` for that local git read, and every caller spreads it
- *  (the hook, the switcher's imperative `fetchQuery`, the repo-open warm-up),
- *  which should keep that arm unreachable; this is the net for one that doesn't.
+ *  (the hook, the reopen redirect, the last-checkout record, the repo-open
+ *  warm-up), which should keep that arm unreachable; this is the net for one
+ *  that doesn't.
  *
  *  Placeholder data is a stand-in for another key's rows, never an answer about
  *  this repo, so it reads as pending. That query sets no placeholder today; this
@@ -424,6 +428,8 @@ type RemovedBranchOutcome = Extract<
   CleanupRemovalOutcome,
   { ok: true }
 >["branch"];
+
+const PROTECTED_REASON = "protected by a branch rule";
 
 /** Each successful removal's branch outcome: null when the branch went the way
  *  the batch asked, else why it stayed, read after the row's "Couldn't <mode>: "
@@ -1650,19 +1656,17 @@ export function CleanupBranchesDialog({
       void queryClient.invalidateQueries({ queryKey: worktreeKey(repoPath) });
   }
 
-  // The latest committed protection read, default and current branch, so a
-  // running batch sees what lands after it started; the repo they answer for
-  // keeps a switched repo's values away from the batch.
+  // The latest committed default and current branch, so a running batch sees what
+  // lands after it started; the repo they answer for keeps a switched repo's
+  // values away from the batch.
   const protectionRef = useRef({
     repoPath,
-    isProtected,
     defaultBranch: defaultOrNull,
     currentBranch,
   });
   useLayoutEffect(() => {
     protectionRef.current = {
       repoPath,
-      isProtected,
       defaultBranch: defaultOrNull,
       currentBranch,
     };
@@ -1786,13 +1790,14 @@ export function CleanupBranchesDialog({
         return isBranchPromoting(name);
       }
     };
-    // Live for the batch's own repo; after a switch, the rules it started with.
-    const protectedNow = (name: string) => {
-      const live = protectionRef.current;
-      return live.repoPath === repoPath
-        ? live.isProtected(name)
-        : isProtected(name);
-    };
+    // The rules the batch started with, which the cache can lose after a switch, and
+    // any that landed in its own repo since.
+    const protectedNow = (name: string) =>
+      isProtected(name) ||
+      isDeletionBlocked(
+        effectiveBranchRulesNow(queryClient, repoPath).config,
+        name,
+      );
     // Names that became the default or current branch after the confirm
     // captured them: never acted on, and neither a success nor a failure.
     const skipped = new Set<string>();
@@ -1845,6 +1850,8 @@ export function CleanupBranchesDialog({
     });
     setProgress({ done: 0, total: names.length });
     let processed = names.length;
+    // Ahead of every check below, so the wait makes none of them older.
+    if (mode === "delete") await clearMissingWorktrees(queryClient, repoPath);
     for (let i = 0; i < names.length; i++) {
       // A push can start mid-batch: stop before the next branch, keeping the
       // dialog and the unprocessed selection.
@@ -1873,7 +1880,7 @@ export function CleanupBranchesDialog({
           // Delete-mode candidates already exclude protected names; this
           // covers rules that land after the confirm captured its names, or
           // during the batch. First, so a protected branch keeps its worktree.
-          fails.set(name, "protected by a branch rule");
+          fails.set(name, PROTECTED_REASON);
         } else if (
           wtPath !== undefined &&
           mode === "delete" &&
@@ -1892,6 +1899,9 @@ export function CleanupBranchesDialog({
             branch: name,
             then: mode,
             ...(tip !== undefined && { expectedTip: tip }),
+            ...(mode === "delete" && {
+              lateRefusal: () => (protectedNow(name) ? PROTECTED_REASON : null),
+            }),
           });
           if (!out.ok) {
             if (out.movedTo !== undefined) keepMoved(name, out.movedTo);

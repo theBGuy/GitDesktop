@@ -14,6 +14,7 @@ import {
 } from "@/lib/git/queries";
 import {
   type LocalPr,
+  listEveryLocalPr,
   openPendingUpdate,
   type PendingUpdate,
   reloadLocalPrs,
@@ -85,24 +86,33 @@ export function staleUpdateDiscards(
   return { discards, clears, seen: { repo: repoPath, updates } };
 }
 
-/** False when `current` turned false before an IPC: a start began, or the repository
- *  switched, after `prs` was read, so the keep-lists are stale and the rest of the
- *  pass is left undone. */
+/** What `pending`, a record's paused merge or unfinished update, names under `key`. The
+ *  stored record is untrusted JSON: a path that is there is kept whatever else is broken, and
+ *  the command refuses the whole list over one that is no text. */
+function namedIn(pending: unknown, key: "worktreePath" | "opId"): string[] {
+  if (typeof pending !== "object" || pending === null) return [];
+  const value = (pending as Record<string, unknown>)[key];
+  return typeof value === "string" && value !== "" ? [value] : [];
+}
+
+/** Keeps what any record's paused merge and any open one's update name, whichever
+ *  repository it is stored under: a relocate whose move was refused leaves the open one's
+ *  records under its old location, and what other repositories' records name isn't
+ *  registered here. False when `current` turned false before an IPC: a start began, or the
+ *  repository switched, during the reads, so the keep-lists are stale and the rest of the
+ *  pass is left undone. Rejects when the records can't be read. */
 async function sweepResolveWorktrees(
   queryClient: QueryClient,
   repoPath: string,
-  prs: LocalPr[],
   current: () => boolean,
 ): Promise<boolean> {
   const keep: string[] = [];
   const keepOpIds: string[] = [];
-  for (const pr of prs) {
-    if (pr.pendingMerge?.worktreePath) keep.push(pr.pendingMerge.worktreePath);
-    if (pr.pendingMerge?.opId) keepOpIds.push(pr.pendingMerge.opId);
-    const update = openPendingUpdate(pr);
-    if (update) {
-      keep.push(update.worktreePath);
-      keepOpIds.push(update.opId);
+  for (const pr of await listEveryLocalPr()) {
+    const update = pr.status === "open" ? pr.pendingUpdate : undefined;
+    for (const pending of [pr.pendingMerge, update]) {
+      keep.push(...namedIn(pending, "worktreePath"));
+      keepOpIds.push(...namedIn(pending, "opId"));
     }
   }
   if (!current()) return false;
@@ -131,14 +141,16 @@ async function sweepResolveWorktrees(
  *
  * - ONCE per repo open, the worktree sweep. The command removes every hidden
  *   `gd-resolve-*` worktree outside the keep-list (each paused merge's worktree plus
- *   each open PR's unfinished update worktree) and, keep-list free, every remote
- *   `gd-pr-resolve-*` worktree holding nothing; then the journal closer ends this
- *   checkout's unfinished update entries whose op id no open record keeps, and its
- *   paused merge entries whose op id no record keeps. The keep-list comes ONLY from a
- *   list read this hook requested, after a store reload, once the repo opened and
- *   after the last moment a local-PR update or into-base merge start was in flight
- *   in this window, under any checkout key: a cached list, one read before a start
- *   wrote its record, or the store's in-memory copy would sweep a live worktree.
+ *   each open PR's unfinished update worktree, whichever repository the record is
+ *   stored under) and, keep-list free, every remote `gd-pr-resolve-*` worktree
+ *   holding nothing; then the journal closer ends this checkout's unfinished update
+ *   entries whose op id no open record keeps, and its paused merge entries whose op id
+ *   no record keeps, of any repository. The keep-list comes ONLY from the read of every
+ *   record that follows a store reload and a list read this hook requested, once the
+ *   repo opened and after the last moment a local-PR update or into-base merge start
+ *   was in flight in this window, under any checkout key: a cached list, a read from
+ *   before a start wrote its record, or the store's copy from before the reload would
+ *   sweep a live worktree.
  *   A start in this window waits out a pass in flight, and a pass that sees a start
  *   begin abandons before its next IPC and asks again. A failed reload or read skips
  *   the sweep for this open (an empty keep-list would remove live worktrees).
@@ -146,7 +158,9 @@ async function sweepResolveWorktrees(
  * - On EVERY loaded list, a PR that stopped being open with its update still on
  *   record (closed or merged by a route outside the view) has that update discarded,
  *   and an open update whose PR left the list (deleted) is discarded with no record
- *   to clear ({@link staleUpdateDiscards}). Each worktree is handed to a discard once.
+ *   to clear ({@link staleUpdateDiscards}), unless a record under any key still names
+ *   it: a relocate, or a git that can't tell the repository, takes records off this
+ *   list too. Each worktree is handed to a discard once.
  * - A closed PR's field too malformed to name a worktree is dropped from the record,
  *   once per PR.
  *
@@ -171,6 +185,7 @@ export function useCleanupResolveWorktrees(repoPath: string) {
   const request = useRef<(() => void) | null>(null);
   const seen = useRef<SeenUpdates | null>(null);
   const handed = useRef(new Set<string>());
+  const openRepo = useRef(repoPath);
   const cleared = useRef(new Set<string>());
   const { isSuccess, data, refetch } = prs;
 
@@ -226,7 +241,6 @@ export function useCleanupResolveWorktrees(repoPath: string) {
         const done = await sweepResolveWorktrees(
           queryClient,
           repoPath,
-          result.data,
           current,
         ).catch(() => true);
         if (done) return;
@@ -265,13 +279,35 @@ export function useCleanupResolveWorktrees(repoPath: string) {
   );
 
   useEffect(() => {
+    openRepo.current = repoPath;
     if (!repoPath || !isSuccess || data === undefined) return;
+    // One read for the whole pass: the file can hold every repository's records.
+    let read: Promise<LocalPr[]> | undefined;
+    const everyRecord = () => {
+      read ??= listEveryLocalPr();
+      return read;
+    };
+    /** Whether the update of a PR that left the list is nobody's. The discard goes to the
+     *  repository that is open when it starts, so a switch meanwhile is a no. */
+    const isNobodys = async (vars: LocalPrUpdateDiscardVars) => {
+      const every = await everyRecord();
+      const isNamed = ({ pendingUpdate }: LocalPr) =>
+        namedIn(pendingUpdate, "opId").includes(vars.opId) ||
+        namedIn(pendingUpdate, "worktreePath").includes(vars.worktreePath);
+      return openRepo.current === repoPath && !every.some(isNamed);
+    };
+    const discard = async (vars: LocalPrUpdateDiscardVars) => {
+      if (vars.id === null && !(await isNobodys(vars).catch(() => false)))
+        // The PR can come back to the list, and be deleted then.
+        handed.current.delete(vars.worktreeId);
+      else await discardUpdate(vars);
+    };
     const pass = staleUpdateDiscards(seen.current, repoPath, data);
     seen.current = pass.seen;
     for (const vars of pass.discards) {
       if (handed.current.has(vars.worktreeId)) continue;
       handed.current.add(vars.worktreeId);
-      discardUpdate(vars).catch(() => undefined);
+      discard(vars).catch(() => undefined);
     }
     for (const id of pass.clears) {
       const key = `${repoPath}\n${id}`;

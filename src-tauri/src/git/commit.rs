@@ -2,6 +2,7 @@ use tauri::State;
 
 use crate::error::{AppError, AppResult};
 use crate::git::history::{parse_commit_log, LOG_FORMAT};
+use crate::git::junction_guard::{refuse_paused, Paused};
 use crate::git::runner::{
     acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_config_write_held,
     run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input,
@@ -929,7 +930,9 @@ pub(crate) async fn git_commit_core_expecting(
             let domain = state.working_tree_lock(&repo_path).await;
             let _guard =
                 acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("commit")).await?;
-            // Ahead of the two checks, which nothing slow may part from the spawn.
+            // Both ahead of the two checks, which nothing slow may part from the spawn. Git ends
+            // an amend too with the stash that a merge made itself.
+            refuse_paused(&repo_path, "Commit", "merge", Paused::Continue).await?;
             if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
                 args.push("--signoff");
             }
@@ -973,6 +976,8 @@ pub(crate) async fn git_commit_core_expecting(
             let domain = state.working_tree_lock(&repo_path).await;
             let _guard =
                 acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("commit")).await?;
+            // Git ends any commit with the stash that a merge made itself.
+            refuse_paused(&repo_path, "Commit", "merge", Paused::Continue).await?;
             if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
                 args.push("--signoff");
             }

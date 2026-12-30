@@ -28,6 +28,7 @@ import {
 import type { RepoOpState } from "@/lib/git/types";
 import {
   beginPromoteWindow,
+  isUncommittedRefusal,
   listUserWorktrees,
   listWorktrees,
   pruneWorktrees,
@@ -35,6 +36,7 @@ import {
   type UserWorktree,
   type WorktreeRemoveOutcome,
   type WorktreeRemoveRefusal,
+  worktreeRemoveRefusalError,
 } from "@/lib/git/worktree";
 import {
   CLEANUP_TIP_MOVED_REASON,
@@ -578,10 +580,35 @@ describe("removeWorktreeForCleanup git refusals", () => {
     expectSilent();
   });
 
+  // The backend gives up there before it looks at the folder's files.
+  it.each([
+    "Can't remove C:/repos/wt/unseen: GitDesktop couldn't look through C:/repos/wt/unseen/lib for links (The process cannot access the file because it is being used by another process. (os error 32)).",
+    "Can't remove C:/repos/wt/unseen: GitDesktop couldn't look through C:/repos/wt/unseen/close any program using that folder for links (The requested resource is in use. (os error 170)).",
+  ])("retries as a first try after %s", async (message) => {
+    const path = "C:/repos/wt/unseen";
+    vi.mocked(removeWorktree)
+      .mockRejectedValueOnce({ kind: "command", message })
+      .mockResolvedValueOnce(outcome("deleted"));
+    expect(
+      await removeWorktreeForCleanup(qc, {
+        repoPath: REPO,
+        path,
+        name: BRANCH,
+        branch: BRANCH,
+        then: "delete",
+      }),
+    ).toEqual({ ok: true, branch: "deleted", deleted: null });
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, path, BRANCH, false],
+      [REPO, path, BRANCH, false],
+    ]);
+  });
+
   it("retries a folder held for a beat, and reports a lasting hold as-is", async () => {
-    const busy = new Error(
-      "The folder is in use. Close any program using that folder and try again.",
-    );
+    // The words of `folder_not_removed` (git/worktree.rs).
+    const words =
+      "Couldn't remove the worktree at C:/repos/wt/busy: The process cannot access the file because it is being used by another process. (os error 32). Close any program using that folder (editor, terminal, file watcher) and try again";
+    const busy = { kind: "command", message: `${words}.` };
     const path = "C:/repos/wt/busy";
     const args = { repoPath: REPO, path, name: BRANCH, branch: BRANCH };
     vi.mocked(removeWorktree)
@@ -591,17 +618,20 @@ describe("removeWorktreeForCleanup git refusals", () => {
       await removeWorktreeForCleanup(qc, { ...args, then: "delete" }),
     ).toEqual({ ok: true, branch: "deleted", deleted: null });
     expect(removeWorktree).toHaveBeenCalledTimes(2);
-    expect(removeWorktree).toHaveBeenLastCalledWith(REPO, path, BRANCH, false);
+    expect(removeWorktree).toHaveBeenLastCalledWith(
+      REPO,
+      path,
+      BRANCH,
+      false,
+      undefined,
+      true,
+    );
 
     vi.mocked(removeWorktree).mockReset();
     vi.mocked(removeWorktree).mockRejectedValue(busy);
     expect(
       await removeWorktreeForCleanup(qc, { ...args, then: "delete" }),
-    ).toEqual({
-      ok: false,
-      reason:
-        "The folder is in use. Close any program using that folder and try again",
-    });
+    ).toEqual({ ok: false, reason: words });
     expect(removeWorktree).toHaveBeenCalledTimes(2);
     expectSilent();
   });
@@ -1134,6 +1164,31 @@ describe("removeWorktreeForCleanup fire-time re-check", () => {
     expect(removeWorktree).not.toHaveBeenCalled();
   });
 
+  it("refuses for the caller's own reason that came up during the refusal read", async () => {
+    const path = "C:/repos/wt/late-reason";
+    const read = deferred<WorktreeRemoveRefusal>();
+    h.refusal.mockReturnValueOnce(read.promise);
+    let reason: string | null = null;
+    const pending = removeWorktreeForCleanup(qc, {
+      repoPath: REPO,
+      path,
+      name: BRANCH,
+      branch: BRANCH,
+      then: "delete",
+      lateRefusal: () => reason,
+    });
+    await waitFor(() => expect(h.refusal).toHaveBeenCalledTimes(1));
+    reason = "protected by a branch rule";
+    read.resolve(NO_REFUSAL);
+    expect(await pending).toEqual({
+      ok: false,
+      reason: "protected by a branch rule",
+    });
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(removals()).toEqual({});
+  });
+
   it("settles the mark on a refusal, so the next call isn't refused as removing", async () => {
     const path = "C:/repos/wt/retry-after-refusal";
     vi.mocked(listUserWorktrees).mockResolvedValueOnce([]);
@@ -1420,7 +1475,7 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
     });
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
       [REPO, path, BRANCH, false, TIP],
-      [REPO, path, BRANCH, false, TIP],
+      [REPO, path, BRANCH, false, TIP, true],
     ]);
 
     vi.mocked(removeWorktree).mockClear();
@@ -1650,6 +1705,11 @@ describe("a removal releases its folder first and forgets it only once deleted",
       "remove",
       `forget:${path}`,
     ]);
+    // Only the retry finishes what the first try left, unasked.
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, path, BRANCH, false],
+      [REPO, path, BRANCH, false, undefined, true],
+    ]);
     // One refusal read for the row, not one per attempt.
     expect(h.refusal).toHaveBeenCalledExactlyOnceWith({
       repoPath: REPO,
@@ -1789,6 +1849,13 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
     locked: true,
     lockReason: "",
   };
+  const UNLISTED: WorktreeRemoveRefusal = {
+    locked: null,
+    lockReason: null,
+    dirty: null,
+    submodules: null,
+    leftover: "files",
+  };
   /** Each certain read, in git's check order (locked, submodules, dirty), with
    *  the refusal git answers it with. */
   const CERTAIN: [string, WorktreeRemoveRefusal, (path: string) => string][] = [
@@ -1821,7 +1888,17 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       { locked: false, lockReason: null, dirty: true, submodules: true },
       () => SUBMODULES_TEXT,
     ],
+    ["a folder with files that git doesn't list", UNLISTED, DIRTY_TEXT],
   ];
+
+  // The app's own refusal, so the backend's line-ending filter never drops it.
+  it("asks over a folder with files that git doesn't list, whatever its name", () => {
+    const path = "C:/wt/LF will be replaced by LF";
+    const refusal = worktreeRemoveRefusalError(path, UNLISTED);
+    expect(refusal).toEqual(gitRefusal(DIRTY_TEXT(path)));
+    expect(refusal && isUncommittedRefusal(refusal)).toBe(true);
+  });
+
   const listen = (path: string) => {
     const handlers = { onSuccess: vi.fn(), onError: vi.fn() };
     const unregister = registerRemovalListener(REPO, path, handlers);
@@ -2038,6 +2115,16 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
     [
       "a dirty read",
       () => h.refusal.mockResolvedValueOnce(DIRTY),
+      (p) => {
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockRejectedValueOnce(
+          gitRefusal(DIRTY_TEXT(p)),
+        );
+      },
+    ],
+    [
+      "a folder with files that git doesn't list",
+      () => h.refusal.mockResolvedValueOnce(UNLISTED),
       (p) => {
         h.refusal.mockResolvedValueOnce(NO_REFUSAL);
         vi.mocked(removeWorktree).mockRejectedValueOnce(

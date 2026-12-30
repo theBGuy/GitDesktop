@@ -959,27 +959,6 @@ pub async fn run_git_mutating(
     run_git_mutating_input(state, repo_path, args, None, timeout).await
 }
 
-/// `run_git_mutating` without its non-zero-exit verdict: same lock and same
-/// one-shot index.lock retry, but the raw output comes back so the caller can
-/// read STDOUT on failure. [`GitOutput::full_failure_text`] is the shaping those
-/// callers share; [`GitOutput::failure_text`] only suits the ones whose failure
-/// lands on stdout ALONE, which is merge.
-pub async fn run_git_mutating_raw(
-    state: &AppState,
-    repo_path: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> AppResult<GitOutput> {
-    let domain = state.working_tree_lock(repo_path).await;
-    let _guard = acquire_repo_lock(
-        &domain,
-        LOCK_WAIT_TIMEOUT,
-        holder_label(subcommand_of(args)),
-    )
-    .await?;
-    run_git_raw_index_retry(repo_path, args, timeout).await
-}
-
 /// How long a mutating run waits before its one retry over an index.lock.
 pub(crate) const INDEX_LOCK_RETRY_DELAY: Duration = Duration::from_millis(300);
 

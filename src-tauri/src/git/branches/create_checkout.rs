@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::junction_guard::{self, Writes};
 
 /// Switch to `name`. Where there is no such local branch, git makes one from a remote's
 /// branch of that name, unless `no_guess` is set: then only a local branch counts.
@@ -47,6 +48,7 @@ async fn checkout_branch(
     let repo = repo_path.as_str();
     let domain = state.working_tree_lock(repo).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("switch")).await?;
+    junction_guard::refuse_switch(repo, "Switch", &name, no_guess, false).await?;
     with_config_write_lock(repo, |_held| async move {
         run_git_raw_index_retry(repo, &args, DEFAULT_TIMEOUT).await
     })
@@ -89,12 +91,12 @@ pub(crate) async fn git_checkout_remote_branch_core(
     // ambiguous, and git refuses to start from it.
     let start = format!("refs/remotes/{remote}/{name}");
     let (repo, local, start_s) = (repo_path.as_str(), name.as_str(), start.as_str());
-    let out = run_minting_write(
+    let out = run_minting_checkout(
         state,
         repo,
         &["switch", "--track", "-c", local, start_s],
         local,
-        None,
+        Some(start_s),
         |out, held| async move {
             let by = TrackedBy::ExplicitTrack;
             let finished = finish_tracking_setup(&held, repo, out, local, start_s, by, true).await;
@@ -177,25 +179,31 @@ pub(crate) async fn git_create_branch_core(
     let args = build_create_branch_args(&name, checkout, start_point.as_deref(), no_track);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (repo, local) = (repo_path.as_str(), name.as_str());
+    let checks_out = start_point.as_deref().filter(|_| checkout);
     // Any create but `--no-track` can set tracking up, the one leg that writes the
     // config: with no start point git starts from HEAD, where `always` tracks that
     // local branch and `inherit` copies its upstream (measured, git 2.51.1).
     if no_track {
         // Writes no config, so a lost config lock has nothing to repair.
-        run_minting_write(state, repo, &arg_refs, local, None, |out, _| async move {
-            Ok(out)
-        })
+        run_minting_checkout(
+            state,
+            repo,
+            &arg_refs,
+            local,
+            checks_out,
+            |out, _| async move { Ok(out) },
+        )
         .await?
         .exit_verdict()?;
         return Ok(());
     }
     let start = start_point.as_deref().unwrap_or("HEAD");
-    let out = run_minting_write(
+    let out = run_minting_checkout(
         state,
         repo,
         &arg_refs,
         local,
-        None,
+        checks_out,
         |out, held| async move {
             let by = TrackedBy::AutoSetupMerge;
             let finished =
@@ -206,6 +214,30 @@ pub(crate) async fn git_create_branch_core(
     .await?;
     full_failure_verdict(out)?;
     Ok(())
+}
+
+/// [`run_minting_write_held`] for a create that checks `checks_out` out, or nothing: under the
+/// working-tree domain, taken ONCE and held through the look for junctions and git.
+async fn run_minting_checkout<F, Fut>(
+    state: &AppState,
+    repo_path: &str,
+    args: &[&str],
+    name: &str,
+    checks_out: Option<&str>,
+    repair: F,
+) -> AppResult<GitOutput>
+where
+    F: FnOnce(GitOutput, ConfigWriteHeld) -> Fut,
+    Fut: std::future::Future<Output = AppResult<GitOutput>>,
+{
+    let domain = state.working_tree_lock(repo_path).await;
+    let label = holder_label(subcommand_of(args));
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+    if let Some(to) = checks_out {
+        let to = Writes::Move { to, recurses: true };
+        junction_guard::refuse(repo_path, "Checkout", &[to]).await?;
+    }
+    run_minting_write_held(repo_path, args, name, None, repair).await
 }
 
 /// [`run_minting_write_held`] under the working-tree domain, taken ONCE and held through

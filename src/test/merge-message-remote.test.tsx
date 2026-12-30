@@ -1352,9 +1352,14 @@ describe.each([
         route === "merge" ? undefined : "Enable auto-merge",
       );
     }
+    // A checkout clears missing worktrees first, a read of its own on the wire.
+    const cleanup = route === "checkout" ? ["git_worktree_list_user"] : [];
+    if (cleanup.length > 0) vi.mocked(invoke).mockResolvedValueOnce([]);
     vi.mocked(invoke).mockImplementationOnce(() => held.promise);
     await user.click(press);
-    await waitFor(() => expect(wireCommands()).toHaveLength(1));
+    await waitFor(() =>
+      expect(wireCommands()).toEqual([...cleanup, expect.any(String)]),
+    );
     if (where === "away")
       act(() => useUiStore.setState({ repoPath: "C:/other" }));
     await act(async () =>

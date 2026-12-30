@@ -453,7 +453,7 @@ fn place(folder: &Path, target: &str) -> Option<Place> {
 
 /// Whether Windows reads `path` as a place on the network, or as one of the device paths that
 /// can name one: two slashes of either kind, or the prefix of the system's own names.
-fn names_network(path: &str) -> bool {
+pub(super) fn names_network(path: &str) -> bool {
     let slashes = path.replace('\\', "/");
     slashes.starts_with("//") || slashes.starts_with("/??/")
 }
