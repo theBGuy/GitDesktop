@@ -882,6 +882,37 @@ async fn a_side_chat_is_told_what_its_parent_works_toward() {
     assert_eq!(chat.logged().turns.len(), 1, "nor does it work toward it");
 }
 
+/// Each opens while the blocked turn is being saved, and the app quits before that is over.
+#[tokio::test]
+async fn a_side_chat_beside_a_blocked_goal_isnt_told_it() {
+    for behind_the_blocked_one in [true, false] {
+        let rig = Rig::new(EDIT).await;
+        let first = rig.turned("one").await;
+        let goal = json!({ "text": "All tests pass", "state": "active" });
+        rig.configure(json!({ "goal": goal })).await.unwrap();
+        rig.asked(2).await;
+        let _gate = rig.gate_checkpoints();
+        for event in held_back(Outcome::Failed) {
+            rig.emit(event).await;
+        }
+        rig.checkpoints_begun(2).await;
+        let at = (!behind_the_blocked_one).then_some(first);
+        let forked = rig.handle.side(at).await.unwrap();
+        let host = Arc::clone(&rig.host);
+        tokio::spawn(async move { host.fire(Timer::QuitCheckpoint).await });
+        let chat = side_by_side(rig, &forked).await;
+        chat.host.world(|world| world.real_history = true);
+        chat.started("why?").await;
+        let (text, turns) = chat.history(1).await;
+        assert!(!text.contains("All tests pass"), "{text}");
+        let mut expected = "### Turn 1\nUser: one".to_string();
+        if behind_the_blocked_one {
+            expected += &format!("\n\n### Turn 2\n{HELD_BACK}");
+        }
+        assert_eq!(turns, expected);
+    }
+}
+
 /// "Why does it want that?", asked over the first thing the agent wants.
 #[tokio::test]
 async fn a_side_chat_is_told_what_its_parent_waits_for_and_why() {

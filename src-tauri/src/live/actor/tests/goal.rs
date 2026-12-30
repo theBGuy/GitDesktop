@@ -976,6 +976,58 @@ async fn a_blocked_goal_ends_and_isnt_told_again() {
     assert!(!text.contains(GOAL), "{text}");
 }
 
+/// The request keeps the goal from its next step, not the user from their next message.
+#[tokio::test]
+async fn a_blocked_goal_isnt_told_while_a_subagent_asks() {
+    let rig = Rig::new(EDIT).await;
+    let first = rig.started("one").await;
+    rig.has_a_memory().await;
+    let kid = json!({ "type": "subagent", "id": "kid", "name": "kid", "status": "running" });
+    let item = serde_json::from_value(kid).unwrap();
+    rig.emit(DriverEvent::Item { item }).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.checkpointed(1).await;
+    rig.page.phase(Phase::Idle).await;
+    rig.goal_is(GOAL, "active").await.unwrap();
+    rig.asked(2).await;
+    rig.emit(approval("r", Some("kid"))).await;
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.page.checkpointed(2).await;
+    rig.page.phase(Phase::Idle).await;
+    let asks = rig.look().await.requests;
+    let asks: Vec<_> = asks.iter().filter_map(|request| request.id()).collect();
+    assert_eq!(asks, [format!("{first}/r")]);
+
+    rig.host.world(|world| world.real_history = true);
+    rig.started("two").await;
+    let text = rig.asks(3).await;
+    assert!(!text.contains(GOAL), "{text}");
+    assert!(
+        text.ends_with(&format!("### Turn 2\n{HELD_BACK}")),
+        "{text}"
+    );
+    let logged = rig.logged();
+    let mut context = logged.turns[2].prompt.context.iter();
+    assert!(!context.any(|block| matches!(block, ContextBlock::Goal { .. })));
+    assert_eq!(logged.record.goal, None, "the message left it");
+}
+
+#[tokio::test]
+async fn a_blocked_message_from_before_the_goal_leaves_it() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.has_a_memory().await;
+    rig.goal_is(GOAL, "active").await.unwrap();
+    for event in held_back(Outcome::Failed) {
+        rig.emit(event).await;
+    }
+    rig.page.ended(1).await;
+    assert!(rig.asks(2).await.ends_with(FIRST));
+    assert_eq!(rig.how(), (GoalState::Active, None));
+}
+
 #[tokio::test]
 async fn a_refused_commit_ends_the_goal() {
     let rig = Rig::at_the_goal().await;

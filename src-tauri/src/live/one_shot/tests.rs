@@ -1065,9 +1065,22 @@ async fn a_message_a_hook_stopped_is_no_answer() {
         }
         let lines = one_turn(Agent::Copilot, None, vec![done(text)]).await;
         assert_eq!(lines.last().unwrap(), "Done", "{lines:?}");
-        let failed = one_turn(Agent::Claude, None, vec![bad(text)]).await;
-        assert!(!failed.contains(&"withheld Hook".into()), "{failed:?}");
     }
+}
+
+/// The runner reads such words as Claude's usage limit, and hands them on as an error.
+#[tokio::test]
+async fn a_hook_that_names_a_limit_is_no_limit() {
+    let text = "Operation stopped by hook: Daily limit reached, resets tomorrow";
+    let lines = one_turn(Agent::Claude, None, vec![bad(text)]).await;
+    assert!(lines[0].starts_with("native "), "{lines:?}");
+    let end = format!("Failed unread $0.5: {text}");
+    assert_eq!(lines[1..], ["withheld Hook".to_string(), end]);
+
+    // Claude had begun to answer, so it is no word of a hook's.
+    let lines = one_turn(Agent::Claude, None, vec![delta("a"), bad(text)]).await;
+    assert!(lines.contains(&format!("note limit: {text}")), "{lines:?}");
+    assert!(!lines.contains(&"withheld Hook".into()), "{lines:?}");
 }
 
 /// The runner says so in five places, each before it reads a stored cancel and starts the CLI.

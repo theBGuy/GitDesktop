@@ -1,7 +1,13 @@
 //! What holds however the timing falls: no message is lost or sent twice, and each turn's
 //! outcome is its own.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Waker};
+
+use tokio::task::unconstrained;
+
 use super::*;
+use crate::live::driver::DriverSink;
 
 fn queued(id: &str, text: &str) -> Queued {
     Queued {
@@ -508,6 +514,40 @@ async fn a_stop_ends_a_driver_that_never_pauses() {
     assert_eq!(rig.page.count("itemUpserted"), 0);
 }
 
+/// Answers each event the page gets with one more of the driver's, `left` times.
+struct NeverPauses {
+    sink: DriverSink,
+    left: Arc<AtomicUsize>,
+}
+
+impl Page for NeverPauses {
+    fn send(&self, _: String) -> bool {
+        if self.left.load(Relaxed) > 0 {
+            self.left.fetch_sub(1, Relaxed);
+            // The driver has a task of its own, so the actor's budget mustn't end this.
+            let sending = unconstrained(self.sink.send(tool("t", "running")));
+            let sending = std::pin::pin!(sending);
+            let _ = sending.poll(&mut Context::from_waker(Waker::noop()));
+        }
+        true
+    }
+}
+
+#[tokio::test]
+async fn quitting_ends_a_driver_that_never_pauses() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let left = Arc::new(AtomicUsize::new(20_000));
+    let page = Box::new(NeverPauses {
+        sink: rig.script.sink(),
+        left: Arc::clone(&left),
+    });
+    rig.handle.open(2, page).await.unwrap();
+    rig.emit(tool("t", "running")).await;
+    rig.handle.shutdown().await;
+    assert!(left.load(Relaxed) > 0, "it was heard to its end");
+}
+
 #[tokio::test]
 async fn an_answer_nobody_waits_for_doesnt_open_again() {
     for gone in [true, false] {
@@ -842,6 +882,75 @@ async fn the_mark_belongs_to_the_message_behind_the_clis_own_turn() {
     assert!(turns.contains("\nUser: woke\n"), "{turns}");
     assert!(turns.ends_with(&format!("\n{HELD_BACK}")), "{turns}");
     assert!(!turns.contains("two"), "{turns}");
+}
+
+/// The driver says why a moment before it ends the turn.
+#[tokio::test]
+async fn a_message_blocked_right_before_the_app_quits_is_never_told_again() {
+    is_never_told_again(false).await;
+}
+
+#[tokio::test]
+async fn a_message_blocked_right_before_the_connection_is_lost_is_never_told_again() {
+    is_never_told_again(true).await;
+}
+
+async fn is_never_told_again(loses_connection: bool) {
+    for how in ["at once", "a word", "a Stop", "a word and a Stop"] {
+        let rig = Rig::after_one().await;
+        rig.tells_the_real_history();
+        let id = "n1".to_string();
+        let replaces = false;
+        rig.emit(DriverEvent::NativeId { id, replaces }).await;
+        rig.look().await;
+        let sent = with_a_word_everywhere();
+        let sent = rig.handle.send(sent, Delivery::Auto, None).await;
+        assert_eq!(sent.unwrap(), Sent::Started);
+        rig.asked(2).await;
+        let mut outcome = Outcome::Failed;
+        if how.starts_with("a word") {
+            let native_id = "m2".to_string();
+            rig.emit(DriverEvent::NativeTurn { native_id }).await;
+        }
+        if how.ends_with("a Stop") {
+            rig.handle.stop().await.unwrap();
+            outcome = Outcome::Stopped;
+        }
+        let why = Withheld::Hook;
+        rig.emit(DriverEvent::Withheld { why }).await;
+        rig.look().await;
+        if loses_connection {
+            rig.emit(exited("")).await;
+            rig.page.ended(2).await;
+            rig.page.phase(Phase::Idle).await;
+        }
+        rig.handle.shutdown().await;
+
+        let rig = Rig::over(rig.root, rig.script).await;
+        rig.tells_the_real_history();
+        assert_eq!(rig.logged().turns[1].outcome, Some(outcome), "{how}");
+        assert_eq!(rig.held_back_turns(), [None, Some(Withheld::Hook)], "{how}");
+        assert!(rig.handle.go_on().await.is_err(), "{how}");
+        rig.started("three").await;
+        let (text, turns) = rig.history(3).await;
+        assert!(!text.contains("pineapple"), "{how}: {text}");
+        assert_eq!(turns, format!("### Turn 2\n{HELD_BACK}"), "{how}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_whose_end_the_app_hasnt_taken_in_as_it_quits_is_done() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.emit(text("m", "It is done.", true)).await;
+    rig.look().await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.handle.shutdown().await;
+
+    let rig = Rig::over(rig.root, rig.script).await;
+    rig.configure(json!({ "pinned": true })).await.unwrap();
+    assert_eq!(rig.logged().turns[0].outcome, Some(Outcome::Done));
+    assert!(rig.handle.go_on().await.is_err(), "nothing was cut off");
 }
 
 /// The agent doesn't have it yet, so whatever a hook stopped was something else.

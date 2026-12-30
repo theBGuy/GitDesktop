@@ -139,6 +139,18 @@ impl<H: Host> Actor<H> {
         }
     }
 
+    /// Together with a turn whose message was held back. The goal is most often that message, so
+    /// nobody may be told it while the turn is saved, or while a request stays open.
+    pub(super) fn end_goal_with(&mut self, turn_id: &str) -> AppResult<()> {
+        if self.goal_block(turn_id).is_none() {
+            return Ok(());
+        }
+        match self.turn_record(turn_id).and_then(goal::end_of) {
+            Some(Next::End(state, why, said)) => self.end_goal(state, why, said),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn set_goal(&mut self, goal: Option<Goal>) -> AppResult<()> {
         self.record(SessionEvent::SessionPatched {
             patch: SessionPatch {

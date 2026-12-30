@@ -658,7 +658,8 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Why a turn's message is told to nobody: the history says so in its place.
+/// Why no agent is told a turn's message: each is told only that it was held back. The page shows
+/// it all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Withheld {

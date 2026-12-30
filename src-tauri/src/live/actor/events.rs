@@ -34,7 +34,7 @@ impl<H: Host> Actor<H> {
                 Ok(())
             }
             DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id]),
-            DriverEvent::SteerRefused { item_id } => self.give_back(vec![item_id], false),
+            DriverEvent::SteerRefused { item_id } => self.refuse_steer(item_id),
             DriverEvent::TurnStarted { prompt, steer_ids } => self.on_cli_turn(prompt, &steer_ids),
             DriverEvent::NativeTurn { native_id } => {
                 self.hear()?;

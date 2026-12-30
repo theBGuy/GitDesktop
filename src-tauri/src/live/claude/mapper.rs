@@ -876,7 +876,8 @@ impl Mapper {
             && (self.error_kind.as_deref() == Some("rate_limit")
                 || frame.get("api_error_status").and_then(Value::as_u64) == Some(429)
                 || reason == Some("blocking_limit")
-                || is_limit_text(text));
+                // A hook's own words can name a limit too.
+                || (withheld.is_none() && is_limit_text(text)));
 
         self.wind_down(uuids.as_deref().unwrap_or_default(), out);
         if limited {

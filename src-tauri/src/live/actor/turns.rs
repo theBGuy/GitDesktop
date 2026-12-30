@@ -1088,8 +1088,12 @@ impl<H: Host> Actor<H> {
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
         self.log_meter(&turn.id, end.cost_usd)?;
-        let unread = end.unread;
+        // However it was cut off, no agent got a message that was held back.
+        let unread = end.unread || turn.withheld.is_some();
         self.end_turn(&turn.id, end)?;
+        if turn.withheld.is_some() {
+            self.end_goal_with(&turn.id)?;
+        }
         // What came with a message the agent never read is told again, its instructions above
         // all, and so are its words unless they are withheld. A driver that can't tell leaves it
         // at a turn that was cut short before the agent said anything.

@@ -197,7 +197,8 @@ export type Outcome = Stored<
   "done" | "declined" | "failed" | "stopped" | "interrupted"
 >;
 
-/** Why a turn's message is told to nobody: the history says so in its place. */
+/** Why no agent is told a turn's message: each is told only that it was held back. The page shows
+ *  it all the same. */
 export type Withheld = Stored<"hook">;
 
 export interface Turn {

@@ -799,11 +799,7 @@ impl Turn {
     /// The turn's last events, `TurnDone` at the end.
     fn finish(mut self, end: RunEnd, shared: &Shared) -> Vec<DriverEvent> {
         match end {
-            Ok(Some(ReviewEvent::Done {
-                text,
-                is_error: false,
-                cost_usd,
-            })) if self.is_blocked(&text) => {
+            Ok(Some(ReviewEvent::Done { text, cost_usd, .. })) if self.is_blocked(&text) => {
                 let mut out: Vec<DriverEvent> = self.begins(shared).into_iter().collect();
                 let why = Withheld::Hook;
                 out.push(DriverEvent::Withheld { why });
@@ -858,7 +854,8 @@ impl Turn {
     }
 
     /// Whether `text` is what Claude Code says of a message that a hook of the user's stopped.
-    /// An answer can open with the same words, but something of it was streamed before.
+    /// An answer can open with the same words, but something of it was streamed before. It can
+    /// come as an error: a hook's words can read as a usage limit.
     fn is_blocked(&self, text: &str) -> bool {
         const OPENINGS: [&str; 2] = [
             "UserPromptSubmit operation blocked by hook:",

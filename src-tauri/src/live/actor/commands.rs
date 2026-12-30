@@ -603,12 +603,21 @@ impl<H: Host> Actor<H> {
         let mut paused = self.session.paused;
         let at = |queue: &[Queued], id: &str| queue.iter().position(|q| q.id == id);
         match op {
-            QueueOp::SendNow { id } => {
+            QueueOp::SendNow { mut id } => {
                 let Some(from) = at(&queue, &id) else {
                     return Ok(());
                 };
+                let steers = self.is_for_running() && self.can_steer();
+                let first = self.find_steer(&id).filter(|_| steers);
+                if first.is_some_and(|(_, words, ..)| words != queue[from].prompt) {
+                    // Rewritten, it is another message: what still comes of the first sending must
+                    // not count for it.
+                    id = new_id();
+                    queue[from].id.clone_from(&id);
+                    self.set_queue(queue.clone(), paused)?;
+                }
                 let message = queue.remove(from);
-                if self.is_for_running() && self.can_steer() {
+                if steers {
                     // The steer keeps the id, so the text is never in neither place.
                     self.steer(id, message.prompt, message.at, None)?;
                 } else {
@@ -770,30 +779,44 @@ impl<H: Host> Actor<H> {
         Ok(())
     }
 
+    /// Takes in all the driver has said. An end that still waits for its plan or report goes on
+    /// without one, since what came after it counts too.
+    fn hear_out(&mut self) -> AppResult<()> {
+        loop {
+            self.drain()?;
+            self.take_what_ran()?;
+            let Some(end) = self.turn.as_mut().and_then(|turn| turn.end.take()) else {
+                return Ok(());
+            };
+            self.finish(end)?;
+        }
+    }
+
     pub(super) fn shut_down(&mut self, answer: Option<Answering<()>>) -> AppResult<()> {
         let first = self.quitting.is_none();
         self.quitting.get_or_insert_default().extend(answer);
         if !first {
             return Ok(());
         }
+        // What is in the channel is heard, and no more: its driver may never pause.
+        if let Some(events) = &mut self.events {
+            events.close();
+        }
         // What its driver hasn't begun waits in the queue for the next start.
-        let given_back = self
-            .take_what_ran()
-            .and_then(|()| self.withdraw_behind(false));
-        let ended = self.turn.as_mut().and_then(|turn| turn.end.take());
-        let result = match (ended, &mut self.turn) {
-            // The driver has said how this one ended.
-            (Some(end), _) => self.finish(end),
+        let given_back = self.hear_out().and_then(|()| self.withdraw_behind(false));
+        let result = match &mut self.turn {
             // The user's Stop holds, however soon after it the app quits.
-            (None, Some(turn)) if turn.stopping => self.finish(End::plain(Outcome::Stopped)),
+            Some(turn) if turn.stopping => self.finish(End::plain(Outcome::Stopped)),
+            // Its driver was about to end it: its message was held back.
+            Some(turn) if turn.withheld.is_some() => self.finish(End::plain(Outcome::Failed)),
             // Any other is left without an end, so that it can be continued.
-            (None, Some(turn)) => {
+            Some(turn) => {
                 turn.answer(Sent::Started);
                 let logged = self.log_unlogged();
                 self.turn = None;
                 logged
             }
-            (None, None) => Ok(()),
+            None => Ok(()),
         };
         let mut result = given_back.and(result);
         // What another window has under way isn't this one's to settle.

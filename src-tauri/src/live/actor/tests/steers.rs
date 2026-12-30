@@ -211,6 +211,301 @@ async fn a_steer_that_is_read_late_is_not_sent_twice() {
     assert_eq!(rig.prompts().len(), 2);
 }
 
+impl Rig {
+    /// Every line of the log.
+    fn lines(&self) -> Vec<Value> {
+        let path = self.root.path().join("s1").join("log.jsonl");
+        let log = std::fs::read_to_string(path).unwrap();
+        let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
+        lines.collect()
+    }
+
+    /// What the page needs to put a returned message above its box: the queue without it, then
+    /// its item.
+    fn left_the_queue_before_it_returned(&self) {
+        let lines = self.lines();
+        let last = |is: &dyn Fn(&Value) -> bool| lines.iter().rposition(is).unwrap();
+        let queue = last(&|line| line["kind"] == "queueChanged");
+        let item = last(&|line| line["item"]["type"] == "steer");
+        assert!(queue < item, "{lines:?}");
+        assert_eq!(lines[item]["item"]["state"], "returned");
+    }
+
+    /// How often its driver was given a message, as a turn or into one.
+    fn handed_over(&self) -> usize {
+        let names = self.script.names().into_iter();
+        names
+            .filter(|name| ["startTurn", "steer"].contains(name))
+            .count()
+    }
+
+    /// "quick" is back in the queue, as its turn ended while the driver still wrote it. Nothing
+    /// starts before the gate opens.
+    async fn after_a_late_steer() -> (Self, Arc<Semaphore>, String) {
+        let rig = Self::new(EDIT).await;
+        rig.started("go").await;
+        let gate = rig.gate_checkpoints();
+        rig.script.hold("steer");
+        let handle = rig.handle.clone();
+        let sending = tokio::spawn(async move {
+            let quick = plain_prompt("quick");
+            handle.send(quick, Delivery::Auto, None).await.unwrap()
+        });
+        let Call::Steer { item_id, .. } = rig.script.called("steer", 1).await else {
+            unreachable!()
+        };
+        rig.emit(done_holding(&[])).await;
+        rig.page.ended(1).await;
+        rig.script.release("steer");
+        assert_eq!(sending.await.unwrap(), Sent::Queued);
+        assert_eq!(rig.waiting(), ["quick"]);
+        (rig, gate, item_id)
+    }
+}
+
+#[tokio::test]
+async fn a_steer_that_is_refused_late_is_not_sent_again() {
+    for is_removed in [false, true] {
+        let (rig, gate, id) = Rig::after_a_late_steer().await;
+        if is_removed {
+            let id = id.clone();
+            rig.handle.queue(QueueOp::Remove { id }).await.unwrap();
+        }
+        rig.emit(started_with(&[])).await;
+        rig.look().await;
+        let before = rig.lines().len();
+        rig.emit(refused(&id)).await;
+        rig.look().await;
+        if is_removed {
+            assert_eq!(rig.lines().len(), before, "the user took it out");
+        } else {
+            rig.left_the_queue_before_it_returned();
+        }
+        assert!(rig.waiting().is_empty());
+        gate.add_permits(9);
+        rig.emit(turn_done(Outcome::Failed)).await;
+        rig.page.checkpointed(2).await;
+        rig.page.phase(Phase::Idle).await;
+        assert!(rig.waiting().is_empty());
+        assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+        assert_eq!(rig.handed_over(), 2, "each message once");
+        assert_eq!(rig.prompts().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_steer_the_user_rewrote_in_the_queue_outlives_its_refusal() {
+    let (rig, gate, id) = Rig::after_a_late_steer().await;
+    let edit = QueueOp::Edit {
+        id: id.clone(),
+        prompt: plain_prompt("quicker"),
+        draft_id: None,
+    };
+    rig.handle.queue(edit).await.unwrap();
+    for event in [started_with(&[]), refused(&id), done_holding(&[])] {
+        rig.emit(event).await;
+    }
+    rig.look().await;
+    gate.add_permits(9);
+    rig.asked(2).await;
+    assert_eq!(rig.prompts()[2], ("quicker".into(), Trigger::Queue));
+}
+
+#[tokio::test]
+async fn a_steer_the_user_rewrote_in_the_queue_outlives_its_way_back_to_the_sender() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let _gate = rig.gate_checkpoints();
+    rig.script.hold("steer");
+    let handle = rig.handle.clone();
+    let sending = tokio::spawn(async move {
+        let quick = plain_prompt("quick");
+        handle.send(quick, Delivery::Auto, None).await
+    });
+    let Call::Steer { item_id: id, .. } = rig.script.called("steer", 1).await else {
+        unreachable!()
+    };
+    rig.emit(done_holding(&[])).await;
+    rig.page.ended(1).await;
+    assert_eq!(rig.waiting(), ["quick"]);
+    let edit = QueueOp::Edit {
+        id,
+        prompt: plain_prompt("quicker"),
+        draft_id: None,
+    };
+    rig.handle.queue(edit).await.unwrap();
+    rig.configure(json!({ "agent": "codex" })).await.unwrap();
+    rig.script.release("steer");
+    assert!(sending.await.unwrap().is_err(), "it goes back");
+    assert_eq!(rig.waiting(), ["quicker"]);
+}
+
+#[tokio::test]
+async fn a_steer_the_user_rewrote_in_the_queue_outlives_the_reading_of_its_old_words() {
+    for with_the_turn in [true, false] {
+        let (rig, gate, id) = Rig::after_a_late_steer().await;
+        let edit = QueueOp::Edit {
+            id: id.clone(),
+            prompt: plain_prompt("quicker"),
+            draft_id: None,
+        };
+        rig.handle.queue(edit).await.unwrap();
+        let reads = match with_the_turn {
+            true => vec![started_with(&[&id])],
+            false => vec![started_with(&[]), read(&id)],
+        };
+        for event in reads {
+            rig.emit(event).await;
+        }
+        rig.look().await;
+        assert_eq!(rig.steers(), [("quick".into(), SteerState::Read)]);
+        assert_eq!(rig.waiting(), ["quicker"]);
+        rig.emit(done_holding(&[])).await;
+        gate.add_permits(9);
+        rig.asked(2).await;
+        assert_eq!(rig.prompts()[2], ("quicker".into(), Trigger::Queue));
+        rig.emit(done_holding(&[])).await;
+        rig.page.ended(3).await;
+        rig.page.phase(Phase::Idle).await;
+        assert!(rig.waiting().is_empty());
+        assert_eq!(rig.handed_over(), 3, "each message once");
+    }
+}
+
+/// The driver has said it all, and the app has heard only the first of it.
+#[tokio::test]
+async fn a_steer_refused_as_the_app_quits_is_not_sent_again() {
+    let (rig, gate, id) = Rig::after_a_late_steer().await;
+    rig.emit(started_with(&[])).await;
+    rig.look().await;
+    rig.emit(refused(&id)).await;
+    rig.emit(turn_done(Outcome::Failed)).await;
+    gate.add_permits(9);
+    rig.handle.shutdown().await;
+
+    let rig = Rig::over(rig.root, rig.script).await;
+    rig.configure(json!({ "pinned": true })).await.unwrap();
+    assert!(rig.waiting().is_empty());
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert_eq!(rig.logged().turns[1].outcome, Some(Outcome::Failed));
+}
+
+/// The first of the two turns waits for its plan when the app quits.
+#[tokio::test]
+async fn a_steer_read_behind_a_plan_as_the_app_quits_is_not_sent_again() {
+    let rig = Rig::new(PLAN).await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    rig.emit(text("m", "Do it.", true)).await;
+    rig.look().await;
+    for event in [
+        done_holding(&[&id]),
+        started_with(&[&id]),
+        done_holding(&[]),
+    ] {
+        rig.emit(event).await;
+    }
+    rig.handle.shutdown().await;
+
+    let rig = Rig::over(rig.root, rig.script).await;
+    rig.configure(json!({ "pinned": true })).await.unwrap();
+    assert!(rig.waiting().is_empty());
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Read)]);
+    let turns = rig.logged().turns.into_iter();
+    let ends: Vec<_> = turns.map(|turn| turn.outcome).collect();
+    assert_eq!(ends, [Some(Outcome::Done); 2]);
+}
+
+/// Its first sending is still with the CLI while the user sends the new words into the next turn.
+#[tokio::test]
+async fn what_comes_of_a_steers_first_sending_says_nothing_of_the_rewritten_one() {
+    for fails in [true, false] {
+        let (rig, _gate, id) = Rig::after_a_late_steer().await;
+        let edit = QueueOp::Edit {
+            id: id.clone(),
+            prompt: plain_prompt("quicker"),
+            draft_id: None,
+        };
+        rig.handle.queue(edit).await.unwrap();
+        rig.emit(started_with(&[])).await;
+        rig.page.phase(Phase::Running).await;
+        if fails {
+            rig.script.fail("steer", "no");
+        }
+        rig.script.release("steer");
+        let now = QueueOp::SendNow { id: id.clone() };
+        rig.handle.queue(now).await.unwrap();
+        let Call::Steer { item_id: again, .. } = rig.script.called("steer", 2).await else {
+            unreachable!()
+        };
+        rig.look().await;
+        if fails {
+            assert_eq!(rig.waiting(), ["quicker"]);
+            rig.emit(refused(&id)).await;
+            rig.look().await;
+            assert_eq!(rig.waiting(), ["quicker"], "no hook has judged it");
+            continue;
+        }
+        rig.emit(refused(&again)).await;
+        rig.emit(DriverEvent::SteerRead { item_id: id }).await;
+        rig.look().await;
+        let old = ("quick".to_string(), SteerState::Read);
+        let new = ("quicker".to_string(), SteerState::Returned);
+        assert_eq!(rig.steers(), [old, new]);
+    }
+}
+
+/// The same words are the same message, however often they are sent.
+#[tokio::test]
+async fn a_steer_that_is_read_after_a_second_sending_failed_is_not_sent_again() {
+    let (rig, gate, id) = Rig::after_a_late_steer().await;
+    rig.emit(started_with(&[])).await;
+    rig.page.phase(Phase::Running).await;
+    rig.script.fail("steer", "no");
+    rig.script.release("steer");
+    let now = QueueOp::SendNow { id: id.clone() };
+    rig.handle.queue(now).await.unwrap();
+    rig.script.called("steer", 2).await;
+    rig.look().await;
+    assert_eq!(rig.waiting(), ["quick"]);
+    rig.emit(DriverEvent::SteerRead { item_id: id }).await;
+    rig.look().await;
+    assert!(rig.waiting().is_empty());
+    gate.add_permits(9);
+    rig.emit(done_holding(&[])).await;
+    rig.page.checkpointed(2).await;
+    rig.page.phase(Phase::Idle).await;
+    assert_eq!(rig.prompts().len(), 2);
+}
+
+/// Its own turn is being prepared when the CLI, which has the message, says that a hook refused
+/// it.
+#[tokio::test]
+async fn a_steer_refused_while_its_own_turn_is_prepared_withdraws_that_turn() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    let id = rig.steered("quick").await;
+    let gate = Arc::new(Semaphore::new(0));
+    rig.host
+        .world(|world| world.prepare_gate = Some(Arc::clone(&gate)));
+    rig.emit(done_holding(&[])).await;
+    rig.page.see("its turn", 2, turn_started).await;
+    rig.emit(started_with(&[])).await;
+    rig.emit(refused(&id)).await;
+    rig.look().await;
+    rig.left_the_queue_before_it_returned();
+    gate.add_permits(9);
+    rig.emit(turn_done(Outcome::Failed)).await;
+    rig.page.checkpointed(2).await;
+    rig.page.phase(Phase::Idle).await;
+    assert!(rig.waiting().is_empty());
+    assert_eq!(rig.steers(), [("quick".into(), SteerState::Returned)]);
+    assert_eq!(rig.handed_over(), 2, "each message once");
+    let shown = rig.logged().turns.into_iter().filter(|turn| !turn.hidden);
+    let shown: Vec<_> = shown.map(|turn| turn.trigger).collect();
+    assert_eq!(shown, [Trigger::User, Trigger::Agent]);
+}
+
 /// Its own turn is being prepared when the CLI says it took the message after all.
 #[tokio::test]
 async fn a_steer_read_while_its_own_turn_is_prepared_withdraws_that_turn() {

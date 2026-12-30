@@ -1,6 +1,6 @@
-//! Messages sent into a running turn. Each keeps one id wherever it goes: in the driver, in its
-//! item and, when nobody read it, in the queue. So however late the agent says that it read one,
-//! it is never sent twice.
+//! Messages sent into a running turn. Each keeps one id wherever it goes, unless the user rewrites
+//! it: in the driver, in its item and, when nobody read it, in the queue. So however late the agent
+//! says that it read one, it is never sent twice.
 
 use super::*;
 use crate::live::one_shot::name_of;
@@ -80,7 +80,7 @@ impl<H: Host> Actor<H> {
     }
 
     /// With when it was sent; where the log doesn't say, as early as that can have been.
-    fn find_steer(&self, id: &str) -> Option<(String, Prompt, SteerState, Option<i64>)> {
+    pub(super) fn find_steer(&self, id: &str) -> Option<(String, Prompt, SteerState, Option<i64>)> {
         let mut turns = self.session.turns.iter().rev().filter(|turn| !turn.hidden);
         turns.find_map(|turn| {
             turn.items.iter().find_map(|item| match item {
@@ -193,18 +193,38 @@ impl<H: Host> Actor<H> {
     /// that went back to the user is no longer theirs to send.
     pub(super) fn read_steers(&mut self, ids: &[String]) -> AppResult<()> {
         for id in ids {
-            let queued = self.is_queued(id);
-            match self.find_steer(id) {
-                Some((_, _, SteerState::Sent | SteerState::Returned, _)) => {}
-                _ => continue,
-            }
+            let Some((_, prompt, SteerState::Sent | SteerState::Returned, _)) = self.find_steer(id)
+            else {
+                continue;
+            };
             self.held.retain(|held| held != id);
             self.set_steer(id, SteerState::Read)?;
-            if queued {
-                self.unqueue(id)?;
-            }
+            self.unqueue_steer(id, &prompt)?;
         }
         Ok(())
+    }
+
+    /// A hook of the user's refused it, so it is theirs again. One that had gone back to the queue
+    /// leaves that first, as the page shows no message above the box that still waits there.
+    pub(super) fn refuse_steer(&mut self, id: String) -> AppResult<()> {
+        let Some((_, prompt, SteerState::Returned, _)) = self.find_steer(&id) else {
+            return self.give_back(vec![id], false);
+        };
+        match self.unqueue_steer(&id, &prompt)? {
+            true => self.set_steer(&id, SteerState::Returned),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether the steer still waited there. One the user rewrote stays: it has the id, but no
+    /// agent has read those words, and no hook has judged them.
+    fn unqueue_steer(&mut self, id: &str, prompt: &Prompt) -> AppResult<bool> {
+        let mut queue = self.session.queue.iter();
+        let waits = queue.any(|message| message.id == id && message.prompt == *prompt);
+        if waits {
+            self.unqueue(id)?;
+        }
+        Ok(waits)
     }
 
     fn is_queued(&self, id: &str) -> bool {
@@ -261,8 +281,7 @@ impl<H: Host> Actor<H> {
         self.copy_back(&prompt, sender.draft_id.as_deref());
         let returned = match state {
             SteerState::Sent => self.set_steer(id, SteerState::Returned),
-            _ if self.is_queued(id) => self.unqueue(id),
-            _ => Ok(()),
+            _ => self.unqueue_steer(id, &prompt).map(drop),
         };
         if let Err(e) = returned {
             return Err(tell(Some(sender.answer), e));

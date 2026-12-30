@@ -1049,6 +1049,26 @@ fn a_message_a_hook_stops_is_marked_and_a_steer_comes_back() {
     }
 }
 
+/// A hook can keep a budget of its own.
+#[test]
+fn a_hook_that_names_a_limit_is_no_limit() {
+    let text = "Operation stopped by hook: Daily limit reached, resets tomorrow";
+    for by_hook in [true, false] {
+        let mut played = started();
+        if by_hook {
+            played.json(hook_says());
+        }
+        let mut end = zero(&["u1"]);
+        end["result"] = json!(text);
+        let events = played.json(end);
+        let has = |key: &str, value: &str| events.iter().any(|event| event[key] == value);
+        assert_eq!(has("kind", "withheld"), by_hook);
+        assert_eq!(has("code", "limit"), !by_hook, "{events:?}");
+        let failed = (Outcome::Failed, Some(text.to_string()), Vec::new());
+        assert_eq!(played.ends(), [failed]);
+    }
+}
+
 /// Orders nobody measured, where the same rules keep a message from being lost or read.
 #[test]
 fn a_hooks_stop_counts_whatever_runs_around_it() {
@@ -3974,8 +3994,17 @@ fn a_file_goes_with_the_message_that_brought_it() {
                     None => _ = played.json(frame.clone()),
                 }
             }
-            let is_read = played.json(read.clone()).is_empty();
-            assert_eq!(is_read, stays || by_another, "{name}, {by_another}");
+            let before = played.written.len();
+            let events = played.json(read.clone());
+            let answers = played.written[before..].iter();
+            let answers = answers.map(|answer| &answer["response"]["response"]["behavior"]);
+            let answers: Vec<_> = answers.map(|told| told.as_str().unwrap()).collect();
+            let asks = events.iter().any(|event| event["kind"] == "request");
+            let expected = match stays || by_another {
+                true => (vec!["allow"], false),
+                false => (vec![], true),
+            };
+            assert_eq!((answers, asks), expected, "{name}, {by_another}");
         }
     }
 }
@@ -6687,7 +6716,8 @@ impl Fake {
     fn may_read(&mut self, file: &Path) -> bool {
         let read = ask("Read", json!({ "file_path": file }), json!({}));
         let mapped = self.live().wire.mapper().line(&read.to_string());
-        !mapped.outgoing.is_empty()
+        let mut answers = mapped.outgoing.iter();
+        answers.any(|answer| answer["response"]["response"]["behavior"] == "allow")
     }
 
     /// The same of a process that asks for it.
@@ -6695,7 +6725,23 @@ impl Fake {
         self.turn("read", None).await.unwrap();
         let (_, events) = self.answered().await;
         let asked = |event: &DriverEvent| matches!(event, DriverEvent::Request { .. });
-        !events.iter().any(asked)
+        !events.iter().any(asked) && self.told_to_read().await == "allow"
+    }
+
+    /// What the stand-in was answered when it asked to read. The answer goes out on its own, so
+    /// it can come after the next message.
+    async fn told_to_read(&mut self) -> Value {
+        let told = async {
+            loop {
+                let given = self.ask("Hello").await;
+                let mut heard = given["heard"].as_array().unwrap().iter();
+                if let Some(answer) = heard.find(|heard| heard["request_id"] == "read") {
+                    break answer["response"]["behavior"].clone();
+                }
+            }
+        };
+        let told = tokio::time::timeout(HANG_GUARD, told).await;
+        told.expect("an answer")
     }
 
     /// Takes a message with `file` that Claude never gets, in the way `how` names. `None` when
@@ -6757,8 +6803,8 @@ impl Fake {
     }
 }
 
-/// Too large for a block, so Claude is told its path and reads it itself.
-fn large_file() -> (tempfile::TempDir, PathBuf) {
+/// Zero bytes are neither text nor a picture, so Claude is told the path and reads it itself.
+fn binary_file() -> (tempfile::TempDir, PathBuf) {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("a1");
     std::fs::write(&file, [0; 16]).unwrap();
@@ -6767,7 +6813,7 @@ fn large_file() -> (tempfile::TempDir, PathBuf) {
 
 #[tokio::test]
 async fn a_message_claude_never_got_leaves_no_file_readable() {
-    let (_folder, file) = large_file();
+    let (_folder, file) = binary_file();
     let mut wrong = Vec::new();
     for how in [
         "refused start",
@@ -6825,7 +6871,7 @@ async fn give_up(call: impl Future<Output = Result<(), AppError>>, id: &str, fil
 
 #[tokio::test]
 async fn a_message_that_was_sent_keeps_its_files_readable() {
-    let (_folder, file) = large_file();
+    let (_folder, file) = binary_file();
     for how in ["steer", "start given up", "steer given up"] {
         let mut fake = Fake::on("cli", how, &file).await;
         if how != "start given up" {
@@ -6845,46 +6891,21 @@ async fn a_message_that_was_sent_keeps_its_files_readable() {
 
 #[tokio::test]
 async fn an_attached_file_stays_readable_on_every_connection() {
-    let (_folder, file) = large_file();
+    let (_folder, file) = binary_file();
     let open = |id: &'static str| Fake::on("cli", id, &file);
-    let allowed = |given: Value| {
-        let heard = given["heard"].as_array().unwrap().clone();
-        let answer = heard
-            .into_iter()
-            .find(|heard| heard["request_id"] == "read");
-        answer.map(|answer| answer["response"]["behavior"].clone())
-    };
     let mut fake = open("attached").await;
     fake.turn_with("read", &file).await.unwrap();
     fake.answered().await;
-    // The answer goes out on its own, so it can come after the next message.
-    async fn heard(fake: &mut Fake, allowed: impl Fn(Value) -> Option<Value>) -> Value {
-        let wait = async {
-            loop {
-                let given = fake.ask("Hello").await;
-                if let Some(answer) = allowed(given) {
-                    break answer;
-                }
-            }
-        };
-        tokio::time::timeout(HANG_GUARD, wait)
-            .await
-            .expect("an answer")
-    }
-    assert_eq!(heard(&mut fake, allowed).await, "allow");
+    assert_eq!(fake.told_to_read().await, "allow");
 
     assert!(fake.claude.rewind(Some("last")).await.unwrap());
     fake.ask("read").await;
-    assert_eq!(heard(&mut fake, allowed).await, "allow", "after going back");
+    assert_eq!(fake.told_to_read().await, "allow", "after going back");
     fake.claude.close().await;
 
     let mut fake = open("attached").await;
     fake.ask("read").await;
-    assert_eq!(
-        heard(&mut fake, allowed).await,
-        "allow",
-        "on a new connection"
-    );
+    assert_eq!(fake.told_to_read().await, "allow", "on a new connection");
     let mut other = open("someone else").await;
     other.turn("read", None).await.unwrap();
     let (_, events) = other.answered().await;
