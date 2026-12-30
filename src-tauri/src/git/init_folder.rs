@@ -1092,43 +1092,46 @@ async fn outranking_place(
     Some((key, way_out))
 }
 
-/// The last value of `key` that `git var -l` prints. For a git dir that isn't there yet `git config`
-/// passes over the `includeIf "gitdir:…"` rules, and `var` doesn't (measured, git 2.47.3 and 2.51.1).
-/// A line break in another value can fake such a line, so it is only good for a comparison.
-async fn listed_value(
+/// The values of `key` that `git var -l` prints, in order. For a git dir that isn't there yet
+/// `git config` passes over the `includeIf "gitdir:…"` rules, and `var` doesn't (measured, git 2.47.3
+/// and 2.51.1). A line break in another value can fake one, so they are only good for a comparison.
+async fn listed_values(
     key: &str,
     git_dir: &str,
     config: &[&str],
     envs: &[(&str, &str)],
-) -> Option<Vec<u8>> {
+) -> Option<Vec<Vec<u8>>> {
     let args = [config, &[git_dir, "var", "-l"]].concat();
     let all = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await;
     let all = all.ok()?.exit_verdict().ok()?;
     let lead = format!("{key}=");
     let lines = all.stdout.split(|b| *b == b'\n');
-    let mut values = lines.filter_map(|line| line.strip_prefix(lead.as_bytes()));
-    values.next_back().map(<[u8]>::to_vec)
+    let values = lines.filter_map(|line| line.strip_prefix(lead.as_bytes()));
+    Some(values.map(<[u8]>::to_vec).collect())
 }
 
-/// The file that gives `key` its value, when `git config` finds the one that counts: git's own path
-/// with the system's separators. A `..` stays, since after a link it leads elsewhere than its
-/// letters say.
+/// The file that gives `key` its value, when `git config` finds the very values that [`listed_values`]
+/// has: with one more there, from a rule or faked, another file could be to blame. It is git's own path
+/// with the system's separators. A `..` stays, since after a link it leads elsewhere than its letters
+/// say.
 async fn file_of(
     key: &str,
     git_dir: &str,
     config: &[&str],
     envs: &[(&str, &str)],
 ) -> Option<PathBuf> {
-    let value = listed_value(key, git_dir, config, envs).await?;
-    let asked = [git_dir, "config", "--show-origin", "-z", "--get", key];
+    let listed = listed_values(key, git_dir, config, envs).await?;
+    let asked = [git_dir, "config", "--show-origin", "-z", "--get-all", key];
     let args = [config, &asked].concat();
     let set = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await;
     let set = set.ok()?.exit_verdict().ok()?;
-    // `<origin>` NUL `<value>` NUL.
-    let mut fields = set.stdout.split(|b| *b == 0);
-    let (origin, found) = (fields.next()?, fields.next()?);
-    let file = origin.strip_prefix(b"file:")?;
-    (found == value.as_slice()).then(|| path_of(file).components().collect())
+    // `<origin>` NUL `<value>` NUL for each.
+    let fields: Vec<&[u8]> = set.stdout.split(|b| *b == 0).collect();
+    let (found, _) = fields.as_chunks::<2>();
+    let file = found.last()?[0].strip_prefix(b"file:")?;
+    let values = found.iter().map(|[_, value]| *value);
+    let is_all = values.eq(listed.iter().map(Vec::as_slice));
+    is_all.then(|| path_of(file).components().collect())
 }
 
 /// `author` alone, for git to judge: these four win over every config, over a name the
@@ -2531,6 +2534,12 @@ mod tests {
 
     const MB: usize = 1 << 20;
 
+    /// Whether names that differ in their letter case alone are two in the folder `at`.
+    fn counts_letter_case(at: &Path) -> bool {
+        write(at.join("Letters"), "");
+        !at.join("letters").exists()
+    }
+
     /// Git would hold those of one way in memory, so it isn't asked once there are too many.
     #[tokio::test]
     async fn too_many_rules_end_the_look_before_git_reads_them() {
@@ -2603,6 +2612,12 @@ mod tests {
             }
             let at = s(&p.folder);
             let (check, runs) = logged(|_| (), check_folder(&at, None)).await;
+            // Git reads no rules from such a name there.
+            if largest == ".GitIgnore" && counts_letter_case(&p.root) {
+                let check = check.unwrap();
+                assert!(is_ready(&check), "{files:?}: {check:?}");
+                continue;
+            }
             let expected = format!(
                 "The .gitignore files in {at} hold more than 4 MB, so GitDesktop can't check what \
                  Git would leave out. Make {largest} smaller, then try again."
@@ -2619,7 +2634,7 @@ mod tests {
     #[tokio::test]
     async fn rules_up_to_the_limit_and_those_git_never_reads_are_no_hindrance() {
         type Make = fn(&Place);
-        let cases: [(&str, Make); 5] = [
+        let cases: [(&str, Make); 6] = [
             ("the limit on each of two ways", |p| {
                 write_rules(p.folder.join(".gitignore"), MB);
                 write_rules(p.folder.join("a/.gitignore"), 3 * MB);
@@ -2636,6 +2651,10 @@ mod tests {
             ("a folder of that name", |p| {
                 write_rules(p.folder.join(".gitignore/a.txt"), 5 * MB);
             }),
+            ("another spelling beside it", |p| {
+                write_rules(p.folder.join(".gitignore"), 3 * MB);
+                write_rules(p.folder.join(".GitIgnore"), 3 * MB);
+            }),
             ("another name", |p| {
                 write_rules(p.folder.join("a.gitignore"), 5 * MB);
             }),
@@ -2646,6 +2665,21 @@ mod tests {
             let check = p.check(&p.folder).await;
             assert!(is_ready(&check), "{case}: {check:?}");
         }
+    }
+
+    /// Whichever of the two the folder lists first.
+    #[tokio::test]
+    async fn the_rules_that_git_reads_are_named_beside_another_spelling() {
+        let p = place();
+        if !counts_letter_case(&p.root) {
+            return;
+        }
+        write_rules(p.folder.join(".GitIgnore"), 1);
+        write_rules(p.folder.join(".gitignore"), 5 * MB);
+        write_rules(p.folder.join(".GITIGNORE"), 1);
+        let check = check_folder(&s(&p.folder), None).await;
+        let message = check.unwrap_err().to_string();
+        assert!(message.contains(" Make .gitignore smaller,"), "{message}");
     }
 
     /// Git reads no rules through it.
@@ -3929,6 +3963,18 @@ mod tests {
                     Setting,
                 ),
                 (
+                    "a comma beside a faked comma",
+                    named(",") + &faked(","),
+                    vec![],
+                    Setting,
+                ),
+                (
+                    "a comma after a good name",
+                    named("Ann") + "\tname = ,\n",
+                    vec![],
+                    In(global.clone()),
+                ),
+                (
                     "a comma beside a faked empty name",
                     named(",") + &faked(""),
                     vec![],
@@ -4084,6 +4130,8 @@ mod tests {
                 (named("Ann"), ",", true),
                 (String::new(), ",", true),
                 (named(","), "Ann", false),
+                // Putting the one everywhere right would leave the rule's.
+                (named(","), ",", true),
             ] {
                 write(p.root.join("work.config"), &named(here));
                 let config = format!("{SAM}{everywhere}{rule}");

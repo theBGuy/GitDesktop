@@ -264,6 +264,7 @@ fn note(
     until: Instant,
     read: &mut Level,
 ) -> AppResult<()> {
+    let mut rules: Option<PathBuf> = None;
     for entry in entries {
         in_time(until)?;
         let (path, kind) = entry.map_err(|e| broken_off(folder, is_root, &e))?;
@@ -279,19 +280,29 @@ fn note(
         let is_junction = junctions::is_asked_about_first(&path, kind);
         if is_junction || kind.is_dir() {
             read.inside.push(Noted { path, is_junction });
-        } else if kind.is_file() && is_named_as_rules(&path) {
-            // Git reads none through a symbolic link.
-            match path.symlink_metadata() {
-                Ok(file) => read.rules.push((path, file.len())),
-                Err(e) if is_absent(&e) => {}
-                Err(e) => return Err(broken_off(folder, is_root, &e)),
-            }
+        } else if kind.is_file()
+            && is_named_as_rules(&path)
+            && (rules.is_none() || path.ends_with(".gitignore"))
+        {
+            rules = Some(path);
         }
+    }
+    let Some(rules) = rules else {
+        return Ok(());
+    };
+    // Git opens that one name, which finds another spelling only where letter case doesn't count. It
+    // reads none through a symbolic link.
+    match folder.join(".gitignore").symlink_metadata() {
+        Ok(file) if file.is_file() => read.rules.push((rules, file.len())),
+        Ok(_) => {}
+        Err(e) if is_absent(&e) => {}
+        Err(e) => return Err(broken_off(folder, is_root, &e)),
     }
     Ok(())
 }
 
-/// Whether git may read `path` as a folder's rules. In doubt about the letter case it does.
+/// Whether `path` is named like a folder's rules, in any letter case. Git reads the one it finds as
+/// `.gitignore`, which the name alone doesn't tell.
 fn is_named_as_rules(path: &Path) -> bool {
     let name = path.file_name();
     name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))

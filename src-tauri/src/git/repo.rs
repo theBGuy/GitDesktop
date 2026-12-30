@@ -6,7 +6,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
     blocking, first_branch, gitignore_template, identity_git_dir, identity_refusal,
-    init_repository, is_link, is_there, write_new, Initialized,
+    init_repository, is_there, write_new, Initialized,
 };
 use crate::git::runner::{
     run_git, run_git_raw, toplevel_from, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
@@ -775,7 +775,8 @@ fn occupied(root: &Path) -> AppError {
 /// Everything after `git init`: the author, the description, the chosen files and the first
 /// commit. A file that another program put there meanwhile is kept, and only those written here are
 /// staged and committed: with none there is no commit. What is staged by then, by another program or
-/// in the user's template folder, stays staged.
+/// in the user's template folder, stays staged, but for an entry with the name of one of our files:
+/// ours takes its place.
 async fn set_up_repo(
     state: &AppState,
     root: &Path,
@@ -791,14 +792,9 @@ async fn set_up_repo(
     if !description.is_empty() {
         let desc_path = root.join(".git").join("description");
         let text = format!("{description}\n");
-        blocking(move || {
-            // Git copies a link in the user's template folder as one, and it leads to their file.
-            if is_link(&desc_path) {
-                std::fs::remove_file(&desc_path)?;
-            }
-            Ok(std::fs::write(&desc_path, text)?)
-        })
-        .await?;
+        // It takes a link's place. Git copies one in the user's template folder as a link, and that
+        // leads to their file.
+        blocking(move || crate::fsops::atomic_write(&desc_path, text.as_bytes())).await?;
     }
 
     let mut files = Vec::new();
@@ -848,11 +844,13 @@ async fn set_up_repo(
     .await?;
 
     if !written.is_empty() {
-        // The user chose them, so a global ignore file that covers one doesn't count.
-        let add = [&["add", "-f", "--"], &written[..]].concat();
+        // Unlike `add`, it refuses a folder that took the place of one, and looks at no ignore file:
+        // the user chose these.
+        let add = [&["update-index", "--add", "--"], &written[..]].concat();
         crate::git::runner::run_git_mutating(state, &root_str, &add, DEFAULT_TIMEOUT).await?;
-        // Not without need: after a hook that formats a file and stages it, `--only` leaves the old
-        // text staged.
+        // What another program stages between that look and the commit is committed too. `--only` for
+        // everybody would leave each file that a user's hook adds staged as deleted, and the old text
+        // of one that a hook formats (measured, git 2.51.1).
         let only = match has_index {
             true => [&["--only", "--"], &written[..]].concat(),
             false => Vec::new(),
@@ -1500,8 +1498,14 @@ mod create_repo_tests {
         }
 
         async fn git(&self, args: &[&str]) -> String {
-            let out = run_git_raw(self.root.to_str(), args, TEST_GIT_HANG_GUARD).await;
+            let out = run_git(self.root.to_str(), args, TEST_GIT_HANG_GUARD).await;
             out.unwrap().stdout_lossy().trim().to_string()
+        }
+
+        async fn assert_no_commit(&self) {
+            let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+            let head = run_git_raw(self.root.to_str(), &head, TEST_GIT_HANG_GUARD).await;
+            assert_eq!(head.unwrap().code, 1);
         }
     }
 
@@ -1813,16 +1817,17 @@ mod create_repo_tests {
             self.create_before("init", arrive).await
         }
 
-        /// [`Fx::create_while`] with `arrive` run ahead of the git run that has the argument `verb`.
+        /// [`Fx::create_while`] with `arrive` run ahead of each git run that has the argument
+        /// `word`.
         async fn create_before(
             &self,
-            verb: &'static str,
+            word: &'static str,
             arrive: impl Fn(&Path) + Send + Sync + 'static,
         ) -> (CreatedRepo, Vec<Vec<String>>) {
             let runs = Arc::new(Mutex::new(Vec::new()));
             let (log, root) = (runs.clone(), self.root.clone());
             let hook = move |args: &[&str]| {
-                if args.contains(&verb) {
+                if args.contains(&word) {
                     arrive(&root);
                 }
                 let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -1907,6 +1912,32 @@ mod create_repo_tests {
         assert_eq!(status, "A  theirs.txt");
     }
 
+    /// It comes after our file was written, right before git is told of that.
+    #[tokio::test]
+    async fn a_folder_in_the_place_of_our_file_is_not_staged() {
+        let fx = fx(SAM);
+        const THEIRS: [&str; 2] = ["README.md/private.txt", "README.md/x.exe"];
+        let arrive = |root: &Path| {
+            std::fs::remove_file(root.join("README.md")).unwrap();
+            std::fs::create_dir(root.join("README.md")).unwrap();
+            for name in THEIRS {
+                std::fs::write(root.join(name), name).unwrap();
+            }
+        };
+        let (made, _) = fx.create_before("README.md", arrive).await;
+        assert!(
+            matches!(&made.setup_error, Some(AppError::Git { stderr, .. })
+                if stderr.contains("README.md")),
+            "{:?}",
+            made.setup_error
+        );
+        fx.assert_no_commit().await;
+        assert_eq!(fx.git(&["ls-files", "--cached"]).await, "");
+        for name in THEIRS {
+            assert_eq!(std::fs::read_to_string(fx.root.join(name)).unwrap(), name);
+        }
+    }
+
     /// Git copies the template's index as it is.
     #[tokio::test]
     async fn what_the_users_template_has_staged_is_not_committed() {
@@ -1959,8 +1990,7 @@ mod create_repo_tests {
         }
         assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
         assert!(commits(&runs).is_empty(), "{runs:?}");
-        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
-        assert_eq!(fx.git(&head).await, "");
+        fx.assert_no_commit().await;
         assert_eq!(
             fx.git(&["status", "--porcelain"]).await,
             "?? .gitignore\n?? LICENSE\n?? README.md"
