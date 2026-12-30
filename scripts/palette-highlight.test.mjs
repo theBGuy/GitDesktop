@@ -334,6 +334,16 @@ const SITE_PINS = [
     ),
   },
   {
+    file: "src/features/help/GuideSearch.tsx",
+    view: (masked) => masked,
+    probeBefore: "const active = clampHighlight(activeIndex, optionCount);",
+    pins: popoverPins(
+      has(flexRe("const found = results[active];")),
+      ["const found = results[active];", "const found = results[activeIndex];"],
+      "`guide-result-${active}`",
+    ),
+  },
+  {
     file: "src/features/repository/RepoList.tsx",
     view: (masked) => masked,
     probeBefore: "const active =",

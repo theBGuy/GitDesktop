@@ -77,9 +77,13 @@ async function renderGuide() {
 const bar = () => screen.queryByRole("search", { name: "Find in page" });
 const field = () => screen.getByRole("textbox", { name: "Find" });
 const nav = () => screen.getByRole("navigation", { name: "Guide sections" });
-/** The pane root: the unkeyed column beside the rail, holding the find row
+/** The pane root: the unkeyed column around the text, holding the find row
  *  and the scroller. */
-const column = () => nav().nextElementSibling as HTMLElement;
+const column = () =>
+  nav().closest("[data-focus-rescue]")?.children[1] as HTMLElement;
+const search = () =>
+  screen.getByRole<HTMLInputElement>("combobox", { name: "Search the guide" });
+const CHORD = "{Control>}f{/Control}";
 
 function toBody() {
   act(() => {
@@ -110,22 +114,49 @@ afterEach(() => {
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
 describe("find in the user guide", () => {
-  it("the filter chord on the body opens the bar in the content column", async () => {
+  it("the filter chord on the body focuses the search, with no bar", async () => {
     const user = await renderGuide();
     toBody();
-    await user.keyboard("{Control>}f{/Control}");
-    const search = bar();
-    expect(search).not.toBeNull();
+    await user.keyboard(CHORD);
+    expect(document.activeElement).toBe(search());
+    expect(bar()).toBeNull();
+  });
+
+  it("the filter chord in the text opens the bar in the content column", async () => {
+    const user = await renderGuide();
+    await user.click(screen.getByRole("main"));
+    expect(column().contains(document.activeElement)).toBe(true);
+    await user.keyboard(CHORD);
+    const opened = bar();
+    expect(opened).not.toBeNull();
     expect(document.activeElement).toBe(field());
     const pane = column();
     expect(pane).not.toBeNull();
-    expect(pane?.contains(search)).toBe(true);
+    expect(pane?.contains(opened)).toBe(true);
     expect(pane?.contains(nav())).toBe(false);
     // The row sits above the scroller, both inside the pane root.
-    const row = search?.parentElement as HTMLElement;
+    const row = opened?.parentElement as HTMLElement;
     expect(row.parentElement).toBe(pane);
     expect(pane?.firstElementChild).toBe(row);
     expect(screen.getByRole("main")).not.toHaveAttribute("tabindex");
+  });
+
+  it("the filter chord in the empty search field opens the bar", async () => {
+    const user = await renderGuide();
+    await user.click(search());
+    await user.keyboard(CHORD);
+    expect(bar()).not.toBeNull();
+    expect(document.activeElement).toBe(field());
+  });
+
+  it("the filter chord in the field during a search selects its text", async () => {
+    const user = await renderGuide();
+    await user.type(search(), "branch");
+    await user.keyboard(CHORD);
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(search());
+    expect(search().selectionStart).toBe(0);
+    expect(search().selectionEnd).toBe(6);
   });
 
   it("the action opens it, and a query from the first section paints", async () => {
@@ -197,7 +228,7 @@ describe("find in the user guide", () => {
     expect(closeHelp).toHaveBeenCalledTimes(1);
   });
 
-  it("Focus filter rebound to F3 opens the bar from the body", async () => {
+  it("Focus filter rebound to F3 focuses the search from the body", async () => {
     vi.mocked(loadSettings).mockImplementation(async () => ({
       ...structuredClone(DEFAULT_SETTINGS),
       hotkeys: { "focus-filter": "f3" },
@@ -208,8 +239,8 @@ describe("find in the user guide", () => {
     );
     toBody();
     await user.keyboard("{F3}");
-    expect(bar()).not.toBeNull();
-    expect(document.activeElement).toBe(field());
+    expect(bar()).toBeNull();
+    expect(document.activeElement).toBe(search());
   });
 
   it("closed-bar F3 on the body opens the bar", async () => {

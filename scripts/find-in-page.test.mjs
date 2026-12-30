@@ -931,6 +931,7 @@ const FILTER_INPUTS = [
   "src/features/history/HistoryPanel.tsx",
   "src/components/detail-rail.tsx",
   "src/features/repository/ChangesPanel.tsx",
+  "src/features/help/GuideSearch.tsx",
 ];
 
 // The scans below share one read of src/ per process and one scan per file:

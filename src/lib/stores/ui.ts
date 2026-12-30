@@ -188,6 +188,34 @@ export type RepoTab =
   | "code-todos"
   | "tasks"
   | "agent";
+/** Where the guide was opened from: the open repository tab, or the screen it was opened over. */
+export type GuideOrigin = RepoTab | Exclude<AppView, "repo" | "help">;
+/** The paragraph, list item or code block a search result landed on. */
+export interface GuideBlockPlace {
+  /** Text of the heading above it; null before the first. */
+  heading: string | null;
+  /** Which of the page's blocks it was, and all its text: Hide AI can move another
+   *  one to that position. */
+  position: number;
+  text: string;
+  /** The words searched for, which find the match in it. */
+  words: string[];
+}
+/** The guide page last read and how far down it was, by its text rather than in
+ *  pixels, since another window size lays the text out anew. */
+export interface GuidePlace {
+  page: string;
+  /** Text of the heading being read; null before the first. No page repeats one,
+   *  and an index would shift when Hide AI takes an earlier heading out. */
+  heading: string | null;
+  /** How far the pane's top was from that heading to the next one, or to the end
+   *  of the text, as a fraction. Below 0 while the heading is still under it. */
+  through: number;
+  /** What a jump went to, while it is held and in view: a heading by its text, or a
+   *  block. The end of the page can keep it below the heading being read. Null
+   *  without one. */
+  jumped: string | GuideBlockPlace | null;
+}
 /** Total over {@link RepoTab}, so the runtime check below can't drift from the union. */
 const REPO_TAB_KEYS: Record<RepoTab, true> = {
   changes: true,
@@ -775,6 +803,13 @@ export interface UiState {
   /** Underlying view to return to when an overlay (settings, help, explore, my
    *  work) closes. */
   previousView: NonOverlayView;
+  /** Written by the `openHelp` that shows the guide, in the set that switches the
+   *  view: `previousView` can't answer it for a guide opened over another overlay. */
+  guideOrigin: GuideOrigin;
+  /** Where the guide was last left, for a reopen from the same {@link UiState.guideOrigin};
+   *  an open from another one drops it. Kept across repositories, since it names
+   *  nothing of theirs. */
+  guidePlace: GuidePlace | null;
   /** Settings section to jump to when opening Settings; null = leave as-is.
    *  Consumed (and cleared) by SettingsScreen once applied. */
   settingsTarget: SettingsTarget | null;
@@ -1197,6 +1232,8 @@ export interface UiState {
   closeSettings: () => void;
   openHelp: () => void;
   closeHelp: () => void;
+  /** Record where the guide is being left; never an interaction (no epoch bump). */
+  setGuidePlace: (place: GuidePlace) => void;
   openExplore: () => void;
   closeExplore: () => void;
   openMyWork: () => void;
@@ -2090,6 +2127,8 @@ export const useUiStore = create<UiState>()((set, get) => {
   return {
     view: "welcome",
     previousView: "welcome",
+    guideOrigin: "welcome",
+    guidePlace: null,
     settingsTarget: null,
     settingsAnchor: null,
     mcpBrowseOpen: false,
@@ -2896,16 +2935,25 @@ export const useUiStore = create<UiState>()((set, get) => {
       if (interceptSettingsLeave(() => get().openHelp())) return;
       bumpEpochNow();
       startViewTransition(() => {
-        const { view } = get();
+        const { view, repoTab, guideOrigin, guidePlace } = get();
+        // Asked here, not at the press: a pending close may still have to land.
+        if (view === "help") return;
+        const origin: GuideOrigin = view === "repo" ? repoTab : view;
         set({
           view: "help",
           previousView: isOverlayView(view) ? get().previousView : view,
+          guideOrigin: origin,
+          guidePlace: origin === guideOrigin ? guidePlace : null,
         });
       });
     },
     closeHelp: () => {
       bumpEpochNow();
       startViewTransition(() => set({ view: get().previousView }));
+    },
+    setGuidePlace: (place) => {
+      if (sameListValue(get().guidePlace, place)) return;
+      set({ guidePlace: place });
     },
     openExplore: () => {
       if (interceptSettingsLeave(() => get().openExplore())) return;
