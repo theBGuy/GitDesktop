@@ -11916,7 +11916,6 @@ const PLAIN_RUNNERS = [
 ];
 const WRAPPER_RUNNERS = [
   "run_git_mutating",
-  "run_git_mutating_raw",
   "run_git_mutating_input",
   "run_git_raw_index_retry",
   "run_git_as_stored",

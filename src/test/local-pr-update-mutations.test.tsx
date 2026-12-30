@@ -12,11 +12,13 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
   gitAbortLocalPrMerge,
   gitDiscardLocalPrUpdate,
+  gitFinishLocalPrMerge,
   gitFinishLocalPrUpdate,
   gitMergeLocalPr,
   gitOpState,
@@ -25,6 +27,7 @@ import {
   type LocalPrUpdateOutcome,
 } from "@/lib/git/api";
 import {
+  cleanedUserWorktreesOptions,
   conflictPreviewKey,
   LOCAL_PR_WRITES_KEY,
   type LocalPrUpdateDiscardVars,
@@ -32,6 +35,7 @@ import {
   resolveSweeps,
   UPDATE_MERGE_PAUSED_MESSAGE,
   useDiscardLocalPrUpdate,
+  useFinishLocalPrMerge,
   useFinishLocalPrUpdate,
   useMergeLocalPr,
   useStartLocalPrUpdate,
@@ -57,6 +61,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitAbortLocalPrMerge: vi.fn(),
   gitDiscardLocalPrUpdate: vi.fn(),
+  gitFinishLocalPrMerge: vi.fn(),
   gitFinishLocalPrUpdate: vi.fn(),
   gitMergeLocalPr: vi.fn(),
   gitOpState: vi.fn(),
@@ -324,6 +329,191 @@ describe("openPendingUpdate", () => {
       openPendingUpdate(pr({ pendingUpdate: update({ journalRepo: "" }) })),
     ).toBeUndefined();
   });
+});
+
+// Each of these moves a branch through whichever worktree holds it.
+describe("the cleanup of missing worktrees before a local PR write", () => {
+  const MERGED: LocalPrMergeOutcome = {
+    status: "merged",
+    conflicts: [],
+    baseTip: "c".repeat(40),
+    worktreePath: null,
+    worktreeId: null,
+    opId: null,
+    journalRepo: REPO,
+  };
+  const MERGE = {
+    id: "pr-1",
+    base: "main",
+    head: "feat",
+    message: "m",
+    strategy: "merge" as const,
+    approvedCommit: APPROVED_COMMIT,
+    alreadyMergedOnly: false,
+  };
+  const { id, base, worktreePath, worktreeId, opId, journalRepo } = finishVars;
+  const ROWS: {
+    name: string;
+    start: () => Promise<() => Promise<unknown>>;
+    command: () => ReturnType<typeof vi.fn>;
+    answer: unknown;
+    result: Record<string, unknown>;
+    waitsForSweeps?: true;
+  }[] = [
+    {
+      name: "useMergeLocalPr",
+      waitsForSweeps: true,
+      start: async () => {
+        const view = await mount(useMergeLocalPr);
+        return () => view.result.current.hook.mutateAsync(MERGE);
+      },
+      command: () => vi.mocked(gitMergeLocalPr) as never,
+      answer: MERGED,
+      result: { ...MERGED, refused: null, recordFailure: null },
+    },
+    {
+      name: "useFinishLocalPrMerge",
+      start: async () => {
+        const view = await mount(useFinishLocalPrMerge);
+        return () =>
+          view.result.current.hook.mutateAsync({
+            id,
+            base,
+            strategy: "merge",
+            message: "m",
+            worktreePath,
+            worktreeId,
+            opId,
+            journalRepo,
+          });
+      },
+      command: () => vi.mocked(gitFinishLocalPrMerge) as never,
+      answer: MERGED,
+      result: { ...MERGED, recordFailure: null },
+    },
+    {
+      name: "useStartLocalPrUpdate",
+      waitsForSweeps: true,
+      start: async () => {
+        const view = await mount(useStartLocalPrUpdate);
+        return () =>
+          view.result.current.hook.mutateAsync({
+            id: "pr-1",
+            base: "main",
+            head: "feat",
+          });
+      },
+      command: () => vi.mocked(gitUpdateLocalPrHead) as never,
+      answer: updated,
+      result: { status: "updated", approvalCleared: true },
+    },
+    {
+      name: "useFinishLocalPrUpdate",
+      start: async () => {
+        const view = await mount(useFinishLocalPrUpdate);
+        return () => view.result.current.hook.mutateAsync(finishVars);
+      },
+      command: () => vi.mocked(gitFinishLocalPrUpdate) as never,
+      answer: updated,
+      result: { status: "updated", approvalCleared: true },
+    },
+  ];
+
+  beforeEach(() => {
+    records.set("pr-1", APPROVED);
+    vi.mocked(listUserWorktrees).mockReset();
+    vi.mocked(gitFinishLocalPrMerge).mockReset();
+  });
+
+  it.each(ROWS)(
+    "$name waits for it, then answers as the command does",
+    async ({ start, command, answer, result }) => {
+      const held = deferred<UserWorktree[]>();
+      vi.mocked(listUserWorktrees).mockReturnValue(held.promise);
+      command().mockResolvedValue(answer);
+      const run = await start();
+      let settled!: Promise<unknown>;
+      act(() => {
+        settled = run();
+      });
+      await waitFor(() =>
+        expect(vi.mocked(listUserWorktrees).mock.calls).toEqual([
+          [REPO, { prune: true }],
+        ]),
+      );
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(command()).not.toHaveBeenCalled();
+      let got: unknown;
+      await act(async () => {
+        held.resolve([]);
+        got = await settled;
+      });
+      expect(command()).toHaveBeenCalledTimes(1);
+      expect(got).toMatchObject(result);
+    },
+  );
+
+  it.each(ROWS)(
+    "$name joins a running one, then sends its own",
+    async ({ start, command, answer }) => {
+      const running = deferred<UserWorktree[]>();
+      vi.mocked(listUserWorktrees).mockReturnValueOnce(running.promise);
+      vi.mocked(listUserWorktrees).mockResolvedValue([]);
+      command().mockResolvedValue(answer);
+      const run = await start();
+      let settled!: Promise<unknown>;
+      act(() => {
+        void qc.prefetchQuery(cleanedUserWorktreesOptions(REPO));
+        settled = run();
+      });
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+      expect(command()).not.toHaveBeenCalled();
+      await act(async () => {
+        running.resolve([]);
+        await settled;
+      });
+      expect(listUserWorktrees).toHaveBeenCalledTimes(2);
+      expect(command()).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(ROWS)(
+    "$name runs past a failed one, and keeps the command's own error",
+    async ({ start, command }) => {
+      vi.mocked(listUserWorktrees).mockRejectedValue(new Error("prune failed"));
+      const refused = new Error("feat is in use");
+      command().mockRejectedValue(refused);
+      const run = await start();
+      await act(() => expect(run()).rejects.toBe(refused));
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+      expect(command()).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(ROWS.filter((row) => row.waitsForSweeps))(
+    "$name sends it only once a sweep in flight has settled",
+    async ({ start, command, answer }) => {
+      vi.mocked(listUserWorktrees).mockResolvedValue([]);
+      command().mockResolvedValue(answer);
+      const sweep = deferred<void>();
+      onTestFinished(() => sweep.resolve());
+      const run = await start();
+      resolveSweeps.track(REPO, sweep.promise);
+      let settled!: Promise<unknown>;
+      act(() => {
+        settled = run();
+      });
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(listUserWorktrees).not.toHaveBeenCalled();
+      await act(async () => {
+        sweep.resolve();
+        await settled;
+      });
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+      expect(command()).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe("useStartLocalPrUpdate", () => {

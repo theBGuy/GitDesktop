@@ -59,6 +59,7 @@ import {
   useRepoStatus,
   useUnlockUserWorktree,
   useUserWorktrees,
+  useWorktreeCleanup,
 } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type { UserWorktree } from "@/lib/git/worktree";
@@ -70,6 +71,7 @@ import {
   worktreeLeaf,
 } from "@/lib/git/worktree-default-path";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { runningTaskRuns, useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import {
@@ -106,6 +108,9 @@ export function WorktreesDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const [mode, setMode] = useState<"list" | "create">("list");
+  // Here, not in the list or the form: a swap between them mounts a fresh one,
+  // which would read as opened in a repository that only landed under the dialog.
+  useWorktreeCleanup(repoPath, open);
 
   // Always reset to the list when the dialog reopens.
   function handleOpenChange(next: boolean) {
@@ -161,6 +166,14 @@ function WorktreeList({
   const [renameTarget, setRenameTarget] = useState<UserWorktree | null>(null);
   const [lockTarget, setLockTarget] = useState<UserWorktree | null>(null);
   const [promoteTarget, setPromoteTarget] = useState<UserWorktree | null>(null);
+  // Each names a worktree of the repository it opened in: a removal of one that the
+  // repository on screen doesn't list deletes its folder.
+  useRepoVisitReset(repoPath, () => {
+    setDeleteTarget(null);
+    setRenameTarget(null);
+    setLockTarget(null);
+    setPromoteTarget(null);
+  });
 
   const list = worktrees.data ?? [];
   const linkedCount = list.filter((w) => !w.isMain).length;
@@ -289,14 +302,19 @@ function WorktreeList({
         key={renameTarget?.path ?? "no-rename"}
         repoPath={repoPath}
         worktree={renameTarget}
-        onClose={() => setRenameTarget(null)}
+        onClose={() =>
+          // Its own target alone, since a write can end after a switch.
+          setRenameTarget((cur) => (cur === renameTarget ? null : cur))
+        }
       />
 
       <LockWorktreeDialog
         key={lockTarget?.path ?? "no-lock"}
         repoPath={repoPath}
         worktree={lockTarget}
-        onClose={() => setLockTarget(null)}
+        onClose={() =>
+          setLockTarget((cur) => (cur === lockTarget ? null : cur))
+        }
       />
 
       <DeleteWorktreeDialog

@@ -167,13 +167,29 @@ export function setApproval(record: LocalPr, commit: string): LocalPr {
 
 /** `record` with no approval, or `record` itself when it holds nothing of one. An odd mark
  *  goes too, and the commit goes with any mark, so an older build that takes the odd one for
- *  an approval, or later sets the mark alone, approves nothing. */
+ *  an approval, or later sets the mark alone, approves nothing. Rust's repair of a damaged
+ *  file (`src-tauri/src/local_prs.rs`) drops the same things: change both. */
 export function clearApproval(record: LocalPr): LocalPr {
   const raw: unknown = record.approved;
   const unmarked = raw === undefined || raw === null || raw === false;
   return unmarked && !Object.hasOwn(record, "approvedCommit")
     ? record
     : { ...record, approved: false, approvedCommit: undefined };
+}
+
+/** A store's entries with no approval under any key, for where memory stands in for the file:
+ *  another window can have been withdrawing one as it stopped. A key without one keeps its very
+ *  value. The store is untrusted JSON, so an odd entry stays as it is. */
+export function withoutApprovals(
+  entries: Array<[key: string, value: unknown]>,
+): Array<[key: string, value: unknown]> {
+  return entries.map(([key, list]) => {
+    if (!Array.isArray(list)) return [key, list];
+    const next = list.map((pr: unknown) =>
+      typeof pr === "object" && pr !== null ? clearApproval(pr as LocalPr) : pr,
+    );
+    return [key, next.some((pr, i) => pr !== list[i]) ? next : list];
+  });
 }
 
 export interface ApprovalLinePart {

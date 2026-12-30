@@ -25,7 +25,9 @@ const h = vi.hoisted(() => ({
   ready: vi.fn<() => Promise<void>>(),
   refresh: vi.fn<() => Promise<void>>(),
   validate: vi.fn<(path: string) => Promise<RepoInfo>>(),
-  list: vi.fn<(repo: string) => Promise<UserWorktree[]>>(),
+  list: vi.fn<
+    (repo: string, opts: { prune: boolean }) => Promise<UserWorktree[]>
+  >(),
   identity: vi.fn<(repo: string) => Promise<string>>(),
   // The memoized and the unmemoized resolver both answer through `identity`
   // by default; a test splits them by overriding one. `memo` is what the memo
@@ -57,7 +59,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
-  listUserWorktrees: (repo: string) => h.list(repo),
+  listUserWorktrees: (repo: string, opts: { prune: boolean }) =>
+    h.list(repo, opts),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
@@ -207,6 +210,13 @@ describe("recents redirect", () => {
       name: "repo_opened",
       properties: { source: "recent" },
     });
+  });
+
+  it("reads the fresh list without forgetting a missing worktree", async () => {
+    const open = renderOpen();
+    await open(MAIN.root);
+    expect(opened()).toEqual([WT.root]);
+    expect(h.list.mock.calls).toEqual([[MAIN.root, { prune: false }]]);
   });
 
   it("reopens it from another open repo", async () => {

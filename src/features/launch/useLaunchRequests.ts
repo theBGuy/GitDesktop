@@ -11,6 +11,7 @@ import {
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import { announceApp } from "@/lib/app-announce";
 import {
+  type LaunchOrigin,
   type LinkRequest,
   type PendingLaunch,
   takeLaunchRequest,
@@ -33,8 +34,24 @@ import { type LinkLandingDeps, landLink } from "./link-landing";
 import { showLinkBlock, showLinkRefused } from "./link-notices";
 import { linkBlock } from "./link-question";
 
-const DIALOG_OPEN_REFUSAL =
-  "Close the open dialog, then run the command again.";
+/** What differs by where a folder was named: the source its open is recorded under, and
+ *  the line that refuses it while a dialog is open. */
+const ORIGINS: Record<
+  LaunchOrigin,
+  { source: "terminal" | "folder_menu"; dialogOpen: string }
+> = {
+  terminal: {
+    source: "terminal",
+    dialogOpen: "Close the open dialog, then run the command again.",
+  },
+  folderMenu: {
+    source: "folder_menu",
+    dialogOpen: "Close the open dialog, then choose Open in GitDesktop again.",
+  },
+};
+
+// Below, "command" stands for any valid request: a folder menu's and a link's as well.
+
 /** How old a command may be when it lands on the turn a click that opened nothing handed
  *  it: such a click has no time limit of its own, and an open minutes late would surprise. */
 const HAND_ON_LIMIT_MS = 15_000;
@@ -51,8 +68,9 @@ const landings = new Set<() => void>();
 interface Waiting extends PendingLaunch {
   /** Its place among the user's opens, which its landing claims. */
   place: RepoOpenPlace;
-  /** When it was typed. `askedAt` is the moment it counts as among requests from outside:
-   *  now for one typed ahead of the clock, the click's once a click handed it on. */
+  /** When it was typed, chosen or clicked. `askedAt` is the moment it counts as among
+   *  requests from outside: now for one typed ahead of the clock, the click's once a click
+   *  handed it on. */
   typedAt: number;
   /** A click that opened nothing gave it its turn, which has an age limit. */
   handedOn?: true;
@@ -202,16 +220,17 @@ function claimLanding<Block>(command: Waiting, blockedBy: () => Block | null) {
   return { stillCurrent, refused: () => refused };
 }
 
-async function openFromTerminal(
+async function openNamedFolder(
   openByPath: ReturnType<typeof useOpenRepoByPath>,
-  path: string,
+  { path, origin }: { path: string; origin: LaunchOrigin },
   command: Waiting,
 ) {
+  const { source, dialogOpen } = ORIGINS[origin];
   const { stillCurrent, refused } = claimLanding(command, () =>
-    anyOpenModal() ? DIALOG_OPEN_REFUSAL : null,
+    anyOpenModal() ? dialogOpen : null,
   );
   if (stillCurrent !== null)
-    await openByPath(path, "terminal", stillCurrent, {
+    await openByPath(path, source, stillCurrent, {
       onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
       beforeSwitch: outsideTakesAnswered,
     });
@@ -242,16 +261,16 @@ async function openFromLink(
 }
 
 /**
- * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`) or a link
- * names, from a first launch or handed over by a second one. A request waits until `ready`,
- * for the listener's registration and until no take is in flight; meanwhile a
- * newer one replaces it and a newer choice of the user's drops it. It lands on the
- * place it got when it was handed over, so a choice made while it was taken still
- * outranks it. One that a newer notification click beat while it was still waiting to
- * open does so after all when that click opens nothing. One handed over between the first
- * take and the listener's registration gets its place at the registration: its order
- * against a repository picked in that gap is unknown, so the request wins. Mounted once,
- * in App.
+ * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`), the folder
+ * chosen in a menu of the system, or what a link names, from a first launch or handed
+ * over by a second one. A request waits until `ready`, for the listener's registration
+ * and until no take is in flight; meanwhile a newer one replaces it and a newer choice of
+ * the user's drops it. It lands on the place it got when it was handed over, so a choice
+ * made while it was taken still outranks it. One that a newer notification click beat
+ * while it was still waiting to open does so after all when that click opens nothing. One
+ * handed over between the first take and the listener's registration gets its place at the
+ * registration: its order against a repository picked in that gap is unknown, so the
+ * request wins. Mounted once, in App.
  */
 export function useLaunchRequests({
   ready,
@@ -300,12 +319,13 @@ export function useLaunchRequests({
       }
     } else if (anyOpenModal()) {
       forget(next);
-      toast.info(DIALOG_OPEN_REFUSAL);
+      const origin = request.kind === "open" ? request.origin : "terminal";
+      toast.info(ORIGINS[origin].dialogOpen);
       return;
     }
     switch (request.kind) {
       case "open":
-        void openFromTerminal(openByPath, request.path, next);
+        void openNamedFolder(openByPath, request, next);
         return;
       case "clone":
         // Retires an older open still on its way, whose landing would change the

@@ -13,6 +13,7 @@ use crate::git::ignored_guard::{
     check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
     subtree_refusal, up_to_date_is_settled, FastForward, SUBTREE_MERGE_REASON,
 };
+use crate::git::junction_guard::{self, Ff, Junctions, OwnStash, Writes};
 use crate::git::ops::merge_config_names_subtree;
 use crate::git::remote::{redact_url_userinfo, run_git_with_creds_once};
 use crate::git::runner::{
@@ -1507,6 +1508,7 @@ pub(crate) async fn plain_checkout_core(
         let still = |then: &&str| wanted.head_remote(&now.tracking) == Some(*then);
         let head_remote = head_remote.filter(still);
         let upstream = plain_upstream(src, head, head_remote, on_origin, tracked, push_default)?;
+        junction_guard::refuse(&top, "Checkout", &[switch_to(&pr_tip)]).await?;
         refuse_unlinked(&top, &top).await?;
         let create = ["switch", "-c", local.as_str(), pr_tip.as_str()];
         // It starts from a commit, so git writes no config and a lost config lock has
@@ -1554,6 +1556,9 @@ pub(crate) async fn plain_checkout_core(
             "Your branch {local} has commits that aren't on the {noun}'s branch, so it can't be updated to it — nothing was checked out."
         )));
     }
+    // Both steps at once: a refusal between them would leave the checkout on another branch.
+    let steps = [switch_to(&local_tip), merge_of(&pr_tip)];
+    junction_guard::refuse_stashing(&top, "Checkout", &steps, OwnStash::Merge).await?;
     let switched = current_branch_name(repo_path).await?.as_deref() != Some(local.as_str());
     let after_switch = |line: &dyn std::fmt::Display| after_switch_error(&local, noun, line);
     if switched {
@@ -1631,6 +1636,19 @@ pub(crate) async fn plain_checkout_core(
         return Err(after_switch(&out.full_failure_text()));
     }
     git_verdict(out).map(|_| local)
+}
+
+fn switch_to(to: &str) -> Writes<'_> {
+    Writes::Move { to, recurses: true }
+}
+
+/// The fast-forward to `from`: a merge, which never follows `submodule.recurse`.
+fn merge_of(from: &str) -> Writes<'_> {
+    Writes::Merge {
+        from,
+        ff: Ff::Can,
+        recurses: false,
+    }
 }
 
 /// Where HEAD is after a switch to `local`, in words, when it isn't there.
@@ -1726,6 +1744,11 @@ async fn sync_held(
         };
         if let Some(e) = subtree {
             return Err(e);
+        }
+        let (steps, own) = ([merge_of(pr_tip)], OwnStash::Merge);
+        let looked = junction_guard::refuse_stashing_elsewhere(wt, "Checkout", &steps, own).await;
+        if let Err(e) = looked {
+            return Err(entry.moved(local, &e).unwrap_or(e));
         }
         let paths = match ignored_files_in_the_way(wt, pr_tip, DEFAULT_TIMEOUT).await {
             Ok(paths) => paths,
@@ -1917,6 +1940,12 @@ async fn force_reset(
         return Err(changed_since_confirm(echo_path));
     }
     refuse_unlinked(wt, echo_path).await?;
+    let to_tip = Writes::Reset {
+        to: pr_tip,
+        only: &[],
+        recurses: true,
+    };
+    junction_guard::refuse_elsewhere(wt, "Checkout", &[to_tip]).await?;
     let reset = ["reset", "--hard", pr_tip];
     git_verdict(run_git_raw_index_retry(wt, &reset, DEFAULT_TIMEOUT).await?).map(|_| ())
 }
@@ -2026,6 +2055,12 @@ pub(crate) async fn worktree_checkout_core(
         return Err(changed_during_checkout(path));
     }
     refuse_unlinked(wt, path).await?;
+    let to = match exists {
+        true => qualified_head_ref(&local)?,
+        false => pr_tip.clone(),
+    };
+    let (steps, own) = ([switch_to(&to), merge_of(&pr_tip)], OwnStash::Merge);
+    junction_guard::refuse_stashing_elsewhere(wt, "Checkout", &steps, own).await?;
     if exists {
         let switch = ["switch", local.as_str()];
         git_verdict(run_git_raw_index_retry(wt, &switch, DEFAULT_TIMEOUT).await?)?;
@@ -2046,6 +2081,76 @@ pub(crate) async fn worktree_checkout_core(
     }
     let entry = SyncEntry::Switched(noun);
     sync_held(repo_path, path, wt, &local, &pr_tip, entry).await
+}
+
+/// The look for junctions ahead of gh's own git, which switches the existing worktree at
+/// `resolved` to `local` and then fast-forwards it to the PR's head `oid`, or with `force` resets
+/// it there. A head that isn't here, or that gh didn't name (`oid` None), is fetched first when the
+/// worktree holds a junction, so the caller runs this ahead of its last check of the worktree,
+/// never between that check and gh.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refuse_gh_worktree_over_links(
+    state: &AppState,
+    repo_path: &str,
+    resolved: &str,
+    local: &str,
+    oid: Option<&str>,
+    force: bool,
+    number: u64,
+    source: &PrCheckoutSource,
+) -> AppResult<()> {
+    if cfg!(not(windows)) {
+        return Ok(());
+    }
+    // Without a worktree there gh makes the folder.
+    let git_entry = std::path::Path::new(resolved).join(".git");
+    if matches!(git_entry.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    let mut tip = None;
+    if let Some(oid) = oid {
+        let peeled = format!("{oid}^{{commit}}");
+        let asked = ["rev-parse", "--verify", "--quiet", peeled.as_str()];
+        let found = run_git_raw(Some(repo_path), &asked, DEFAULT_TIMEOUT).await?;
+        tip = (found.code == 0).then(|| oid.to_string());
+    }
+    if tip.is_none() {
+        let links = junction_guard::junctions_in("Checkout", resolved.as_ref()).await?;
+        if links == Junctions::None {
+            return Ok(());
+        }
+        let fetched = async {
+            let top = checkout_top(repo_path).await?;
+            let cred = fetch_credentials(repo_path, &source.from).await?;
+            fetch_pr_tip(
+                state, repo_path, &top, number, "GitHub", source, None, &cred,
+            )
+            .await
+        };
+        // Gh's own fetch comes next and can still bring it, over a link that nobody looked at.
+        // Only one that leads out stops it over that: pnpm makes many that don't.
+        tip = match fetched.await {
+            Ok((tip, _)) => Some(tip),
+            Err(_) if links == Junctions::Inside => None,
+            Err(e) => return Err(junction_guard::unanswered("Checkout", e)),
+        };
+    }
+    let Some(tip) = tip else {
+        return Ok(());
+    };
+    let local = qualified_head_ref(local)?;
+    if force {
+        let reset = Writes::Reset {
+            to: &tip,
+            only: &[],
+            recurses: true,
+        };
+        let steps = [switch_to(&local), reset];
+        return junction_guard::refuse_elsewhere(resolved, "Checkout", &steps).await;
+    }
+    // Gh makes a missing `local` at the tip itself, so that move is looked at from here too.
+    let steps = [switch_to(&local), merge_of(&tip), switch_to(&tip)];
+    junction_guard::refuse_stashing_elsewhere(resolved, "Checkout", &steps, OwnStash::Merge).await
 }
 
 /// The forge's fresh source lookup. `lens` reaches only the GitHub arm, as the other

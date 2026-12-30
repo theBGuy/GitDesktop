@@ -347,10 +347,10 @@ export function offerFinishedRepo(
  * Opens a repository by path: validates it, records it in recents, and switches
  * the app to it. A `source: "recent"` path that's no longer a git repo offers a
  * toast to **Locate…** the folder's new home (moved on disk) or **Remove** the
- * stale row; a `source: "picker"` or `"terminal"` one is a folder the user just
- * named rather than a recents row to repair, so it goes to {@link openOrOfferInit},
- * which offers to make it a repository or says why it can't. Those two differ only
- * in what usage data records.
+ * stale row; a `source: "picker"`, `"terminal"` or `"folder_menu"` one is a folder the
+ * user just named rather than a recents row to repair, so it goes to
+ * {@link openOrOfferInit}, which offers to make it a repository or says why it can't.
+ * Those three differ only in what usage data records.
  * Resolves whether the switch was requested: false on a failure (which toasts),
  * when that offer is turned down (silent), and when a newer open or navigation
  * superseded this one (silent, but a folder that is no repository is named all the
@@ -364,12 +364,12 @@ export function offerFinishedRepo(
  * worktree no longer checks out; every miss opens main silently. A recents
  * click retired by a newer open or a navigation before it starts opening
  * resolves false without recording its row, which would otherwise jump to the
- * top of recents after the user moved on; a superseded picker, terminal or
- * relocate open still records its repo, and so does a submodule open once it
- * reaches this hook (useOpenSubmoduleAsRepo drops one retired during its own
+ * top of recents after the user moved on; a superseded picker, terminal,
+ * folder menu or relocate open still records its repo, and so does a submodule open
+ * once it reaches this hook (useOpenSubmoduleAsRepo drops one retired during its own
  * probe).
  * Callers: the shared recents list, macOS File → Open Recent, the folder
- * picker in {@link usePickAndOpenRepo}, a launch from a terminal
+ * picker in {@link usePickAndOpenRepo}, a launch from a terminal or a folder menu
  * (useLaunchRequests), and a submodule opened as its own repository through
  * useOpenSubmoduleAsRepo.
  */
@@ -386,7 +386,7 @@ export function useOpenRepoByPath() {
   const recordOpenAndTrack = useCallback(
     (
       info: RepoInfo,
-      source: "recent" | "picker" | "terminal" | "relocate",
+      source: "recent" | "picker" | "terminal" | "folder_menu" | "relocate",
       stillCurrent: () => boolean,
       opts?: {
         recordAs?: RepoInfo;
@@ -476,7 +476,7 @@ export function useOpenRepoByPath() {
   return useCallback(
     async (
       path: string,
-      source: "recent" | "picker" | "terminal" = "recent",
+      source: "recent" | "picker" | "terminal" | "folder_menu" = "recent",
       // Claimed before validating (a default evaluates at call entry), so the
       // latest intent wins: a newer open retires this one even when that newer
       // open then fails. A caller with awaits of its own ahead of this call

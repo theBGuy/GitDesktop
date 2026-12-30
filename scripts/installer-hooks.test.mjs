@@ -13,6 +13,13 @@
 // outside. The files that a junction leads to must all be there afterwards.
 // Where the app data was to be deleted, the app's registry key and both data
 // folders must be gone, bar a held file and the folders above it.
+// The finish page's hook is held as a copy too (PAGE below), since only a setup
+// shows whether it is right. After a change to it, repeat these in the Sandbox:
+// - the box is there and not ticked; ticked, it adds the entry; left alone, not
+// - it is gone once the entry is there, and in a silent and a passive setup
+// - an app that can't add the entry: one message, then the page goes on
+// - a setup cancelled after it removed the old version takes out what is left:
+//   the links' entry, each of the folder menu's three keys alone, and all
 // Of the rest of the file only some lines are refused. Two things that stay
 // unseen: a jump past one of our inserts, and an insert between a macro that
 // opens an `${If}` and its end. Tauri's template is not looked at either.
@@ -109,14 +116,13 @@ const OUR_BUSINESS = /GD_|APPDATA|BUNDLEID|MANU(PRODUCT)?KEY|rmdir\b.*\/r\b/i;
 /** The lines that may name `$UpdateMode`, since all they do is read it. */
 const READS = /^(\$\{(And|Or|Else)?If(Not)?\}|StrCmp|IntCmp) /i;
 
-/** Everything wrong with the hook file's text; empty when it holds. */
-function problems(source) {
+/** The hook file's macros, what stands outside them, and every line that NSIS
+ *  could read in another way than this does. */
+function split(source) {
   const found = [];
   const text = source.replaceAll("\r\n", "\n");
   if (/[^\t\n -~]/.test(text)) found.push("a character outside ASCII");
 
-  // Lines that NSIS could read in another way than this loop are refused, so
-  // the file falls into the same macros for both.
   const macros = new Map();
   const outside = [];
   let body = null;
@@ -133,6 +139,12 @@ function problems(source) {
     } else if (line !== "" && !/^[;#]/.test(line)) (body ?? outside).push(line);
   }
   if (body) found.push("a macro is not closed");
+  return { found, macros, outside };
+}
+
+/** Everything wrong with the hook file's text; empty when it holds. */
+function problems(source) {
+  const { found, macros, outside } = split(source);
   if (outside.join("\n") !== VARIABLE)
     found.push(`not just "${VARIABLE}" outside the macros`);
 
@@ -163,6 +175,74 @@ function problems(source) {
     }
   }
   return found;
+}
+
+const PAGE_HOOK = "NSIS_HOOK_PREFINISHPAGE";
+/** The finish page's hook in the order of the file, each part under what it
+ *  has to do. */
+const PAGE = {
+  "the page calls both functions": [
+    "!pragma warning push",
+    "!pragma warning error 6000",
+    "Var GdFolderMenuBox",
+    "!define MUI_PAGE_CUSTOMFUNCTION_SHOW GdShowFolderMenuBox",
+    "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE GdLeaveFolderMenuBox",
+  ],
+  "a box only without an entry, not ticked": [
+    "Function GdShowFolderMenuBox",
+    'StrCpy $GdFolderMenuBox ""',
+    'ReadRegStr $0 HKCU "Software\\Classes\\Directory\\shell\\GitDesktop.FolderMenu\\command" ""',
+    '${If} $0 == ""',
+    "${NSD_CreateCheckbox} 120u 130u 195u 10u 'Add \"Open in GitDesktop\" to folder menus'",
+    "Pop $GdFolderMenuBox",
+    'SetCtlColors $GdFolderMenuBox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"',
+    "${If} ${IsHighContrastModeActive}",
+    'System::Call \'UXTHEME::SetWindowTheme(p$GdFolderMenuBox,w" ",w" ")\'',
+    "${EndIf}",
+    "${EndIf}",
+    "FunctionEnd",
+  ],
+  "the app adds the entry, for a ticked box alone": [
+    "Function GdLeaveFolderMenuBox",
+    '${If} $GdFolderMenuBox != ""',
+    "${NSD_GetState} $GdFolderMenuBox $0",
+    "${If} $0 = ${BST_CHECKED}",
+    "ClearErrors",
+    "ExecWait '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --add-folder-menu' $0",
+    "${If} ${Errors}",
+    "${OrIf} $0 != 0",
+    'MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn\'t add "Open in GitDesktop" to folder menus. For more, see Settings > General in GitDesktop.`',
+    "${EndIf}",
+    "${EndIf}",
+    "${EndIf}",
+    "FunctionEnd",
+  ],
+  "a setup without an app looks for every entry": [
+    "Function .onGUIEnd",
+    'ReadRegStr $0 HKCU "Software\\Classes\\GitDesktop.GitHubLinks\\shell\\open\\command" ""',
+    'ReadRegStr $1 HKCU "Software\\Classes\\Directory\\shell\\GitDesktop.FolderMenu\\command" ""',
+    'ReadRegStr $2 HKCU "Software\\Classes\\Drive\\shell\\GitDesktop.FolderMenu\\command" ""',
+    'ReadRegStr $3 HKCU "Software\\Classes\\Directory\\Background\\shell\\GitDesktop.FolderMenu\\command" ""',
+    '${If} "$0$1$2$3" != ""',
+    '${AndIfNot} ${FileExists} "$INSTDIR\\${MAINBINARYNAME}.exe"',
+    "InitPluginsDir",
+    'File "/oname=$PLUGINSDIR\\${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"',
+    "ExecWait '\"$PLUGINSDIR\\${MAINBINARYNAME}.exe\" --give-back-links'",
+    "${EndIf}",
+    "FunctionEnd",
+    "!pragma warning pop",
+  ],
+};
+
+/** What the finish page's hook no longer does as its copy; null when it holds. */
+function pageProblem(source) {
+  const now = split(source).macros.get(PAGE_HOOK) ?? [];
+  const copy = Object.entries(PAGE).flatMap(([part, lines]) =>
+    lines.map((line) => [part, line]),
+  );
+  const at = copy.findIndex(([, line], i) => line !== now[i]);
+  if (at !== -1) return `${copy[at][0]}, not: ${now[at] ?? "(end)"}`;
+  return now.length === copy.length ? null : `more: ${now[copy.length]}`;
 }
 
 const isObject = (v) =>
@@ -328,4 +408,63 @@ test("other work in the hooks, other macros and CRLF pass", () => {
     for (const text of [source + other, other + source])
       for (const end of ["\n", "\r\n"])
         assert.deepEqual(problems(text.replaceAll("\n", end)), []);
+});
+
+test("the finish page's hook stands as in the copy", () => {
+  assert.equal(pageProblem(read(HOOK_FILE)), null);
+});
+
+test("each change to the finish page's hook fails, and says to what", () => {
+  const source = read(HOOK_FILE);
+  const [calls, box, adds, every] = Object.keys(PAGE);
+  const word = "--add-folder-menu";
+  const entry = 'GitDesktop.FolderMenu\\command" ""';
+  const pop = "Pop $GdFolderMenuBox";
+  for (const [from, to, part] of [
+    ["!define MUI_PAGE_CUSTOMFUNCTION_SHOW", "!define X", calls],
+    ["!define MUI_PAGE_CUSTOMFUNCTION_LEAVE", "!define X", calls],
+    [pop, `${pop}\n\${NSD_Check} $GdFolderMenuBox`, box],
+    ['${If} $0 == ""', '${If} $0 != ""', box],
+    ['${If} $0 == ""', "${If} 1 = 1", box],
+    [
+      `$0 HKCU "Software\\Classes\\Directory\\shell\\${entry}`,
+      "$0 HKCU x",
+      box,
+    ],
+    ['StrCpy $GdFolderMenuBox ""', "", box],
+    ["120u 130u", "120u 110u", box],
+    ['${If} $GdFolderMenuBox != ""', "${If} 1 = 1", adds],
+    ["$0 = ${BST_CHECKED}", "$0 <> ${BST_CHECKED}", adds],
+    [word, "--add-folder-menus", adds],
+    [`${word}' $0`, `${word}'`, adds],
+    ["${OrIf} $0 != 0", "", adds],
+    ["$0$1$2$3", "$1$2$3", every],
+    ["$0$1$2$3", "$0$2$3", every],
+    ["$0$1$2$3", "$0$1$3", every],
+    ["$0$1$2$3", "$0$1$2", every],
+    [
+      `$1 HKCU "Software\\Classes\\Directory\\shell\\${entry}`,
+      "$1 HKCU x",
+      every,
+    ],
+    [`$2 HKCU "Software\\Classes\\Drive\\shell\\${entry}`, "$2 HKCU x", every],
+    [
+      `$3 HKCU "Software\\Classes\\Directory\\Background\\shell\\${entry}`,
+      "$3 HKCU x",
+      every,
+    ],
+    ["${AndIfNot}", "${OrIfNot}", every],
+  ]) {
+    assert.equal(source.split(from).length, 2, `not once: ${from}`);
+    const found = pageProblem(source.replace(from, () => to));
+    assert.ok(found?.startsWith(`${part}, not: `), `${to}: ${found}`);
+  }
+
+  const whole = Object.values(PAGE).flat();
+  const page = (lines) => withMacro(PAGE_HOOK, ...lines);
+  assert.equal(pageProblem(page(whole)), null);
+  for (const [i, line] of whole.entries())
+    assert.ok(pageProblem(page(whole.toSpliced(i, 1))), line);
+  assert.equal(pageProblem(page([...whole, "Quit"])), "more: Quit");
+  assert.ok(pageProblem(BARE.join("\n"))?.startsWith(calls), "no hook at all");
 });

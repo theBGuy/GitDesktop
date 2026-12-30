@@ -33,7 +33,7 @@ use crate::github_link::draws_nothing;
 use crate::terminal_command::same_place;
 use platform::Setup;
 
-/// Names another folder for the record, for test builds.
+/// Names another folder for the record, in every build, a released one too.
 const DIR_ENV: &str = "GD_GITHUB_LINKS_DIR";
 
 const RECORD_FILE: &str = "github-links.json";
@@ -82,7 +82,7 @@ fn can_be_read(record: &Path) -> bool {
 const SETTLES_WITHIN: Duration = Duration::from_secs(2);
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
-/// How long an uninstaller waits for us at most.
+/// How long an uninstaller, or a cancelled setup, waits for the links to go back at most.
 #[cfg(windows)]
 const GIVES_BACK_WITHIN: Duration = Duration::from_secs(5);
 
@@ -225,8 +225,8 @@ pub(crate) async fn github_links_open_windows_settings() -> AppResult<()> {
     platform::open_settings()
 }
 
-/// Points our own entry at this program when the one it names is gone, as after a move.
-/// Errors wait for the next start.
+/// Points our own entry at this program when `is_gone` says so of the one it names, as after most
+/// moves. Errors wait for the next start.
 pub(crate) fn refresh_if_on(app: &AppHandle) {
     let _held = held();
     if let Ok(Some(setup)) = setup_here(app) {
@@ -236,9 +236,9 @@ pub(crate) fn refresh_if_on(app: &AppHandle) {
     }
 }
 
-/// For the uninstallers, which delete this program next. Otherwise Windows would go on
-/// starting the missing program and offer the links to no other app. Nobody is there to read
-/// an error, so a failure is silent.
+/// For the uninstallers, which delete this program next, and for a setup that is cancelled after
+/// it removed the old version, which starts the copy it carries. Otherwise Windows would go on
+/// starting the missing program and offer the links to no other app. A failure is silent.
 #[cfg(windows)]
 pub fn give_links_back() {
     at_most(GIVES_BACK_WITHIN, || {
@@ -252,7 +252,7 @@ pub fn give_links_back() {
 /// Does `work`, and goes on without it once `limit` is over: a drive that is away or a window
 /// that hangs can hold it for much longer.
 #[cfg(windows)]
-fn at_most(limit: Duration, work: impl FnOnce() + Send + 'static) {
+pub(crate) fn at_most(limit: Duration, work: impl FnOnce() + Send + 'static) {
     let (done, finished) = std::sync::mpsc::channel();
     // Without a thread the sender is gone at once, and so is the wait.
     let _ = std::thread::Builder::new().spawn(move || {
@@ -270,12 +270,12 @@ fn usable(setup: Option<Setup>) -> AppResult<Setup> {
     setup.ok_or_else(|| refused(DEVELOPMENT_BUILD))
 }
 
-fn refused(reason: &str) -> AppError {
+pub(crate) fn refused(reason: &str) -> AppError {
     AppError::Command(reason.to_owned())
 }
 
 /// Why a change to the system's settings didn't happen.
-fn change_failed(e: &std::io::Error) -> AppError {
+pub(crate) fn change_failed(e: &std::io::Error) -> AppError {
     let what = match e.kind() {
         std::io::ErrorKind::PermissionDenied => "refused the change.",
         _ => "couldn't make the change.",
@@ -286,7 +286,7 @@ fn change_failed(e: &std::io::Error) -> AppError {
 /// Why a question to the system has no answer; `denied` when it wouldn't say.
 // Asking on macOS never fails.
 #[cfg(not(target_os = "macos"))]
-fn unanswered(denied: bool) -> AppError {
+pub(crate) fn unanswered(denied: bool) -> AppError {
     let what = if denied {
         "refused the request."
     } else {
@@ -433,7 +433,7 @@ fn status_of(
                 GithubLinksStatus::unclaimed()
             }
             program => GithubLinksStatus {
-                warning: program.and_then(|program| caveat(&program, here)),
+                warning: program.and_then(|program| caveat(&program, refusal, here)),
                 ..GithubLinksStatus::of(LinksState::On)
             },
         },
@@ -448,11 +448,15 @@ fn status_of(
 }
 
 /// What the user should know while our entry has the links and starts `program`; this copy
-/// is `here`.
-fn caveat(program: &Path, here: &Path) -> Option<String> {
+/// is `here`. With a `refusal`, turning them off and on again would only lose them.
+fn caveat(program: &Path, refusal: Option<&str>, here: &Path) -> Option<String> {
     if !same_place(program, here) {
+        let advice = match refusal {
+            Some(_) => "",
+            None => " Turn this off and on again to use this one.",
+        };
         return Some(format!(
-            "These links open another copy of GitDesktop, at {}. Turn this off and on again to use this one.",
+            "These links open another copy of GitDesktop, at {}.{advice}",
             without_hidden(&program.to_string_lossy())
         ));
     }
@@ -521,18 +525,31 @@ fn shown_name(raw: &str) -> Option<String> {
 }
 
 /// `text` without control characters and those that don't show or reorder the rest.
-fn without_hidden(text: &str) -> String {
+pub(crate) fn without_hidden(text: &str) -> String {
     text.chars()
         .filter(|&c| !c.is_control() && !draws_nothing(c))
         .collect()
 }
 
-/// Whether nothing is at `program` any more. Windows says "not found" for a drive or share
-/// that is away too, but then the root of the path doesn't answer either.
+/// Whether nothing is at `program` any more, and not only because its disk or share is away.
 #[cfg(not(target_os = "macos"))]
-fn is_gone(program: &Path) -> bool {
-    matches!(program.try_exists(), Ok(false))
-        && program.ancestors().last().is_some_and(Path::exists)
+pub(crate) fn is_gone(program: &Path) -> bool {
+    matches!(program.try_exists(), Ok(false)) && its_disk_answers(program)
+}
+
+/// Windows says "not found" for a drive or share that is away too, but then the root of the
+/// path doesn't answer either.
+#[cfg(windows)]
+fn its_disk_answers(program: &Path) -> bool {
+    program.ancestors().last().is_some_and(Path::exists)
+}
+
+/// The root always answers here, and a disk that isn't mounted leaves a missing or an empty
+/// folder. So only a folder that holds something shows that the disk is there.
+#[cfg(target_os = "linux")]
+fn its_disk_answers(program: &Path) -> bool {
+    let entries = program.parent().and_then(|at| std::fs::read_dir(at).ok());
+    entries.is_some_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
 }
 
 /// Windows picks between the apps registered for a kind of link. A registered app outranks
@@ -1427,7 +1444,7 @@ mod platform {
                 }
             };
             Ok(GithubLinksStatus {
-                warning: caveat(&program, &self.program),
+                warning: caveat(&program, None, &self.program),
                 note: Some(OPENS_HERE.to_owned()),
                 ..GithubLinksStatus::of(LinksState::On)
             })
@@ -2780,6 +2797,16 @@ mod tests {
                 copy.display()
             ))
         );
+
+        // This copy can't have them, so there is nothing to advise.
+        let here = this_program();
+        let status = status_of(true, Some("why"), &here, || Ok(us(&copy)), || Ok(true));
+        let mut want = GithubLinksStatus::of(LinksState::On);
+        want.warning = Some(format!(
+            "These links open another copy of GitDesktop, at {}.",
+            copy.display()
+        ));
+        assert_eq!(status.unwrap(), want);
     }
 
     #[test]
@@ -2875,24 +2902,21 @@ mod tests {
         assert_eq!(without_hidden("Git & D\u{e9}sk 'x'"), "Git & D\u{e9}sk 'x'");
     }
 
-    /// Every other key would replace one the bundler writes. Ranked None, it gets us no link
-    /// before the user turns them on.
+    /// Beside Finder's entry, every other key would replace one the bundler writes. Ranked
+    /// None, it gets us no link before the user turns them on.
     #[test]
     fn the_app_bundle_declares_the_links_without_asking_for_them() {
-        let plist: String = include_str!("../Info.plist")
-            .lines()
-            .map(str::trim)
-            .collect();
-        let (_, dict) = plist.split_once("<plist version=\"1.0\">").unwrap();
+        use crate::finder_service::tests::{declared, plist};
         assert_eq!(
-            dict,
+            plist(),
             format!(
-                "<dict><key>CFBundleURLTypes</key><array><dict>\
+                "<key>CFBundleURLTypes</key><array><dict>\
                  <key>CFBundleURLName</key><string>com.thebguy.gitdesktop.github-links</string>\
                  <key>CFBundleURLSchemes</key><array><string>{}</string></array>\
                  <key>LSHandlerRank</key><string>None</string>\
-                 </dict></array></dict></plist>",
-                crate::launch_args::LINK_SCHEME
+                 </dict></array>{}</dict></plist>",
+                crate::launch_args::LINK_SCHEME,
+                declared()
             )
         );
     }
@@ -3053,7 +3077,7 @@ mod tests {
             at..at + text.len()
         };
         let end = body.rfind("gitdesktop_lib::run()").unwrap();
-        let whole = "#[cfg(windows)]\n    if gitdesktop_lib::launch_args::is_give_back(&args) {\n        gitdesktop_lib::give_links_back();\n        return;\n    }\n";
+        let whole = "#[cfg(windows)]\n    if gitdesktop_lib::launch_args::is_give_back(&args) {\n        gitdesktop_lib::take_out_of_folder_menus();\n        gitdesktop_lib::give_links_back();\n        return;\n    }\n";
         let mut late = body.clone();
         late.insert_str(end, whole);
         late.replace_range(at(whole), "");
@@ -3440,30 +3464,34 @@ mod tests {
     /// The caller needs a live app, so its source is what is pinned.
     #[test]
     fn a_start_refreshes_the_entry_once_and_off_the_ui_thread() {
-        use crate::source_scan::{prepended, respell_first_callee};
+        use crate::source_scan::prepended;
         let run = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
-        let check = |scan: &Scan| {
-            let refresh = scan.calls("github_links::refresh_if_on");
-            let mut blocking = Vec::new();
-            blocking.extend(scan.calls("spawn_blocking").iter());
-            let inside = blocking.iter().any(|call| !refresh.within(call).is_empty());
-            first_failing(&[
-                (refresh.len() == 1, "refreshes once"),
-                (inside, "off the UI thread"),
-            ])
-        };
-        assert_eq!(check(&run), Ok(()));
         let body = open_text(&run);
-        let without = respell_first_callee("run", &body, "refresh_if_on", "other");
-        flips(&check, &run, &without, "without it", "refreshes once");
-        let moved = prepended("run", &without, "github_links::refresh_if_on(app);");
-        flips(
-            &check,
-            &run,
-            &moved,
-            "on the UI thread",
-            "off the UI thread",
-        );
+        // The folder menus' entry is held to the same rule.
+        for name in ["github_links::refresh_if_on", "folder_menu::refresh_if_on"] {
+            let check = |scan: &Scan| {
+                let refresh = scan.calls(name);
+                let mut blocking = Vec::new();
+                blocking.extend(scan.calls("spawn_blocking").iter());
+                let inside = blocking.iter().any(|call| !refresh.within(call).is_empty());
+                first_failing(&[
+                    (refresh.len() == 1, "refreshes once"),
+                    (inside, "off the UI thread"),
+                ])
+            };
+            assert_eq!(check(&run), Ok(()), "{name}");
+            let call = run.calls(name).expect_one().at();
+            let without = spliced(&body, call, "other(&app)");
+            flips(&check, &run, &without, "without it", "refreshes once");
+            let moved = prepended("run", &without, &format!("{name}(app);"));
+            flips(
+                &check,
+                &run,
+                &moved,
+                "on the UI thread",
+                "off the UI thread",
+            );
+        }
     }
 }
 
@@ -5146,24 +5174,35 @@ mod windows_tests {
         let check = |text: &str| {
             let word = crate::launch_args::GIVE_BACK_LINKS;
             let read = format!("ReadRegStr $0 HKCU \"{key}\" \"\"");
+            // folder_menu.rs holds these names to the entries' own.
+            let menu = [
+                ("$1", "Directory"),
+                ("$2", "Drive"),
+                ("$3", r"Directory\Background"),
+            ]
+            .map(|(into, on)| {
+                format!(r#"ReadRegStr {into} HKCU "Software\Classes\{on}\shell\GitDesktop.FolderMenu\command" """#)
+            });
             let app = r"$PLUGINSDIR\${MAINBINARYNAME}.exe";
             let unpack = format!("File \"/oname={app}\" \"${{MAINBINARYSRCPATH}}\"");
             let start = format!("ExecWait '\"{app}\" {word}'");
             let missing = r#"${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe""#;
-            let lines = hook_lines(text, "NSIS_HOOK_PREFINISHPAGE");
+            let hook = hook_lines(text, "NSIS_HOOK_PREFINISHPAGE");
+            let head = "Function .onGUIEnd";
+            let lines: Vec<&str> = hook.into_iter().skip_while(|line| *line != head).collect();
             let at = |at: usize, line: &str| lines.get(at) == Some(&line);
+            let ends = lines.iter().position(|line| *line == "FunctionEnd");
             first_failing(&[
+                (at(0, head) && ends == Some(11), "when its window closes"),
                 (
-                    at(0, "Function .onGUIEnd") && at(8, "FunctionEnd") && lines.len() == 9,
-                    "when its window closes",
+                    at(1, &read)
+                        && (2..5).zip(&menu).all(|(line, read)| at(line, read))
+                        && at(5, r#"${If} "$0$1$2$3" != """#),
+                    "with any one entry of ours",
                 ),
+                (at(6, missing) && at(10, "${EndIf}"), "only without an app"),
                 (
-                    at(1, &read) && at(2, r#"${If} $0 != """#),
-                    "only with an entry of ours",
-                ),
-                (at(3, missing) && at(7, "${EndIf}"), "only without an app"),
-                (
-                    at(4, "InitPluginsDir") && at(5, &unpack) && at(6, &start),
+                    at(7, "InitPluginsDir") && at(8, &unpack) && at(9, &start),
                     "with the program it carries",
                 ),
             ])
@@ -5171,8 +5210,19 @@ mod windows_tests {
         assert_eq!(check(hook), Ok(()));
         for (from, to, clause) in [
             (".onGUIEnd\n", ".onUserAbort\n", "when its window closes"),
-            (CLASS, "GitDesktop", "only with an entry of ours"),
-            ("$0 != ", "$0 == ", "only with an entry of ours"),
+            (CLASS, "GitDesktop", "with any one entry of ours"),
+            ("$1 HKCU", "$0 HKCU", "with any one entry of ours"),
+            ("$2 HKCU", "$1 HKCU", "with any one entry of ours"),
+            ("$3 HKCU", "$2 HKCU", "with any one entry of ours"),
+            (
+                "$0$1$2$3\" !=",
+                "$0$1$2$3\" ==",
+                "with any one entry of ours",
+            ),
+            ("$0$1$2$3", "$1$2$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$2$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$1$3", "with any one entry of ours"),
+            ("$0$1$2$3", "$0$1$2", "with any one entry of ours"),
             ("AndIfNot", "AndIf", "only without an app"),
             ("AndIfNot", "OrIfNot", "only without an app"),
             (
@@ -5652,7 +5702,7 @@ mod windows_tests {
 
 /// What the tests of Linux and macOS share: a list of every change, and where one may go.
 #[cfg(all(test, not(windows)))]
-mod unix_tests {
+pub(crate) mod unix_tests {
     use super::tests::module;
     use super::*;
     use crate::source_scan::Scan;
@@ -5661,7 +5711,7 @@ mod unix_tests {
 
     /// What becomes of a change.
     #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum Fate {
+    pub(crate) enum Fate {
         Done,
         Refused,
         Broken,
@@ -5671,7 +5721,7 @@ mod unix_tests {
     type Decide = Box<dyn Fn(usize, &str) -> Fate + Send>;
 
     /// Lists every change in order and settles its fate.
-    pub(super) struct Watch {
+    pub(crate) struct Watch {
         seen: RefCell<Vec<String>>,
         fate: Decide,
     }
@@ -5687,7 +5737,7 @@ mod unix_tests {
 
     impl Watch {
         /// The answer in place of the change, if it doesn't happen.
-        pub(super) fn before(&self, text: &str) -> Option<AppResult<()>> {
+        pub(crate) fn before(&self, text: &str) -> Option<AppResult<()>> {
             let at = self.seen.borrow().len();
             let fate = (self.fate)(at, text);
             self.seen.borrow_mut().push(text.to_owned());
@@ -5700,24 +5750,64 @@ mod unix_tests {
         }
 
         /// The list so far, which starts again.
-        pub(super) fn seen(&self) -> Vec<String> {
+        pub(crate) fn seen(&self) -> Vec<String> {
             self.seen.take()
         }
 
-        pub(super) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + Send + 'static) {
+        pub(crate) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + Send + 'static) {
             self.seen.take();
             self.fate = Box::new(fate);
         }
     }
 
     /// Whether a test may write at `place`: only below the temp folder.
-    pub(super) fn may_write(temp: &Path, place: &Path) -> bool {
+    pub(crate) fn may_write(temp: &Path, place: &Path) -> bool {
         temp.is_absolute()
             && temp.parent().is_some()
             && place.strip_prefix(temp).is_ok_and(|rest| {
                 let mut parts = rest.components();
                 rest != Path::new("") && parts.all(|part| matches!(part, Component::Normal(_)))
             })
+    }
+
+    /// Calls `check` with a missing program for every state its folder can be in, and with
+    /// whether the program counts as gone.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn each_absence(mut check: impl FnMut(&str, &Path, bool)) {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::Builder::new()
+            .prefix("gd-gone-")
+            .tempdir()
+            .unwrap();
+        for (state, mode, gone) in [
+            ("missing", None, false),
+            ("empty", Some(0o700), false),
+            ("closed", Some(0o000), false),
+            ("unlisted", Some(0o300), false),
+            ("filled", Some(0o700), true),
+        ] {
+            let folder = base.path().join(state);
+            let set = |mode| {
+                std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+            };
+            if let Some(mode) = mode {
+                std::fs::create_dir(&folder).unwrap();
+                if state != "empty" {
+                    std::fs::write(folder.join("other"), "").unwrap();
+                }
+                set(mode);
+            }
+            // Root lists every folder, whatever its mode.
+            let root_reads_it =
+                mode.is_some_and(|mode| mode & 0o400 == 0) && std::fs::read_dir(&folder).is_ok();
+            if !root_reads_it {
+                check(state, &folder.join("gitdesktop"), gone);
+            }
+            if mode.is_some() {
+                // The clean-up couldn't empty a closed one.
+                set(0o700);
+            }
+        }
     }
 
     #[test]
@@ -5746,7 +5836,7 @@ mod unix_tests {
         }
     }
 
-    pub(super) fn message(error: AppError) -> String {
+    pub(crate) fn message(error: AppError) -> String {
         match error {
             AppError::Command(message) => message,
             other => panic!("shown as it is only as a command error: {other:?}"),
@@ -5832,7 +5922,7 @@ mod linux_tests {
         with_default, CANT_HOLD, CHANGED_MEANWHILE, DEFAULTS_FILE, HAS_PERCENT, MAY_NOT_START,
         NOT_TEXT, NO_IMAGE_FILE, NO_XDG_UTILS, SPECIAL_FOLDER,
     };
-    use super::unix_tests::{door, may_write, message, record_text, Fate, Watch};
+    use super::unix_tests::{door, each_absence, may_write, message, record_text, Fate, Watch};
     use super::*;
     use crate::test_exec::write_executable;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -7175,6 +7265,8 @@ printf '%s\n' "${line%%;*}""#;
     fn a_refresh_repairs_only_our_own_command_whose_program_is_gone() {
         let mut place = place();
         let gone = place.at("gone/gitdesktop");
+        std::fs::create_dir(gone.parent().unwrap()).unwrap();
+        std::fs::write(gone.with_file_name("other"), "").unwrap();
         let gone = format!("{} --open-link %u", gone.display());
         let other = "[Desktop Action x]\nExec=/gone --open-link %u\n";
         let mine = format!("{} --open-link %u", place.setup.program.display());
@@ -7209,6 +7301,25 @@ printf '%s\n' "${line%%;*}""#;
         place.setup.short_lived = Some(NO_IMAGE_FILE);
         let text = ours(&gone);
         assert_eq!(refreshed(&place, Some(&text)), (Some(text), vec![]));
+    }
+
+    #[test]
+    fn a_start_takes_over_only_from_a_program_whose_disk_is_there() {
+        let place = place();
+        assert!(!is_gone(&place.setup.program));
+        let entry = |program: &Path| {
+            let exec = format!("{} --open-link %u", program.display());
+            entry_starting(&exec)
+        };
+        let mine = entry(&place.setup.program);
+        each_absence(|how, program, gone| {
+            assert_eq!(is_gone(program), gone, "{how}");
+            let theirs = entry(program);
+            place.write(&place.setup.entry_path(), &theirs);
+            place.setup.refresh();
+            let want = if gone { mine.clone() } else { theirs };
+            assert_eq!(place.entry(), Some(want), "{how}");
+        });
     }
 
     #[test]

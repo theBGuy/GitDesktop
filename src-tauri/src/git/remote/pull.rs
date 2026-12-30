@@ -92,6 +92,10 @@ async fn bare_pull_fallthrough(
             crate::git::pull_guard::Fallback::Bare { network, fetched } => (network, fetched),
             crate::git::pull_guard::Fallback::Legacy => (None, Vec::new()),
         };
+    // A merge that git blocks itself writes nothing.
+    if merge_unblocked || mode == "rebase" {
+        crate::git::junction_guard::refuse_bare_pull(&repo_path, mode, &fetched, false).await?;
+    }
     if merge_unblocked {
         ignored_guard::refuse_ignored_before_bare_pull(&repo_path, mode != "merge", &fetched)
             .await?;

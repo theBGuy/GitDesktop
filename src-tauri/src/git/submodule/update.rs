@@ -1,4 +1,13 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
+use crate::git::junction_guard::{
+    is_unanswered, junctions_in, refusal_to_fill, refuse_with, unanswered, Ff, Git, Junctions,
+    Writes,
+};
+#[cfg(windows)]
+use crate::git::nested_git::names_network;
+use crate::git::runner::worktree_toplevel;
 
 /// Initializes (when needed) and updates submodules, recursing into nested ones.
 /// `path` targets one submodule; `None` updates all. A plain update follows each
@@ -43,6 +52,13 @@ pub(crate) async fn git_submodule_update_core(
         // with the lock-free index.lock-retrying runner inside.
         let domain = state.working_tree_lock(&repo_path).await;
         let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule update").await?;
+        let update = SubmoduleUpdate {
+            spec: spec.as_deref(),
+            inits: true,
+            is_remote: false,
+            mode: None,
+        };
+        refuse_update_over_links(&repo_path, &update).await?;
         return update_registering_lost_init(&repo_path, spec.as_deref(), &args).await;
     }
 
@@ -57,6 +73,13 @@ pub(crate) async fn git_submodule_update_core(
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a submodule update").await?;
     crate::git::ops::refuse_mid_op_for(&repo_path, "update submodules").await?;
+    let update = SubmoduleUpdate {
+        spec: spec.as_deref(),
+        inits: true,
+        is_remote: true,
+        mode: None,
+    };
+    refuse_update_over_links(&repo_path, &update).await?;
 
     let mut args = vec!["submodule", "update", "--init", "--remote"];
     if let Some(spec) = spec.as_deref() {
@@ -78,10 +101,11 @@ pub(crate) async fn git_submodule_update_core(
     // git skips an `update = none` submodule whole, nested ones included, and an inactive
     // one, so their nested legs are skipped too ([`nested_leg_skips`]). git activates a
     // named path, so the targeted arm reports a folder gone since before it reads that.
+    let parent = Parent::Updating(&repo_path);
     let entries = gitmodules_entries(&repo_path).await?;
     let mut specs = ActiveSpecs::default();
     match path.as_deref() {
-        Some(path) if update_is_none(&repo_path, &entries, path).await? => {}
+        Some(path) if update_is_none(parent, &entries, path).await? => {}
         Some(path) => {
             let worktree = Path::new(&repo_path).join(path);
             let child =
@@ -94,7 +118,7 @@ pub(crate) async fn git_submodule_update_core(
                             unusable_why(checkout, reason.as_deref())
                         ))
                     })?;
-            if submodule_is_active(&repo_path, &entries, &mut specs, path).await? {
+            if submodule_is_active(parent, &entries, &mut specs, path).await? {
                 child
                     .run(
                         &["submodule", "update", "--init", "--recursive"],
@@ -110,7 +134,7 @@ pub(crate) async fn git_submodule_update_core(
         // `validate_submodule_path`), which would abort the whole walk.
         None => {
             for sub_path in gitlink_paths(&repo_path).await? {
-                if nested_leg_skips(&repo_path, &entries, &mut specs, &sub_path).await? {
+                if nested_leg_skips(parent, &entries, &mut specs, &sub_path).await? {
                     continue;
                 }
                 let worktree = Path::new(&repo_path).join(&sub_path);
@@ -146,13 +170,13 @@ pub(crate) async fn git_submodule_update_core(
 /// while `submodule.active` is set (551-555: `if (!argc && !repo_config_get(
 /// the_repository, "submodule.active")) module_list_active(&list);`).
 async fn nested_leg_skips(
-    repo_path: &str,
+    parent: Parent<'_>,
     entries: &HashMap<String, ModuleEntry>,
     specs: &mut ActiveSpecs,
     path: &str,
 ) -> AppResult<bool> {
-    Ok(update_is_none(repo_path, entries, path).await?
-        || !submodule_is_active(repo_path, entries, specs, path).await?)
+    Ok(update_is_none(parent, entries, path).await?
+        || !submodule_is_active(parent, entries, specs, path).await?)
 }
 
 /// git's `is_tree_submodule_active` (submodule.c v2.51.1) over the parent's config: no
@@ -160,7 +184,7 @@ async fn nested_leg_skips(
 /// `submodule.active`'s pathspecs match the path ([`ActiveSpecs`]); else whether
 /// `submodule.<name>.url` is set.
 async fn submodule_is_active(
-    repo_path: &str,
+    parent: Parent<'_>,
     entries: &HashMap<String, ModuleEntry>,
     specs: &mut ActiveSpecs,
     path: &str,
@@ -168,21 +192,16 @@ async fn submodule_is_active(
     let Some(entry) = entries.get(path) else {
         return Ok(false);
     };
-    let unread = |key: &str| AppError::Command(format!("Couldn't read {key}."));
     let key = format!("submodule.{}.active", entry.name);
-    let args = ["config", "--type=bool", "--get", key.as_str()];
-    let own = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
-    if let Some(own) = config_value(own).ok_or_else(|| unread(&key))? {
+    let own = parent.config(&["--type=bool", "--get", &key]).await?;
+    if let Some(own) = own {
         return Ok(own == "true");
     }
-    if let Some(matches) = specs.get(repo_path).await? {
+    if let Some(matches) = specs.get(parent).await? {
         return Ok(matches.iter().any(|listed| listed == path.as_bytes()));
     }
     let key = format!("submodule.{}.url", entry.name);
-    let url = config_get(repo_path, &key)
-        .await
-        .ok_or_else(|| unread(&key))?;
-    Ok(url.is_some())
+    Ok(parent.config(&["--get", &key]).await?.is_some())
 }
 
 /// `submodule.active`'s matches for one update, read on first use and kept: git reads
@@ -192,10 +211,10 @@ async fn submodule_is_active(
 struct ActiveSpecs(Option<Option<Vec<Vec<u8>>>>);
 
 impl ActiveSpecs {
-    async fn get(&mut self, repo_path: &str) -> AppResult<Option<&[Vec<u8>]>> {
+    async fn get(&mut self, parent: Parent<'_>) -> AppResult<Option<&[Vec<u8>]>> {
         let matches = match self.0.take() {
             Some(matches) => matches,
-            None => active_spec_matches(repo_path).await?,
+            None => active_spec_matches(parent).await?,
         };
         Ok(self.0.insert(matches).as_deref())
     }
@@ -205,12 +224,11 @@ impl ActiveSpecs {
 /// every value as written; None when it is unset, or when any of its records has no
 /// value: git's read of the list then fails ("missing value", config.c v2.51.1
 /// `check_multi_string`) and its activity check falls through to the URL.
-async fn active_spec_matches(repo_path: &str) -> AppResult<Option<Vec<Vec<u8>>>> {
+async fn active_spec_matches(parent: Parent<'_>) -> AppResult<Option<Vec<Vec<u8>>>> {
     // `--get-all -z` prints a valueless record and an empty value alike; with the key
     // `--get-regexp` prints first, only a record that has a value carries a newline.
     let args = ["config", "-z", "--get-regexp", r"^submodule\.active$"];
-    let Some(records) = config_answer(run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?)?
-    else {
+    let Some(records) = config_answer(parent.read(&args).await?)? else {
         return Ok(None);
     };
     let records = String::from_utf8(records.stdout)
@@ -224,10 +242,7 @@ async fn active_spec_matches(repo_path: &str) -> AppResult<Option<Vec<Vec<u8>>>>
     }
     let mut args = vec!["ls-files", "-z", "--"];
     args.extend(values);
-    let listed = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT)
-        .await?
-        .exit_verdict()?
-        .stdout;
+    let listed = parent.read(&args).await?.exit_verdict()?.stdout;
     Ok(Some(
         listed
             .split(|byte| *byte == 0)
@@ -243,18 +258,566 @@ async fn active_spec_matches(repo_path: &str) -> AppResult<Option<Vec<Vec<u8>>>>
 /// update_type = parse_submodule_update_type(update_string); else update_type =
 /// sub->update_strategy.type;`. A path `.gitmodules` doesn't list is never skipped.
 async fn update_is_none(
-    repo_path: &str,
+    parent: Parent<'_>,
     entries: &HashMap<String, ModuleEntry>,
     path: &str,
 ) -> AppResult<bool> {
-    let Some(entry) = entries.get(path) else {
-        return Ok(false);
-    };
+    match entries.get(path) {
+        Some(entry) => Ok(update_mode(parent, entry).await? == "none"),
+        None => Ok(false),
+    }
+}
+
+/// How git sets a submodule on an update given no strategy, read as [`update_is_none`] says.
+async fn update_mode(parent: Parent<'_>, entry: &ModuleEntry) -> AppResult<String> {
     let key = format!("submodule.{}.update", entry.name);
-    let configured = config_get(repo_path, &key)
-        .await
-        .ok_or_else(|| AppError::Command(format!("Couldn't read {key}.")))?;
-    Ok(configured.or_else(|| entry.update.clone()).as_deref() == Some("none"))
+    let configured = parent.config(&["--get", &key]).await?;
+    let mode = configured.or_else(|| entry.update.clone());
+    Ok(mode.unwrap_or_else(|| "checkout".into()))
+}
+
+/// Whose submodules an update sets: those of the open repository, or of a submodule.
+#[derive(Clone, Copy)]
+pub(super) enum Parent<'a> {
+    Open(&'a str),
+    /// The open repository too, for the update itself: a setting that can't be read is named.
+    Updating(&'a str),
+    Child(&'a ChildRepo),
+}
+
+impl Parent<'_> {
+    pub(super) async fn read(self, args: &[&str]) -> AppResult<GitOutput> {
+        match self {
+            Parent::Open(repo_path) | Parent::Updating(repo_path) => {
+                run_git_raw(Some(repo_path), args, DEFAULT_TIMEOUT).await
+            }
+            Parent::Child(child) => child.read(args).await,
+        }
+    }
+
+    /// What `git config` prints for `args`, the last of them the key. None = it isn't set.
+    async fn config(self, args: &[&str]) -> AppResult<Option<String>> {
+        let read = self.read(&[&["config"], args].concat()).await;
+        let said = read.and_then(config_answer).map_err(|e| match self {
+            Parent::Updating(_) => {
+                let key = args.last().copied().unwrap_or_default();
+                AppError::Command(format!("Couldn't read {key}."))
+            }
+            _ => e,
+        })?;
+        Ok(said.map(|out| single_value(&out.stdout_lossy()).to_string()))
+    }
+
+    pub(super) fn folder_of(self, path: &str) -> PathBuf {
+        match self {
+            Parent::Open(repo_path) | Parent::Updating(repo_path) => {
+                Path::new(repo_path).join(path)
+            }
+            Parent::Child(child) => PathBuf::from(child.folder()).join(path),
+        }
+    }
+
+    async fn child_in(
+        self,
+        folder: &Path,
+    ) -> Result<ChildRepo, (SubmoduleCheckout, Option<String>)> {
+        match self {
+            Parent::Open(repo_path) | Parent::Updating(repo_path) => {
+                ChildRepo::resolve(repo_path, folder).await
+            }
+            Parent::Child(child) => ChildRepo::resolve(child.folder(), folder).await,
+        }
+    }
+}
+
+/// How the messages of the look below name the operation.
+const OP: &str = "Submodule update";
+
+/// A `git submodule update` about to run. It takes nested submodules along.
+#[derive(Clone, Copy)]
+pub(crate) struct SubmoduleUpdate<'a> {
+    /// The pathspec it is given. None = every submodule.
+    pub(crate) spec: Option<&'a str>,
+    /// Whether it has `--init`.
+    pub(crate) inits: bool,
+    /// Whether the ones it names go to the tip of the branch each tracks. Nested ones never do.
+    pub(crate) is_remote: bool,
+    /// `checkout` or `rebase` when the call says so. None = each submodule's own setting.
+    pub(crate) mode: Option<&'a str>,
+}
+
+/// Err = a junction in a submodule's checkout is in the way of `update`, or the look had no
+/// answer, and nothing was changed: at most a fetch into a submodule's own repository ran. Looks
+/// into every submodule that git will set, at any depth, before the first one moves. The caller
+/// holds the working-tree lock until git has ended.
+///
+/// Not looked into: a submodule that git skips, a folder that is missing or empty, and one that is
+/// a link itself or behind one, the user's own checkout. A checkout without a junction that leads
+/// out of it never stops an update over a commit that the app can't read or fetch: git answers.
+pub(crate) async fn refuse_update_over_links(
+    dir: &str,
+    update: &SubmoduleUpdate<'_>,
+) -> AppResult<()> {
+    if cfg!(not(windows)) {
+        return Ok(());
+    }
+    Box::pin(async {
+        let mut set = Vec::new();
+        let (top, subs) = or_gits_answer(set_in_open(dir, update).await)?;
+        for sub in &subs {
+            set.extend(look_into(Parent::Open(&top), sub, update.is_remote).await?);
+        }
+        let within = SubmoduleUpdate {
+            spec: None,
+            is_remote: false,
+            ..*update
+        };
+        while let Some((child, commits)) = set.pop() {
+            for at in &commits {
+                for sub in &or_gits_answer(set_in_child(&child, at, &within).await)? {
+                    set.extend(look_into(Parent::Child(&child), sub, false).await?);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Git reads the same next, and where it can't it stops before it sets a submodule there.
+fn or_gits_answer<T: Default>(read: AppResult<T>) -> AppResult<T> {
+    match read {
+        Err(AppError::Git { .. }) => Ok(T::default()),
+        read => read.map_err(|e| unanswered(OP, e)),
+    }
+}
+
+/// A submodule that an update sets.
+struct SetSubmodule {
+    path: String,
+    recorded: String,
+    mode: String,
+}
+
+/// The top folder of the open checkout, and the submodules that `update` sets in it.
+async fn set_in_open(
+    dir: &str,
+    update: &SubmoduleUpdate<'_>,
+) -> AppResult<(String, Vec<SetSubmodule>)> {
+    let top = worktree_toplevel(dir).await?;
+    let parent = Parent::Open(&top);
+    let mut args = vec!["ls-files", "-s", "-z"];
+    if let Some(spec) = update.spec {
+        args.extend(["--", spec]);
+    }
+    let listing = parent.read(&args).await?.exit_verdict()?.stdout_lossy();
+    let recorded = to_look_into(parent, recorded_in(&listing), update.is_remote).await?;
+    if recorded.is_empty() {
+        return Ok((top, Vec::new()));
+    }
+    let entries = gitmodules_entries(&top).await?;
+    let subs = set_among(parent, recorded, &entries, update).await?;
+    Ok((top, subs))
+}
+
+/// The submodules that `update` sets in `child` once that is at the commit `at`. Git reads its
+/// index then, which holds the user's staged changes too when the checkout doesn't move, and the
+/// `.gitmodules` that [`gitmodules_source`] finds.
+async fn set_in_child(
+    child: &ChildRepo,
+    at: &str,
+    update: &SubmoduleUpdate<'_>,
+) -> AppResult<Vec<SetSubmodule>> {
+    let parent = Parent::Child(child);
+    let stays = commit_named(child, "HEAD").await?.as_deref() == Some(at);
+    let args = match stays {
+        true => vec!["ls-files", "-s", "-z"],
+        false => vec!["ls-tree", "-r", "-z", "--full-tree", at],
+    };
+    let listing = parent.read(&args).await?.exit_verdict()?.stdout_lossy();
+    if !stays && !listing.contains("\t.gitmodules\0") {
+        return Ok(Vec::new());
+    }
+    let recorded = to_look_into(parent, recorded_in(&listing), update.is_remote).await?;
+    if recorded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = match stays {
+        true => gitmodules_source(parent).await?,
+        false => Some(["--blob".into(), format!("{at}:.gitmodules")]),
+    };
+    let Some([flag, modules]) = source else {
+        return Ok(Vec::new());
+    };
+    let named = r"^submodule\..*\.path$";
+    let args = [&flag, &modules, "-z", "--get-regexp", named];
+    let paths = parent.config(&args).await?.unwrap_or_default();
+    let mut entries = HashMap::new();
+    for record in paths.split_terminator('\0') {
+        let Some((key, path)) = record.split_once('\n') else {
+            continue;
+        };
+        let name = key.strip_prefix("submodule.").unwrap_or(key);
+        let name = name.strip_suffix(".path").unwrap_or(name).to_string();
+        if !valid_submodule_name(&name) || path.starts_with('-') {
+            continue;
+        }
+        let key = format!("submodule.{name}.update");
+        let entry = ModuleEntry {
+            update: parent.config(&[&flag, &modules, "--get", &key]).await?,
+            url: String::new(),
+            branch: None,
+            name,
+        };
+        entries.insert(path.to_string(), entry);
+    }
+    set_among(parent, recorded, &entries, update).await
+}
+
+/// Those of `recorded` that git may write over a junction in, as far as the disk alone tells: not one
+/// that git leaves as it is, nor one whose folder holds no junction, however deep.
+#[cfg(windows)]
+async fn to_look_into(
+    parent: Parent<'_>,
+    recorded: Vec<(String, String)>,
+    is_remote: bool,
+) -> AppResult<Vec<(String, String)>> {
+    #[cfg(test)]
+    for (path, _) in &recorded {
+        let _ = LOOK_HOOK.try_with(|hook| hook(path));
+    }
+    let top = parent.folder_of("");
+    let looking = tokio::task::spawn_blocking(move || {
+        let counts = |(path, commit): &(String, String)| {
+            let stays_at = (!is_remote).then_some(commit.as_str());
+            may_be_written_over(&top, path, stays_at)
+        };
+        recorded.into_iter().filter(counts).collect()
+    });
+    let broke_off = |e| AppError::Command(format!("The look at the disk broke off: {e}"));
+    looking.await.map_err(broke_off)
+}
+
+/// Whether the submodule at `path` below `top` holds a junction and git doesn't leave it for being
+/// at `recorded` already. Never opens one that is a link or behind one, which the look
+/// leaves to git: a link out of a commit can lead to the network.
+#[cfg(windows)]
+fn may_be_written_over(top: &Path, path: &str, recorded: Option<&str>) -> bool {
+    let mut folder = top.to_path_buf();
+    for part in path.split('/') {
+        folder.push(part);
+        let there = folder.symlink_metadata();
+        if there.is_ok_and(|there| there.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    !recorded.is_some_and(|commit| stays_at(&folder, commit))
+        && crate::git::junctions::may_hold_a_junction(&folder)
+}
+
+/// Links are junctions on Windows alone.
+#[cfg(not(windows))]
+async fn to_look_into(
+    _parent: Parent<'_>,
+    _recorded: Vec<(String, String)>,
+    _is_remote: bool,
+) -> AppResult<Vec<(String, String)>> {
+    Ok(Vec::new())
+}
+
+/// Whether the submodule in `folder` is at `commit`, by its own `HEAD` file, and has none inside
+/// it: neither a `.gitmodules` on disk nor, as git also reads the index's copy, a clone of one in
+/// its git folder. Git's update then leaves it. In doubt it isn't.
+#[cfg(windows)]
+fn stays_at(folder: &Path, commit: &str) -> bool {
+    let Some(git_dir) = own_git_dir(folder) else {
+        return false;
+    };
+    let is_there = std::fs::read_to_string(git_dir.join("HEAD"));
+    let nested = [folder.join(".gitmodules"), git_dir.join("modules")];
+    let has_none = |place: &PathBuf| place.try_exists().is_ok_and(|there| !there);
+    is_there.is_ok_and(|head| head.trim_end() == commit) && nested.iter().all(has_none)
+}
+
+/// The git folder of the submodule in `folder`, by its `.git`. None = that names no folder, or a
+/// place on the network, which to open would sign the user in there.
+#[cfg(windows)]
+fn own_git_dir(folder: &Path) -> Option<PathBuf> {
+    let dot_git = folder.join(".git");
+    let Ok(said) = std::fs::read_to_string(&dot_git) else {
+        return Some(dot_git);
+    };
+    let named = said.trim_end().strip_prefix("gitdir: ")?;
+    (!names_network(named)).then(|| folder.join(named))
+}
+
+/// The gitlinks, path and commit, that `ls-files -s -z` or `ls-tree -z` lists. Git skips a
+/// submodule with a merge conflict, and refuses a path that leads out of the checkout. A commit can
+/// hold any name, one of a network place too, so no such path may reach the disk.
+fn recorded_in(listing: &str) -> Vec<(String, String)> {
+    // Windows reads a colon as a stream of a file.
+    let is_plain = |path: &str| {
+        validate_repo_relative(path, "submodule path").is_ok()
+            && !path.contains(':')
+            && !path.split('/').any(str::is_empty)
+    };
+    let gitlink = |record: &str| {
+        let (what, path) = record.split_once('\t')?;
+        let commit = match what.split(' ').collect::<Vec<_>>()[..] {
+            ["160000", "commit", commit] | ["160000", commit, "0"] => commit,
+            _ => return None,
+        };
+        is_plain(path).then(|| (path.to_string(), commit.to_string()))
+    };
+    listing.split('\0').filter_map(gitlink).collect()
+}
+
+/// Those of `recorded` that `update` sets. A mode that the call itself names counts for a
+/// submodule set to `none` too, and `--init` activates what it is given: every submodule without
+/// a path, unless `submodule.active` says which (measured, git 2.51.1).
+async fn set_among(
+    parent: Parent<'_>,
+    recorded: Vec<(String, String)>,
+    entries: &HashMap<String, ModuleEntry>,
+    update: &SubmoduleUpdate<'_>,
+) -> AppResult<Vec<SetSubmodule>> {
+    if !recorded.iter().any(|(path, _)| entries.contains_key(path)) {
+        return Ok(Vec::new());
+    }
+    let chosen = ["--get-all", "submodule.active"];
+    let only_active =
+        !update.inits || update.spec.is_none() && parent.config(&chosen).await?.is_some();
+    let mut specs = ActiveSpecs::default();
+    let mut set = Vec::new();
+    for (path, recorded) in recorded {
+        let Some(entry) = entries.get(&path) else {
+            continue;
+        };
+        let mode = match update.mode {
+            Some(mode) => mode.to_string(),
+            None => update_mode(parent, entry).await?,
+        };
+        if mode == "none"
+            || only_active && !submodule_is_active(parent, entries, &mut specs, &path).await?
+        {
+            continue;
+        }
+        set.push(SetSubmodule {
+            path,
+            recorded,
+            mode,
+        });
+    }
+    Ok(set)
+}
+
+/// Looks into the checkout of one submodule. Gives it with the commits whose nested submodules git
+/// can set then, or None when git answers for what is inside.
+async fn look_into(
+    parent: Parent<'_>,
+    sub: &SetSubmodule,
+    is_remote: bool,
+) -> AppResult<Option<(ChildRepo, Vec<String>)>> {
+    let folder = parent.folder_of(&sub.path);
+    let child = match parent.child_in(&folder).await {
+        Ok(child) => child,
+        Err((SubmoduleCheckout::Missing | SubmoduleCheckout::Replaced, _)) => return Ok(None),
+        // Git clones into it, or connects it again to the clone it had, and no commit that the
+        // app can read says what it writes there.
+        Err(_) => {
+            return match refusal_to_fill(OP, &folder).await? {
+                Some(refusal) => Err(refusal),
+                None => Ok(None),
+            }
+        }
+    };
+    let unread = |e| unanswered(OP, e);
+    let known = match is_remote {
+        true => None,
+        false => commit_named(&child, &sub.recorded).await.map_err(unread)?,
+    };
+    if let Some(known) = &known {
+        let git = InChild::new(&child, &NO_LAZY_FETCH);
+        match git.refuse_set(known, &sub.mode).await {
+            Ok(()) => {
+                let ends = ends_at(&child, known, &sub.mode).await.map_err(unread)?;
+                return Ok(Some((child, ends)));
+            }
+            Err(e) if !git.has_failed.load(Ordering::Relaxed) => return Err(e),
+            // A partial clone lacks what git would fetch as it goes.
+            Err(_) => {}
+        }
+    }
+    let links = junctions_in(OP, &folder).await?;
+    if links == Junctions::None {
+        return Ok(None);
+    }
+    // Git's own fetch comes next and can still bring what this one didn't. Only a junction that
+    // leads out stops it over that: pnpm makes many that don't.
+    let is_gits = links == Junctions::Inside;
+    let fetched = match known {
+        Some(known) => Ok(known),
+        None => fetched_for(parent, &child, sub, is_remote).await,
+    };
+    let to = match fetched {
+        Err(_) if is_gits => return Ok(None),
+        fetched => fetched.map_err(unread)?,
+    };
+    let git = InChild::new(&child, &[]);
+    match git.refuse_set(&to, &sub.mode).await {
+        // What a partial clone lacks couldn't be fetched either.
+        Err(e) if is_gits && is_unanswered(&e) && git.has_failed.load(Ordering::Relaxed) => {
+            return Ok(None)
+        }
+        looked => looked?,
+    }
+    let ends = ends_at(&child, &to, &sub.mode).await.map_err(unread)?;
+    Ok(Some((child, ends)))
+}
+
+/// The commit that the update sets `sub` to, one that isn't there yet, by the fetch that the
+/// update would run. Err = it didn't bring it.
+async fn fetched_for(
+    parent: Parent<'_>,
+    child: &ChildRepo,
+    sub: &SetSubmodule,
+    is_remote: bool,
+) -> AppResult<String> {
+    let (path, commit) = (&sub.path, &sub.recorded);
+    let (to, missing) = if let (true, Parent::Open(repo_path)) = (is_remote, parent) {
+        fetch_as_update(child, None).await?;
+        // The picker's cut list can lack the branch that git follows.
+        let refs = submodule_refs_capped(repo_path, path, usize::MAX).await?;
+        let Some(followed) = refs.default_rev else {
+            let said = format!("It isn't clear which commit {path} goes to.");
+            return Err(AppError::Command(said));
+        };
+        let missing = format!("The commit that {path} goes to isn't there.");
+        (commit_named(child, &followed).await?, missing)
+    } else {
+        // The commit can be there by its name although the branches didn't come.
+        let _ = fetch_as_update(child, None).await;
+        let mut to = commit_named(child, commit).await?;
+        if to.is_none() {
+            fetch_as_update(child, Some(commit)).await?;
+            to = commit_named(child, commit).await?;
+        }
+        let missing = format!("The commit {commit} of the submodule {path} isn't there.");
+        (to, missing)
+    };
+    to.ok_or(AppError::Command(missing))
+}
+
+/// The commits whose nested submodules git can set once a submodule went to `to`. A merge or a
+/// rebase can keep those that HEAD has now.
+async fn ends_at(child: &ChildRepo, to: &str, mode: &str) -> AppResult<Vec<String>> {
+    let mut ends = vec![to.to_string()];
+    if matches!(mode, "merge" | "rebase") {
+        let head = commit_named(child, "HEAD").await?;
+        ends.extend(head.filter(|head| head != to));
+    }
+    Ok(ends)
+}
+
+/// The commit that `rev` names in the submodule, None for one that isn't there.
+async fn commit_named(child: &ChildRepo, rev: &str) -> AppResult<Option<String>> {
+    let named = format!("{rev}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &named];
+    let out = child.read(&args).await?;
+    Ok((out.code == 0).then(|| single_value(&out.stdout_lossy()).to_string()))
+}
+
+/// The fetch that the update runs itself for a commit it lacks: its default remote's branches
+/// first, then `commit` by name. Without a remote there is nothing to fetch from.
+async fn fetch_as_update(child: &ChildRepo, commit: Option<&str>) -> AppResult<()> {
+    let Some(remote) = fetch_remote(child).await else {
+        return Ok(());
+    };
+    // Discovers from the folder (forge/mod.rs takes no pin); a config read only.
+    let cred = crate::forge::credential_config_for_remote(child.folder(), &remote).await;
+    let mut args = vec!["fetch", "--no-recurse-submodules", &remote];
+    args.extend(commit);
+    let cred = cred.unwrap_or_default();
+    let fetched = child.fetch(&cred, &args, NETWORK_TIMEOUT).await?;
+    fetched.exit_verdict().map(|_| ())
+}
+
+/// Runs the look's git in one submodule, and keeps in mind whether one of those runs failed.
+struct InChild<'a> {
+    child: &'a ChildRepo,
+    env: &'a [(&'a str, &'a str)],
+    has_failed: AtomicBool,
+}
+
+impl Git for InChild<'_> {
+    async fn run(&self, args: &[&str], input: Option<&str>) -> AppResult<GitOutput> {
+        let run = self
+            .child
+            .run_env(args, input, self.env, WORKTREE_OP_TIMEOUT);
+        let out = run.await;
+        if !out.as_ref().is_ok_and(|out| matches!(out.code, 0 | 1)) {
+            self.has_failed.store(true, Ordering::Relaxed);
+        }
+        out
+    }
+}
+
+impl<'a> InChild<'a> {
+    fn new(child: &'a ChildRepo, env: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            child,
+            env,
+            has_failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Err = a junction is in the way of setting the submodule to `to`, or no answer. Nested
+    /// submodules are the caller's to look into: `submodule update` sets those itself.
+    async fn refuse_set(&self, to: &str, mode: &str) -> AppResult<()> {
+        let recurses = false;
+        let write = match mode {
+            "checkout" => Writes::Move { to, recurses },
+            "merge" => Writes::Merge {
+                from: to,
+                ff: Ff::Unsaid,
+                recurses,
+            },
+            "rebase" => Writes::Rebase {
+                onto: to,
+                upstream: to,
+                recurses,
+            },
+            // A command of the user's, or a word that git stops over.
+            _ => return Ok(()),
+        };
+        let stashes = self.is_stashed(to, mode).await;
+        let stash = stashes
+            .map_err(|e| unanswered(OP, e))?
+            .then_some(Writes::STASH_PUSH);
+        let writes: Vec<_> = stash.into_iter().chain([write]).collect();
+        refuse_with(self, self.child.folder(), OP, &writes).await
+    }
+
+    /// Whether git stashes the submodule's changes itself around that merge or rebase. It runs
+    /// neither in a checkout that is at the commit, and a merge of a commit that is there already
+    /// makes no stash.
+    async fn is_stashed(&self, to: &str, mode: &str) -> AppResult<bool> {
+        let key = match mode {
+            "merge" => "merge.autoStash",
+            "rebase" => "rebase.autoStash",
+            _ => return Ok(false),
+        };
+        let asked = ["config", "--type=bool", "--get", key];
+        let set = config_answer(self.run(&asked, None).await?)?;
+        if set.is_none_or(|set| set.stdout_lossy().trim() != "true") {
+            return Ok(false);
+        }
+        if mode == "merge" {
+            let asked = ["merge-base", "--is-ancestor", to, "HEAD"];
+            return Ok(self.run(&asked, None).await?.code != 0);
+        }
+        Ok(commit_named(self.child, "HEAD").await?.as_deref() != Some(to))
+    }
 }
 
 /// Runs a `submodule update --init` (`args`) under the caller's working-tree hold, and
@@ -346,6 +909,12 @@ tokio::task_local! {
     static UPDATE_SETTLE_HOOK: PickLandedHook;
 }
 
+#[cfg(all(test, windows))]
+tokio::task_local! {
+    /// Gets the path of each submodule right before the look goes there.
+    pub(crate) static LOOK_HOOK: Box<dyn Fn(&str) + Send + Sync>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +924,92 @@ mod tests {
         abs_git_path, commit_in, exists, git, head_of, host_with_submodule, link_dir,
         nested_fixture, point_gitfile, seed_repo, sub_dir, submodule_config, temp,
     };
+
+    #[test]
+    fn only_a_plain_path_inside_the_checkout_is_a_recorded_submodule() {
+        let id = "1".repeat(40);
+        let bad = [
+            r"\\server.invalid\share\x",
+            "//server.invalid/share/x",
+            "C:/x",
+            "a:b",
+            "a/b:c",
+            "../x",
+            "a/../x",
+            "a//b",
+            "a/",
+            ".",
+            "",
+        ];
+        for path in bad {
+            let listings = [
+                format!("160000 commit {id}\t{path}\0"),
+                format!("160000 {id} 0\t{path}\0"),
+            ];
+            for listing in listings {
+                assert_eq!(recorded_in(&listing), [], "{path:?}");
+            }
+        }
+        for path in ["libs/dep", "a b/c"] {
+            let listing = format!("160000 commit {id}\t{path}\0");
+            assert_eq!(recorded_in(&listing), [(path.to_string(), id.clone())]);
+        }
+    }
+
+    /// The name alone decides: the first assertion fails before anything is opened there.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_folder_on_the_network_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        for named in [
+            r"\\server.invalid\share\git",
+            "//server.invalid/share/git",
+            r"\??\UNC\server.invalid\share\git",
+        ] {
+            std::fs::write(dir.path().join(".git"), format!("gitdir: {named}\n")).unwrap();
+            assert_eq!(own_git_dir(dir.path()), None, "{named}");
+            assert!(!stays_at(dir.path(), "HEAD"));
+        }
+    }
+
+    /// A commit can hold a link to anywhere where the next one has a submodule.
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_behind_a_link_is_never_opened() {
+        use crate::git::junctions::test_support::link_inside;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for folder in ["real/x", "away"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        link_inside(base, &base.join("real/x/in"), &base.join("away"));
+        link_inside(base, &base.join("link"), &base.join("real"));
+        for (path, is_opened) in [("real/x", true), ("link/x", false), ("link", false)] {
+            assert_eq!(may_be_written_over(base, path, None), is_opened, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_submodule_stays_only_with_nothing_inside() {
+        let id = "1".repeat(40);
+        for (own, stays) in [
+            (None, true),
+            (Some(".gitmodules"), false),
+            (Some("git/modules/x/HEAD"), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path();
+            std::fs::create_dir(folder.join("git")).unwrap();
+            std::fs::write(folder.join(".git"), "gitdir: git\n").unwrap();
+            std::fs::write(folder.join("git/HEAD"), format!("{id}\n")).unwrap();
+            if let Some(own) = own {
+                std::fs::create_dir_all(folder.join(own).parent().unwrap()).unwrap();
+                std::fs::write(folder.join(own), "").unwrap();
+            }
+            assert_eq!(stays_at(folder, &id), stays, "{own:?}");
+        }
+    }
 
     /// host → mid → leaf: the leaf only materializes when the update recurses.
     #[tokio::test]
@@ -680,6 +1335,36 @@ mod tests {
             !exists(&host, "libs/dep/dep.txt"),
             "the emptied folder stays empty"
         );
+    }
+
+    /// The update names a setting that its nested legs can't read; the look keeps git's words.
+    #[tokio::test]
+    async fn update_names_a_setting_it_cant_read() {
+        let (_dir, host, _dep) = host_with_submodule("update-unread").await;
+        let state = AppState::default();
+        let config = git(&host, &["config", "--get-regexp", r"^submodule\..*\.url$"]).await;
+        let key = config.split(' ').next().unwrap().replace(".url", ".active");
+        for path in [Some("libs/dep".to_string()), None] {
+            let (host_too, key_too) = (host.clone(), key.clone());
+            let garble: PickLandedHook = Arc::new(move || {
+                let (host, key) = (host_too.clone(), key_too.clone());
+                Box::pin(async move {
+                    git(&host, &["config", &key, "garbage"]).await;
+                })
+            });
+            let update = git_submodule_update_core(&state, host.clone(), path, true);
+            let e = UPDATE_SETTLE_HOOK.scope(garble, update).await.unwrap_err();
+            assert_eq!(e.to_string(), format!("Couldn't read {key}."));
+            let asked = ["--type=bool", "--get", &key];
+            let looks = Parent::Open(&host).config(&asked).await.unwrap_err();
+            assert!(matches!(looks, AppError::Git { .. }), "{looks:?}");
+            git(&host, &["config", &key, "true"]).await;
+        }
+        std::fs::write(Path::new(&host).join(".git/config"), "[broken\n").unwrap();
+        for key in ["submodule.a.update", "submodule.a.url"] {
+            let e = Parent::Updating(&host).config(&["--get", key]).await;
+            assert_eq!(e.unwrap_err().to_string(), format!("Couldn't read {key}."));
+        }
     }
 
     /// A no-path update whose settling walk meets a sibling re-pointed at the parent's

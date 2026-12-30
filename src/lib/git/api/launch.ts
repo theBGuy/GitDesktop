@@ -22,18 +22,22 @@ export type LinkRefused = {
   reason: "off" | "unsupported";
 };
 
-/** What a launch from a terminal, or a link, asks the app to do. Paths are absolute;
- *  `source` is as typed, or an absolute path when it names something in the
- *  terminal's folder. */
+/** Where a folder to open was named: typed as a command, or picked in the system's own
+ *  menu for a folder. */
+export type LaunchOrigin = "terminal" | "folderMenu";
+
+/** What a terminal, a folder menu of the system or a link asks the app to do. `path` and
+ *  `parentDir` are absolute; `source` is as typed, or an absolute path when it names
+ *  something in the terminal's folder. */
 export type LaunchRequest =
-  | { kind: "open"; path: string }
+  | { kind: "open"; path: string; origin: LaunchOrigin }
   | { kind: "clone"; source: string; parentDir: string }
   | { kind: "invalid"; message: string }
   | LinkRequest
   | LinkRefused;
 
-/** A request and the moment its command was typed or its link arrived, in milliseconds
- *  since the epoch. */
+/** A request and the moment its command was typed, or its link or its folder menu's choice
+ *  arrived, in milliseconds since the epoch. */
 export interface PendingLaunch {
   askedAt: number;
   request: LaunchRequest;
@@ -79,10 +83,13 @@ function asLinkRequest(raw: Record<string, unknown>): LinkRequest | null {
 function asLaunchRequest(raw: unknown): LaunchRequest | null {
   if (typeof raw !== "object" || raw === null) return null;
   const fields = raw as Record<string, unknown>;
-  const { kind, path, source, parentDir, message, reason } = fields;
+  const { kind, path, origin, source, parentDir, message, reason } = fields;
   switch (kind) {
     case "open":
-      return typeof path === "string" ? { kind, path } : null;
+      return typeof path === "string" &&
+        (origin === "terminal" || origin === "folderMenu")
+        ? { kind, path, origin }
+        : null;
     case "clone":
       return typeof source === "string" && typeof parentDir === "string"
         ? { kind, source, parentDir }

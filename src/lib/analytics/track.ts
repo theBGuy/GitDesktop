@@ -17,7 +17,8 @@ export type AnalyticsEvent =
           | "create"
           | "picker"
           | "relocate"
-          | "terminal";
+          | "terminal"
+          | "folder_menu";
       };
     }
   | {

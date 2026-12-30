@@ -7,7 +7,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A process that already resolved the request passes it on behind this option, with
@@ -19,8 +19,21 @@ const FROM_TERMINAL: &str = "--from-terminal";
 /// program opened. Any web page can send one, so nothing else in such a launch counts.
 pub const LINK_MARKER: &str = "--open-link";
 
-/// The Windows uninstallers start the app with this word alone, right before they delete it.
+/// The system's folder menus start the app with this word and then the folder. A word of its
+/// own, so that no folder's name is ever read as a command.
+pub const FROM_FOLDER_MENU: &str = "--from-folder-menu";
+
+/// Stands in for that word when the folder's name isn't valid Unicode, with the name as text to
+/// show. A hand-off to a running app would make another folder's name of it, so only the process
+/// that the click started may hold the real one.
+pub const CHOSEN_NOT_UNICODE: &str = "--from-folder-menu-not-unicode";
+
+/// The Windows uninstallers start the app with this word alone, right before they delete it. So
+/// does a setup that is cancelled after it removed the old version, from the copy it carries.
 pub const GIVE_BACK_LINKS: &str = "--give-back-links";
+
+/// The Windows installer starts the app with this word alone, to put it into the folder menus.
+pub const ADD_FOLDER_MENU: &str = "--add-folder-menu";
 
 /// The kind of link github.com's "Open with GitHub Desktop" button sends.
 pub const LINK_SCHEME: &str = "x-github-client";
@@ -29,6 +42,19 @@ const NO_BASE: &str = "Couldn't tell which folder to start from. Give the full p
 const OPEN_USAGE: &str = "gitdesktop open takes one folder. Put a path with spaces in quotes.";
 const CLONE_USAGE: &str = "gitdesktop clone needs one address or owner/name.";
 const NOT_AN_ADDRESS: &str = "That isn't an address GitDesktop can clone.";
+const NO_CHOSEN_FOLDER: &str =
+    "GitDesktop couldn't tell which folder to open. Choose one folder and try again.";
+const CHOSEN_LOSES_ITS_END: &str =
+    "GitDesktop can't open a folder whose name ends in a space or a dot.";
+const CHOSEN_IS_BELOW_A_DOT: &str =
+    "GitDesktop can't open this folder, because a folder above it has a name that ends in a dot.";
+const CHOSEN_IS_TOO_LONG: &str =
+    "GitDesktop can't open this folder, because its path is too long for Git.";
+
+/// The longest path where Git finds a repository, in UTF-16 units, without `\\?\` and a closing `\`.
+/// At 247 it says "not a git repository", also with `core.longpaths`, and from 259 on no program
+/// starts at all (measured on Windows 10 19045, Git 2.51.1).
+const LONGEST_FOR_GIT: usize = 246;
 
 /// The line a terminal prints under a mistake in the arguments themselves.
 pub const HELP_HINT: &str = "Run gitdesktop --help to see the commands.";
@@ -66,6 +92,16 @@ pub enum Launch {
     /// in valid Unicode.
     Link {
         address: Option<String>,
+    },
+    /// A folder picked in a menu of the system. `None` when the launch held anything besides
+    /// one folder.
+    OpenChosen {
+        folder: Option<OsString>,
+    },
+    /// A folder's name that isn't valid Unicode, as text that is only to be shown: the folder was
+    /// picked in a menu of the system or, on Windows, dropped on the program or typed.
+    ChosenNotUnicode {
+        name: String,
     },
     Unusable(Unusable),
 }
@@ -124,6 +160,22 @@ pub fn parse(args: &[OsString]) -> Parsed {
     if first == "mcp" {
         return plain(Launch::Mcp);
     }
+    let only_operand = || match &args[1..] {
+        [operand] if !operand.is_empty() => Some(operand),
+        _ => None,
+    };
+    if first == FROM_FOLDER_MENU {
+        let folder = only_operand().cloned();
+        return plain(Launch::OpenChosen { folder });
+    }
+    if first == CHOSEN_NOT_UNICODE {
+        return plain(match only_operand() {
+            Some(name) => Launch::ChosenNotUnicode {
+                name: name.to_string_lossy().into_owned(),
+            },
+            None => Launch::OpenChosen { folder: None },
+        });
+    }
     if first != FROM_TERMINAL {
         return plain(read_command(args));
     }
@@ -177,10 +229,16 @@ pub fn is_link(arg: &OsStr) -> bool {
     bytes.get(scheme.len()) == Some(&b':') && bytes[..scheme.len()].eq_ignore_ascii_case(scheme)
 }
 
-/// Whether this start is an uninstaller's. One more word makes it any other launch, so
-/// nothing a link carries along can ask for it.
+/// Whether this start is an uninstaller's, or a cancelled setup's. One more word makes it any
+/// other launch, so nothing a link carries along can ask for it.
 pub fn is_give_back(args: &[OsString]) -> bool {
     matches!(args, [word] if word == GIVE_BACK_LINKS)
+}
+
+/// Whether this start is the installer's. One more word makes it any other launch, as for
+/// [`is_give_back`].
+pub fn is_add_folder_menu(args: &[OsString]) -> bool {
+    matches!(args, [word] if word == ADD_FOLDER_MENU)
 }
 
 /// The arguments that make another process read the same link back.
@@ -189,6 +247,26 @@ pub fn link_args(address: Option<&str>) -> Vec<OsString> {
         .chain(address)
         .map(OsString::from)
         .collect()
+}
+
+/// The arguments to start this program over with, when `launch` holds a chosen folder whose name
+/// isn't valid Unicode. On `windows` one without the menu's word counts too: it was dropped on the
+/// program or on a shortcut. Elsewhere [`resolve`] refuses it before any hand-off.
+pub fn start_over_args(launch: &Launch, windows: bool) -> Option<Vec<OsString>> {
+    let name = match launch {
+        Launch::OpenChosen { folder: Some(name) } => name,
+        Launch::Open { folder: Some(name) } if windows => name,
+        _ => return None,
+    };
+    if name.to_str().is_some() {
+        return None;
+    }
+    let shown = name.to_string_lossy().into_owned();
+    Some(
+        [CHOSEN_NOT_UNICODE.to_owned(), shown]
+            .map(Into::into)
+            .into(),
+    )
 }
 
 /// Plain digits only: a number's own parser also takes a leading `+`.
@@ -295,7 +373,7 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
                 (Some(folder), Some(base)) => base.join(mended_folder(folder)),
                 (Some(folder), None) => mended_folder(folder),
             };
-            let path = existing_folder(&path)?;
+            let path = existing_folder(&path, NO_BASE)?;
             // Nothing reads the terminal's folder once `path` is absolute, so an
             // unusable one never fails the request.
             let terminal_dir = base.and_then(Path::to_str).unwrap_or(&path).to_owned();
@@ -330,10 +408,94 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
             })
         }
         Launch::Unusable(unusable) => Err(unusable.message()),
-        Launch::Mcp | Launch::Start | Launch::Help | Launch::Version | Launch::Link { .. } => {
-            Err(NO_BASE.to_owned())
-        }
+        Launch::Mcp
+        | Launch::Start
+        | Launch::Help
+        | Launch::Version
+        | Launch::Link { .. }
+        | Launch::OpenChosen { .. }
+        | Launch::ChosenNotUnicode { .. } => Err(NO_BASE.to_owned()),
     }
+}
+
+/// The absolute path of the folder picked in a menu of the system, or the message to show.
+/// Nobody typed anything there, so no message speaks of a command.
+pub fn chosen_folder(folder: Option<&OsStr>) -> Result<String, String> {
+    let folder = mended_folder(folder.ok_or(NO_CHOSEN_FOLDER)?);
+    if !folder.is_absolute() {
+        return Err(NO_CHOSEN_FOLDER.to_owned());
+    }
+    // Ahead of the look at the disk, which would find a neighbour, or the folder itself.
+    if let Some(reason) = opens_a_neighbour(&folder) {
+        return Err(reason.to_owned());
+    }
+    let path = std::path::absolute(&folder).map_err(|_| NO_CHOSEN_FOLDER)?;
+    if is_too_long(&path) {
+        return Err(CHOSEN_IS_TOO_LONG.to_owned());
+    }
+    // Dolphin puts U+FFFD in place of whatever isn't Unicode before it starts the app.
+    let is_mangled = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+    if cfg!(target_os = "linux")
+        && path.to_str().is_some_and(is_mangled)
+        && std::fs::metadata(&path).is_err_and(|e| names_nothing(&e))
+    {
+        return Err(not_unicode(&path));
+    }
+    existing_folder(&folder, NO_CHOSEN_FOLDER)
+}
+
+/// Why `folder`, an absolute path, can't open. Windows' clean-up can drop dots at the end of any
+/// name, and spaces at the end of the path, and a neighbour would open. Behind `\\?\` it keeps
+/// them, but for a dot Git answers with the neighbour's repository all the same, and no program
+/// starts in a folder whose own name ends in a space. Explorer on Windows 10 hands a space over,
+/// but drops a dot itself before the app starts, so from there the neighbour opens all the same.
+fn opens_a_neighbour(folder: &Path) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let bytes = folder.as_os_str().as_encoded_bytes();
+    // From the text, since a share's own name is no component of its own.
+    let last = bytes.iter().rfind(|byte| !matches!(byte, b'\\' | b'/'));
+    if matches!(last, Some(b' ' | b'.')) {
+        return Some(CHOSEN_LOSES_ITS_END);
+    }
+    let ends_in_a_dot = |part: Component| match part {
+        Component::Normal(name) => name.as_encoded_bytes().ends_with(b"."),
+        _ => false,
+    };
+    folder
+        .components()
+        .any(ends_in_a_dot)
+        .then_some(CHOSEN_IS_BELOW_A_DOT)
+}
+
+/// The message for a chosen folder whose disk or share doesn't answer. It asks neither.
+pub fn no_answer_from(folder: Option<&OsStr>) -> String {
+    let Some(folder) = folder else {
+        return NO_CHOSEN_FOLDER.to_owned();
+    };
+    let folder = mended_folder(folder);
+    let path = std::path::absolute(&folder).unwrap_or(folder);
+    format!(
+        "GitDesktop got no answer from {}. Check the connection, then try again.",
+        shown(&path)
+    )
+}
+
+/// Whether Git on Windows can't find a repository in the folder at `path`.
+fn is_too_long(path: &Path) -> bool {
+    // What `\\?\` adds to the plain form: `\\?\C:\` is `C:\`, and `\\?\UNC\server` is `\\server`.
+    let added = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimUNC(..) => r"?\UNC\".len(),
+            Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) => r"\\?\".len(),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let text = path.to_string_lossy();
+    let units = text.trim_end_matches('\\').encode_utf16().count();
+    cfg!(windows) && units > LONGEST_FOR_GIT + added
 }
 
 /// The arguments that make another process read `resolved` and `asked_at` back
@@ -371,14 +533,15 @@ fn mended_folder(folder: &OsStr) -> PathBuf {
     }
 }
 
-/// `path` cleaned up, once it is known to be a folder. The absolute check comes before
+/// `path` cleaned up, once it is known to be a folder; `not_absolute` is the message for a
+/// path that doesn't say where it starts. The absolute check comes before
 /// the clean-up, which would settle a leftover relative path (Windows' `C:folder`
 /// too) against this process's own folder.
-fn existing_folder(path: &Path) -> Result<String, String> {
+fn existing_folder(path: &Path, not_absolute: &str) -> Result<String, String> {
     if !path.is_absolute() {
-        return Err(NO_BASE.to_owned());
+        return Err(not_absolute.to_owned());
     }
-    let path = std::path::absolute(path).map_err(|_| NO_BASE.to_owned())?;
+    let path = std::path::absolute(path).map_err(|_| not_absolute.to_owned())?;
     let text = unicode(&path)?;
     match std::fs::metadata(&path) {
         Ok(meta) if meta.is_dir() => Ok(text),
@@ -483,12 +646,17 @@ fn names_nothing(error: &io::Error) -> bool {
 /// The hand-off to a running app replaces what isn't valid Unicode, so such a path
 /// would arrive naming another folder.
 fn unicode(path: &Path) -> Result<String, String> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
-        format!(
-            "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
-            shown(path)
-        )
-    })
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| not_unicode(path))
+}
+
+/// The message for a folder whose name isn't valid Unicode.
+pub fn not_unicode(path: impl AsRef<OsStr>) -> String {
+    format!(
+        "The name of {} isn't valid Unicode, so GitDesktop can't open it from here.",
+        shown(path)
+    )
 }
 
 /// Text a terminal can print: a control character in a name could drive it.
@@ -614,8 +782,28 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A name that isn't valid Unicode, and reads `caf\u{fffd}` as text.
+    pub(crate) fn raw_name() -> OsString {
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            let units: Vec<u16> = "caf".encode_utf16().chain([0xd800]).collect();
+            OsString::from_wide(&units)
+        };
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"caf\xe9".to_vec())
+        };
+        assert_eq!(
+            (name.to_str(), &*name.to_string_lossy()),
+            (None, "caf\u{fffd}")
+        );
+        name
+    }
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
@@ -726,7 +914,593 @@ mod tests {
             vec!["-psn_0_1"],
             vec!["--hepl"],
             vec![""],
+            vec![FROM_FOLDER_MENU],
+            vec![FROM_FOLDER_MENU, far_dir()],
+            vec![CHOSEN_NOT_UNICODE],
+            vec![CHOSEN_NOT_UNICODE, "/caf\u{fffd}"],
         ]
+    }
+
+    fn chosen(folder: Option<&str>) -> Launch {
+        Launch::OpenChosen {
+            folder: folder.map(OsString::from),
+        }
+    }
+
+    #[test]
+    fn whatever_follows_the_folder_menus_word_is_a_folder() {
+        for name in [
+            "C:\\",
+            "C:\"",
+            "/",
+            r"\\server\share\repo",
+            r"\\?\C:\deep\repo",
+            "R&D 50%PATH%^",
+            "-dash",
+            "--",
+            "--help",
+            "-h",
+            "--version",
+            "-psn_0_1",
+            "mcp",
+            "open",
+            "clone",
+            "agents",
+            FROM_TERMINAL,
+            FROM_FOLDER_MENU,
+            CHOSEN_NOT_UNICODE,
+            GIVE_BACK_LINKS,
+            ADD_FOLDER_MENU,
+            "caf\u{e9} \u{65e5}\u{672c}",
+            "trailing ",
+            " ",
+        ] {
+            assert_eq!(
+                parse(&args(&[FROM_FOLDER_MENU, name])),
+                plain(chosen(Some(name))),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_folder_menus_word_takes_exactly_one_folder_and_only_in_front() {
+        for words in [
+            &[FROM_FOLDER_MENU][..],
+            &[FROM_FOLDER_MENU, ""],
+            &[FROM_FOLDER_MENU, "/a", "/b"],
+            &[FROM_FOLDER_MENU, "/a", ""],
+            &[FROM_FOLDER_MENU, "--", "/a"],
+        ] {
+            assert_eq!(launch(words), chosen(None), "{words:?}");
+        }
+        assert_eq!(launch(&["mcp", FROM_FOLDER_MENU, "x"]), Launch::Mcp);
+        for words in [
+            &["open", FROM_FOLDER_MENU][..],
+            &["-psn_0_1", FROM_FOLDER_MENU, "/a"],
+        ] {
+            assert_eq!(launch(words), unknown(FROM_FOLDER_MENU), "{words:?}");
+        }
+        assert_eq!(
+            launch(&["open", "--", FROM_FOLDER_MENU]),
+            open(FROM_FOLDER_MENU)
+        );
+        for near in ["--From-Folder-Menu", "--from-folder-menu=/a"] {
+            assert_eq!(launch(&[near, "/a"]), unknown(near));
+        }
+        for text in [help_text(true), help_text(false)] {
+            assert!(!text.contains(FROM_FOLDER_MENU), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_folder_menus_second_word_takes_one_name_to_show_and_only_in_front() {
+        const WORD: &str = CHOSEN_NOT_UNICODE;
+        assert_eq!(WORD, "--from-folder-menu-not-unicode");
+        for name in [
+            "/a/caf\u{fffd}",
+            "--help",
+            "mcp",
+            FROM_FOLDER_MENU,
+            WORD,
+            " ",
+        ] {
+            let shown = Launch::ChosenNotUnicode { name: name.into() };
+            assert_eq!(parse(&args(&[WORD, name])), plain(shown), "{name:?}");
+        }
+        // The user still hears about these.
+        for words in [
+            &[WORD][..],
+            &[WORD, ""],
+            &[WORD, "/a", "/b"],
+            &[WORD, "/a", ""],
+        ] {
+            assert_eq!(launch(words), chosen(None), "{words:?}");
+        }
+        assert_eq!(launch(&["mcp", WORD, "x"]), Launch::Mcp);
+        for words in [&["open", WORD][..], &["-psn_0_1", WORD, "/a"]] {
+            assert_eq!(launch(words), unknown(WORD), "{words:?}");
+        }
+        for words in [
+            &[WORD, ADDRESS][..],
+            &[WORD, "/a", ADDRESS],
+            &[ADDRESS, WORD],
+        ] {
+            assert_eq!(launch(words), link(None), "{words:?}");
+        }
+        for text in [help_text(true), help_text(false)] {
+            assert!(!text.contains(WORD), "{text}");
+        }
+        assert_eq!(
+            resolve_words(&[WORD, far_dir()], Some(Path::new(far_dir()))),
+            Err(NO_BASE.to_owned())
+        );
+    }
+
+    #[test]
+    fn only_a_chosen_name_that_is_not_unicode_starts_over() {
+        let raw = Path::new(far_dir()).join(raw_name());
+        let shown = raw.to_string_lossy().into_owned();
+        let on = |windows, words: &[OsString]| start_over_args(&parse(words).launch, windows);
+        let over = |words: &[OsString]| {
+            let answer = on(false, words);
+            assert_eq!(on(true, words), answer, "{words:?}");
+            answer
+        };
+        let again = over(&[FROM_FOLDER_MENU.into(), raw.clone().into()]).unwrap();
+        assert_eq!(again, args(&[CHOSEN_NOT_UNICODE, &shown]));
+        for words in [
+            vec![raw.clone().into()],
+            vec!["open".into(), raw.clone().into()],
+        ] {
+            assert_eq!(on(true, &words).as_ref(), Some(&again), "{words:?}");
+            assert_eq!(on(false, &words), None, "{words:?}");
+        }
+        assert_eq!(
+            parse(&again).launch,
+            Launch::ChosenNotUnicode {
+                name: shown.clone()
+            }
+        );
+        assert_eq!(over(&again), None, "once");
+        for words in [
+            args(&[FROM_FOLDER_MENU, &shown]),
+            args(&[FROM_FOLDER_MENU]),
+            args(&["open"]),
+            args(&[&shown]),
+            vec!["clone".into(), raw.clone().into()],
+            vec![FROM_FOLDER_MENU.into(), raw.clone().into(), raw.into()],
+            vec![],
+        ] {
+            assert_eq!(over(&words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_beside_the_folder_menus_word_is_still_a_link() {
+        for words in [
+            &[FROM_FOLDER_MENU, ADDRESS][..],
+            &[FROM_FOLDER_MENU, far_dir(), ADDRESS],
+            &[ADDRESS, FROM_FOLDER_MENU],
+            &[FROM_FOLDER_MENU, LINK_MARKER],
+        ] {
+            assert_eq!(launch(words), link(None), "{words:?}");
+        }
+        assert_eq!(
+            launch(&[LINK_MARKER, FROM_FOLDER_MENU]),
+            link(Some(FROM_FOLDER_MENU))
+        );
+    }
+
+    #[test]
+    fn a_chosen_folder_never_resolves_as_a_command() {
+        let dir = temp();
+        assert_eq!(
+            resolve_words(&[FROM_FOLDER_MENU, &text(dir.path())], Some(dir.path())),
+            Err(NO_BASE.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_chosen_folder_opens_whatever_its_name() {
+        let dir = temp();
+        // On Windows a name that ends in a space or a dot has tests of its own.
+        let spaced = if cfg!(windows) { " lead" } else { "trailing " };
+        for name in [
+            "R&D 50%PATH%^",
+            "-dash",
+            "--help",
+            "mcp",
+            "caf\u{e9} \u{65e5}\u{672c}",
+            ".config",
+            "v1.2..3",
+            #[cfg(unix)]
+            "dotted.",
+            spaced,
+        ] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            assert_eq!(
+                chosen_folder(Some(folder.as_os_str())),
+                Ok(text(&folder)),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_folder_that_cannot_open_is_refused_in_words_for_a_menu() {
+        let dir = temp();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        let at = |name: &str| text(dir.path().join(name));
+        let refused = |folder: Option<&str>| chosen_folder(folder.map(OsStr::new)).unwrap_err();
+        // `src` exists in this test process's own folder, which must never answer.
+        assert!(Path::new("src").is_dir());
+        for folder in [None, Some(""), Some("src"), Some("."), Some("--help")] {
+            assert_eq!(
+                refused(folder),
+                "GitDesktop couldn't tell which folder to open. Choose one folder and try again.",
+                "{folder:?}"
+            );
+        }
+        assert_eq!(
+            refused(Some(&at("none"))),
+            format!("There's no folder at {}.", at("none"))
+        );
+        assert_eq!(
+            refused(Some(&at("notes.txt"))),
+            format!("{} is a file, not a folder.", at("notes.txt"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_drive_opens_at_its_root() {
+        let own = std::env::current_dir().unwrap();
+        let drive = &text(&own)[..2];
+        let root = format!("{drive}\\");
+        for arrives in [format!("{drive}\""), root.clone()] {
+            assert_eq!(chosen_folder(Some(OsStr::new(&arrives))), Ok(root.clone()));
+        }
+        // Without the quote it names this process's folder on that drive.
+        for relative in [drive.to_owned(), format!("{drive}src"), "\"".to_owned()] {
+            assert_eq!(
+                chosen_folder(Some(OsStr::new(&relative))),
+                Err(NO_CHOSEN_FOLDER.to_owned()),
+                "{relative}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    const OWN_NAME: &str = "GitDesktop can't open a folder whose name ends in a space or a dot.";
+    #[cfg(windows)]
+    const NAME_ABOVE: &str =
+        "GitDesktop can't open this folder, because a folder above it has a name that ends in a dot.";
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_folder_whose_name_ends_in_a_space_or_a_dot_never_opens_its_neighbour() {
+        let chosen = |folder: &str| chosen_folder(Some(OsStr::new(folder)));
+        for end in [" ", ".", "..", " .", ". "] {
+            for has_neighbour in [true, false] {
+                let dir = temp();
+                let neighbour = dir.path().join("work");
+                if has_neighbour {
+                    std::fs::create_dir_all(neighbour.join("in")).unwrap();
+                }
+                let ends_so = format!("{}{end}", text(&neighbour));
+                let verbatim = format!(r"\\?\{ends_so}");
+                for there in [false, true] {
+                    if there {
+                        std::fs::create_dir_all(format!(r"{verbatim}\in")).unwrap();
+                    }
+                    for arrives in [
+                        ends_so.clone(),
+                        format!("{ends_so} "),
+                        format!("{ends_so}\""),
+                        format!(r"{ends_so}\"),
+                        verbatim.clone(),
+                    ] {
+                        assert_eq!(chosen(&arrives), Err(OWN_NAME.to_owned()), "{arrives:?}");
+                    }
+                    if end.ends_with('.') {
+                        for arrives in [
+                            format!(r"{ends_so}\in"),
+                            format!(r"{ends_so}\in\none"),
+                            format!("{ends_so}\\in\""),
+                            format!(r"{verbatim}\in"),
+                            format!(r"{verbatim}\in\none"),
+                            format!("{verbatim}\\in\""),
+                        ] {
+                            assert_eq!(chosen(&arrives), Err(NAME_ABOVE.to_owned()), "{arrives:?}");
+                        }
+                    }
+                }
+                // Windows keeps a space further up, so a folder inside opens.
+                if end.ends_with(' ') {
+                    for inside in [format!(r"{ends_so}\in"), format!(r"{verbatim}\in")] {
+                        assert_eq!(chosen(&inside), Ok(inside.clone()));
+                    }
+                }
+                if has_neighbour {
+                    assert_eq!(chosen(&text(&neighbour)), Ok(text(&neighbour)));
+                    // For the terminal's own command that end is a slip.
+                    assert_eq!(
+                        resolve_words(&["open", &format!("work{end}")], Some(dir.path())),
+                        Ok(Resolved::Open {
+                            path: text(&neighbour),
+                            terminal_dir: text(dir.path()),
+                        })
+                    );
+                }
+            }
+            let relative = format!("work{end}");
+            assert_eq!(chosen(&relative), Err(NO_CHOSEN_FOLDER.to_owned()));
+        }
+    }
+
+    /// Every folder here is there, each beside the one that the clean-up would make of it.
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_folder_is_refused_or_opens_under_the_names_it_has() {
+        let dir = temp();
+        let base = text(dir.path());
+        let longer = |names: &Vec<String>| -> Vec<String> {
+            let with = |name: &String| ['a', '.', ' '].map(|end| format!("{name}{end}"));
+            names.iter().flat_map(with).collect()
+        };
+        let one = longer(&vec![String::new()]);
+        let two = longer(&one);
+        let three = longer(&two);
+        let names = [one, two, three].concat();
+        // These two are no names: they lead to a folder.
+        let names = names.iter().filter(|name| *name != "." && *name != "..");
+        let mut opened = 0;
+        for name in names.clone() {
+            std::fs::create_dir_all(format!(r"\\?\{base}\{name}\in")).unwrap();
+        }
+        for name in names {
+            for start in ["", r"\\?\"] {
+                for (below, own) in [("", true), (r"\in", false)] {
+                    let path = format!(r"{start}{base}\{name}{below}");
+                    let want = if own && name.ends_with([' ', '.']) {
+                        Err(OWN_NAME.to_owned())
+                    } else if name.ends_with('.') {
+                        Err(NAME_ABOVE.to_owned())
+                    } else {
+                        opened += 1;
+                        Ok(path.clone())
+                    };
+                    for arrives in [path.clone(), format!("{path}\"")] {
+                        let answer = chosen_folder(Some(OsStr::new(&arrives)));
+                        assert_eq!(answer, want, "{arrives:?}");
+                    }
+                }
+            }
+        }
+        // 13 names end in the letter, and 13 in a space, which open only the folder inside.
+        assert_eq!(opened, 4 * 13 + 2 * 13);
+    }
+
+    /// Asks the check alone: no share here has such a name.
+    #[cfg(windows)]
+    #[test]
+    fn a_shares_own_name_counts_and_a_servers_doesnt() {
+        for (path, want) in [
+            (r"\\server\share.", Some(OWN_NAME)),
+            (r"\\server\share ", Some(OWN_NAME)),
+            (r"\\server\share.\in", None),
+            (r"\\server\share\out.\in", Some(NAME_ABOVE)),
+            (r"\\server.example.\share\in", None),
+            (r"C:\x\..\in", None),
+            (r"C:\", None),
+        ] {
+            assert_eq!(opens_a_neighbour(Path::new(path)), want, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_verbatim_path_passes_through_unchanged() {
+        let dir = temp();
+        let folder = PathBuf::from(format!(r"\\?\{}\trailing \in", text(dir.path())));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(chosen_folder(Some(folder.as_os_str())), Ok(text(&folder)));
+    }
+
+    /// `start` with a folder in it and one in that, named with `letter`, so that the whole
+    /// counts `units`. No single name may count more than 255.
+    #[cfg(windows)]
+    fn path_of(start: &str, letter: char, units: usize) -> String {
+        let count = |path: &str| path.encode_utf16().count();
+        let mut path = format!(r"{start}\");
+        for end in [(count(&path) + units) / 2, units] {
+            while count(&path) + letter.len_utf16() <= end {
+                path.push(letter);
+            }
+            // A letter of two units can leave one free.
+            while count(&path) < end {
+                path.push('z');
+            }
+            if end < units {
+                path.push('\\');
+            }
+        }
+        assert_eq!(count(&path), units);
+        path
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_folder_opens_up_to_the_longest_path_git_works_at() {
+        const TOO_LONG: &str =
+            "GitDesktop can't open this folder, because its path is too long for Git.";
+        let chosen = |folder: &str| chosen_folder(Some(OsStr::new(folder)));
+        // The last letter lies outside the Basic Multilingual Plane, so it counts as two.
+        for letter in ['a', '\u{e9}', '\u{1f600}'] {
+            let dir = temp();
+            let start = text(dir.path());
+            for (units, opens) in [(245, true), (246, true), (247, false), (300, false)] {
+                let plain = path_of(&start, letter, units);
+                let verbatim = format!(r"\\?\{plain}");
+                std::fs::create_dir_all(&verbatim).unwrap();
+                for folder in [plain, verbatim] {
+                    let want = if opens {
+                        Ok(folder.clone())
+                    } else {
+                        Err(TOO_LONG.to_owned())
+                    };
+                    assert_eq!(chosen(&folder), want, "{units} units of {letter}");
+                }
+            }
+            // Neither a closing backslash nor what the clean-up takes out counts.
+            let closed = |units| format!(r"{}\", path_of(&start, letter, units));
+            assert_eq!(chosen(&closed(246)), Ok(closed(246)));
+            assert_eq!(chosen(&closed(247)), Err(TOO_LONG.to_owned()));
+            let longest = path_of(&start, letter, 246);
+            let detour = longest.replacen(&start, &format!(r"{start}\x\.."), 1);
+            assert_eq!(chosen(&detour), Ok(longest));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_path_that_is_too_long_is_refused_without_a_look() {
+        // Neither the drive's folder nor the server exists, and only a look could tell.
+        for start in [r"C:\far", r"\\gd-none.invalid\share"] {
+            for letter in ['a', '\u{1f600}'] {
+                let forms = |units| {
+                    let plain = path_of(start, letter, units);
+                    let verbatim = match plain.strip_prefix(r"\\") {
+                        Some(rest) => format!(r"\\?\UNC\{rest}"),
+                        None => format!(r"\\?\{plain}"),
+                    };
+                    [plain, verbatim]
+                };
+                for longest in forms(246) {
+                    assert!(!is_too_long(Path::new(&longest)), "{longest}");
+                }
+                for folder in forms(247) {
+                    assert_eq!(
+                        chosen_folder(Some(OsStr::new(&folder))),
+                        Err(CHOSEN_IS_TOO_LONG.to_owned()),
+                        "{folder}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only a folder menu's choice is measured.
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_path_of_any_length_still_resolves() {
+        let dir = temp();
+        let long = path_of(&text(dir.path()), 'a', 300);
+        std::fs::create_dir_all(format!(r"\\?\{long}")).unwrap();
+        assert_eq!(
+            resolve_words(&["open", &long], Some(dir.path())),
+            Ok(Resolved::Open {
+                path: long.clone(),
+                terminal_dir: text(dir.path()),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_path_is_only_too_long_on_windows() {
+        let dir = temp();
+        let long = dir.path().join("a".repeat(200)).join("b".repeat(200));
+        std::fs::create_dir_all(&long).unwrap();
+        assert_eq!(chosen_folder(Some(long.as_os_str())), Ok(text(&long)));
+    }
+
+    #[test]
+    fn a_folder_that_does_not_answer_is_named_as_in_the_other_messages() {
+        let dir = temp();
+        let none = text(dir.path().join("none"));
+        for arrives in [
+            none.clone(),
+            text(dir.path().join(".").join("none")),
+            #[cfg(windows)]
+            format!("{none}\""),
+            #[cfg(unix)]
+            format!("{none}\u{1b}"),
+        ] {
+            let folder = Some(OsStr::new(&arrives));
+            let missing = chosen_folder(folder).unwrap_err();
+            let path = missing
+                .strip_prefix("There's no folder at ")
+                .and_then(|rest| rest.strip_suffix('.'))
+                .unwrap();
+            assert_eq!(
+                no_answer_from(folder),
+                format!(
+                    "GitDesktop got no answer from {path}. Check the connection, then try again."
+                )
+            );
+        }
+        assert_eq!(no_answer_from(None), NO_CHOSEN_FOLDER);
+    }
+
+    /// The message for a path with a replacement character where nothing is.
+    fn nothing_at(path: &str) -> String {
+        if cfg!(target_os = "linux") {
+            format!(
+                "The name of {path} isn't valid Unicode, so GitDesktop can't open it from here."
+            )
+        } else {
+            format!("There's no folder at {path}.")
+        }
+    }
+
+    /// Beside each other: a folder whose name isn't Unicode, and the one that its text names.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_chosen_name_that_is_not_unicode_is_refused_and_the_one_that_reads_like_it_opens() {
+        let dir = temp();
+        let [raw, real] = [raw_name(), "caf\u{fffd}".into()].map(|name| dir.path().join(name));
+        let shown = text(&real);
+        assert_eq!(raw.to_string_lossy(), shown);
+        let chosen = |folder: &Path| chosen_folder(Some(folder.as_os_str()));
+        let refused = format!(
+            "The name of {shown} isn't valid Unicode, so GitDesktop can't open it from here."
+        );
+        std::fs::create_dir(&raw).unwrap();
+        assert_eq!(chosen(&raw), Err(refused.clone()));
+        assert_eq!(chosen(&real), Err(nothing_at(&shown)));
+        std::fs::create_dir_all(real.join("in")).unwrap();
+        assert_eq!(chosen(&raw), Err(refused));
+        for folder in [real.join("in"), real] {
+            assert_eq!(chosen(&folder), Ok(text(&folder)));
+        }
+    }
+
+    #[test]
+    fn a_chosen_name_with_a_replacement_character_opens_where_it_is_real() {
+        let dir = temp();
+        let folder = text(dir.path().join("caf\u{fffd}"));
+        let chosen = |folder: &str| chosen_folder(Some(OsStr::new(folder)));
+        let inside = text(Path::new(&folder).join("in"));
+        for path in [&folder, &inside] {
+            assert_eq!(chosen(path), Err(nothing_at(path)));
+        }
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(chosen(&folder), Ok(folder.clone()));
+        assert_eq!(chosen(&inside), Err(nothing_at(&inside)));
+        std::fs::write(&inside, "").unwrap();
+        assert_eq!(
+            chosen(&inside),
+            Err(format!("{inside} is a file, not a folder."))
+        );
+        // Somebody typed this one, so it is only missing.
+        let none = text(dir.path().join("none\u{fffd}"));
+        assert_eq!(
+            resolve_words(&[&none], Some(dir.path())),
+            Err(format!("There's no folder at {none}."))
+        );
     }
 
     #[test]
@@ -763,17 +1537,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_word_alone_gives_the_links_back() {
-        let asks = |words: &[&str]| is_give_back(&args(words));
-        let word = GIVE_BACK_LINKS;
+    fn only_its_word_alone_makes_a_start_the_setups() {
+        only_alone(GIVE_BACK_LINKS, is_give_back);
+        only_alone(ADD_FOLDER_MENU, is_add_folder_menu);
+        assert!(!is_give_back(&args(&[ADD_FOLDER_MENU])));
+        assert!(!is_add_folder_menu(&args(&[GIVE_BACK_LINKS])));
+        for text in [help_text(true), help_text(false)] {
+            assert!(!text.contains(ADD_FOLDER_MENU), "{text}");
+        }
+    }
+
+    fn only_alone(word: &str, is_asked: fn(&[OsString]) -> bool) {
+        let asks = |words: &[&str]| is_asked(&args(words));
         assert!(asks(&[word]));
         assert!(!asks(&[]));
         for near in [
-            "--Give-Back-Links",
-            "--give-back-links=1",
-            "give-back-links",
+            word.to_uppercase(),
+            format!("{word}=1"),
+            format!("{word} "),
+            word.trim_start_matches('-').to_owned(),
         ] {
-            assert!(!asks(&[near]), "{near}");
+            assert!(!asks(&[&near]), "{near}");
         }
         for mut words in other_words() {
             for sent in [&[][..], &[LINK_MARKER, ADDRESS], &[LINK_MARKER], &[ADDRESS]] {

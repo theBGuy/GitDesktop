@@ -665,6 +665,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Folder menus — right-click a folder and choose Open in GitDesktop: in Finder it comes with the app, and in File Explorer, Dolphin and Thunar you turn it on in Settings",
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       'GitHub links — the "Open with GitHub Desktop" button on github.com (on Linux, "Checkout with GitHub Desktop" on pull requests) opens the repository or pull request in GitDesktop, asks before it switches to a branch, and can show a file in its folder, once you turn that on in Settings; nothing is cloned and no branch is switched until you press a button',
     ai: false,
   },

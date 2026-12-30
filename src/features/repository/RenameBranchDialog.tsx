@@ -68,6 +68,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { isMoveOpenTo } from "@/lib/open-moves";
 import { PR_HEAD_DELETED, PR_NOUN, prRef } from "@/lib/pulls/pr-state";
 import {
   landedIn,
@@ -109,6 +110,17 @@ const GENERATING_REASON = "Wait for the name suggestion to finish";
 
 const OTHER_REMOTE_RENAME_REASON =
   "Another branch is being renamed on its remote";
+
+const RECORDS_MOVING =
+  "Local pull requests may still be on their way to this repository's new location. Try again in a minute.";
+
+/** Refuses a rename that would miss them: a local pull request that arrives with the old name is
+ *  closed for its missing branch, and its unfinished conflict work is discarded. */
+function refuseWhileRecordsMove(repoPath: string): boolean {
+  if (!isMoveOpenTo(repoPath)) return false;
+  toast.info(RECORDS_MOVING);
+  return true;
+}
 
 /** How long the name settles before the remote check reads it: each check runs
  *  `ls-remote` with the remote's credentials, so it runs once the name settles. */
@@ -811,6 +823,7 @@ export function RenameBranchDialog({
         toast.info(PROMOTION_BLOCKS_CHECKOUT);
         return;
       }
+      if (refuseWhileRecordsMove(repoPath)) return;
       if (remoteStep && refuseWhileOffline()) return;
       if (remoteStep && refuseWhilePushRuns(queryClient, repoPath)) return;
       const newName = sanitizeRefName(value.name);
@@ -960,6 +973,7 @@ export function RenameBranchDialog({
         return release();
       }
       if (
+        refuseWhileRecordsMove(repoPath) ||
         refuseWhilePushRuns(queryClient, repoPath) ||
         refuseWhilePublishing(queryClient, repoPath)
       )

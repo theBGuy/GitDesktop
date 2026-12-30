@@ -1,5 +1,5 @@
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { eventToBinding, isMac } from "@/lib/hotkeys/binding";
 import {
   defaultBindingOf,
@@ -10,6 +10,19 @@ import {
   type ActionId,
   resolveDefaultBinding,
 } from "@/lib/hotkeys/registry";
+
+const host = vi.hoisted(() => ({
+  platform: "linux" as "windows" | "mac" | "linux",
+}));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get platform() {
+    return host.platform;
+  },
+}));
+beforeEach(() => {
+  host.platform = "linux";
+});
 
 const NAV_IDS = new Set<string>(["go-back", "go-forward"]);
 
@@ -110,6 +123,20 @@ describe("effectiveBindings", () => {
       expect(map.get("go-back")).toBe("alt+left");
     }
   });
+
+  it.each([
+    { on: "mac", hidden: null, branches: "mod+b" },
+    { on: "windows", hidden: "mod+b", branches: null },
+  ] as const)(
+    "over a key stored for an action that a Mac doesn't have, on $on",
+    ({ on, hidden, branches }) => {
+      host.platform = on;
+      const map = effectiveBindings({ "set-up-folder-menus": "mod+b" });
+      expect(map.get("set-up-folder-menus")).toBe(hidden);
+      expect(map.get("show-branches")).toBe(branches);
+      expect(map.size).toBe(ACTIONS.length);
+    },
+  );
 
   it("lets another action's override take the chord; the default yields", () => {
     expect(backDefault).not.toBeNull();

@@ -40,6 +40,7 @@ import {
 } from "./pr-writes";
 import { recheckRunsAfterPush } from "./push-writes";
 import { oplogCheckOptions } from "./stashes";
+import { clearMissingWorktrees } from "./worktrees";
 
 /** Why the fresh record refuses a paused merge, in the order it is checked. */
 export type MergeRefusal = "not-open" | "merging" | "updating";
@@ -351,6 +352,7 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
     repo,
     async (args: LocalPrMergeVars): Promise<LocalPrMergeResult> => {
       await resolveSweeps.settled();
+      await clearMissingWorktrees(queryClient, repo);
       const reread = async () => {
         if (recordKey)
           await queryClient
@@ -544,6 +546,7 @@ export function useFinishLocalPrMerge(
       opId: string | null;
       journalRepo: string | null;
     }): Promise<api.LocalPrMergeOutcome & { recordFailure: RecordFailure }> => {
+      await clearMissingWorktrees(queryClient, repo);
       const outcome = await api.gitFinishLocalPrMerge(
         repo,
         args.base,
@@ -955,10 +958,11 @@ async function setApprovalClearedAfterUpdate(
 // `recordKey` (the caller's `localPrKey(repo)`) before it returns or rethrows: the
 // mutation stays pending, and every hold that reads it stays up, until the list on
 // screen shows the write. Callers add no invalidation of their own. Inside a
-// mutationFn the only bare callees are `api.*`, `updateLocalPr`, this module's `set*`
-// helpers (`setPendingUpdate`, `setApprovalClearedAfterUpdate`), the approval helpers
-// `approvalIsSet` and `clearApproval`, the start's check of the stored record
-// (`readLocalPrFromDisk`, `localPrActHold`, `localPrActRefusal`), and its local closures
+// mutationFn the only bare callees are `api.*`, `updateLocalPr`,
+// `clearMissingWorktrees`, this module's `set*` helpers (`setPendingUpdate`,
+// `setApprovalClearedAfterUpdate`), the approval helpers `approvalIsSet` and
+// `clearApproval`, the start's check of the stored record (`readLocalPrFromDisk`,
+// `localPrActHold`, `localPrActRefusal`), and its local closures
 // (`rejournal`, `relist`, `reread`): the networkMode guard classifies all but the
 // closures, which it passes.
 
@@ -993,6 +997,7 @@ export function useStartLocalPrUpdate(
       // A sweep mid-run holds a keep-list read before this start: it would remove
       // the new worktree or close its entry.
       await resolveSweeps.settled();
+      await clearMissingWorktrees(queryClient, repo);
       const relist = () =>
         queryClient
           .invalidateQueries({ queryKey: recordKey })
@@ -1110,6 +1115,7 @@ export function useFinishLocalPrUpdate(
     async (
       vars: LocalPrUpdateFinishVars,
     ): Promise<LocalPrUpdateFinishResult> => {
+      await clearMissingWorktrees(queryClient, repo);
       const outcome = await api.gitFinishLocalPrUpdate(
         repo,
         vars.base,

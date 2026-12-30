@@ -15,7 +15,14 @@ beforeEach(() => {
 });
 
 it.each([
-  ["open", { kind: "open", path: "C:\\my repos\\café\\" }],
+  [
+    "terminal's open",
+    { kind: "open", path: "C:\\my repos\\café\\", origin: "terminal" },
+  ],
+  [
+    "folder menu's open",
+    { kind: "open", path: "C:\\my repos\\café\\", origin: "folderMenu" },
+  ],
   [
     "clone",
     {
@@ -38,8 +45,24 @@ it.each<[string, unknown]>([
   ["a bare string", "open"],
   ["no kind", { path: "/repo" }],
   ["an unknown kind", { kind: "review", path: "/repo" }],
-  ["open without its path", { kind: "open" }],
-  ["open with a non-string path", { kind: "open", path: 7 }],
+  ["open without its path", { kind: "open", origin: "terminal" }],
+  [
+    "open with a non-string path",
+    { kind: "open", path: 7, origin: "folderMenu" },
+  ],
+  ["open without its origin", { kind: "open", path: "/repo" }],
+  [
+    "open with an unknown origin",
+    { kind: "open", path: "/repo", origin: "finder" },
+  ],
+  [
+    "open with the origin in the analytics' spelling",
+    { kind: "open", path: "/repo", origin: "folder_menu" },
+  ],
+  [
+    "open with a non-string origin",
+    { kind: "open", path: "/repo", origin: ["terminal"] },
+  ],
   ["clone without its source", { kind: "clone", parentDir: "/code" }],
   ["clone without its folder", { kind: "clone", source: "owner/name" }],
   [
@@ -61,7 +84,7 @@ it.each<[string, unknown]>([
   await expect(takeLaunchRequest()).resolves.toBeNull();
 });
 
-const OPEN = { kind: "open", path: "/repo" };
+const OPEN = { kind: "open", path: "/repo", origin: "terminal" };
 it.each<[string, unknown]>([
   ["null", null],
   ["undefined", undefined],

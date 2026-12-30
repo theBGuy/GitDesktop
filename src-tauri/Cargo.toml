@@ -135,12 +135,13 @@ tauri-plugin-clipboard-manager = "2"
 [target.'cfg(target_os = "macos")'.dependencies]
 notify-rust = "4.19"
 mac-notification-sys = "0.6.16"
-# Asking macOS who opens a kind of link, and becoming the default for it (github_links.rs).
+# Asking macOS who opens a kind of link, and becoming the default for it (github_links.rs);
+# answering the entry in Finder's folder menu (finder_service.rs).
 # All four are already in tauri's tree.
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "block2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSResponder", "NSWorkspace", "block2"] }
 
 # Linux-only, both already in tauri's tree: raising the window with an X11 server time,
 # which tao's own focus call doesn't pass (tray.rs `present_window`).

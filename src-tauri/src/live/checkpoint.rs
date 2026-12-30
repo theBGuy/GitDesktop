@@ -30,6 +30,10 @@ use super::stamps::Stamps;
 use crate::error::{AppError, AppResult};
 use crate::git::branches::current_branch_name;
 use crate::git::history::unborn_head;
+use crate::git::junction_guard::{
+    adding, put_back_into, refuse_paused, take_out_with, Git, Paused, Writes,
+};
+use crate::git::junctions::TakenOut;
 use crate::git::ops::resolve_git_admin_dir;
 use crate::git::runner::{
     acquire_repo_lock_unbounded, run_git, run_git_raw_env, run_git_raw_input_env, GitOutput,
@@ -487,6 +491,8 @@ async fn commit_all(worktree: &str, subject: &str) -> AppResult<(Option<String>,
     if !is_merging && tree == object_id(worktree, "HEAD^{tree}").await? {
         return Ok((None, left_out));
     }
+    // Git ends the commit with the stash that a merge of the agent's made itself.
+    refuse_paused(worktree, "Commit", "merge", Paused::Continue).await?;
     // By the user, unlike a snapshot: these commits end up in their branch.
     let commit = [&NO_HOOKS[..], &["commit", "-m", subject]].concat();
     checked_git(worktree, &commit, &[], DEFAULT_TIMEOUT).await?;
@@ -574,6 +580,11 @@ async fn off_branch(worktree: &str, branch: &str, known_head: &str, on: Option<&
 ///
 /// Git reads and writes a copy of the index, which takes the index's place only once nothing can
 /// refuse any more: what the user has staged is written down nowhere else.
+///
+/// A junction in the way of the move is taken out first, since git would empty the folder that it
+/// leads to. Every failure after that puts it back, and so does a drop of this future, but only
+/// where nothing stands in its place: what git has put there by then stays, and the junction isn't
+/// made.
 pub(crate) async fn restore_worktree(
     state: &AppState,
     worktree: &str,
@@ -617,42 +628,98 @@ pub(crate) async fn restore_worktree(
             "Going back would replace {path}, which git ignores, so nothing was restored. Move or delete that file first."
         )));
     }
+    let copied = CopiedIndex {
+        worktree,
+        lead: &lead,
+        envs: &envs,
+    };
+    let writes = Writes::Reset {
+        to: &to,
+        only: &[],
+        recurses: true,
+    };
+    let taken = take_out_with(&copied, worktree, "Go back", &[writes]).await?;
+    let bare = match copied.without(&taken, &now).await {
+        Ok(bare) => bare,
+        Err(e) => return Err(put_back_into(taken, e).await),
+    };
     let move_files = async |from: &str, to: &str| {
         git(&["read-tree", "-m", "-u", from, to], WORKTREE_OP_TIMEOUT).await
     };
     // Refuses over a file that changed since the `add`. After it only writing can fail, so what
     // differs then is what the move did.
-    let try_out = ["read-tree", "-n", "-m", "-u", &now, &to];
-    git(&try_out, WORKTREE_OP_TIMEOUT).await?;
-    if let Err(e) = move_files(&now, &to).await {
+    let try_out = ["read-tree", "-n", "-m", "-u", &bare, &to];
+    if let Err(e) = git(&try_out, WORKTREE_OP_TIMEOUT).await {
+        return Err(put_back_into(taken, e).await);
+    }
+    if let Err(e) = move_files(&bare, &to).await {
         let on_disk = async || {
             add_all(worktree, &lead, &envs, WORKTREE_OP_TIMEOUT).await?;
             git(&["write-tree"], DEFAULT_TIMEOUT).await
         };
         if let Ok(left) = on_disk().await {
-            let _ = move_files(&left, &now).await;
+            let _ = move_files(&left, &bare).await;
         }
+        // `tree` has the files from behind the links as well.
+        let failed = taken.put_back().await;
         let is_undone = on_disk().await.is_ok_and(|left| left == tree);
-        return Err(AppError::Command(match is_undone {
+        let error = AppError::Command(match is_undone {
             true => format!("Going back failed, so the files are as they were. Git said: {e}"),
             false => format!("Going back failed half way, and not every file could be put back. The commit {short} has all of them as they were. Git said: {e}"),
-        }));
+        });
+        return Err(adding(error, &failed));
     }
     // Only while the branch is where it was: a commit made meanwhile stays.
     let why = format!("reset: moving to {to}");
     let head = ["update-ref", "-m", &why, "HEAD", &to, &start];
     if let Err(e) = git(&head, DEFAULT_TIMEOUT).await {
-        let _ = move_files(&to, &now).await;
-        return Err(e);
+        let _ = move_files(&to, &bare).await;
+        return Err(put_back_into(taken, e).await);
     }
     if let Err(e) = index.finish() {
         let why = format!("reset: moving to {start}");
         let head = ["update-ref", "-m", &why, "HEAD", &start, &to];
         let _ = git(&head, DEFAULT_TIMEOUT).await;
-        let _ = move_files(&to, &now).await;
-        return Err(e.into());
+        let _ = move_files(&to, &bare).await;
+        return Err(put_back_into(taken, e.into()).await);
     }
+    taken.done();
     Ok(())
+}
+
+/// Git on a worktree through a copy of its index, which holds what `add -A` staged there.
+struct CopiedIndex<'a> {
+    worktree: &'a str,
+    lead: &'a [&'a str],
+    envs: &'a [(&'a str, &'a str)],
+}
+
+impl Git for CopiedIndex<'_> {
+    async fn run(&self, args: &[&str], input: Option<&str>) -> AppResult<GitOutput> {
+        let argv = [self.lead, args].concat();
+        let (folder, timeout) = (Some(self.worktree), WORKTREE_OP_TIMEOUT);
+        run_git_raw_input_env(folder, &argv, input, self.envs, timeout).await
+    }
+}
+
+impl CopiedIndex<'_> {
+    /// What the folder holds once the links in `taken` are out: `now` without the files from
+    /// behind them, which leave the index too. A move from `now` would leave out a file that the
+    /// commit gone back to also has, and say nothing. No second `add`: by the times that the first
+    /// one wrote down the dry run knows a file that changed since.
+    async fn without(&self, taken: &TakenOut, now: &str) -> AppResult<String> {
+        if taken.is_empty() {
+            return Ok(now.to_string());
+        }
+        let ask = async |args: &[&str], input| self.run(args, input).await?.exit_verdict();
+        let listed = fields(&ask(&["ls-files", "-z"], None).await?.stdout);
+        let folder = Path::new(self.worktree);
+        let behind = listed.iter().filter(|name| taken.took(&folder.join(name)));
+        let behind: String = behind.map(|name| format!("{name}\0")).collect();
+        let drop_them = ["update-index", "--force-remove", "-z", "--stdin"];
+        ask(&drop_them, Some(&behind)).await?;
+        Ok(trimmed(&ask(&["write-tree"], None).await?))
+    }
 }
 
 /// A worktree's index, locked as git locks it, and a copy of it for git to work with meanwhile.

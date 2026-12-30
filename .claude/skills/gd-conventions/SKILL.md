@@ -346,6 +346,15 @@ see a destructured or bracket read). The binding an action answers to
 comes from `effectiveBindings` / `useEffectiveBindings`, never a local
 override-else-default: a user's override beats another action's default on the
 same chord, and that action then reads as Unbound, a reset included.
+An action that only some systems have goes through `isActionHere`
+(registry.ts): every list of actions for the user leaves out what this system
+lacks, a registration takes its `enabled` from it, and `effectiveBindings`
+gives such an action no key. A settings row that a palette action or a link
+lands on takes `useAnchorLanding`
+(`src/features/settings/use-anchor-landing.ts`: the scroll, the focus, the
+ring, and staying in view as rows grow), never a copy of it. The landings that
+are older than the hook (`TerminalCommandRow.tsx` has one) still have code of
+their own.
 
 **Mod-key display.** Shortcut hints render via `isMac` / `formatBinding` from
 `@/lib/hotkeys/binding` — never a literal ⌘ or "Ctrl+"; only labels branch.
@@ -1390,8 +1399,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   older one's shortcuts stay inert until the newer unmounts, and a tab-panel
   dialog opening by itself after a still-open app-level modal answers though
   that modal paints above it. A route carrying no action id (the native menu's
-  File > Open Recent, and a terminal's request or a GitHub link in
-  `useLaunchRequests`) gates on `anyOpenModal()` itself. A
+  File > Open Recent, and a terminal's request, a folder menu's or a GitHub
+  link in `useLaunchRequests`) gates on `anyOpenModal()` itself. A
   dialog-local chord handler on a container ignores
   events from a nested modal through `fromOtherModal`
   (`src/lib/hotkeys/open-modal.ts`), because React bubbles synthetic events
@@ -1496,8 +1505,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Two answers each drop every segment of that repository and toast once: gone
   (the backend answers not a directory or not a repository, or answers another
   root) and refused (git answers and the folder cannot be opened: its fatal exit,
-  or a working tree it names that is not a directory). A check that fails any
-  other way, or passes the 10 s, drops nothing, lands nothing and toasts once.
+  or a working tree it names that is not a directory, whose name ends in a line
+  break, or whose path isn't valid Unicode). A check that fails any other way, or
+  passes the 10 s, drops nothing, lands nothing and toasts once.
   All three act only while their press is still the current one. When the
   repository's cached remotes list no longer holds `upstream`, a landing on a
   segment stamped upstream applies no lens, drops the restored remote pull
@@ -1689,21 +1699,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
-  Requests from outside (an OS click, a terminal command, a GitHub link) are
-  ordered by the moment the user made them, not by which take answers first:
-  `src/lib/outside-order.ts` keeps the newest one noted, only a request that
-  can open a repository or the Clone dialog is noted, each hook waits for the
-  other's takes before it lands, and an overtaken request lands nothing and
-  says nothing, except a terminal command or a link whose click then opened
-  nothing: it lands on that click's moment and place, up to 15 s after it was
-  asked for. The one exception is a link whose view is already opening, or that
-  landed with a question or a file still to come: an overtaking click ends it
-  for good. So an exit of `openNotification` that says why it opens nothing
-  goes through its `ended`; a dialog's refusal doesn't. `take_launch_request`
-  hands over `askedAt` and
-  `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
-  notification plugin reports has only its callback's `Date.now()`. A new kind
-  of request from outside notes itself there with its backend's moment.
+  Requests from outside (an OS click, a terminal command, a folder menu's
+  choice, a GitHub link) are ordered by the moment the user made them, not by
+  which take answers first: `src/lib/outside-order.ts` keeps the newest one
+  noted, only a request that can open a repository or the Clone dialog is
+  noted, each hook waits for the other's takes before it lands, and an
+  overtaken request lands nothing and says nothing, except a terminal command,
+  a folder menu's choice or a link whose click then opened nothing: it lands on
+  that click's moment and place, up to 15 s after it was asked for. The one
+  exception is a link whose view is already opening, or that landed with a
+  question or a file still to come: an overtaking click ends it for good. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over
+  `askedAt` and `os_notification_take_clicks` `clickedAt`, both in
+  milliseconds; a click the notification plugin reports has only its callback's
+  `Date.now()`. A new kind of request from outside notes itself there with its
+  backend's moment.
+  A folder chosen in the system's own menu arrives as `--from-folder-menu` and
+  the folder: Explorer, Dolphin and Thunar start the app with it, and on a Mac
+  `finder_service.rs` hands the same arguments to `launch::hand_off` in the
+  process. The single-instance plugin hands arguments over as lossy text, so a
+  start that holds a folder's name in raw form never gets that far: it starts
+  the program over with `--from-folder-menu-not-unicode` and the name to show,
+  and the app says why. (Dolphin puts U+FFFD into the name itself, before the
+  start.) The page gets `origin: "folderMenu"`, and what it says and records by
+  origin is one table (`ORIGINS` in `useLaunchRequests.ts`). A new way to hand
+  over a folder takes that road. On Windows and Linux the menu entry itself is
+  the truth about the setting (`folder_menu.rs`): there is no record file.
   Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
@@ -1716,8 +1738,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A submodule opens as a repository only through `useOpenSubmoduleAsRepo`
   (`src/features/repository/`), which claims before its probe, drops
   a press retired while the probe ran, and reports a bad folder by its
-  submodule-relative path. A terminal's request lands only through
-  `useLaunchRequests` (`src/features/launch/`), which opens through
+  submodule-relative path. A terminal's or a folder menu's request lands only
+  through `useLaunchRequests` (`src/features/launch/`), which opens through
   `useOpenRepoByPath` and claims before it shows the Clone dialog. A GitHub
   link lands there too, through `landLink` (see "GitHub links"). A dialog
   that opens its own result (Clone, Create, Explore's Clone) ends through
@@ -1728,10 +1750,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   included, keeps the screen and the result is recorded with a toast that
   offers Open. A clone a link asked for is checked again as its switch applies
   (`useLinkedCloneOpener`) and ends in that same toast (`offerFinishedRepo`).
-  A terminal's request, a link, a finished dialog, a notification
-  click (bell row or OS) and a task row all claim the place they reserved at the
-  request, never a fresh one, which would outrank every open requested
-  meanwhile.
+  A terminal's request, a folder menu's, a link, a finished dialog, a
+  notification click (bell row or OS) and a task row all claim the place they
+  reserved at the request, never a fresh one, which would outrank every open
+  requested meanwhile.
 - **GitHub links** — an `x-github-client:` address is a stranger's text. The
   backend looks for one before any other argument (`launch_args.rs`), reads it
   in one place (`github_link.rs`) and hands over checked parts or a refusal,
@@ -1757,8 +1779,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   could make a missing one from another remote. The setting claims the link type
   only on the user's press, never at a start, and turning it off removes only
   what is ours (`github_links.rs`). The Windows uninstallers run the app with
-  `--give-back-links` for the same (`src-tauri/windows/`), but never during an
-  update, which would leave the setting on with nothing registered.
+  `--give-back-links` for the same (`src-tauri/windows/`), and that start takes
+  the folder menu entry out as well. They never do it during an update, which
+  would leave the links' setting on with nothing registered and turn the folder
+  menus' off.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout or, where none is known (a bare repository, or
@@ -1867,29 +1891,33 @@ one grep away on the named symbol. Grows via Conventions-sync.
   read. A submodule remove walks the backend's own check order in
   `certainSubmoduleRemoveAnswer` (`useRemoveSubmodule`). The refusal read
   takes the repository the removal runs against and errs for another
-  repository's worktree; a path that isn't the worktree git registered (a
-  subdirectory, a copied folder) reads doubt on every axis. Any doubt (a
-  failed read, an unread axis, a lock whose reason the read can't name, a
-  pin it can't compare with the fresh list's HEAD) releases first and runs
-  the removal, and so does a Keep that will squash, since the squash can
-  leave the tree clean. Git decides for a registered worktree (an unreadable
-  list counts as one); for a path git doesn't list, or lists only as
-  prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, except over another
-  worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one in the
-  folder, one in git's data for it, or one elsewhere whose record is there), for a
-  submodule `worktreeInsideRefusal` (one inside the folder). The worktree dialog offers
-  Force only for the refusals its classifier reads (dirty, locked), and
-  git's submodule refusal is not among them. Every release
-  first awaits the close of the terminals a previous page load left
-  running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
-  start and no folder write runs. A task run's stop has one owner, `stopRun`
-  in `src/lib/stores/taskRun.ts`, which a press, a replacement, a Clear and a
-  release join; a Clear whose close a newer start joined leaves the run to
-  that start. Every delete site's release and its `done()` in a `finally` are
-  pinned by `scripts/folder-delete-release.test.mjs` (a certain-refusal arm
-  that writes nothing passes it as any early exit does), the forget half and
-  the certain arms by the component and store tests.
+  repository's worktree; a copied worktree folder reads doubt on every axis, and
+  a folder without a checkout of its own (a subdirectory, or one git no longer
+  lists) answers `leftover`. Any doubt (a failed read, an unread axis, a lock
+  whose reason the read can't name, a pin it can't compare with the fresh list's
+  HEAD) releases first and runs the removal, and so does a Keep that will
+  squash, since the squash can leave the tree clean. Git decides for a
+  registered worktree (an unreadable list counts as one); for a path git doesn't
+  list, or lists only as prunable, `remove_worktree`'s fallback deletes the
+  folder itself once git refuses, unless the folder holds a checkout of its own
+  (`holds_checkout`): then it refuses too. So does a plain unforced call while
+  the unlisted folder holds files. Not the second try (`secondTry`) after a
+  delete that a file in use stopped, nor a session's own removal (`Answered`),
+  which looks at the files itself. A forced removal always releases
+  first, except over another worktree, forced or not: for a worktree
+  `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
+  elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
+  inside the folder). The worktree dialog offers Force only for the refusals its
+  classifier reads (dirty, locked), and git's submodule refusal is not among
+  them. Every release first awaits the close of the terminals a previous page
+  load left running (`closeLeftoverTerminals`, a success-only latch): while it
+  fails, no start and no folder write runs. A task run's stop has one owner,
+  `stopRun` in `src/lib/stores/taskRun.ts`, which a press, a replacement, a
+  Clear and a release join; a Clear whose close a newer start joined leaves the
+  run to that start. Every delete site's release and its `done()` in a `finally`
+  are pinned by `scripts/folder-delete-release.test.mjs` (a certain-refusal arm
+  that writes nothing passes it as any early exit does), the forget half and the
+  certain arms by the component and store tests.
 - **Forge item in a local clone** — opening a forge issue or pull request in a
   local clone of its repository goes through `src/lib/local-landing`: the
   synchronous candidate check (`openableMatches` in `match.ts`, which
@@ -2309,6 +2337,27 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
+- **Missing worktrees** — git counts the branch of a worktree whose folder is
+  missing as in use, until its record is pruned. A passive list read never
+  prunes, since that forgets a worktree on an unplugged drive for good;
+  `listUserWorktrees` makes every caller choose (`prune`). A write that needs
+  such a branch or folder free cleans up right before it, through
+  `clearMissingWorktrees(queryClient, repo)`, however fresh an earlier
+  cleanup is; only a branch row's checkout trusts one for 30 s. A write with
+  refusals to ask again asks them after that wait; the branch delete also
+  asks between its two halves. The branch menu, Clean up branches and
+  Worktrees… run `useWorktreeCleanup`, one cleanup per opening (none over one
+  under 30 s old, or for a repository that a switch landed under them).
+  Every cleaning read goes through `cleanedUserWorktreesOptions`, whose answer
+  becomes the visible list, unless a look landed there or a write invalidated it
+  meanwhile: then the list reads again, as it does when a look was still running.
+  Nothing observes the cleaning read: a refocus, a poll or an invalidation would
+  then prune. A row can still outlive its record (another program's prune), so
+  `certainRemoveRefusal` answers a folder with files that git doesn't list as a
+  dirty one, and an unforced removal asks first; where that look fails, the
+  backend refuses by itself. The backend's removal, forced or not, refuses a
+  folder that holds a live checkout git doesn't list, except for a session's own
+  Keep and Discard (`Answered`).
 - **View-diff whitespace mode** — a view-diff fetch (working tree, commit,
   compare, stash, session) reads `useHideWhitespace()`, keys on it last, and
   fetches through `readViewDiff` (`src/lib/git/whitespace-diff.ts`), which
@@ -2771,8 +2820,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   that is away: the plugin reports both as missing). When the step saved
   the values in memory again, nothing is re-read, since that could drop what a
   writer has staged; otherwise the reload reads once more and goes by what the
-  file holds. It saves nothing itself, takes no lock, and so changes the file
-  from readers too. It rejects, without a second read, when the step fails.
+  file holds. It saves nothing itself, takes no lock (but for the two stores
+  below), and so changes the file from readers too. It rejects, without a
+  second read, when the step fails.
   For a store it did not open, it tolerates a missing or zero-byte file and
   rejects for a damaged one.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
@@ -2780,12 +2830,51 @@ one grep away on the named symbol. Grows via Conventions-sync.
   missing or empty file as success without touching memory, so the failed
   values would stay; the raw one rejects there and the helper falls back to
   its pre-write snapshot instead. And the relocate migration's reloads
-  (`src/lib/repo-data-migration.ts`): re-homing runs outside the feature
-  modules' write queues and writes back unconditionally, so the tolerant
-  reload's tolerate-or-rethrow decision isn't the guard it needs. Every opener
+  (`src/lib/repo-data-migration.ts`): re-homing writes back unconditionally,
+  so the tolerant reload's tolerate-or-rethrow decision isn't the guard it
+  needs. Of the stores walked there, only the two in `SAVED_WHOLE` also move in
+  their own module's queue, on the store that module has open;
+  `scripts.json` and `repo-tabs.json` move elsewhere, in theirs. Every opener
   passes `storeLoadOptions(file)`: autosave is off unless the file is in
   `AUTOSAVE_STORES`, so each write force-saves or its file joins that list
   (pinned by `scripts/plugin-store-rollback.test.mjs`).
+  `local-prs.json` and `local-issues.json` (`SAVED_WHOLE`) are saved whole:
+  `save()` runs the `app_store_save` command, which replaces the file only once
+  the new version is complete. Every opener passes its store through
+  `savedWhole`, the relocate migration included: the plugin's own save beside a
+  replacing one would fill a file nobody sees. Rust has the same list and refuses
+  any other store, and one that was closed since: change both lists and the
+  command's arguments together (`scripts/stores-saved-whole.test.mjs`).
+  A damaged or missing file of theirs goes to `app_store_set_aside` only after
+  the page has asked for the store's lock, and nobody asks for it from inside it:
+  a re-read outside it passes `isUnlocked`, and both modules open their store in
+  their queue ahead of every operation, never under the lock.
+  `savedWhole` also marks the store (`isSavedWhole`), and `writeWithRollback`
+  never saves a marked one after a failed write: the file is as the last whole
+  save left it (a write that first moves an old key saves twice), and memory
+  goes back to the file or, if that can't be read, to what it held before,
+  approvals included.
+  Memory may stand in for a lost `local-prs.json`, an approval in it never does.
+  The page's write over an empty or missing file drops them first
+  (`dropApprovals` in `src/lib/pulls/local.ts`) and always saves, also when it
+  changes nothing; the Rust repair drops them itself. An operation that rejects,
+  sets a damaged file aside or drops approvals over a lost one re-reads every
+  `["local-prs"]` list by itself; a plain re-read of a whole file re-reads none.
+  A relocate's move of either store that failed re-reads every list of its kind;
+  one that worked re-reads only the lists under the new key (`readsUnder` in
+  `src/lib/git/repo-identity.ts`). The app can still be on the old location then,
+  and whatever acts on its list would take the moved records as deleted.
+  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
+  merge of any record and the unfinished update of an open one, under whatever
+  key (`listEveryLocalPr`), since a refused move leaves the open repository's
+  records under its old key. Before the hook discards the update of a record that
+  left the open list, it looks there too. The automatic fast-forward and the
+  rename dialog ask first whether a move to the repository is still open
+  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
+  local pull request does the same.
+  `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
+  a list never shows a change whose save can still be refused, and nothing that
+  runs in that queue may wait for a list.
 - **Plugin-store writes take the cross-process lock** — a store a second app
   instance (or the MCP server) can write wraps its read-modify-write in
   `withAppStoreLock` (`src/lib/app-store-lock.ts`): identity/git resolution
@@ -2872,7 +2961,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   remount: a consumer gating on `data !== undefined` must treat the error as
   settled (fall back to the raw path, the key the swallowing `repoIdentity` and
   the disk loaders use) or its gate never opens. A store's WRITER takes
-  `repoIdentityStrict` unless its reads heal through a `foldIdentityKey` fold:
+  `repoIdentityStrict` unless its reads heal through a `foldIdentityKey` fold
+  (once per session; the two local-record stores move the raw key on every write,
+  through `moveToIdentityKey`):
   swallowing in a fold-less writer mints a record no healed read consults (the
   exemplar is `conversation-filters/store.ts`); loaders may still swallow, since
   a defaults read costs one session, never a strand. `pnpm run checks` fails the
@@ -3571,7 +3662,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   memory whose save hasn't run at the quit is lost. A damaged store file is
   moved to `<name>.damaged` and replaced in one step, by the guard or by the
   `app_store_set_aside` command; the page never saves after it. Both run under
-  one mutex, so code under it never waits for the main thread. While
+  one mutex, so code under it never waits for the main thread. A repair of
+  `local-prs.json` leaves the approvals out. The stores in `SAVED_WHOLE` are
+  never saved by the plugin, but for a `load` that lands after the guard is done
+  (that module's Known limits): the page's save and the repair write a new file
+  and rename it over the old one, each store under a mutex of its own. While
   settings.json holds `"unchecked": true`, its defaults are nobody's choice: a
   Rust reader that decides what an MCP recipe may show AI, or what agents may
   start by themselves, refuses or reads the switch as off, whatever is stored.
@@ -3745,19 +3840,24 @@ one grep away on the named symbol. Grows via Conventions-sync.
   temporary worktree goes through `git::worktree::force_remove_worktree`, and
   every prune through `prune_worktrees` beside it, which takes no lock itself
   (`prune_worktrees_locked` does) and first deletes, for good, the links in the
-  entries that git is about to prune. While a junction out of a submodule's
-  folder is in place, at the folder or anywhere in it, Remove runs no git call
-  that absorbs (`absorbgitdirs`, `deinit`, `git rm` without `--cached`, a dry
-  run too): git would follow it and move a repository of the user's. Such a
-  call that deletes nothing runs inside `Removal::ask`, and `is_unchanged`
-  reads, links in place, what a cleared one hides or makes. Links below a
-  `.git` stay links while git is asked, since they move with it. On Windows
-  `git submodule--helper` takes the unforced `deinit` of a path with a glob
-  character, with literal pathspecs: `git submodule` would match a neighbour
-  too, and move the `.git` of a clone behind it. Pass absolute paths: a
-  relative one is an error, and a worktree's without a drive (`/mnt/c/x`) is
-  taken on the repository's drive. Guard: the scan test in `git/junctions.rs`.
-  Our own `std::fs::remove_dir_all` removes a link as one.
+  entries that git is about to prune. The teardown of the app's own merge and
+  review checkouts clears its record with `clear_own_records`, which deletes
+  that record alone: a prune also takes a user's missing worktrees, and `git
+  worktree remove` a folder that is back by then. A worktree's record is looked
+  up with `entries_naming`, since git's list waits for every worktree's place.
+  While a junction out of a submodule's folder is in place, at the folder or
+  anywhere in it, Remove runs no git call that absorbs (`absorbgitdirs`,
+  `deinit`, `git rm` without `--cached`, a dry run too): git would follow it
+  and move a repository of the user's. Such a call that deletes nothing runs
+  inside `Removal::ask`, and `is_unchanged` reads, links in place, what a
+  cleared one hides or makes. Links below a `.git` stay links while git is
+  asked, since they move with it. On Windows `git submodule--helper` takes the
+  unforced `deinit` of a path with a glob character, with literal pathspecs:
+  `git submodule` would match a neighbour too, and move the `.git` of a clone
+  behind it. Pass absolute paths: a relative one is an error, and a worktree's
+  without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
+  scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
+  link as one.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,

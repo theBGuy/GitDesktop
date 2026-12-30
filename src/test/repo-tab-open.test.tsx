@@ -196,7 +196,7 @@ vi.mock("@/lib/git/worktree", async (importOriginal) => {
     ...real,
     listUserWorktrees: (
       path: string,
-      opts?: Parameters<typeof real.listUserWorktrees>[1],
+      opts: Parameters<typeof real.listUserWorktrees>[1],
     ) =>
       r.on
         ? Promise.resolve([

@@ -113,10 +113,34 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, a command or a link
-from the last 15 seconds that was still waiting goes ahead, unless you've gone somewhere
-else in the app since. The Linux .deb and .rpm packages already include the command. *Set
-up the terminal command* in the command palette goes straight to the setting.
+decides what opens. If the notification's repository can't be opened, a command, a link
+or a folder menu's choice from the last 15 seconds that was still waiting goes ahead,
+unless you've gone somewhere else in the app since. The Linux .deb and .rpm packages
+already include the command. *Set up the terminal command* in the command palette goes
+straight to the setting.
+
+Your file manager can open a folder here too, with **Open in GitDesktop** in its
+{{secondaryclick}} menu:
+
+- **Windows** — right-click a folder or drive in File Explorer, or the empty space
+  inside one. On Windows 11, the entry is under **Show more options**.
+- **macOS** — {{secondaryclick}} a folder in Finder. The entry comes with the app. To
+  hide it, open System Settings and go to **Keyboard**, **Keyboard Shortcuts…**,
+  **Services**, **Files and Folders**.
+- **Linux** — right-click a folder in Dolphin, or the empty space inside one. In Thunar,
+  right-click a folder and look under **Send To**.
+
+On Windows and Linux, turn it on first: press **Turn on** beside **"Open in GitDesktop"
+in folder menus** in **Settings → General** (no admin rights needed). On Windows, the
+last page of the .exe installer has a box for it as well, **Add "Open in GitDesktop" to
+folder menus**. *Set up "Open in GitDesktop" in folder menus* in the command palette goes
+straight to the setting.
+
+Choose one folder at a time: with several selected, the entry is hidden, or a message
+asks you to choose one. If a dialog is open in GitDesktop, a message asks you to close it
+and choose the entry again. **Turn off** takes the entry out. On Linux, press it before
+you uninstall GitDesktop, or Dolphin may keep an entry that no longer works; on Windows,
+uninstalling takes it out for your account.
 
 ### Open links from GitHub
 
@@ -159,11 +183,12 @@ message offers to open the new one.
 
 ## Make a folder a repository
 
-Open a folder that isn't a repository yet, drop it on the window, or name it with
-\`gitdesktop open\`, and GitDesktop offers to make it one. Press **Create repository** and
-it opens with your files in **Changes**, uncommitted, except the ones Git ignores, so you
-choose what goes in the first commit. The dialog can also add a README and a
-\`.gitignore\`, unless the folder already has them.
+Open a folder that isn't a repository yet, drop it on the window, name it with
+\`gitdesktop open\`, or choose **Open in GitDesktop** in its {{secondaryclick}} menu,
+and GitDesktop offers to make it one. Press **Create repository** and it opens with your
+files in **Changes**, uncommitted, except the ones Git ignores, so you choose what goes in
+the first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
+already has them.
 
 There's no offer for a folder that holds other repositories (ones Git ignores don't
 count), your home folder, a whole drive, or a folder whose repository Git can't read. A
@@ -1015,9 +1040,13 @@ the last list up, with a line above it saying it couldn't refresh.
   present. On a large working tree that can take a while,
   and another GitDesktop action started meanwhile waits for it: if the discard is still
   going after ten seconds, that action stops with *A discard is still running — try
-  again when it finishes.* rather than landing partway through. On Windows, if any new
-  file Git lists sits behind a junction or other link, or has a path part ending in a dot,
-  a space, or \`.{GUID}\`, nothing is discarded and the message names that file.
+  again when it finishes.* rather than landing partway through. On Windows, a junction (a
+  link to another folder) that stands where Git puts something else back, or whose files
+  Git lists as new, is removed as a link, and the folder it leads to keeps its files. A
+  junction that Git tracks files through stays, and those files are put back where they
+  are. If a new file sits behind such a junction or any other link, or has a path part
+  ending in a dot, a space, or \`.{GUID}\`, nothing is discarded and the message names
+  that file.
 
 ## The diff viewer
 
@@ -2076,20 +2105,25 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
 - **Rename** a worktree to move its folder to a new name in place; its branch is unchanged.
 - **Lock** a worktree (with an optional reason) so it won't be pruned, renamed, or
   removed: renaming needs an unlock first, and deleting asks for a forced confirmation.
-  Useful for one on a removable or network drive; **Unlock** to undo.
+  Useful for one on a removable or network drive; **Unlock** to undo. While that drive
+  is away, opening the repository keeps an unlocked worktree too, but opening the branch
+  menu, **Clean up branches…** or **Worktrees…**, or an action on a branch or worktree,
+  can make GitDesktop forget it for good.
 - **Delete** a worktree to remove its folder; its branch is kept. The dialog offers to
   **archive that branch after the worktree is removed**, so a branch you're finished with
   drops into the "Archived" section on its own (offered whenever the worktree is on a
   branch other than the default one that isn't already archived — the dialog says so when
   it is). If you check the branch out again before the removal finishes, it stays
   unarchived. A worktree with uncommitted changes, or a locked one, asks before
-  force-removing. One that has another worktree in its folder, or that holds another
-  worktree's Git data, isn't removed, by force either: the message names that other one
-  and says what to do with it first. Removing a worktree can take a few minutes, and you
-  can close the dialog and carry on: the removal keeps a line at the top of the repository
-  view until it finishes, its row here reads **Removing…**, and the actions held while it
-  runs say *removal in progress*. It runs to completion once started, so there's nothing
-  to cancel. The main workspace, and whichever worktree you're currently in, can't be
+  force-removing. A folder that Git no longer lists as a worktree asks as well if it still
+  holds files, and it is left alone if another Git checkout is in its place. A worktree
+  that has another worktree in its folder, or that holds another worktree's Git data,
+  isn't removed, by force either: the message names that other one and says what to do
+  with it first. Removing a worktree can take a few minutes, and you can close the dialog
+  and carry on: the removal keeps a line at the top of the repository view until it
+  finishes, its row here reads **Removing…**, and the actions held while it runs say
+  *removal in progress*. It runs to completion once started, so there's nothing to
+  cancel. The main workspace, and whichever worktree you're currently in, can't be
   renamed or deleted — switch away first. A locked worktree can't be renamed until you
   unlock it.
 
@@ -2127,8 +2161,9 @@ heads the menu; {{key:shift+f10}} or the Menu key opens that menu on the
 highlighted row. If the worktree has been removed or can't be opened, the main
 workspace opens. The row of the repository you're already in still opens its
 main workspace, and opening a repository any other way (such as the folder
-picker, dropping a folder on the window, the terminal command, a submodule,
-cloning, My work, or picking a worktree) goes where you chose.
+picker, dropping a folder on the window, the terminal command, a folder's
+{{secondaryclick}} menu, a submodule, cloning, My work, or picking a worktree)
+goes where you chose.
 
 ### Worktrees in the branch switcher
 
@@ -2278,6 +2313,17 @@ then run it again. Where Git has to run the whole pull itself (with a remote set
 fetch straight into your local branches, say), the check covers your upstream branch as it
 was last fetched, and commits that arrive during that pull aren't checked. No stash prompt
 appears for this, because the stash GitDesktop makes leaves ignored files where they are.
+
+On Windows, GitDesktop also looks for junctions, which are links to another folder. Where
+a branch, commit or stash has files in the place of a junction, Git can empty the folder
+the junction leads to. So before a switch, merge, pull, rebase, cherry-pick, revert,
+reset, stash, pull request checkout or submodule update that would do so, GitDesktop stops
+and names the junction and that folder, and your branch and files stay as they are. If
+only the submodules of a finished pull are in the way, the message says that the pull is
+done. A junction that Git already tracks files through stops nothing as long as those
+files stay tracked, unless you stash a new file that sits behind it. Delete the junction
+itself, not the folder it leads to, then run it again. **Discard** removes only the
+junction and goes on.
 
 When your Git settings choose a subtree merge (\`pull.twohead\`, or a subtree strategy or
 option in the branch's merge options), GitDesktop can't tell which files that merge would
@@ -3649,7 +3695,9 @@ An approval is for one commit. When the PR's branch moves to another one, after 
 commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
 above the buttons names the commit that was approved, and **Merge** waits until you press
 **Approve** again or the branch is back on that commit. An approval from an older
-GitDesktop version doesn't name a commit, so it asks for a new one too.
+GitDesktop version doesn't name a commit, so it asks for a new one too. Approvals also
+end when GitDesktop has to save your local pull requests again because their file was
+damaged or lost.
 
 A local PR can change elsewhere while you have it open, in another GitDesktop
 window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**
@@ -6530,10 +6578,11 @@ Sections:
   overridable per PR; pairs with *Review draft PRs when created* so a draft's automated
   first review waits until it's marked ready), **fetch link previews** (the title,
   description, and image behind a link in a rendered body; off leaves the card showing
-  the destination alone), **open GitHub's "Open with GitHub Desktop" links** (off by
-  default; see *Getting started*), and privacy options. If changes made offline are still
-  waiting to send, quitting from the tray or closing the window with the tray option off
-  asks before discarding them.
+  the destination alone), **"Open in GitDesktop" in folder menus** (on Windows and Linux,
+  off by default; see *Getting started*), **open GitHub's "Open with GitHub Desktop"
+  links** (off by default; see *Getting started*), and privacy options. If changes made
+  offline are still waiting to send, quitting from the tray or closing the window with the
+  tray option off asks before discarding them.
 
 ## Theme, zoom and sidebar tabs
 
