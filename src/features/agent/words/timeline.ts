@@ -467,11 +467,16 @@ export const FULL_HELP: Record<Isolation, string> = {
   unknown: "It never asks.",
 };
 
-const READ_ONLY: Record<Exclude<Access, "edit">, string> = {
-  research: "Research reads your files and the web. It changes nothing.",
-  plan: "Plan reads your files. It changes nothing.",
+const READS: Record<Exclude<Access, "edit">, string> = {
+  research: "Research reads your files and the web.",
+  plan: "Plan reads your files.",
   unknown: "",
 };
+
+/** An opencode that can't ask runs one turn at a time: its settings and plugins can turn tools
+ *  back on there, so nothing is promised for it. */
+const mayChange = (agent: Agent, approvals: boolean): boolean =>
+  agent === "opencode" && !approvals;
 
 /** What decides, beside the permission, what runs without asking. */
 export interface PermissionPlace {
@@ -507,7 +512,12 @@ export function choicesHelp(
   agent: Agent = "unknown",
   approvals = true,
 ): string {
-  if (access !== "edit") return READ_ONLY[access];
+  if (access !== "edit") {
+    const reads = READS[access];
+    return reads && !mayChange(agent, approvals)
+      ? `${reads} It changes nothing.`
+      : reads;
+  }
   const how = permissionHelp(permission, {
     isolation,
     agent,

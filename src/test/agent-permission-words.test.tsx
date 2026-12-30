@@ -7,7 +7,7 @@ import { checkoutHold } from "@/features/agent/composer/isolation";
 import { detailOf } from "@/features/agent/composer/Permission";
 import type { Agent, Permission, Workspace } from "@/features/agent/contract";
 import { PERMISSION_LABEL } from "@/features/agent/words/copy";
-import { permissionHelp } from "@/features/agent/words/timeline";
+import { choicesHelp, permissionHelp } from "@/features/agent/words/timeline";
 import names from "../../src-tauri/src/live/fixtures/permission-names.json";
 import {
   answer,
@@ -159,6 +159,84 @@ describe("the line under the form", () => {
     expect(
       screen.getByText(`Edit works in your own files. ${line}`),
     ).toBeVisible();
+  });
+});
+
+describe("what Research and Plan promise", () => {
+  const READS = {
+    Research: "Research reads your files and the web.",
+    Plan: "Plan reads your files.",
+  };
+  const PROMISE = "It changes nothing.";
+  const LEVELS = ["Research", "Plan"] as const;
+
+  it.each([
+    ["opencode", false, ""],
+    ["opencode", true, ` ${PROMISE}`],
+    ...(["claude", "codex", "copilot", "antigravity"] as const).flatMap(
+      (agent) =>
+        [
+          [agent, false, ` ${PROMISE}`],
+          [agent, true, ` ${PROMISE}`],
+        ] as const,
+    ),
+  ] as const)(
+    "in the form, with %s where asking is %s",
+    async (agent, approvals, promise) => {
+      fake.answers.agentCapabilities = able({ approvals });
+      const { user } = await form(agent);
+      for (const level of LEVELS) {
+        await press(user, level);
+        expect(screen.getByText(`${READS[level]}${promise}`)).toBeVisible();
+      }
+    },
+  );
+
+  it("stays in the form while nothing is known yet", async () => {
+    delete fake.answers.agentCapabilities;
+    const { user } = await form("opencode");
+    await press(user, "Plan");
+    expect(screen.getByText(`${READS.Plan} ${PROMISE}`)).toBeVisible();
+  });
+
+  it.each([
+    ["opencode", false, ""],
+    ["opencode", true, ` ${PROMISE}`],
+    ["claude", false, ` ${PROMISE}`],
+    ["claude", true, ` ${PROMISE}`],
+  ] as const)(
+    "in a session's menu, with %s where asking is %s",
+    async (agent, approvals, promise) => {
+      const capabilities = able({ approvals });
+      fake.answers.agentCapabilities = capabilities;
+      const { user } = await drawComposer([
+        session("a", {
+          record: { agent },
+          turns: [turn("t1", { agent })],
+          capabilities,
+        }),
+      ]);
+      await user.click(button(/^What the agent may do/));
+      const rows = await screen.findAllByRole("menuitemradio");
+      expect(rows.map((one) => one.textContent)).toEqual([
+        ...LEVELS.map((level) => `${level}${READS[level]}${promise}`),
+        "EditIt can change files.",
+      ]);
+    },
+  );
+
+  it("is nothing for a level it doesn't know", () => {
+    for (const approvals of [true, false])
+      expect(
+        choicesHelp(
+          "unknown",
+          "none",
+          "unknown",
+          "host",
+          "opencode",
+          approvals,
+        ),
+      ).toBe("");
   });
 });
 
