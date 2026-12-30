@@ -1127,6 +1127,9 @@ in a `gap-1.5` row), then undo each at the breakpoint; the diff header's languag
 picker (`DiffSurface.tsx`) is the reference, and `expectStaysInFlow`
 (`src/test/narrow-layout.ts`) pins a wrapper. A button label that folds to
 `sr-only` beside a short visible copy is fine: it passed the same Safari test.
+Test scroll and focus rules in WebKit too, at 85%, 90%, 110% and 125% zoom: it
+cuts scroll positions to whole pixels under zoom and has no scroll anchoring, so
+jsdom and Chromium pass code that moves the reader's place on macOS.
 An element never answers its own container query, so a named container that folds
 its own gap or padding does it on an inner row (`RepoHeader.tsx`).
 Text beside buttons in a wrapping row takes a minimum width, and the buttons sit

@@ -40,6 +40,9 @@ paths:
   never `.mutate(vars, { onSuccess })` — react-query drops per-call callbacks on unmount.
 - Open-transition resets ride `useSeedOnOpen` — a bare `if (open)` effect re-fires when a
   hidden `<Activity>` tab re-mounts on show.
+- Test scroll and focus rules in WebKit too, at 85%, 90%, 110% and 125% zoom: it cuts scroll
+  positions to whole pixels under zoom and has no scroll anchoring, so jsdom and Chromium
+  pass code that moves the reader's place on macOS.
 - Docs-sync rides the same change: site capabilities → help `content.ts` →
   `changelog.d/` fragment (never hand-edit CHANGELOG.md's Unreleased); the README
   only for a headline capability or a setup, requirements or AI-configuration change.
