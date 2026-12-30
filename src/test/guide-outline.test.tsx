@@ -7,6 +7,7 @@ import {
   GUIDE_BLOCK_SELECTOR,
   GUIDE_HEADING_SELECTOR,
   type GuidePageText,
+  nestHeadings,
   readGuidePage,
 } from "@/features/help/guide-outline";
 import { resolveBody } from "@/features/help/resolve-body";
@@ -113,6 +114,24 @@ describe("a page's outline against the page as drawn", () => {
     const page = expectMatchesDrawn(resolveBody(body, ai, bindings));
     expect(page.title).not.toBe("");
     expect(page.blocks.length).toBeGreaterThan(0);
+    // The outline's entries and the reader's place go by a heading's text.
+    const texts = page.headings.map((h) => h.text);
+    expect(texts.filter((t, i) => texts.indexOf(t) !== i)).toEqual([]);
+  });
+});
+
+describe("the outline's nesting", () => {
+  it.each([
+    ["none", [], []],
+    ["level 2 alone", [2, 2], ["0:", "1:"]],
+    ["level 3 under the last level 2", [2, 3, 3, 2, 3], ["0:1,2", "3:4"]],
+    ["level 3 before any level 2", [3, 3, 2, 3], ["0:", "1:", "2:3"]],
+  ])("%s", (_, levels, nested) => {
+    expect(
+      nestHeadings(
+        levels.map((level, i) => ({ level: level as 2 | 3, text: `H${i}` })),
+      ).map(({ heading, under }) => `${heading}:${under}`),
+    ).toEqual(nested);
   });
 });
 

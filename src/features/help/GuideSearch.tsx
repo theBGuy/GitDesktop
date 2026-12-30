@@ -20,7 +20,6 @@ import {
 import { hasChordModifier, isImeKeydown } from "@/lib/hotkeys/binding";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import type { ActionId } from "@/lib/hotkeys/registry";
-import { queryTokens } from "@/lib/hotkeys/search";
 import { keepNonRowPressOffList } from "@/lib/list-keyboard-nav";
 import { revealRow } from "@/lib/stores/list-scroll";
 import { cn } from "@/lib/utils";
@@ -28,8 +27,10 @@ import type { GuideNavGroup } from "./guide-groups";
 import { readGuidePage } from "./guide-outline";
 import {
   buildGuideIndex,
+  GUIDE_QUERY_LIMIT,
   type GuideResult,
   type GuideTarget,
+  guideTokens,
   markParts,
   searchGuide,
 } from "./guide-search";
@@ -57,14 +58,14 @@ export function useGuideSearch({
 }) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const [focused, setFocused] = useState(false);
+  const [hasFocused, setHasFocused] = useState(false);
 
-  const tokens = queryTokens(query);
+  const tokens = guideTokens(query);
   // Spaces and hyphens alone search for nothing.
   const searching = tokens.length > 0;
   // Reading every page takes tens of milliseconds, so it waits for the field's
   // first focus.
-  const needed = focused || searching;
+  const needed = hasFocused || searching;
   const index = useMemo(
     () =>
       needed
@@ -135,7 +136,7 @@ export function useGuideSearch({
     activeId: active < 0 ? undefined : `guide-result-${active}`,
     open,
     onKeyDown,
-    onFocus: () => setFocused(true),
+    onFocus: () => setHasFocused(true),
   };
 }
 
@@ -157,11 +158,12 @@ export function GuideSearchField({ search }: { search: GuideSearch }) {
   return (
     <InputGroup className="h-7" onKeyDown={findFromFilter}>
       <InputGroupAddon>
-        <MagnifyingGlassIcon className="size-3.5" />
+        <MagnifyingGlassIcon />
       </InputGroupAddon>
       <InputGroupInput
         ref={inputRef}
         value={search.query}
+        maxLength={GUIDE_QUERY_LIMIT}
         onChange={(e) => search.setText(e.target.value)}
         onKeyDown={search.onKeyDown}
         onFocus={search.onFocus}
@@ -283,8 +285,9 @@ export function GuideSearchResults({ search }: { search: GuideSearch }) {
               onClick={() => search.open(result)}
               className={cn(
                 "mx-auto block w-full max-w-2xl border-b px-6 py-2 text-left text-xs break-words",
+                // The ring says it without color alone, as focus is in the field.
                 i === active
-                  ? "bg-accent text-accent-foreground"
+                  ? "bg-accent text-accent-foreground ring-2 ring-ring ring-inset"
                   : "hover:bg-muted/60",
               )}
             >

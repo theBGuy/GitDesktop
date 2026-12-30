@@ -30,8 +30,9 @@ export interface GuidePageHandle {
 }
 
 /** The heading a jump named, which the end of the page can keep from reaching the
- *  top. A scroll or another heading list ends the hold; a layout that takes its
- *  target out of view only pauses it. */
+ *  top. A scroll ends the hold; a layout that takes its target out of view only
+ *  pauses it. New text replaces every element, so the old target is never in view
+ *  again and its index is not read. */
 interface Hold {
   heading: number;
   /** What the jump landed on; a block's heading can be far above it. */
@@ -40,8 +41,6 @@ interface Hold {
   top: number;
   /** The layout `top` was read in. */
   layout: string;
-  /** What `heading` indexes: another list ends the hold. */
-  headings: GuideHeading[];
 }
 
 /** The sizes that change when the text re-wraps or the pane is resized. */
@@ -80,6 +79,13 @@ function inView(scroller: HTMLElement, el: Element): boolean {
   return at.bottom > box.top && at.top < box.bottom;
 }
 
+/** Whether all of `part` is in the pane's view. */
+function allInView(scroller: HTMLElement, part: Element | Range): boolean {
+  const box = scroller.getBoundingClientRect();
+  const at = part.getBoundingClientRect();
+  return at.top >= box.top && at.bottom <= box.bottom;
+}
+
 /** The text from `heading` to the next one, or to its end: where it starts,
  *  below the pane's top, and its height. Null for a heading that isn't there. */
 function stretchOf(scroller: HTMLElement, heading: number) {
@@ -97,18 +103,24 @@ function stretchOf(scroller: HTMLElement, heading: number) {
   };
 }
 
-/** Where the pane's top is in the text; `reading` is what headingAtTop gave. */
+/** Where the pane's top is in the text; `reading` is what headingAtTop gave and
+ *  `held` the hold whose target is in view. */
 function placeOf(
   scroller: HTMLElement,
   page: string,
   headings: GuideHeading[],
   reading: number,
+  held: Hold | null,
 ): GuidePlace {
   const stretch = stretchOf(scroller, reading);
   return {
     page,
     heading: headings[reading]?.text ?? null,
     through: stretch && stretch.height > 0 ? -stretch.top / stretch.height : 0,
+    // A hold on a block or a title names no heading that was jumped to.
+    jumped: held?.el.matches(GUIDE_HEADING_SELECTOR)
+      ? headings[held.heading].text
+      : null,
   };
 }
 
@@ -166,40 +178,48 @@ export function GuidePage({
   // may have taken the outline out first, and the text has then re-wrapped.
   const placeRef = useRef<GuidePlace | null>(null);
 
+  function goTo(scroller: HTMLElement, el: Element) {
+    scroller.scrollTop +=
+      el.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      JUMP_GAP;
+  }
+
+  function hold(scroller: HTMLElement, el: Element, heading: number) {
+    holdRef.current = {
+      heading,
+      el,
+      top: scroller.scrollTop,
+      layout: layoutOf(scroller),
+    };
+  }
+
+  /** Reports the current heading, the held one while its target is in view, and
+   *  takes the place. */
+  function report(scroller: HTMLElement) {
+    const now = holdRef.current;
+    const held = now && inView(scroller, now.el) ? now : null;
+    const reading = headingAtTop(scroller);
+    placeRef.current = placeOf(scroller, page, headings, reading, held);
+    onCurrentChange(held?.heading ?? reading);
+  }
+
   function land(target: GuideTarget) {
     const scroller = scrollAreaViewport(rootRef.current);
     const main = scroller?.querySelector("main");
     if (!scroller || !main) return;
     const el = targetElement(main, target);
     if (target.kind === "title") scroller.scrollTop = 0;
-    else
-      scroller.scrollTop +=
-        el.getBoundingClientRect().top -
-        scroller.getBoundingClientRect().top -
-        JUMP_GAP;
+    else goTo(scroller, el);
     // A long block can hold the match below the pane's end.
     const match = target.kind === "block" ? drawnMatch(el, target.words) : null;
-    if (match) {
-      const box = scroller.getBoundingClientRect();
-      const at = match.getBoundingClientRect();
-      if (at.top < box.top || at.bottom > box.bottom)
-        scroller.scrollTop += at.top - box.top - box.height / 3;
+    if (match && !allInView(scroller, match)) {
+      const { top, height } = scroller.getBoundingClientRect();
+      scroller.scrollTop +=
+        match.getBoundingClientRect().top - top - height / 3;
     }
-    const heading = target.kind === "title" ? -1 : target.heading;
-    holdRef.current = {
-      heading,
-      el,
-      top: scroller.scrollTop,
-      layout: layoutOf(scroller),
-      headings,
-    };
-    placeRef.current = placeOf(
-      scroller,
-      page,
-      headings,
-      headingAtTop(scroller),
-    );
-    onCurrentChange(heading);
+    hold(scroller, el, target.kind === "title" ? -1 : target.heading);
+    report(scroller);
     // Focusable by script only, so it adds no Tab stop.
     if (el instanceof HTMLElement) el.tabIndex = -1;
     focusGuarded(el);
@@ -209,30 +229,23 @@ export function GuidePage({
     jumpTo: (heading) => land({ page, kind: "heading", heading }),
   }));
 
-  // Reports the current heading: the held one while its hold lasts and its target
-  // is in view. `moved` is a scroll; anything else is a new layout. A new layout
-  // can shift the offset without the user, and that scroll event comes before the
-  // observer's, so the hold follows any offset that arrives with one. The target
-  // can be out of view then: for one report while the window folds, or because
-  // find scrolled in the commit that changed the layout.
+  // `moved` is a scroll; anything else is a new layout. A new layout can shift the
+  // offset without the user, and that scroll event comes before the observer's, so
+  // the hold follows any offset that arrives with one. Its target can be out of
+  // view then: for one report while the window folds, or because find scrolled in
+  // the commit that changed the layout.
   const readCurrent = useEffectEvent(
     (scroller: HTMLElement, moved: boolean) => {
-      const reading = headingAtTop(scroller);
-      placeRef.current = placeOf(scroller, page, headings, reading);
-      const hold = holdRef.current;
-      if (hold !== null && hold.headings === headings) {
+      const held = holdRef.current;
+      if (held) {
         const layout = layoutOf(scroller);
-        if (!moved || layout !== hold.layout) {
-          hold.top = scroller.scrollTop;
-          hold.layout = layout;
+        if (!moved || layout !== held.layout) {
+          held.top = scroller.scrollTop;
+          held.layout = layout;
         }
-        if (Math.abs(scroller.scrollTop - hold.top) <= 1) {
-          onCurrentChange(inView(scroller, hold.el) ? hold.heading : reading);
-          return;
-        }
+        if (Math.abs(scroller.scrollTop - held.top) > 1) holdRef.current = null;
       }
-      holdRef.current = null;
-      onCurrentChange(reading);
+      report(scroller);
     },
   );
 
@@ -247,12 +260,22 @@ export function GuidePage({
     // place in this same commit, and that is what starts this one at the top.
     const place = useUiStore.getState().guidePlace;
     if (place?.page !== page) return;
-    const heading = headings.findIndex((h) => h.text === place.heading);
+    const indexOf = (text: string | null) =>
+      headings.findIndex((h) => h.text === text);
+    const reading = indexOf(place.heading);
     // A heading that is gone leaves the page at its top.
-    if (heading === -1 && place.heading !== null) return;
-    const stretch = stretchOf(scroller, heading);
+    const stretch =
+      reading === -1 && place.heading !== null
+        ? null
+        : stretchOf(scroller, reading);
     if (stretch)
       scroller.scrollTop += stretch.top + place.through * stretch.height;
+    const jumped = indexOf(place.jumped);
+    const el = scroller.querySelectorAll(GUIDE_HEADING_SELECTOR)[jumped];
+    if (!el) return;
+    // A lower window can cut it off where the taller one showed it.
+    if (!allInView(scroller, el)) goTo(scroller, el);
+    hold(scroller, el, jumped);
   });
 
   useLayoutEffect(() => {

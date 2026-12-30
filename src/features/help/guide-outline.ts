@@ -29,6 +29,25 @@ export interface GuidePageText {
   blocks: GuideBlock[];
 }
 
+/** A heading in the outline, by its index, with the level 3 ones nested in it. */
+export interface GuideOutlineItem {
+  heading: number;
+  under: number[];
+}
+
+/** The outline's nesting: a level 3 heading goes under the level 2 one before
+ *  it, and stands alone without one. */
+export function nestHeadings(headings: GuideHeading[]): GuideOutlineItem[] {
+  const items: GuideOutlineItem[] = [];
+  for (const [heading, { level }] of headings.entries()) {
+    const above = items.at(-1);
+    if (level === 3 && above && headings[above.heading].level === 2)
+      above.under.push(heading);
+    else items.push({ heading, under: [] });
+  }
+  return items;
+}
+
 /** The option `<Markdown>` parses with, so both split a body into the same blocks. */
 const marked = new Marked({ gfm: true });
 

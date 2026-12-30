@@ -4,6 +4,7 @@ import { guideNav } from "@/features/help/guide-groups";
 import { readGuidePage } from "@/features/help/guide-outline";
 import {
   buildGuideIndex,
+  GUIDE_QUERY_LIMIT,
   type GuideIndex,
   markParts,
   matchIn,
@@ -225,6 +226,20 @@ A quoll.`,
     ).toEqual(["Repo and repositories", "Repositories"]);
   });
 
+  it("a page by words spread over its label and its title", () => {
+    expect(allMatches(small, "stashes aside", "x").map((r) => r.title)).toEqual(
+      ["Stashes"],
+    );
+  });
+
+  it("nothing by the mark that joins a row's path", () => {
+    expect(allMatches(small, "·", "branches")).toEqual([]);
+    const index = pages({ Lens: "# The lens\n\n## Fork · Upstream" });
+    expect(allMatches(index, "·", "lens").map((r) => r.title)).toEqual([
+      "Fork · Upstream",
+    ]);
+  });
+
   it("a page whose title is its label, with no context", () => {
     const index = pages({ Tasks: "# Tasks\n\nRun a script." });
     expect(allMatches(index, "tasks", "tasks")[0].context).toBe("");
@@ -237,6 +252,41 @@ A quoll.`,
       { text: "Re-run", hit: true },
       { text: " checks", hit: false },
     ]);
+  });
+});
+
+describe("a very long query", () => {
+  it("is searched by its start alone, and throws nothing", () => {
+    const [found] = allMatches(
+      pages({ Git: `# G\n\n${"git ".repeat(80)}` }),
+      "git ".repeat(2000),
+      "git",
+    );
+    expect(found.title).toBe("Git");
+    // What the cut leaves out needs no match, and no row carries it.
+    const [row, ...more] = allMatches(
+      small,
+      `${"rebasing ".repeat(30)}zebra`,
+      "branches",
+    );
+    expect(more).toEqual([]);
+    expect(row.target).toHaveProperty(
+      "words",
+      queryTokens("rebasing ".repeat(30).slice(0, GUIDE_QUERY_LIMIT)),
+    );
+  });
+
+  it("may be cut inside a character", () => {
+    const emoji = String.fromCodePoint(0x1f600);
+    const text = "a".repeat(GUIDE_QUERY_LIMIT - 1) + emoji;
+    const [{ target }] = allMatches(
+      pages({ P: `# P\n\n${text} b` }),
+      text,
+      "p",
+    );
+    const words = "words" in target ? target.words : [];
+    expect(words.join("")).toHaveLength(GUIDE_QUERY_LIMIT);
+    expect(markParts(text, words)).toEqual([{ text, hit: true }]);
   });
 });
 
@@ -490,6 +540,7 @@ describe("the excerpt", () => {
       "edit",
       /^…Go on[.]( filler)+…$/,
     ],
+    ["**Re**base is one word.", "re", "…base is one word."],
     ["**Stash it.**", "stash", null],
     ["**Stash it**.", "stash", null],
   ])("is what follows a lead that holds the match: %j", (body, query, text) => {
@@ -517,6 +568,7 @@ describe("the excerpt", () => {
     ["**Name** it now, please.", "please", "…it now, please."],
     ["**Rebase**: moves commits.", "commits", "…moves commits."],
     ["**Re**base is one word.", "base", "…base is one word."],
+    ["**Re**base is one word.", "word", "…base is one word."],
     ["**Push** — the outbound one.", "outbound", "…the outbound one."],
     ["**Push** - : · , . – now.", "now", "…now."],
     ["**Push**, then pull.", "pull", "…then pull."],
@@ -614,7 +666,8 @@ describe("over the real guide", () => {
       const [start, end] = matchIn(text, target.words) ?? [-1, -1];
       expect(start).toBeGreaterThanOrEqual(0);
       const lead = block?.lead?.length ?? 0;
-      const shown = (excerpt ?? "").replace(/^…|…$/g, "");
+      expect(excerpt).toMatch(/[a-z]/i);
+      const shown = (excerpt as string).replace(/^…|…$/g, "");
       if (end <= lead) {
         // It opens at its top: only marks stand between the lead and the preview.
         const after = text.slice(lead);

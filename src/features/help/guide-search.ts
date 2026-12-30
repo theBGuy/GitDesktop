@@ -33,8 +33,9 @@ export interface GuideResult {
 }
 
 interface GuideEntry {
-  /** What at least one token has to be in. */
-  own: string;
+  /** What at least one token has to be in. A page has two, its label and its
+   *  title: words may be spread over both, a phrase has to be inside one. */
+  own: string[];
   /** What the other tokens may be in as well. */
   around: string;
   lead: string | null;
@@ -61,8 +62,7 @@ export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
     });
     return [
       {
-        // The mark between keeps a phrase from running from one into the other.
-        own: `${label} · ${text.title}`,
+        own: [label, text.title],
         around: label,
         lead: null,
         title: label,
@@ -72,7 +72,7 @@ export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
       ...text.headings.map((h, heading): GuideEntry => {
         const parents = paths[heading].slice(0, -1);
         return {
-          own: h.text,
+          own: [h.text],
           around: [...parents, label].join(" "),
           lead: null,
           title: h.text,
@@ -85,7 +85,7 @@ export function buildGuideIndex(pages: GuideSearchPage[]): GuideIndex {
         // Without a lead the nearest heading, else the page, is the title.
         const above = b.lead ? path : path.slice(0, -1);
         return {
-          own: b.text,
+          own: [b.text],
           around: [...path, label].join(" "),
           lead: b.lead,
           title: b.lead ?? path.at(-1) ?? label,
@@ -107,6 +107,14 @@ const TIER: Record<GuideTarget["kind"], number> = {
   heading: 1,
   block: 2,
 };
+
+/** The longest query searched for, in UTF-16 units. One of some 1,500 words makes
+ *  a phrase pattern too large for the engine, which then throws. */
+export const GUIDE_QUERY_LIMIT = 200;
+
+/** The words searched for, and so the ones to mark. */
+export const guideTokens = (query: string) =>
+  queryTokens(query.slice(0, GUIDE_QUERY_LIMIT));
 
 /** `tokens` in a row: only white space and hyphens between two, and inside one
  *  only hyphens, which `queryTokens` dropped. "Sign-in" holds "sign in"; "pull
@@ -130,8 +138,8 @@ function distanceOf(
   inLead: boolean,
 ): number {
   // A match always has one token in its own text, so one alone tells nothing apart.
-  if (tokens.length === 1 || phrase.test(own)) return 0;
-  return matchesActionText(tokens, own, "") ||
+  if (tokens.length === 1 || own.some((s) => phrase.test(s))) return 0;
+  return matchesActionText(tokens, own.join(" "), "") ||
     (inLead && matchesActionText(tokens, lead ?? "", around))
     ? 1
     : 2;
@@ -148,15 +156,17 @@ export function searchGuide(
   openPageId: string,
   limit: number,
 ): { total: number; results: GuideResult[] } {
-  const tokens = queryTokens(query);
+  const tokens = guideTokens(query);
   if (tokens.length === 0) return { total: 0, results: [] };
   const phrase = phrasePattern(tokens);
   const found = index
-    .filter(
-      (e) =>
-        matchesActionText(tokens, e.own, e.around) &&
-        tokens.some((t) => matchesActionText([t], e.own, "")),
-    )
+    .filter(({ own, around }) => {
+      const text = own.join(" ");
+      return (
+        matchesActionText(tokens, text, around) &&
+        tokens.some((t) => matchesActionText([t], text, ""))
+      );
+    })
     .map((entry) => {
       const { lead, target } = entry;
       const inLead = tokens.some((t) => matchesActionText([t], lead ?? "", ""));
@@ -183,7 +193,7 @@ export function searchGuide(
     context: entry.context,
     excerpt:
       entry.target.kind === "block"
-        ? excerptOf(entry.own, entry.lead?.length ?? 0, tokens)
+        ? excerptOf(entry.own[0], entry.lead?.length ?? 0, tokens)
         : null,
     target:
       entry.target.kind === "block"
@@ -267,16 +277,13 @@ function excerptOf(
   tokens: string[],
 ): string | null {
   let [hitStart, hitEnd] = matchIn(text, tokens) ?? [0, 0];
-  let first = 0;
-  const space = text.indexOf(" ", leadLength);
   if (leadLength > 0 && hitEnd <= leadLength) {
-    first = space === -1 ? leadLength : space;
-    first += LOOSE_START.exec(text.slice(first))?.[0].length ?? 0;
-    if (!SOME_TEXT.test(text.slice(first))) return null;
-    hitStart = first;
-    hitEnd = first;
-  } else if (leadLength > 0 && hitStart >= leadLength)
-    first = space !== -1 && space < hitStart ? space : leadLength;
+    const after = text.slice(leadLength);
+    if (!SOME_TEXT.test(after)) return null;
+    hitStart = leadLength + (LOOSE_START.exec(after)?.[0].length ?? 0);
+    hitEnd = hitStart;
+  }
+  const first = hitStart >= leadLength ? leadLength : 0;
 
   let start = Math.min(hitStart - EXCERPT_BEFORE, text.length - EXCERPT_LENGTH);
   if (start <= first) start = first;

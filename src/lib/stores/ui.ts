@@ -200,6 +200,9 @@ export interface GuidePlace {
   /** How far the pane's top was from that heading to the next one, or to the end
    *  of the text, as a fraction. Below 0 while the heading is still under it. */
   through: number;
+  /** Text of the heading a jump went to, while it is held and in view: the end of
+   *  the page can keep it below the one being read. Null without one. */
+  jumped: string | null;
 }
 /** Total over {@link RepoTab}, so the runtime check below can't drift from the union. */
 const REPO_TAB_KEYS: Record<RepoTab, true> = {
@@ -2940,7 +2943,8 @@ export const useUiStore = create<UiState>()((set, get) => {
       if (
         now?.page === place.page &&
         now.heading === place.heading &&
-        now.through === place.through
+        now.through === place.through &&
+        now.jumped === place.jumped
       )
         return;
       set({ guidePlace: place });

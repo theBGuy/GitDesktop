@@ -1,6 +1,7 @@
 import { CaretDownIcon } from "@phosphor-icons/react";
 import {
   type FocusEvent,
+  Fragment,
   useId,
   useLayoutEffect,
   useRef,
@@ -10,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -18,11 +20,13 @@ import { clipTitleFromText } from "@/lib/clip-title";
 import { useRovingRows } from "@/lib/list-keyboard-nav";
 import { revealRow } from "@/lib/stores/list-scroll";
 import { cn } from "@/lib/utils";
-import type { GuideHeading } from "./guide-outline";
+import { type GuideHeading, nestHeadings } from "./guide-outline";
 
 const TITLE = "On this page";
 
 interface OutlineProps {
+  /** Entries are keyed by text, which a page never repeats: an index would hand a
+   *  focused entry another heading when Hide AI takes an earlier one out. */
   headings: GuideHeading[];
   /** Index of the heading being read; -1 before the first. */
   current: number;
@@ -44,20 +48,42 @@ export function GuideOutlineColumn({
   const titleId = useId();
   const navRef = useRef<HTMLElement>(null);
   const { onRowKeyDown, rowProps } = useRovingRows({
-    items: headings.map((_, i) => i),
-    rowKey: String,
+    items: headings.map((h) => h.text),
+    rowKey: (text) => text,
   });
 
   // An entry in focus stays in view, since Enter acts on it. As state, so that a
   // jump, which takes the focus along, changes both in one commit and moves the
-  // outline once, to the new entry.
+  // outline once, to the new entry. An entry removed with its focus sends no blur,
+  // hence the look at the document.
   const [focusInside, setFocusInside] = useState(false);
   useLayoutEffect(() => {
     const nav = navRef.current;
-    if (!nav || focusInside) return;
-    if (current === -1) nav.scrollTop = 0;
-    else revealRow(nav, nav.querySelector(`[data-row="${current}"]`));
-  }, [current, focusInside]);
+    if (!nav || (focusInside && nav.contains(document.activeElement))) return;
+    if (headings[current]) revealRow(nav, nav.querySelector("[aria-current]"));
+    else nav.scrollTop = 0;
+  }, [headings, current, focusInside]);
+
+  const entry = (i: number) => {
+    const { level, text } = headings[i];
+    return (
+      <button
+        type="button"
+        {...rowProps(text)}
+        aria-current={i === current ? "location" : undefined}
+        onClick={() => onJump(i)}
+        className={cn(
+          "block w-full border-l py-1 pr-2 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+          INDENT[level],
+          i === current
+            ? "border-primary font-medium text-primary"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        {text}
+      </button>
+    );
+  };
 
   return (
     <nav
@@ -75,24 +101,20 @@ export function GuideOutlineColumn({
       <p id={titleId} className="px-2.5 pb-1.5 text-xs font-semibold">
         {TITLE}
       </p>
-      {headings.map(({ level, text }, i) => (
-        <button
-          key={i}
-          type="button"
-          {...rowProps(i)}
-          aria-current={i === current ? "location" : undefined}
-          onClick={() => onJump(i)}
-          className={cn(
-            "block w-full border-l py-1 pr-2 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-            INDENT[level],
-            i === current
-              ? "border-primary font-medium text-primary"
-              : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {text}
-        </button>
-      ))}
+      <ul>
+        {nestHeadings(headings).map(({ heading, under }) => (
+          <li key={headings[heading].text}>
+            {entry(heading)}
+            {under.length === 0 ? null : (
+              <ul>
+                {under.map((i) => (
+                  <li key={headings[i].text}>{entry(i)}</li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ul>
     </nav>
   );
 }
@@ -144,6 +166,26 @@ export function GuideOutlineRow({
       ?.focus({ preventScroll: true });
   };
 
+  const entry = (i: number) => {
+    const { level, text } = headings[i];
+    return (
+      <DropdownMenuItem
+        key={text}
+        // The style keys on the attribute being there, so never `false`.
+        inset={level === 3 || undefined}
+        aria-current={i === current ? "location" : undefined}
+        className={cn(i === current && "font-semibold text-primary")}
+        onKeyDown={dropHeldActivation}
+        onClick={() => {
+          setPicked(true);
+          onJump(i);
+        }}
+      >
+        {text}
+      </DropdownMenuItem>
+    );
+  };
+
   return (
     <div className="shrink-0 border-b px-3 py-1">
       <DropdownMenu
@@ -184,23 +226,15 @@ export function GuideOutlineRow({
           onFocus={startOnCurrent}
           finalFocus={picked ? false : undefined}
         >
-          {headings.map(({ level, text }, i) => (
-            <DropdownMenuItem
-              key={i}
-              // The style keys on the attribute being there, so never `false`.
-              inset={level === 3 || undefined}
-              aria-current={i === current ? "location" : undefined}
-              className={
-                i === current ? "font-semibold text-primary" : undefined
-              }
-              onKeyDown={dropHeldActivation}
-              onClick={() => {
-                setPicked(true);
-                onJump(i);
-              }}
-            >
-              {text}
-            </DropdownMenuItem>
+          {nestHeadings(headings).map(({ heading, under }) => (
+            <Fragment key={headings[heading].text}>
+              {entry(heading)}
+              {under.length === 0 ? null : (
+                <DropdownMenuGroup aria-label={headings[heading].text}>
+                  {under.map(entry)}
+                </DropdownMenuGroup>
+              )}
+            </Fragment>
           ))}
         </DropdownMenuContent>
       </DropdownMenu>

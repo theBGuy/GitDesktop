@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GUIDE_SECTIONS } from "@/features/help/content";
-import { guideNav } from "@/features/help/guide-groups";
+import { GUIDE_GROUPS, guideNav } from "@/features/help/guide-groups";
 import { ORIGIN_PAGE, openingPage } from "@/features/help/guide-origin";
 import { type GuideOrigin, type RepoTab, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -39,6 +39,13 @@ describe("the page list's groups", () => {
     expect(
       groups.flatMap((g) => g.sections.map((s) => s.id)).toSorted(),
     ).toEqual(GUIDE_SECTIONS.map((s) => s.id).toSorted());
+  });
+
+  // guideNav would show a page the table leaves out, only in the wrong place.
+  it("name every shipped page once, and no other", () => {
+    expect(GUIDE_GROUPS.flatMap((g) => g.pages).toSorted()).toEqual(
+      GUIDE_SECTIONS.map((s) => s.id).toSorted(),
+    );
   });
 
   it("drop the AI group, header included, when its pages are hidden", () => {
@@ -98,7 +105,12 @@ describe("the opening page", () => {
   });
 
   it("is the one last left while it is visible", () => {
-    const place = { page: "ai", heading: "Providers", through: 0.4 };
+    const place = {
+      page: "ai",
+      heading: "Providers",
+      through: 0.4,
+      jumped: null,
+    };
     expect(openingPage(GUIDE_SECTIONS, "pulls", place).id).toBe("ai");
     expect(openingPage(noAi, "pulls", place).id).toBe("pull-requests");
   });
@@ -125,7 +137,12 @@ describe("where the guide was opened from", () => {
       repoName: "alpha",
       repoTab,
     });
-  const place = { page: "branches", heading: "Stash", through: 0.25 };
+  const place = {
+    page: "branches",
+    heading: "Stash",
+    through: 0.25,
+    jumped: null,
+  };
 
   it.each(tabs)("the %s tab", (tab) => {
     inRepo(tab);
@@ -236,6 +253,7 @@ describe("where the guide was opened from", () => {
       { through: 0 },
       { heading: null },
       { page: "history" },
+      { jumped: "Last" },
     ]) {
       const next = { ...place, ...change };
       st().setGuidePlace(next);
