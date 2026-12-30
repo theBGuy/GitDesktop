@@ -39,10 +39,10 @@ pull ends at this refusal.
 
 ## Two histories with no shared commit
 
-A merge starts from the newest commit both branches contain. Your history
-begins with your first commit. GitHub's begins with the commit it made because
-you asked for a README. Neither contains a single commit of the other, so
-there is nowhere to start, and `git merge-base` finds nothing:
+A merge starts from a commit that both branches contain. Your history begins
+with your first commit. GitHub's begins with the commit it made because you
+asked for a README. Neither contains a single commit of the other, so there
+is nowhere to start, and `git merge-base` finds nothing:
 
 ```sh
 $ git merge-base HEAD origin/main
@@ -67,9 +67,10 @@ such histories unless you say so; before that they merged whatever you named.
 ## Check what you'd be joining
 
 If `origin` points at the wrong repository (a typo in the URL, a template,
-another project of yours), that log lists commits and files you don't
-recognize, and a merge would fold that whole project into yours. Fix the URL
-and fetch again instead:
+another project of yours), that log lists commits and files you don't recognize,
+and a merge would fold that whole project into yours. The log can't tell two
+new repositories with the same files apart, though, so read the address too:
+`git remote -v` prints it. If it's the wrong one, fix it and fetch again:
 
 ```sh
 git remote set-url origin https://github.com/you/timesheet.git
@@ -183,7 +184,8 @@ or had pushed a commit that Kofi may not have fetched, start with the
 The rebase also deletes `config/dev.env` from your folder, because the new
 history doesn't track that file, so first copy it somewhere outside the
 repository. If the pull refuses because the file has uncommitted edits,
-`git restore --staged --worktree config/dev.env` clears them.
+take the [fresh clone][fresh] instead, which leaves the old folder and those
+edits as they are.
 
 ```sh
 $ git pull --rebase
@@ -209,7 +211,7 @@ Check two things before you push:
 ```sh
 $ git log --oneline origin/main..
 6493c41 (HEAD -> main) Export invoices as CSV
-$ git log --oneline origin/main.. -- config/dev.env
+$ git log --oneline origin/main.. -- ":(top)config/dev.env"
 $ git push
 To …/billing-api.git
    6fb1fa0..6493c41  main -> main
@@ -217,8 +219,9 @@ To …/billing-api.git
 
 The first command lists what you're about to push, which should be only your
 own commits. The second should print nothing, because any commit it lists
-carries the password file again. If either looks wrong, don't push, and take
-a [fresh clone][fresh] instead.
+carries the password file again. (`:(top)` makes it look from the top of the
+repository, whichever folder you're in.) If either looks wrong, don't push,
+and take a [fresh clone][fresh] instead.
 
 Then put your copy of `config/dev.env` back, where the new rule keeps
 it ignored. If the `config` folder held nothing else, the pull removed
@@ -251,14 +254,15 @@ git fetch ../billing-api main
 git cherry-pick c7b1f2e
 ```
 
-`c7b1f2e` is the old hash of the invoice export. Run `git log` in the old folder
-to find yours. If a rebase has just finished there, `main` no longer holds
-the old commits, so run `git branch before-rebase ORIG_HEAD` in that folder
-first. Then use `git log before-rebase`, and fetch `before-rebase` in place
-of `main`. You can list several hashes, oldest first, but pick only your own
-commits. The rewritten ones are in the new clone already, and the old first
-commit would bring the password back. If a pick stops on `config/dev.env`,
-run `git rm --cached config/dev.env`, then `git cherry-pick --continue`.
+`c7b1f2e` is the old hash of the invoice export. Run `git log` in the old
+folder to find yours. If a rebase has just finished there, `main` no longer
+holds the old commits, so run `git branch before-rebase ORIG_HEAD` in that
+folder first. Then use `git log before-rebase`, and fetch `before-rebase`
+in place of `main`. You can list several hashes, oldest first, but pick only
+your own commits, and leave out a bad merge. The rewritten ones are in the
+new clone already, and the old first commit would bring the password back. If
+a pick stops on `config/dev.env`, run `git rm --cached config/dev.env`, then
+`git cherry-pick --continue`, or `--skip` if nothing else was in that commit.
 
 For another branch, run `git switch -c feature --no-track origin/main` and
 fetch `feature` in place of `main`. If that branch was on the remote too, talk
@@ -278,10 +282,11 @@ prints `true`. You're most likely to meet one in CI, since `actions/checkout`
 fetches a single commit by default (`fetch-depth: 0` fetches everything).
 
 Fetching the full history fixes it: run `git fetch --unshallow origin main`,
-with the branch you're merging in place of `main`. Before you merge again,
-look at what the refused pull printed. If it showed `(forced update)`, the
-branch may have been rewritten, and merging would bring any replaced commits
-back. In that case, take a [fresh clone][fresh] without `--depth`.
+with the branch you're merging in place of `main`. Right after that, and
+before you merge again, `git log --oneline FETCH_HEAD..` should list only your
+branch's own commits. If older commits from `main` are in the list, `main`
+was rewritten, and merging would bring them back. In that case, take a [fresh
+clone][fresh] without `--depth`.
 
 `--allow-unrelated-histories` is the wrong fix here too. It merges against
 an empty starting point, so files the real merge combines cleanly come up as
@@ -304,7 +309,7 @@ setting in Git allows the join.
 
 Git doesn't refuse a rebase between unrelated histories, so **Pull with rebase**
 and **Rebase current branch…** stop to ask first. The question says how many
-commits would be replayed, and a pull's question also gives the upstream's URL.
+commits could be replayed, and a pull's question also gives the upstream's URL.
 
 After a rewrite like Kofi's, with the old tip still in the reflog, copy
 `config/dev.env` out and use **Pull with rebase**. It replays the commits you
