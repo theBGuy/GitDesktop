@@ -206,9 +206,9 @@ async function alreadyRepository(
 
 /**
  * Whether a request may show its offer; says why when it may not. An offer still waiting
- * leaves the page while this asks, since a terminal's `isCurrent` counts any open dialog
- * as a refusal, and comes back when the answer is no: it can belong to a newer request
- * than this one, whose folder took longer to check.
+ * leaves the page while this asks, since a launch request's `isCurrent` counts any open
+ * dialog as a refusal, and comes back when the answer is no: it can belong to a newer
+ * request than this one, whose folder took longer to check.
  */
 function mayOffer(
   path: string,
@@ -231,7 +231,7 @@ function mayOffer(
         duration: REFUSAL_TOAST_MS,
       }),
     );
-  // Never silent: a terminal command that gets its turn back counts on this first try
+  // Never silent: a launch request that gets its turn back counts on this first try
   // having named the folder.
   if (!isCurrent()) return refuse(() => sayRefused(path, check));
   waiting?.answer(null);

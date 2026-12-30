@@ -8,6 +8,9 @@ mod attachments;
 mod automation_claims;
 mod dependabot;
 mod error;
+#[cfg(any(target_os = "macos", test))]
+mod finder_service;
+mod folder_menu;
 mod forge;
 mod fsops;
 mod funding;
@@ -66,8 +69,13 @@ mod tray;
 use state::AppState;
 
 #[cfg(windows)]
+pub use folder_menu::{add_to_folder_menus, take_out_of_folder_menus};
+#[cfg(windows)]
 pub use github_links::give_links_back;
-pub use launch::{answer_terminal, forget_the_callers_repository, leave_the_appimage_mount};
+pub use launch::{
+    answer_terminal, forget_the_callers_repository, leave_the_appimage_mount,
+    leave_the_chosen_folder,
+};
 pub use mcp_server::agents::{is_helper_start, run_agents_server};
 pub use mcp_server::run_mcp_server;
 
@@ -148,6 +156,9 @@ pub fn run() {
                 // the in-window repo dropdown.
                 #[cfg(target_os = "macos")]
                 app_menu::setup_app_menu(app.handle())?;
+                // In a development build there is no bundle that Finder could read it from.
+                #[cfg(all(target_os = "macos", not(debug_assertions)))]
+                finder_service::offer(app.handle());
                 // On Windows, keep the managed MCP launcher copy fresh after an
                 // update — but only if it already exists (lazy: never-used ⇒
                 // never copied). Fire-and-forget so startup never blocks on the
@@ -162,11 +173,13 @@ pub fn run() {
                         terminal_command::refresh_if_present(&app);
                     });
                 }
-                // Our own entry for GitHub's links names this program, which may have moved.
+                // Our own entries, for GitHub's links and in the folder menus, name this
+                // program, which may have moved.
                 {
                     let app = app.handle().clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         github_links::refresh_if_on(&app);
+                        folder_menu::refresh_if_on(&app);
                     });
                 }
                 // Delete the npm cache that containers no longer mount. Fire-and-forget: it can
@@ -229,7 +242,8 @@ pub fn run() {
         .manage(AppState::default())
         .manage(launch::LaunchSlot::for_this_start())
         // Tauri's relaunch and the updater's installer both start the app again with
-        // these arguments, so a request typed once would come back after an update.
+        // these arguments, so a request typed once or a folder chosen in a menu would come
+        // back after an update.
         .manage(launch::without_arguments(tauri::Env::default()))
         .manage(pty::PtyState::default())
         .manage(store_lock_commands::StoreLockState::default())
@@ -880,6 +894,9 @@ pub fn run() {
             github_links::github_links_turn_on,
             github_links::github_links_turn_off,
             github_links::github_links_open_windows_settings,
+            folder_menu::folder_menu_status,
+            folder_menu::folder_menu_turn_on,
+            folder_menu::folder_menu_turn_off,
             fsops::open_in_terminal,
             fsops::open_with_program,
             fsops::detect_editors,

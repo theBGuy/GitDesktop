@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::launch_args::{
     hand_over_args, help_text, link_args, now, parse, read_record, resolve, version_line, Launch,
-    Record, HELP_HINT,
+    Record, Unusable, HELP_HINT,
 };
 
 /// The server can't run from here: it would hold the installed exe open, which blocks
@@ -83,13 +83,18 @@ fn decide(
     asked_at: u64,
     recorded_app: impl FnOnce() -> Record,
 ) -> Outcome {
+    let mistake = |unusable: &Unusable| refuse(format!("{}\n{HELP_HINT}", unusable.message()), 2);
     let parsed = parse(args);
     let args = match &parsed.launch {
         Launch::Help => return answer(help_text(false)),
         Launch::Version => return answer(version_line()),
         Launch::Mcp => return refuse(MCP_ELSEWHERE.to_owned(), 2),
-        Launch::Unusable(unusable) => {
-            return refuse(format!("{}\n{HELP_HINT}", unusable.message()), 2)
+        Launch::Unusable(unusable) => return mistake(unusable),
+        // The folder menus start the app itself, so here somebody typed their word, which
+        // counts only in front.
+        Launch::OpenChosen { .. } | Launch::ChosenNotUnicode { .. } => {
+            let word = args[0].to_string_lossy().into_owned();
+            return mistake(&Unusable::UnknownOption(word));
         }
         Launch::Start => Vec::new(),
         // Unread: the app says what is wrong with a link.
@@ -277,6 +282,22 @@ mod tests {
     fn a_mistake_in_the_arguments_names_the_help() {
         for (words, message) in [
             (&["--hepl"][..], "Unknown option --hepl."),
+            (
+                &["--from-folder-menu", "C:\\"],
+                "Unknown option --from-folder-menu.",
+            ),
+            (
+                &["--from-folder-menu"],
+                "Unknown option --from-folder-menu.",
+            ),
+            (
+                &["--from-folder-menu-not-unicode", "C:\\"],
+                "Unknown option --from-folder-menu-not-unicode.",
+            ),
+            (
+                &["--from-folder-menu-not-unicode"],
+                "Unknown option --from-folder-menu-not-unicode.",
+            ),
             (
                 &["open", "a", "b"],
                 "gitdesktop open takes one folder. Put a path with spaces in quotes.",

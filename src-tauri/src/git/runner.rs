@@ -908,6 +908,26 @@ pub async fn run_git_input(
         .exit_verdict()
 }
 
+/// The path that `rev-parse --show-toplevel` printed; empty when it printed none. Git adds one
+/// `\n` to the folder's own bytes, so anything more taken off or replaced could name another
+/// folder. On Windows, where no name can hold a line break, all of them go.
+pub(crate) fn toplevel_from(stdout: &[u8]) -> AppResult<String> {
+    let mut path = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    while let [rest @ .., b'\r' | b'\n'] = path {
+        if !cfg!(windows) {
+            return Err(AppError::Command(
+                "GitDesktop can't open a repository whose folder name ends in a line break.".into(),
+            ));
+        }
+        path = rest;
+    }
+    String::from_utf8(path.to_vec()).map_err(|_| {
+        AppError::Command(
+            "GitDesktop can't open a repository whose path isn't valid Unicode.".into(),
+        )
+    })
+}
+
 /// The working tree's toplevel for `repo_path`, which may be any directory
 /// inside it.
 ///
@@ -923,10 +943,7 @@ pub(crate) async fn worktree_toplevel(repo_path: &str) -> AppResult<String> {
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let stdout = out.stdout_lossy();
-    // Line endings ONLY: a trailing space can be part of the directory name, and
-    // `trim()` would strip it into a path that does not exist.
-    let toplevel = stdout.trim_end_matches(['\r', '\n']).to_string();
+    let toplevel = toplevel_from(&out.stdout)?;
     if toplevel.is_empty() {
         return Err(AppError::NotARepo(repo_path.to_string()));
     }
@@ -2657,6 +2674,55 @@ mod config_tests {
                 "x.rs: std::env::set_var",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod toplevel_tests {
+    use super::*;
+
+    #[test]
+    fn a_toplevel_is_the_printed_path_or_a_refusal() {
+        const LINE_BREAK: Result<&str, &str> =
+            Err("GitDesktop can't open a repository whose folder name ends in a line break.");
+        const NOT_UNICODE: Result<&str, &str> =
+            Err("GitDesktop can't open a repository whose path isn't valid Unicode.");
+        let everywhere: &[(&[u8], _)] = &[
+            (b"", Ok("")),
+            (b"\n", Ok("")),
+            (b"/a/work", Ok("/a/work")),
+            (b"/a/work\n", Ok("/a/work")),
+            (b"/a/work \n", Ok("/a/work ")),
+            (b"/a\n/work\n", Ok("/a\n/work")),
+            (b"/a/wo\r\nrk\n", Ok("/a/wo\r\nrk")),
+            (b"/a/caf\xc3\xa9\n", Ok("/a/caf\u{e9}")),
+            (b"/a/caf\xe9\n", NOT_UNICODE),
+            (b"/a/caf\xe9", NOT_UNICODE),
+        ];
+        let here: &[(&[u8], _)] = if cfg!(windows) {
+            &[
+                (b"\r\n", Ok("")),
+                (b"C:/a/work\r\n", Ok("C:/a/work")),
+                (b"C:/a/work\n\n", Ok("C:/a/work")),
+                (b"C:/a/work\r", Ok("C:/a/work")),
+            ]
+        } else {
+            &[
+                (b"/a/work\n\n", LINE_BREAK),
+                (b"/a/work\r\n", LINE_BREAK),
+                (b"/a/work\r", LINE_BREAK),
+                (b"/a/work\n\n\n", LINE_BREAK),
+            ]
+        };
+        for (stdout, want) in everywhere.iter().chain(here) {
+            let answer = toplevel_from(stdout);
+            let answer = match &answer {
+                Ok(path) => Ok(path.as_str()),
+                Err(AppError::Command(message)) => Err(message.as_str()),
+                Err(other) => panic!("{other:?}"),
+            };
+            assert_eq!(answer, *want, "{}", stdout.escape_ascii());
+        }
     }
 }
 

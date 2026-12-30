@@ -24,11 +24,14 @@ import {
   reserveRepoOpen,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
+import { FOLDER_MENU_STATUS_KEY } from "@/features/settings/FolderMenuRow";
 import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import type { LaunchRequest } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
+import type { Platform } from "@/lib/hotkeys/binding";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
+import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
 import {
   type AppSettings,
@@ -70,6 +73,7 @@ const h = vi.hoisted(() => {
     /** What a path's validation waits for, when a test holds it. */
     validating: new Map<string, Promise<void>>(),
     realCloneDialog: false,
+    platform: "linux" as Platform,
   };
 });
 const useBoot = () => useSyncExternalStore(h.subscribe, () => h.state.boot);
@@ -81,6 +85,12 @@ vi.mock("sonner", async (importOriginal) => ({
     info: vi.fn(),
     success: vi.fn(),
   }),
+}));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get platform() {
+    return h.platform;
+  },
 }));
 vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tauri-apps/api/event")>()),
@@ -370,6 +380,7 @@ beforeEach(() => {
   h.validating.clear();
   vi.mocked(addRecentRepo).mockClear();
   h.realCloneDialog = false;
+  h.platform = "linux";
   vi.mocked(loadSettings).mockReset();
   vi.mocked(loadSettings).mockImplementation(async () => settings());
   vi.mocked(toast.success).mockClear();
@@ -388,7 +399,11 @@ describe("a request that arrives while the app starts", () => {
     ["the tab load", { tabs: false }, { tabs: true }],
   ])("waits for %s", async (_name, before, after) => {
     h.setBoot(before);
-    h.take.mockResolvedValueOnce({ kind: "open", path: "/code/repo" });
+    h.take.mockResolvedValueOnce({
+      kind: "open",
+      path: "/code/repo",
+      origin: "terminal",
+    });
     mountApp();
     await waitFor(() =>
       expect(client.getQueryState(settingsKeys.settings)?.status).toBe(
@@ -407,7 +422,7 @@ describe("a request that arrives while the app starts", () => {
 
   describe.each<[string, LaunchRequest]>([
     ["clone", CLONE],
-    ["open", { kind: "open", path: "/code/asked" }],
+    ["open", { kind: "open", path: "/code/asked", origin: "terminal" }],
   ])("the %s request, with the settings read slow", (kind, request) => {
     /** Mounts with the request waiting; the returned call answers the read. */
     async function mountWaiting() {
@@ -646,11 +661,12 @@ async function handOffHeld(request: LaunchRequest) {
   await flush();
   return () => gate.settle();
 }
+const OPEN_X: LaunchRequest = { kind: "open", path: X, origin: "terminal" };
 /** Hands over `open X`, whose validation waits for the returned call. */
 async function requestX() {
   const gate = held<void>();
   h.validating.set(X, gate.promise);
-  await handOff({ kind: "open", path: X });
+  await handOff(OPEN_X);
   return () => gate.settle();
 }
 const toasts = () => vi.mocked(toast.success).mock.calls.map(([text]) => text);
@@ -715,7 +731,7 @@ const fill = (field: HTMLElement, value: string) =>
 it("a Clone dialog a terminal opened stays up over a repository picked after the command", async () => {
   h.realCloneDialog = true;
   await mountStarted();
-  await handOff({ kind: "open", path: X });
+  await handOff(OPEN_X);
   expect(useUiStore.getState()).toMatchObject({ view: "repo", repoPath: X });
   const answer = await handOffHeld(CLONE);
   const pick = reserveRepoOpen();
@@ -771,7 +787,7 @@ describe("a terminal's open still validating", () => {
 
   it("yields to a pick made while its request was still being taken", async () => {
     await mountStarted();
-    const answer = await handOffHeld({ kind: "open", path: X });
+    const answer = await handOffHeld(OPEN_X);
     const validating = held<void>();
     h.validating.set(X, validating.promise);
     const pick = reserveRepoOpen();
@@ -850,7 +866,7 @@ describe("a clone still running when its dialog closed", () => {
 
   it("yields to an open requested since that already landed", async () => {
     const finish = await cloneThenClose();
-    await handOff({ kind: "open", path: X });
+    await handOff(OPEN_X);
     expect(useUiStore.getState().repoPath).toBe(X);
     await finish();
     expect(useUiStore.getState().repoPath).toBe(X);
@@ -1043,7 +1059,7 @@ describe.each([
     it("yields to an open handed over before it finished and taken after", async () => {
       const finish = await start();
       await pressEscape();
-      const answer = await handOffHeld({ kind: "open", path: X });
+      const answer = await handOffHeld(OPEN_X);
       const land = holdRecents();
       await finish();
       expect(recorded(), "on its way").toEqual([FIRST]);
@@ -1059,7 +1075,7 @@ describe.each([
     it("gives way to an open taken once it had landed", async () => {
       const finish = await start();
       await pressEscape();
-      const answer = await handOffHeld({ kind: "open", path: X });
+      const answer = await handOffHeld(OPEN_X);
       await finish();
       expect(useUiStore.getState().repoPath).toBe(FIRST);
       await answer();
@@ -1093,7 +1109,7 @@ describe.each([
 
     it("opens past a request its own dialog refused", async () => {
       const finish = await start();
-      await handOff({ kind: "open", path: X });
+      await handOff(OPEN_X);
       expectRefused();
       await finish();
       expect(useUiStore.getState().repoPath).toBe(FIRST);
@@ -1423,6 +1439,47 @@ describe("a run that fails under the button that started it", () => {
   );
 });
 
+describe("set-up-folder-menus", () => {
+  const LABEL = 'Set up "Open in GitDesktop" in folder menus';
+  /** Whether the palette lists it: its rows are the actions available now. */
+  const isOffered = () =>
+    renderHook(useAvailableActions).result.current.has("set-up-folder-menus");
+
+  it.each(["windows", "linux"] as const)(
+    "opens Settings on the folder menus' row on %s",
+    async (on) => {
+      h.platform = on;
+      await mountStarted();
+      expect(isOffered()).toBe(true);
+      let ran = false;
+      act(() => {
+        ran = dispatchAction("set-up-folder-menus");
+      });
+      expect(ran).toBe(true);
+      expect(useUiStore.getState()).toMatchObject({
+        view: "settings",
+        settingsTarget: "general",
+        settingsAnchor: "folder-menus",
+      });
+    },
+  );
+
+  it("is no choice on a Mac, which has no such row", async () => {
+    h.platform = "mac";
+    await mountStarted();
+    expect(isOffered()).toBe(false);
+    expect(dispatchAction("set-up-folder-menus")).toBe(false);
+  });
+
+  it("ships unbound on every platform: a palette-only action", () => {
+    const action = ACTIONS.find((a) => a.id === "set-up-folder-menus");
+    if (action === undefined) throw new Error("no folder menus action");
+    expect(action.label).toBe(LABEL);
+    for (const mac of [true, false])
+      expect(resolveDefaultBinding(action, mac), `mac=${mac}`).toBeNull();
+  });
+});
+
 describe("set-up-github-links", () => {
   it.each([false, true])(
     'opens Settings on the "Open with GitHub Desktop" links with Hide AI %s',
@@ -1453,26 +1510,32 @@ describe("set-up-github-links", () => {
   });
 });
 
-it("asks who has the links again when the window gains focus, never when it loses it", async () => {
-  await mountStarted();
-  const read = vi.fn(async () => "status");
-  const stop = new QueryObserver(client, {
-    queryKey: GITHUB_LINKS_STATUS_KEY,
-    queryFn: read,
-  }).subscribe(() => undefined);
-  await flush();
-  expect(read).toHaveBeenCalledTimes(1);
-  act(() => h.windowFocus?.(false));
-  await flush();
-  expect(read, "focus lost").toHaveBeenCalledTimes(1);
-  act(() => h.windowFocus?.(true));
-  await flush();
-  expect(read, "focus gained").toHaveBeenCalledTimes(2);
-  stop();
-  act(() => h.windowFocus?.(true));
-  await flush();
-  expect(read, "nothing on screen shows it").toHaveBeenCalledTimes(2);
-});
+it.each([
+  { of: "who has the links", queryKey: GITHUB_LINKS_STATUS_KEY },
+  { of: "what the folder menus hold", queryKey: FOLDER_MENU_STATUS_KEY },
+])(
+  "asks $of again when the window gains focus, never when it loses it",
+  async ({ queryKey }) => {
+    await mountStarted();
+    const read = vi.fn(async () => "status");
+    const stop = new QueryObserver(client, {
+      queryKey,
+      queryFn: read,
+    }).subscribe(() => undefined);
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+    act(() => h.windowFocus?.(false));
+    await flush();
+    expect(read, "focus lost").toHaveBeenCalledTimes(1);
+    act(() => h.windowFocus?.(true));
+    await flush();
+    expect(read, "focus gained").toHaveBeenCalledTimes(2);
+    stop();
+    act(() => h.windowFocus?.(true));
+    await flush();
+    expect(read, "nothing on screen shows it").toHaveBeenCalledTimes(2);
+  },
+);
 
 describe("set-up-terminal-command", () => {
   it.each([false, true])(

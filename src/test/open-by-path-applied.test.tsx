@@ -1,5 +1,5 @@
-// The real open hook under a terminal's request: what `onApplied` reports and
-// when, and that a `"terminal"` open is a picker open in all but its tracking.
+// The real open hook under a terminal's or a folder menu's request: what `onApplied`
+// reports and when, and that such an open is a picker open in all but its tracking.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -116,11 +116,13 @@ beforeEach(() => {
   useUiStore.setState({ repoPath: null, openRepo: h.openRepo });
 });
 
-it("reports the repository opened, only once the switch lands", async () => {
+const SOURCES = ["terminal", "folder_menu"] as const;
+
+it.each(SOURCES)("reports a %s open, only once it lands", async (source) => {
   const onApplied = vi.fn();
   const open = renderOpen();
   await expect(
-    open(`${REPO.root}\\src\\`, "terminal", undefined, { onApplied }),
+    open(`${REPO.root}\\src\\`, source, undefined, { onApplied }),
   ).resolves.toBe(true);
   expect(opened()).toEqual([REPO.root]);
   expect(onApplied).not.toHaveBeenCalled();
@@ -128,7 +130,7 @@ it("reports the repository opened, only once the switch lands", async () => {
   landAll();
   expect(onApplied.mock.calls).toEqual([[REPO]]);
   expect(vi.mocked(track).mock.calls).toEqual([
-    [{ name: "repo_opened", properties: { source: "terminal" } }],
+    [{ name: "repo_opened", properties: { source } }],
   ]);
 });
 
@@ -199,11 +201,11 @@ it("reports nothing for an open a newer claim retired", async () => {
   expect(onApplied).not.toHaveBeenCalled();
 });
 
-it("says why a folder can't be made a repository, with nothing to repair", async () => {
+it.each(SOURCES)("says why a %s folder isn't offered", async (source) => {
   const onApplied = vi.fn();
   const open = renderOpen();
   await expect(
-    open("C:\\plain folder", "terminal", undefined, { onApplied }),
+    open("C:\\plain folder", source, undefined, { onApplied }),
   ).resolves.toBe(false);
   expect(vi.mocked(toast.error).mock.calls).toEqual([
     [
@@ -219,7 +221,7 @@ it("says why a folder can't be made a repository, with nothing to repair", async
   expect(onApplied).not.toHaveBeenCalled();
 });
 
-it("opens the folder named, never the worktree its repository was left in", async () => {
+it.each(SOURCES)("opens a %s folder, not its worktree", async (source) => {
   h.records = [
     {
       identity: `${REPO.root}/.git`,
@@ -229,7 +231,7 @@ it("opens the folder named, never the worktree its repository was left in", asyn
     },
   ];
   const open = renderOpen();
-  await open(REPO.root, "terminal");
+  await open(REPO.root, source);
   expect(opened()).toEqual([REPO.root]);
   expect(h.ready).not.toHaveBeenCalled();
   expect(h.addRecent.mock.calls).toEqual([

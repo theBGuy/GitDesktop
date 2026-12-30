@@ -107,10 +107,34 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, a command or a link
-from the last 15 seconds that was still waiting goes ahead, unless you've gone somewhere
-else in the app since. The Linux .deb and .rpm packages already include the command. *Set
-up the terminal command* in the command palette goes straight to the setting.
+decides what opens. If the notification's repository can't be opened, a command, a link
+or a folder menu's choice from the last 15 seconds that was still waiting goes ahead,
+unless you've gone somewhere else in the app since. The Linux .deb and .rpm packages
+already include the command. *Set up the terminal command* in the command palette goes
+straight to the setting.
+
+Your file manager can open a folder here too, with **Open in GitDesktop** in its
+{{secondaryclick}} menu:
+
+- **Windows** — right-click a folder or drive in File Explorer, or the empty space
+  inside one. On Windows 11, the entry is under **Show more options**.
+- **macOS** — {{secondaryclick}} a folder in Finder. The entry comes with the app. To
+  hide it, open System Settings and go to **Keyboard**, **Keyboard Shortcuts…**,
+  **Services**, **Files and Folders**.
+- **Linux** — right-click a folder in Dolphin, or the empty space inside one. In Thunar,
+  right-click a folder and look under **Send To**.
+
+On Windows and Linux, turn it on first: press **Turn on** beside **"Open in GitDesktop"
+in folder menus** in **Settings → General** (no admin rights needed). On Windows, the
+last page of the .exe installer has a box for it as well, **Add "Open in GitDesktop" to
+folder menus**. *Set up "Open in GitDesktop" in folder menus* in the command palette goes
+straight to the setting.
+
+Choose one folder at a time: with several selected, the entry is hidden, or a message
+asks you to choose one. If a dialog is open in GitDesktop, a message asks you to close it
+and choose the entry again. **Turn off** takes the entry out. On Linux, press it before
+you uninstall GitDesktop, or Dolphin may keep an entry that no longer works; on Windows,
+uninstalling takes it out for your account.
 
 GitHub's **Open with GitHub Desktop** button can open GitDesktop instead. Press **Turn
 on** beside **"Open with GitHub Desktop" links** in **Settings → General** (no admin
@@ -149,11 +173,12 @@ message offers to open the new one.
 
 ## Make a folder a repository
 
-Open a folder that isn't a repository yet, drop it on the window, or name it with
-\`gitdesktop open\`, and GitDesktop offers to make it one. Press **Create repository** and
-it opens with your files in **Changes**, uncommitted, except the ones Git ignores, so you
-choose what goes in the first commit. The dialog can also add a README and a
-\`.gitignore\`, unless the folder already has them.
+Open a folder that isn't a repository yet, drop it on the window, name it with
+\`gitdesktop open\`, or choose **Open in GitDesktop** in its {{secondaryclick}} menu,
+and GitDesktop offers to make it one. Press **Create repository** and it opens with your
+files in **Changes**, uncommitted, except the ones Git ignores, so you choose what goes in
+the first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
+already has them.
 
 There's no offer for a folder that holds other repositories (ones Git ignores don't
 count), your home folder, a whole drive, or a folder whose repository Git can't read. A
@@ -1949,8 +1974,9 @@ heads the menu; {{key:shift+f10}} or the Menu key opens that menu on the
 highlighted row. If the worktree has been removed or can't be opened, the main
 workspace opens. The row of the repository you're already in still opens its
 main workspace, and opening a repository any other way (such as the folder
-picker, dropping a folder on the window, the terminal command, a submodule,
-cloning, My work, or picking a worktree) goes where you chose.
+picker, dropping a folder on the window, the terminal command, a folder's
+{{secondaryclick}} menu, a submodule, cloning, My work, or picking a worktree)
+goes where you chose.
 
 A branch can only be checked out in one worktree at a time, so the list excludes branches
 already in use. The **branch switcher** knows this too, and every branch appears there
@@ -6142,10 +6168,11 @@ Sections:
   overridable per PR; pairs with *Review draft PRs when created* so a draft's automated
   first review waits until it's marked ready), **fetch link previews** (the title,
   description, and image behind a link in a rendered body; off leaves the card showing
-  the destination alone), **open GitHub's "Open with GitHub Desktop" links** (off by
-  default; see *Getting started*), and privacy options. If changes made offline are still
-  waiting to send, quitting from the tray or closing the window with the tray option off
-  asks before discarding them.
+  the destination alone), **"Open in GitDesktop" in folder menus** (on Windows and Linux,
+  off by default; see *Getting started*), **open GitHub's "Open with GitHub Desktop"
+  links** (off by default; see *Getting started*), and privacy options. If changes made
+  offline are still waiting to send, quitting from the tray or closing the window with the
+  tray option off asks before discarding them.
 - **Appearance** — pick a theme: **System** (follows your OS's light/dark setting),
   **Light**, **Dark**, or **Slate** (a softer, blue-gray dark). Applies as you pick it,
   and *Cycle theme* in the command palette steps through them. **Interface zoom**

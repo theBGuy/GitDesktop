@@ -1,9 +1,10 @@
-; The app gives "Open with GitHub Desktop" links back before it is deleted, or Windows would go
-; on starting it for them. An update keeps them, since a new version repairs its registration
-; and never makes one. So does a setup that removes the old version first: it runs this
-; uninstaller in place, under its own name, and any other uninstall runs from a renamed copy.
+; The app's start below gives "Open with GitHub Desktop" links back and takes "Open in GitDesktop"
+; out of the folder menus before the app is deleted, or Windows would go on starting it for them.
+; An update keeps both, since a new version repairs what is there and never makes it. So does a
+; setup that removes the old version first: it runs this uninstaller in place, under its own name,
+; and any other uninstall runs from a renamed copy.
 ; The template asks about a running app right after this. Asked here first, a Cancel leaves
-; the app and its links as they are.
+; the app, its links and its folder menu entry as they are.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
   ${AndIf} $EXEFILE != "uninstall.exe"
@@ -13,19 +14,64 @@
   !insertmacro GD_TAKE_DELETE_REQUEST
 !macroend
 
-; A setup that removed the old version can still be cancelled. If its window closes with no app
-; there, the program it carries gives the links back. NSIS calls .onGUIEnd for us; this hook is the
-; one place outside a section where the names below are defined.
+; Stands right before the template's finish page, which calls the two functions named here. It is
+; also the one place outside a section where the template's names are defined.
 !macro NSIS_HOOK_PREFINISHPAGE
+  ; Without this, a name the template no longer has may only give a warning.
+  !pragma warning push
+  !pragma warning error 6000
+  Var GdFolderMenuBox
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW GdShowFolderMenuBox
+  !define MUI_PAGE_CUSTOMFUNCTION_LEAVE GdLeaveFolderMenuBox
+
+  ; Offers what the app's own setting does, unticked because that is off by default. Once the entry
+  ; is there, taking it out is the setting's job, so there is no box. The page's own two stand at
+  ; 90u and 110u.
+  Function GdShowFolderMenuBox
+    StrCpy $GdFolderMenuBox ""
+    ReadRegStr $0 HKCU "Software\Classes\Directory\shell\GitDesktop.FolderMenu\command" ""
+    ${If} $0 == ""
+      ${NSD_CreateCheckbox} 120u 130u 195u 10u 'Add "Open in GitDesktop" to folder menus'
+      Pop $GdFolderMenuBox
+      SetCtlColors $GdFolderMenuBox "${MUI_TEXTCOLOR}" "${MUI_BGCOLOR}"
+      ; A themed box doesn't take its text color from SetCtlColors.
+      ${If} ${IsHighContrastModeActive}
+        System::Call 'UXTHEME::SetWindowTheme(p$GdFolderMenuBox,w" ",w" ")'
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+
+  ; The installed app writes the entry, so its shape is known in one place.
+  Function GdLeaveFolderMenuBox
+    ${If} $GdFolderMenuBox != ""
+      ${NSD_GetState} $GdFolderMenuBox $0
+      ${If} $0 = ${BST_CHECKED}
+        ClearErrors
+        ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --add-folder-menu' $0
+        ${If} ${Errors}
+        ${OrIf} $0 != 0
+          MessageBox MB_OK|MB_ICONEXCLAMATION `Couldn't add "Open in GitDesktop" to folder menus. For more, see Settings > General in GitDesktop.`
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  FunctionEnd
+
+  ; A setup that removed the old version can still be cancelled. If its window closes with no app
+  ; there, the program it carries gives the links back and takes the folder menu entry out. Any of
+  ; that entry's three keys can be the only one left. NSIS calls this function by its name.
   Function .onGUIEnd
     ReadRegStr $0 HKCU "Software\Classes\GitDesktop.GitHubLinks\shell\open\command" ""
-    ${If} $0 != ""
+    ReadRegStr $1 HKCU "Software\Classes\Directory\shell\GitDesktop.FolderMenu\command" ""
+    ReadRegStr $2 HKCU "Software\Classes\Drive\shell\GitDesktop.FolderMenu\command" ""
+    ReadRegStr $3 HKCU "Software\Classes\Directory\Background\shell\GitDesktop.FolderMenu\command" ""
+    ${If} "$0$1$2$3" != ""
     ${AndIfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       InitPluginsDir
       File "/oname=$PLUGINSDIR\${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
       ExecWait '"$PLUGINSDIR\${MAINBINARYNAME}.exe" --give-back-links'
     ${EndIf}
   FunctionEnd
+  !pragma warning pop
 !macroend
 
 ; The user's answer on deleting the app data (1 is yes); the template reads 0.

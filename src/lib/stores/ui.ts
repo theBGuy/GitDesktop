@@ -248,6 +248,7 @@ export type SettingsTarget =
  *  panel that hosts it: the anchor applies only while that panel is active. */
 export const SETTINGS_ANCHOR_PANEL = {
   "agent-sandbox": "ai",
+  "folder-menus": "general",
   "github-links": "general",
   "sidebar-tabs": "appearance",
   "terminal-command": "terminal",

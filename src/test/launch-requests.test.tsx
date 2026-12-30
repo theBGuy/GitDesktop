@@ -1,4 +1,4 @@
-// The landing of a terminal's launch request: when it is taken, when it lands,
+// The landing of a terminal's or a folder menu's launch request: when it is taken, when it lands,
 // and what refuses it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
@@ -82,7 +82,18 @@ vi.mock("sonner", async (importOriginal) => ({
 }));
 
 const REFUSAL = "Close the open dialog, then run the command again.";
-const open = (path: string): LaunchRequest => ({ kind: "open", path });
+const MENU_REFUSAL =
+  "Close the open dialog, then choose Open in GitDesktop again.";
+const open = (path: string): LaunchRequest => ({
+  kind: "open",
+  path,
+  origin: "terminal",
+});
+const chosen = (path: string): LaunchRequest => ({
+  kind: "open",
+  path,
+  origin: "folderMenu",
+});
 const clone = (source: string, parentDir = "C:\\code"): LaunchRequest => ({
   kind: "clone",
   source,
@@ -160,14 +171,17 @@ beforeEach(() => {
 });
 
 describe("taking a request", () => {
-  it("lands the one a first launch left, as a terminal open", async () => {
-    h.take.mockResolvedValueOnce(open("C:\\my repos\\café\\"));
+  it.each([
+    ["terminal", open, "terminal"],
+    ["folder menu", chosen, "folder_menu"],
+  ])("opens what a first launch left, a %s's", async (_n, from, source) => {
+    h.take.mockResolvedValueOnce(from("C:\\my repos\\café\\"));
     render(<Host />);
     await flush();
     expect(h.openByPath.mock.calls).toEqual([
       [
         "C:\\my repos\\café\\",
-        "terminal",
+        source,
         expect.any(Function),
         {
           onApplied: expect.any(Function),
@@ -1041,9 +1055,10 @@ describe("every order of a hand-off, an older run's end, a pick and the registra
 
 describe("landing a request", () => {
   it.each([
-    ["open", open("/repo")],
-    ["clone", clone("owner/name")],
-  ])("refuses %s while a dialog is open", async (_kind, request) => {
+    ["open", open("/repo"), REFUSAL],
+    ["a folder menu's open", chosen("/repo"), MENU_REFUSAL],
+    ["clone", clone("owner/name"), REFUSAL],
+  ])("refuses %s while a dialog is open", async (_kind, request, refusal) => {
     render(<Host dialog />);
     await flush();
     expect(screen.getByRole("dialog")).toBeVisible();
@@ -1053,18 +1068,21 @@ describe("landing a request", () => {
     expect(h.openByPath, "not called").not.toHaveBeenCalled();
     expect(h.onClone, "not called").not.toHaveBeenCalled();
     expect(h.claim).not.toHaveBeenCalled();
-    expect(toasts()).toEqual([[REFUSAL]]);
+    expect(toasts()).toEqual([[refusal]]);
     expect(screen.getByRole("dialog")).toBeVisible();
   });
 
   it.each([
-    { retired: false, dialog: true, lands: false, shown: [[REFUSAL]] },
-    { retired: false, dialog: false, lands: true, shown: [] },
+    { from: open, retired: false, dialog: true, shown: [[REFUSAL]] },
+    { from: chosen, retired: false, dialog: true, shown: [[MENU_REFUSAL]] },
+    { from: open, retired: false, dialog: false, shown: [] },
+    { from: chosen, retired: false, dialog: false, shown: [] },
     // Retired by a newer open: silent, dialog or not.
-    { retired: true, dialog: true, lands: false, shown: [] },
+    { from: open, retired: true, dialog: true, shown: [] },
+    { from: chosen, retired: true, dialog: true, shown: [] },
   ])(
-    "at the switch: retired $retired, dialog open $dialog",
-    async ({ retired, dialog, lands, shown }) => {
+    "at the switch: retired $retired, dialog open $dialog, by $from.name",
+    async ({ from, retired, dialog, shown }) => {
       const switching = deferred<void>();
       const landed = vi.fn();
       h.openByPath.mockImplementationOnce(async (_path, _source, current) => {
@@ -1073,7 +1091,7 @@ describe("landing a request", () => {
         landed(ok);
         return ok;
       });
-      h.take.mockResolvedValueOnce(open("/repo"));
+      h.take.mockResolvedValueOnce(from("/repo"));
       const view = render(<Host />);
       await flush();
       expect(h.claim, "claimed at the request").toHaveBeenCalledTimes(1);
@@ -1081,7 +1099,7 @@ describe("landing a request", () => {
       if (retired) claims.claim();
       switching.resolve();
       await flush();
-      expect(landed.mock.calls).toEqual([[lands]]);
+      expect(landed.mock.calls).toEqual([[!retired && !dialog]]);
       expect(toasts()).toEqual(shown);
     },
   );

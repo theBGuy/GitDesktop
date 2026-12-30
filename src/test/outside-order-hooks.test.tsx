@@ -204,7 +204,9 @@ async function clicked(at: number, click?: NotificationClick) {
   emit("os-notification-click");
   await flush();
 }
-const OPEN: LaunchRequest = { kind: "open", path: GAMMA };
+const OPEN: LaunchRequest = { kind: "open", path: GAMMA, origin: "terminal" };
+/** The same folder, chosen in the system's own menu. */
+const CHOSEN: LaunchRequest = { ...OPEN, origin: "folderMenu" };
 /** A second launch hands over a command typed at `askedAt`. */
 async function typed(askedAt: number, request = OPEN) {
   slot = { askedAt, request };
@@ -820,6 +822,23 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
     expect(info.mock.calls).toEqual([[UNKNOWN]]);
   });
 
+  it.each([
+    ["once its folder is read", false],
+    ["while its folder is read", true],
+  ])("so does a folder menu's choice, %s", async (_n, held) => {
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later(), CHOSEN);
+    await clicked(later(), unknown());
+    if (!held) await validated();
+    await listed();
+    await validated();
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+
   it("also when the command is handed over only after the click ended", async () => {
     await mount();
     const [older, newer] = [later(), later()];
@@ -930,18 +949,22 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
     expect(seen).toEqual([]);
   });
 
-  it("a dialog opened since then refuses the command in its own words", async () => {
+  it.each([
+    ["a command", OPEN, "Close the open dialog, then run the command again."],
+    [
+      "a folder menu's choice",
+      CHOSEN,
+      "Close the open dialog, then choose Open in GitDesktop again.",
+    ],
+  ])("a dialog opened since refuses %s", async (_n, request, refusal) => {
     await mount();
     const validated = hold(`validate_repo ${GAMMA}`);
-    await typed(later());
+    await typed(later(), request);
     await refused();
     openDialog();
     await validated();
     expect(seen).toEqual([]);
-    expect(info.mock.calls).toEqual([
-      [UNKNOWN],
-      ["Close the open dialog, then run the command again."],
-    ]);
+    expect(info.mock.calls).toEqual([[UNKNOWN], [refusal]]);
   });
 });
 
@@ -1005,7 +1028,7 @@ describe("a command handed its turn has an age limit", () => {
     await flush();
     expect(seen).toEqual([]);
     expect(info).toHaveBeenCalledTimes(1);
-    await typed(later(), { kind: "open", path: BETA });
+    await typed(later(), { kind: "open", path: BETA, origin: "terminal" });
     await lands(BETA);
     expect(repos()).toEqual([BETA]);
   });
@@ -1143,7 +1166,7 @@ describe("a click that opens something, or is beaten, keeps the command it beat 
     const validated = hold(`validate_repo ${GAMMA}`);
     await typed(later());
     await refused();
-    await typed(later(), { kind: "open", path: BETA });
+    await typed(later(), { kind: "open", path: BETA, origin: "terminal" });
     await validated();
     await lands(BETA);
     await flush();
@@ -1156,7 +1179,7 @@ describe("a click that opens something, or is beaten, keeps the command it beat 
     const validated = hold(`validate_repo ${GAMMA}`);
     await typed(later());
     await clicked(later(), unknown());
-    await typed(later(), { kind: "open", path: BETA });
+    await typed(later(), { kind: "open", path: BETA, origin: "terminal" });
     await listed();
     await validated();
     await lands(BETA);
@@ -1184,7 +1207,7 @@ describe("a clone handed its turn while a newer command is being taken", () => {
     await listed();
     await waitFor(() => expect(info.mock.calls).toEqual([[UNKNOWN]]));
     const commandTaken = hold("take_launch_request");
-    await typed(later(), { kind: "open", path: BETA });
+    await typed(later(), { kind: "open", path: BETA, origin: "terminal" });
     await clicksTaken();
     await commandTaken();
     await flush();
@@ -1723,7 +1746,7 @@ describe("a link against a notification click", () => {
         });
       });
       const warmed = hold(`warm ${BETA}`);
-      await typed(later(), { kind: "open", path: BETA });
+      await typed(later(), { kind: "open", path: BETA, origin: "terminal" });
       const taken = hold("take_launch_request");
       if (newer === null) emit("launch-request");
       else await typed(later(), newer);

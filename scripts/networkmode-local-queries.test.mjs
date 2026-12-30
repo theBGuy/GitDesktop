@@ -74,6 +74,7 @@ const LOCAL_CALLEES = [
   "pathLauncherStatus",
   "terminalCommandStatus",
   "githubLinksStatus",
+  "folderMenuStatus",
   "mcpLauncherPath",
   "mcpGlobalStatus",
   "resolveTaskInterpreter",

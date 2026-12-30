@@ -9,7 +9,7 @@ use crate::git::init_folder::{
     Initialized,
 };
 use crate::git::runner::{
-    run_git, run_git_raw, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git, run_git_raw, toplevel_from, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{CommitAuthor, GitInfo, RepoInfo};
 use crate::state::AppState;
@@ -395,12 +395,7 @@ pub async fn validate_repo(path: String) -> AppResult<RepoInfo> {
         return Err(AppError::NotARepo(path));
     }
     let out = out.exit_verdict()?;
-    // Line endings ONLY: a trailing space can be part of the folder name, and
-    // `trim()` would turn it into a path that does not exist.
-    let root = out
-        .stdout_lossy()
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
+    let root = toplevel_from(&out.stdout)?;
     if root.is_empty() {
         // Defensive: a bare repo fails rev-parse above (exit 128, "must be run
         // in a work tree"; measured, git 2.51.1) rather than printing nothing.
@@ -1054,6 +1049,8 @@ mod path_is_dir_tests {
 pub(super) mod validate_repo_tests {
     use super::{git_says_not_a_repository, validate_repo};
     use crate::error::AppError;
+    #[cfg(unix)]
+    use crate::git::runner::worktree_toplevel;
     use crate::git::runner::{run_git, run_git_raw, TEST_GIT_HANG_GUARD};
     use std::path::{Path, PathBuf};
 
@@ -1278,6 +1275,84 @@ pub(super) mod validate_repo_tests {
         let info = validate_repo(s(&checkout)).await.unwrap();
         assert!(info.root.ends_with("/trailing "), "{:?}", info.root);
         assert_eq!(info.name, "trailing ");
+    }
+
+    #[cfg(unix)]
+    async fn repository(folder: &Path) {
+        std::fs::create_dir_all(folder).unwrap();
+        git(folder, &["init", "-q"]).await;
+    }
+
+    /// What both roads to a repository answer for `folder`: its root, or the refusal's words.
+    #[cfg(unix)]
+    async fn root_of(folder: &Path) -> Result<String, String> {
+        let words = |error| match error {
+            AppError::Command(message) => message,
+            other => panic!("expected a command error, got {other:?}"),
+        };
+        let opened = validate_repo(s(folder)).await.map(|info| info.root);
+        let opened = opened.map_err(words);
+        let worked_on = worktree_toplevel(&s(folder)).await.map_err(words);
+        assert_eq!(opened, worked_on, "{folder:?}");
+        opened
+    }
+
+    /// Its root without the line break would be the repository beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_whose_name_ends_in_a_line_break_is_refused() {
+        let refusal = "GitDesktop can't open a repository whose folder name ends in a line break.";
+        for name in ["work\n", "work\r", "work\r\n", "work\n\n"] {
+            let (_dir, root) = outside_any_repo();
+            let (odd, beside) = (root.join(name), root.join("work"));
+            repository(&odd).await;
+            let inside = odd.join("inside");
+            std::fs::create_dir(&inside).unwrap();
+            repository(&beside).await;
+            for has_neighbour in [true, false] {
+                if has_neighbour {
+                    assert_eq!(root_of(&beside).await, Ok(s(&beside)));
+                } else {
+                    std::fs::remove_dir_all(&beside).unwrap();
+                }
+                for folder in [&odd, &inside] {
+                    let answer = root_of(folder).await;
+                    assert_eq!(answer, Err(refusal.into()), "{folder:?}, {has_neighbour}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_break_anywhere_else_in_the_path_stays_in_the_root() {
+        let (_dir, root) = outside_any_repo();
+        for name in ["above\n/work", "above\r/work", "mid\ndle", "\nfirst"] {
+            let checkout = root.join(name);
+            repository(&checkout).await;
+            assert_eq!(root_of(&checkout).await, Ok(s(&checkout)));
+        }
+    }
+
+    /// Read lossily, its root would be the folder that has U+FFFD in its name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_repository_whose_path_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, root) = outside_any_repo();
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let link = root.join("link");
+        std::fs::create_dir(&raw).unwrap();
+        std::os::unix::fs::symlink(&raw, &link).unwrap();
+        repository(&link).await;
+        let refusal = "GitDesktop can't open a repository whose path isn't valid Unicode.";
+        let lossy = PathBuf::from(s(&raw));
+        assert_ne!(lossy, raw);
+        repository(&lossy).await;
+        assert_eq!(root_of(&lossy).await, Ok(s(&lossy)));
+        assert_eq!(root_of(&link).await, Err(refusal.into()));
+        std::fs::remove_dir_all(&lossy).unwrap();
+        assert_eq!(root_of(&link).await, Err(refusal.into()));
     }
 
     /// The git dir the gitfile names really is gone: git's own verdict holds.
