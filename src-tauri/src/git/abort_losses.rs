@@ -20,6 +20,9 @@ use crate::git::runner::{run_git, run_git_raw, worktree_toplevel, DEFAULT_TIMEOU
 /// How long the whole read may take, since the user waits for it in front of the question.
 const READ_BUDGET: Duration = Duration::from_secs(10);
 
+/// How much older than the marker of its stop `AUTO_MERGE` can be.
+const TREE_AHEAD_OF_MARKER: Duration = Duration::from_secs(10);
+
 /// What the paths of one git call may add up to, well under Windows' limit for a command line.
 const PATHS_BUDGET_BYTES: usize = 20_000;
 
@@ -115,9 +118,9 @@ struct InTheWay {
     repositories: BTreeSet<String>,
 }
 
-/// Known limit: git leaves an old `AUTO_MERGE` behind after some clean picks. A merge with a
-/// strategy that writes none is then compared with that one: it names files that lose nothing,
-/// and leaves out an edit that the old tree holds too.
+/// Known limit: git leaves `AUTO_MERGE` behind after some clean picks. A merge with a strategy
+/// that writes none, started within [`TREE_AHEAD_OF_MARKER`] of such a pick, is compared with
+/// that one: it names files that lose nothing, and leaves out an edit that the old tree holds too.
 async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
     let is_rebase = op == "rebase";
     let (top, git_dir, head, auto_merge) = tokio::try_join!(
@@ -134,11 +137,13 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
             keep: KeepBy::Nothing,
         });
     };
-    let stopped_at = match &auto_merge {
-        Some(tree) => tree,
-        None if is_rebase && stopped_cleanly(&git_dir)? => &head,
-        None => return Ok(UNKNOWN),
+    let auto_merge = match is_rebase && stopped_cleanly(&git_dir)? {
+        // `HEAD` is what git put on disk there, whatever tree stands beside it.
+        true => None,
+        false if auto_merge.is_some() && is_tree_of_this_stop(&git_dir, op)? => auto_merge,
+        false => return Ok(UNKNOWN),
     };
+    let stopped_at = auto_merge.as_ref().unwrap_or(&head);
     let (since_stop, moved, staged, conflicts, mut dirty) = tokio::try_join!(
         index_against(&top, stopped_at),
         index_against(&top, &target),
@@ -318,6 +323,22 @@ fn stopped_cleanly(git_dir: &Path) -> AppResult<bool> {
     Ok(merges && !git_dir.join("MERGE_MSG").try_exists()?)
 }
 
+/// Whether git wrote `AUTO_MERGE` when `op` stopped, as far as file times can tell: git writes
+/// the marker of a stop right after the tree. A stash that is popped or applied writes a newer
+/// tree with the user's own edits in it, and a clean pick can leave an old one behind. `rebase
+/// --apply` writes its marker ahead of the tree and has none here, so its trees never count.
+fn is_tree_of_this_stop(git_dir: &Path, op: &str) -> AppResult<bool> {
+    let marker = match op {
+        "rebase" => "rebase-merge/stopped-sha",
+        "cherry-pick" => "CHERRY_PICK_HEAD",
+        "revert" => "REVERT_HEAD",
+        _ => "MERGE_HEAD",
+    };
+    let written = |file: &str| std::fs::metadata(git_dir.join(file))?.modified();
+    let ahead = written(marker)?.duration_since(written("AUTO_MERGE")?);
+    Ok(ahead.is_ok_and(|ahead| ahead <= TREE_AHEAD_OF_MARKER))
+}
+
 /// One field of git's NUL-separated output. A name that isn't Unicode can't be shown right, or
 /// looked up on disk.
 fn utf8(field: &[u8]) -> AppResult<&str> {
@@ -378,8 +399,8 @@ async fn index_against(top: &str, tree: &str) -> AppResult<BTreeMap<String, Chan
     Ok(found)
 }
 
-/// The conflicts of the operation, the resolved ones too where git's record of those belongs to
-/// it: that record outlives a commit, and `AUTO_MERGE` doesn't.
+/// The conflicts of the operation, the resolved ones too when asked for: git's record of those
+/// outlives a commit, so it can hold some of an earlier operation.
 async fn conflicts(top: &str, with_resolved: bool) -> AppResult<HashSet<String>> {
     let list = |which: &'static str| async move {
         let out = run_git(Some(top), &["ls-files", which, "-z"], DEFAULT_TIMEOUT).await?;
@@ -417,7 +438,8 @@ fn pathspecs(paths: &[String]) -> Vec<String> {
 
 /// The tracked files that differ from the index as git sees it, whatever their bytes: under
 /// `core.autocrlf` a file staged with LF is the same, and one only saved with LF differs. Of
-/// `paths`, or of all when there are none.
+/// `paths`, or of all when there are none. Git looks for a tracked file behind a link whose name
+/// differs from its folder's in letter case only, as in every status that the app reads.
 async fn dirty_files(top: &str, paths: &[String]) -> AppResult<BTreeMap<String, Dirty>> {
     let mut args = vec![
         "status",
@@ -490,6 +512,11 @@ async fn look_on_disk(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<
 
 /// `None` where nothing is at `path`. No link is followed at `path` itself.
 fn metadata(top: &str, path: &str) -> AppResult<Option<std::fs::Metadata>> {
+    // Git checks out no such name on Windows, but a tree can hold one: to the system it names a
+    // folder, a drive or a network place that nobody looked at.
+    if cfg!(windows) && path.contains(['\\', ':']) {
+        return Err(unreadable("a file name"));
+    }
     match std::fs::symlink_metadata(Path::new(top).join(path)) {
         Ok(found) => Ok(Some(found)),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -497,8 +524,8 @@ fn metadata(top: &str, path: &str) -> AppResult<Option<std::fs::Metadata>> {
     }
 }
 
-/// The topmost thing above `path` that is no folder to git. `folders` keeps the answer for each
-/// folder already looked at.
+/// The topmost thing above `path` that is no folder to git, on Windows an error where that is
+/// a link ([`is_folder_to_git`]). `folders` keeps the answer for each folder already looked at.
 fn file_above(
     top: &str,
     path: &str,
@@ -512,21 +539,37 @@ fn file_above(
     }
     let above = match file_above(top, folder, folders)? {
         Some(place) => Some(place),
-        None => metadata(top, folder)?
-            .filter(|found| !is_folder_to_git(top, folder, found))
-            .map(|_| folder.to_string()),
+        None => match metadata(top, folder)? {
+            Some(found) if !is_folder_to_git(top, folder, &found)? => Some(folder.to_string()),
+            _ => None,
+        },
     };
     folders.insert(folder.to_string(), above.clone());
     Ok(above)
 }
 
-/// Git for Windows works through a junction as through a folder, and std calls it a link.
-fn is_folder_to_git(_top: &str, _folder: &str, found: &std::fs::Metadata) -> bool {
+/// Git for Windows works through a junction as through a folder, and std calls it a link. Any
+/// other link is an error there: whoever wrote the commit picked where it leads, and Windows
+/// signs in to a network place as the user as soon as something behind the link is looked at.
+fn is_folder_to_git(_top: &str, _folder: &str, found: &std::fs::Metadata) -> AppResult<bool> {
     #[cfg(windows)]
     if found.is_symlink() {
-        return crate::git::junctions::is_junction(&Path::new(_top).join(_folder));
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        let link = Path::new(_top).join(_folder);
+        // `is_junction` says yes to a link that it can't open. This opens the link itself.
+        let _open = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&link)?;
+        return match crate::git::junctions::is_junction(&link) {
+            true => Ok(true),
+            false => Err(unreadable("what is behind a link")),
+        };
     }
-    found.is_dir()
+    Ok(found.is_dir())
 }
 
 /// The files of `paths` whose bytes git would check out for none of their blobs in `trees`.
@@ -863,6 +906,14 @@ mod tests {
 
     /// [`branches`] with `stop` run, where git stops.
     async fn stopped(stop: Stop) -> (tempfile::TempDir, String) {
+        stopped_over(stop, async |_: &str| {}).await
+    }
+
+    /// [`stopped`] with `first` done on the branch that `stop` runs on, right ahead of it.
+    async fn stopped_over(
+        stop: Stop,
+        first: impl AsyncFnOnce(&str),
+    ) -> (tempfile::TempDir, String) {
         let (dir, repo) = branches().await;
         if stop.args.contains(&"side") {
             // A commit whose revert collides in `x` whatever `main` holds.
@@ -872,6 +923,7 @@ mod tests {
             commit(&repo, "side").await;
         }
         git(&repo, &["switch", "-q", stop.on]).await;
+        first(&repo).await;
         // `-i.bak` is the spelling that both GNU and BSD sed take.
         let editors = [
             ("GIT_SEQUENCE_EDITOR", "sed -i.bak 2s/pick/edit/"),
@@ -1031,13 +1083,8 @@ mod tests {
 
     #[tokio::test]
     async fn names_every_edit_that_the_abort_of_a_rebase_takes() {
-        for stop in [REBASE, REBASE_EDIT, REBASE_APPLY] {
-            let (dir, repo) = stopped(stop).await;
-            // `rebase --apply` keeps no `AUTO_MERGE` in git 2.47.3, and does in 2.51.1.
-            if stop.args.contains(&"--apply") && !dir.path().join(".git/AUTO_MERGE").exists() {
-                assert_eq!(ask(&repo, stop.op).await, UNKNOWN);
-                continue;
-            }
+        for stop in [REBASE, REBASE_EDIT] {
+            let (_dir, repo) = stopped(stop).await;
             assert_eq!(ask(&repo, stop.op).await, named(&[], KeepBy::Nothing));
             let before = files(&repo);
             edit_everything(&repo).await;
@@ -1507,6 +1554,104 @@ mod tests {
         assert!(target.path().join("down/new.txt").exists());
     }
 
+    /// Makes `place` a link to the folder `target`. False where Windows gives this user no
+    /// right to make one.
+    #[cfg(windows)]
+    fn link_to(repo: &str, place: &str, target: &str) -> bool {
+        clear(repo, place);
+        let target = target.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let made = std::os::windows::fs::symlink_dir(target, Path::new(repo).join(place));
+        if let Err(e) = made {
+            // ERROR_PRIVILEGE_NOT_HELD
+            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
+            eprintln!("skipped: no privilege to make a folder link");
+            return false;
+        }
+        true
+    }
+
+    /// The share's host is under `.invalid`, so nothing is ever signed in to.
+    #[cfg(windows)]
+    const SHARE: &str = "//server.invalid/share";
+
+    #[cfg(windows)]
+    async fn assert_stops_at_the_link(repo: &str, stop: Stop, folder: &str, target: &str) {
+        let paths = BTreeSet::from([format!("{folder}/a"), format!("{folder}/deeper/a")]);
+        let looked = look_on_disk(repo, paths).await.err();
+        let said = looked.map(|e| e.to_string());
+        let link = unreadable("what is behind a link").to_string();
+        assert_eq!(said, Some(link), "{stop:?}: {target}");
+        assert_eq!(ask(repo, stop.op).await, UNKNOWN, "{stop:?}: {target}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cant_tell_what_is_behind_a_link() {
+        let local = tempfile::tempdir().unwrap();
+        let held = local.path().to_string_lossy().into_owned();
+        write(&held, "theirs.txt", "theirs\n");
+        for target in [held.as_str(), SHARE] {
+            for (stop, folder) in [(MERGE, "dir"), (REBASE, "cuts")] {
+                let (_dir, repo) = stopped(stop).await;
+                if !link_to(&repo, folder, target) {
+                    return;
+                }
+                assert_stops_at_the_link(&repo, stop, folder, target).await;
+            }
+        }
+    }
+
+    /// Only a commit made on another system, or by hand, holds such names.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn never_looks_at_a_name_that_leads_out_of_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        write(&repo, "dir/a", "a\n");
+        let inside = dir.path().join("dir/a").to_string_lossy().into_owned();
+        for name in [r"dir\a", r"\\server.invalid\share\a", &inside] {
+            let looked = look_on_disk(&repo, BTreeSet::from([name.to_string()])).await;
+            assert!(looked.is_err(), "{name}");
+        }
+    }
+
+    /// A link that nobody may open. Until this is dropped nobody can remove it either.
+    #[cfg(windows)]
+    struct Denied<'a>(&'a Path);
+
+    #[cfg(windows)]
+    impl Denied<'_> {
+        fn icacls(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+            let mut icacls = std::process::Command::new("icacls.exe");
+            icacls.arg(self.0).args(args).arg("/L").output()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Denied<'_> {
+        fn drop(&mut self) {
+            // A panic here, on top of one in the test, would end every other test too.
+            let _ = self.icacls(&["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    /// The system still says that it is a link, and not which kind.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cant_tell_what_is_behind_a_link_that_cant_be_opened() {
+        let (dir, repo) = stopped(MERGE).await;
+        let local = tempfile::tempdir().unwrap();
+        if !link_to(&repo, "dir", &local.path().to_string_lossy()) {
+            return;
+        }
+        let link = dir.path().join("dir");
+        let denied = Denied(&link);
+        let done = denied.icacls(&["/deny", "*S-1-1-0:(S)"]).unwrap();
+        assert!(done.status.success(), "{done:?}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(ask(&repo, "merge").await, UNKNOWN);
+    }
+
     /// Git works through a junction, and what else is behind it stays.
     #[cfg(windows)]
     #[tokio::test]
@@ -1576,6 +1721,75 @@ mod tests {
             // The user agreed to not knowing.
             let abort = op_abort_as_shown(&state, &repo, stop.op, None).await;
             assert_eq!(abort.unwrap(), None);
+            assert!(!crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+        }
+    }
+
+    /// Presses Abort over an index that is locked for the first try, and has `meanwhile` happen
+    /// ahead of git's next run after it. Also answers how many aborts ran.
+    async fn abort_past_a_locked_index(
+        repo: &str,
+        op: &'static str,
+        meanwhile: impl Fn() + Send + Sync + 'static,
+    ) -> (Option<OpAbortLosses>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shown = ask(repo, op).await.paths;
+        let lock = Path::new(repo).join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let aborts = std::sync::Arc::new(AtomicUsize::new(0));
+        let (count, once) = (aborts.clone(), std::sync::Once::new());
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            let is_abort = args == [op, "--abort"];
+            if count.fetch_add(usize::from(is_abort), Ordering::SeqCst) == 1 {
+                once.call_once(|| {
+                    meanwhile();
+                    std::fs::remove_file(&lock).unwrap();
+                });
+            }
+        });
+        let state = AppState::default();
+        let press = op_abort_as_shown(&state, repo, op, shown.as_deref());
+        let answer = crate::git::runner::GIT_SPAWN_LOG.scope(log, press).await;
+        (answer.unwrap(), aborts.load(Ordering::SeqCst))
+    }
+
+    /// The program that held the index staged a file in it before it let go.
+    #[tokio::test]
+    async fn the_second_try_of_an_abort_asks_about_a_file_staged_since_the_first() {
+        for stop in [MERGE, REBASE] {
+            let (dir, repo) = stopped(stop).await;
+            // Moved back into its place, the file is still the one that the index knows, so a
+            // second try would take it.
+            git(&repo, &["config", "core.trustctime", "false"]).await;
+            let index = dir.path().join(".git/index");
+            let before = std::fs::read(&index).unwrap();
+            write(&repo, "two", "mine\n");
+            git(&repo, &["add", "two"]).await;
+            let staged = std::fs::read(&index).unwrap();
+            std::fs::rename(dir.path().join("two"), dir.path().join(".git/two")).unwrap();
+            write(&repo, "two", lines(&[]));
+            std::fs::write(&index, &before).unwrap();
+            let (at, held) = (dir.path().to_path_buf(), staged.clone());
+            let (answer, aborts) = abort_past_a_locked_index(&repo, stop.op, move || {
+                std::fs::rename(at.join(".git/two"), at.join("two")).unwrap();
+                std::fs::write(at.join(".git/index"), &held).unwrap();
+            })
+            .await;
+            let expected = match stop.op {
+                "merge" => KeepBy::Unstage,
+                _ => KeepBy::Copy,
+            };
+            assert_eq!(answer, Some(named(&["two"], expected)), "{stop:?}");
+            assert_eq!(aborts, 1, "{stop:?}");
+            assert_eq!(files(&repo)["two"], b"mine\n", "{stop:?}");
+            assert!(std::fs::read(&index).unwrap() == staged, "{stop:?}");
+            assert!(crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+
+            // With nothing staged meanwhile, the second try ends it.
+            std::fs::write(&index, &before).unwrap();
+            write(&repo, "two", lines(&[]));
+            let (answer, aborts) = abort_past_a_locked_index(&repo, stop.op, || {}).await;
+            assert_eq!((answer, aborts), (None, 2), "{stop:?}");
             assert!(!crate::git::ops::op_state(&repo).await.unwrap().mid_op());
         }
     }
@@ -1676,13 +1890,14 @@ mod tests {
         let unknown = |answer: OpAbortLosses| assert_eq!(answer, UNKNOWN);
         let (dir, repo) = stopped(MERGE).await;
         let recorded = dir.path().join(".git/AUTO_MERGE");
-        let tree = std::fs::read(&recorded).unwrap();
-        std::fs::remove_file(&recorded).unwrap();
+        // Moved, it keeps its time.
+        let aside = dir.path().join(".git/aside");
+        std::fs::rename(&recorded, &aside).unwrap();
         unknown(ask(&repo, "merge").await);
         // A branch of that name is another thing.
         git(&repo, &["branch", "AUTO_MERGE"]).await;
         unknown(ask(&repo, "merge").await);
-        std::fs::write(&recorded, tree).unwrap();
+        std::fs::rename(&aside, &recorded).unwrap();
         assert_eq!(ask(&repo, "merge").await, named(&[], KeepBy::Nothing));
         // Longer than it may take.
         let hurried = op_abort_losses(&repo, "merge", Duration::from_millis(1)).await;
@@ -1691,8 +1906,110 @@ mod tests {
             .await
             .is_err());
 
-        let (_dir, repo) = stopped(REBASE_RESOLVE).await;
-        unknown(ask(&repo, "rebase").await);
+        for stop in [REBASE_RESOLVE, REBASE_APPLY] {
+            let (_dir, repo) = stopped(stop).await;
+            unknown(ask(&repo, "rebase").await);
+        }
+    }
+
+    /// Puts edits of `two` and the new file `new.txt` in a stash.
+    async fn stash_edits(repo: &str) {
+        write(repo, "two", "mine\n");
+        write(repo, "new.txt", "mine\n");
+        git(repo, &["add", "new.txt"]).await;
+        git(repo, &["stash", "push", "-q"]).await;
+    }
+
+    /// The tree that the pop leaves in `AUTO_MERGE` holds the edits that it brought back.
+    #[tokio::test]
+    async fn cant_tell_once_a_stash_was_popped() {
+        for stop in [MERGE, PICK, REVERT, REBASE] {
+            let (_dir, repo) = stopped_over(stop, stash_edits).await;
+            let nothing = named(&[], KeepBy::Nothing);
+            assert_eq!(ask(&repo, stop.op).await, nothing, "{stop:?}");
+            write(&repo, "x", "resolved\n");
+            git(&repo, &["add", "x"]).await;
+            git(&repo, &["stash", "pop", "-q"]).await;
+            assert_eq!(ask(&repo, stop.op).await, UNKNOWN, "{stop:?}");
+            // The names shown were read ahead of the pop.
+            let state = AppState::default();
+            let press = op_abort_as_shown(&state, &repo, stop.op, Some(&[])).await;
+            assert_eq!(press.unwrap(), Some(UNKNOWN), "{stop:?}");
+            assert_eq!(files(&repo)["two"], b"mine\n", "{stop:?}");
+            assert!(crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+        }
+    }
+
+    /// The pop writes an `AUTO_MERGE` where the stop left none, and its conflict was resolved.
+    #[tokio::test]
+    async fn names_the_edits_of_a_stash_popped_where_a_rebase_stopped_to_edit() {
+        let (_dir, repo) = stopped_over(REBASE_EDIT, async |repo: &str| {
+            // The next commit changes the same line, and isn't there yet.
+            write(
+                repo,
+                "both",
+                lines(&[(5, "o1"), (10, "o2"), (15, "stashed")]),
+            );
+            stash_edits(repo).await;
+        })
+        .await;
+        let before = files(&repo);
+        run_git_raw(Some(&repo), &["stash", "pop", "-q"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        let unmerged = git(&repo, &["ls-files", "--unmerged"]).await;
+        assert!(unmerged.contains("\tboth\n"), "{unmerged}");
+        write(&repo, "both", "mine\n");
+        git(&repo, &["add", "both"]).await;
+        assert!(Path::new(&repo).join(".git/AUTO_MERGE").exists());
+        let expected = named(&["both", "new.txt", "two"], KeepBy::Copy);
+        assert_eq!(ask(&repo, "rebase").await, expected);
+        op_abort(&AppState::default(), &repo, "rebase")
+            .await
+            .unwrap();
+        let after = files(&repo);
+        assert_eq!(after["two"], before["two"]);
+        assert!(!after.contains_key("new.txt"));
+    }
+
+    /// The merge writes no tree of its own, and the one that stands there is of the pick.
+    #[tokio::test]
+    async fn cant_tell_by_a_tree_that_an_earlier_pick_left() {
+        let (dir, repo) = branches().await;
+        git(&repo, &["cherry-pick", "other~2"]).await;
+        let tree = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(".git/AUTO_MERGE"))
+            .expect("the pick leaves its tree");
+        let minute = Duration::from_secs(60);
+        tree.set_modified(std::time::SystemTime::now() - minute)
+            .unwrap();
+        let args = ["merge", "-s", "resolve", "other"];
+        run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert!(crate::git::ops::op_state(&repo).await.unwrap().merging);
+        assert!(dir.path().join(".git/AUTO_MERGE").exists());
+        assert_eq!(ask(&repo, "merge").await, UNKNOWN);
+    }
+
+    #[tokio::test]
+    async fn a_stash_popped_ahead_of_the_operation_changes_nothing() {
+        for stop in [MERGE, PICK, REVERT] {
+            let (_dir, repo) = stopped_over(stop, async |repo: &str| {
+                stash_edits(repo).await;
+                git(repo, &["stash", "pop", "-q"]).await;
+                // Without a path, a reset would delete the tree that the pop left.
+                git(repo, &["reset", "-q", "--", "new.txt"]).await;
+                assert!(Path::new(repo).join(".git/AUTO_MERGE").exists());
+            })
+            .await;
+            assert_eq!(ask(&repo, stop.op).await, named(&[], KeepBy::Nothing));
+            write(&repo, "again", "mine\n");
+            git(&repo, &["add", "again"]).await;
+            let answer = ask(&repo, stop.op).await;
+            assert_eq!(answer, named(&["again"], KeepBy::Unstage), "{stop:?}");
+        }
     }
 
     #[tokio::test]

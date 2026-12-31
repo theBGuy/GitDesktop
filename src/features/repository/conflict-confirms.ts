@@ -5,7 +5,8 @@
  * file that may still carry conflict markers, so no route poses a different question.
  * Abort names the other edits that go with it.
  * Import-free: `scripts/conflict-confirms.test.mjs` loads it under Node's type
- * stripping. Prompts go through `useConfirm.getState().ask(...)`.
+ * stripping. Prompts go through `useConfirm.getState().ask(...)`, but for Abort's,
+ * whose words the banner shows in a dialog of its own.
  */
 
 /** A conflicted file a stage would carry markers into; `unchecked` = its

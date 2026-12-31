@@ -1578,33 +1578,31 @@ pub(super) async fn op_abort_as_shown(
     {
         let domain = state.working_tree_lock(repo_path).await;
         let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label(op)).await?;
-        refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
-        if let Some(shown) = shown {
-            let beyond = crate::git::abort_losses::losses_beyond(repo_path, op, shown).await?;
-            if beyond.is_some() {
-                return Ok(beyond);
+        let mut is_first = true;
+        let (out, set_aside) = loop {
+            // Ahead of each try: the program that held the index can have staged a file.
+            refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
+            if let Some(shown) = shown {
+                let beyond = crate::git::abort_losses::losses_beyond(repo_path, op, shown).await?;
+                if beyond.is_some() {
+                    return Ok(beyond);
+                }
             }
-        }
-        let mut lead = None;
-        let out = if op == "rebase" {
-            run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
-        } else {
-            let (mut out, mut set_aside) = abort_once(repo_path, op).await?;
-            let may_retry = matches!(set_aside, SetAside::Nothing | SetAside::Stands);
+            let (out, set_aside) = abort_once(repo_path, op).await?;
+            let may_retry = is_first && matches!(set_aside, SetAside::Nothing | SetAside::Stands);
             // What a hook prints stands in the output of a run that worked, too.
-            if out.code != 0 && may_retry && blames_index_lock(&out.stderr) {
-                tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
-                (out, set_aside) = abort_once(repo_path, op).await?;
+            if out.code == 0 || !may_retry || !blames_index_lock(&out.stderr) {
+                break (out, set_aside);
             }
-            lead = set_aside.sentence();
-            out
+            is_first = false;
+            tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
         };
         if out.code != 0 {
             // These lead, since the frontend shows the first line.
             let advice = staged_file_advice(repo_path, op, &out.stderr).await;
             return Err(AppError::Git {
                 code: out.code,
-                stderr: lead.unwrap_or_default()
+                stderr: set_aside.sentence().unwrap_or_default()
                     + &advice.unwrap_or_default()
                     + &out.full_failure_text(),
             });
@@ -1689,7 +1687,7 @@ async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, SetAside
     }
     let set_aside = match autostash {
         Ok(None) => SetAside::Nothing,
-        Ok(Some(id)) => keep_autostash(repo_path, id, run.is_err()).await,
+        Ok(Some(id)) => keep_autostash(repo_path, id, &run).await,
         Err(_) => match marker_oid(repo_path, "MERGE_AUTOSTASH").await {
             Ok(Some(_)) => SetAside::Stands,
             _ => SetAside::Unknown,
@@ -1706,11 +1704,17 @@ async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, SetAside
     }
 }
 
+/// Whether a run that didn't work wasn't ended by git itself: a signal leaves the code -1, and
+/// a crash on Windows one that is no exit code of git's.
+fn was_cut_short(run: &AppResult<GitOutput>) -> bool {
+    !matches!(run, Ok(out) if (1..=255).contains(&out.code))
+}
+
 /// Puts `MERGE_AUTOSTASH` back to `id` where a failed abort took it without applying it. Git
 /// removes `MERGE_HEAD` before it applies the stash: without one it is applied, or for a run
-/// that `was_killed` maybe. On any doubt the stash list gets it, since a ref put back over
+/// that [`was_cut_short`] maybe. On any doubt the stash list gets it, since a ref put back over
 /// applied edits would apply them again.
-async fn keep_autostash(repo_path: &str, id: String, was_killed: bool) -> SetAside {
+async fn keep_autostash(repo_path: &str, id: String, run: &AppResult<GitOutput>) -> SetAside {
     match marker_oid(repo_path, "MERGE_AUTOSTASH").await {
         Ok(Some(_)) => return SetAside::Stands,
         Ok(None) => match marker_present(repo_path, "MERGE_HEAD").await {
@@ -1722,7 +1726,7 @@ async fn keep_autostash(repo_path: &str, id: String, was_killed: bool) -> SetAsi
                     return SetAside::Stands;
                 }
             }
-            Ok(false) if !was_killed => return SetAside::Applied,
+            Ok(false) if !was_cut_short(run) => return SetAside::Applied,
             _ => {}
         },
         Err(_) => {}
@@ -1792,7 +1796,7 @@ async fn series_left_alone(repo_path: &str, spec: &str) -> bool {
     matches!(same, Ok(out) if out.code == 0)
 }
 
-/// `op_abort`'s budget. A rebase's abort restores the pre-rebase tree, which can be
+/// [`op_abort_as_shown`]'s budget. A rebase's abort restores the pre-rebase tree, which can be
 /// checkout-scale, so it runs on `WORKTREE_OP_TIMEOUT`; every other op's abort keeps
 /// `DEFAULT_TIMEOUT`.
 fn op_abort_timeout(op: &str) -> std::time::Duration {
@@ -2007,7 +2011,7 @@ pub(crate) async fn op_continue(
     // needs the marker check: `--continue` can stop AGAIN at the next commit it
     // replays, and closing then would report a pull the user is still resolving as
     // done. Each op closes only its own record, and the same stale-handle cost
-    // `op_abort` documents applies here: an op ended outside the app keeps its record
+    // `op_abort_as_shown` documents applies here: an op ended outside the app keeps its record
     // paused until the next `git_oplog_check` that finds none of its kind in progress
     // retires it, and until then an in-app continue of that kind would close it.
     match op {
@@ -26929,7 +26933,7 @@ mod tests {
         }
     }
 
-    /// `op_abort` floors only a rebase's abort at the working-tree budget.
+    /// `op_abort_as_shown` floors only a rebase's abort at the working-tree budget.
     #[test]
     fn op_abort_floors_only_a_rebase() {
         for (op, want) in [
@@ -27849,7 +27853,7 @@ mod tests {
 
     /// Clause (3)'s table. A closure's `timeout` is the
     /// budget `recover_empty_folds` hands it, its own `continue_timeout`.
-    const REBASE_RUNS: [RunRow; 10] = [
+    const REBASE_RUNS: [RunRow; 9] = [
         (
             "op_continue",
             "run_git_raw_index_retry",
@@ -27861,12 +27865,6 @@ mod tests {
             "recover_empty_folds",
             Some(4),
             &["continue_timeout"],
-        ),
-        (
-            "op_abort_as_shown",
-            "run_git_raw_index_retry",
-            None,
-            &["op_abort_timeout(op)"],
         ),
         ("abort_once", "run_git_raw", None, &["op_abort_timeout(op)"]),
         (
@@ -28454,14 +28452,6 @@ mod tests {
             (
                 &ops,
                 "ops.rs",
-                "op_abort_timeout(op)).await",
-                "DEFAULT_TIMEOUT).await",
-                "op_abort_as_shown: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT], expected \
-                 [op_abort_timeout(op)]",
-            ),
-            (
-                &ops,
-                "ops.rs",
                 "op_abort_timeout(op)).await;",
                 "DEFAULT_TIMEOUT).await;",
                 "abort_once: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected \
@@ -28776,7 +28766,7 @@ mod tests {
     /// `commit`, `cherry-pick` or `revert`, plain or owned (`.to_string()`, `.to_owned()`,
     /// `.into()`). Out of its sight: a verb taken from a variable (`op_continue`'s `other`,
     /// which its row and the `op_continue_timeout` test cover, and the `op` of
-    /// `op_abort_as_shown` and `abort_once`), argv built word by word, a listed argv handed to
+    /// `abort_once`), argv built word by word, a listed argv handed to
     /// one more runner its fn has no row for, and files outside these five.
     fn commit_budget_violations(file: &str, text: &str) -> Vec<String> {
         use crate::source_scan::{Kind, Node, Scan};
@@ -43034,6 +43024,42 @@ mod tests {
         assert!(said.starts_with(IN_STASHES), "{said}");
         assert_eq!(aborts, 1);
         assert_autostash_is_listed(&repo, &id).await;
+    }
+
+    fn ended(code: i32) -> AppResult<GitOutput> {
+        Ok(GitOutput {
+            stdout: Vec::new(),
+            stderr: String::new(),
+            code,
+        })
+    }
+
+    /// With both markers gone, only a run that ended by itself has surely applied the edits.
+    #[tokio::test]
+    async fn an_autostash_goes_to_stashes_after_an_abort_that_a_signal_ended() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-signal", AUTOSTASHING).await;
+        let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+        for marker in ["MERGE_HEAD", "MERGE_AUTOSTASH"] {
+            std::fs::remove_file(dir.path().join(".git").join(marker)).unwrap();
+        }
+        let kept = keep_autostash(&repo, id.clone(), &ended(128)).await;
+        assert_eq!(kept, SetAside::Applied);
+        assert_eq!(git(&repo, &["stash", "list"]).await, "");
+        let kept = keep_autostash(&repo, id.clone(), &ended(-1)).await;
+        assert_eq!(kept, SetAside::Stashed);
+        assert_autostash_is_listed(&repo, &id).await;
+    }
+
+    #[test]
+    fn only_an_exit_code_of_gits_own_says_that_it_ended_by_itself() {
+        assert!(was_cut_short(&Err(AppError::Timeout(30))));
+        // A signal, and an access violation on Windows.
+        for code in [-1, 0xC000_0005_u32 as i32, 256] {
+            assert!(was_cut_short(&ended(code)), "{code}");
+        }
+        for code in [1, 128, 255] {
+            assert!(!was_cut_short(&ended(code)), "{code}");
+        }
     }
 
     /// The run ends as a timeout, with `MERGE_AUTOSTASH` taken. Only edits that are somewhere

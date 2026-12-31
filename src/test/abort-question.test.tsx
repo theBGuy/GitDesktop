@@ -400,6 +400,35 @@ describe("an edit made after the question was read", () => {
     expect(toast.success).toHaveBeenCalledExactlyOnceWith("Aborted the merge");
   });
 
+  it("announces other names that come in the same words", async () => {
+    await asked("merge", staged("a.ts"));
+    const before = screen.getByRole("status").firstElementChild;
+    const words = lead();
+    const settle = heldAbort();
+    await press();
+    await settle(staged("b.ts"));
+    await waitFor(() => expect(rows()).toEqual(["b.ts"]));
+    expect(lead()).toBe(words);
+    expect(before).not.toBeInTheDocument();
+  });
+
+  it("announces nothing after a refresh with the same names", async () => {
+    const { client } = await asked("merge", staged("a.ts"));
+    const before = screen.getByRole("status").firstElementChild;
+    const key = repoKeys.opAbortLosses(REPO, "merge");
+    // Another answer about the same names, so the question draws again.
+    vi.mocked(gitOpAbortLosses).mockResolvedValue({
+      paths: ["a.ts"],
+      keep: "copy",
+    });
+    await act(() => client.invalidateQueries({ queryKey: key }));
+    await waitFor(() =>
+      expect(screen.getByRole("dialog")).toHaveTextContent("copy"),
+    );
+    expect(before).toBeInTheDocument();
+    expect(screen.getByRole("status").firstElementChild).toBe(before);
+  });
+
   it("takes no rest of the press that brought the names for a yes", async () => {
     await asked("merge", NONE);
     const settle = heldAbort();

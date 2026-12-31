@@ -107,7 +107,12 @@ export function AbortQuestion({
         {children}
         <div role="status">
           {answered || busy ? null : <CheckingLine />}
-          {copy ? <p className="mt-4 font-medium">{copy.lead}</p> : null}
+          {copy ? (
+            // A screen reader hears a new node, and other names can come in the same words.
+            <p key={JSON.stringify(losses.paths)} className="mt-4 font-medium">
+              {copy.lead}
+            </p>
+          ) : null}
         </div>
         {copy && losses.paths ? <LostFiles paths={losses.paths} /> : null}
         {copy?.keep ? (

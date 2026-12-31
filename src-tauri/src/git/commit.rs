@@ -1448,12 +1448,15 @@ pub(super) async fn marker_present(repo_path: &str, name: &str) -> AppResult<boo
     }
 }
 
-/// The commit git's own marker `name` holds, `None` when there is no such marker.
+/// The object git's own marker `name` holds, `None` when there is no such marker. One that is
+/// there and can't be resolved is a failed read.
 pub(crate) async fn marker_oid(repo_path: &str, name: &str) -> AppResult<Option<String>> {
     if !marker_present(repo_path, name).await? {
         return Ok(None);
     }
-    ref_oid(repo_path, name).await
+    let oid = ref_oid(repo_path, name).await?;
+    oid.map(Some)
+        .ok_or_else(|| AppError::Command(format!("couldn't read {name}")))
 }
 
 /// Whether git answers that its own marker `name` isn't there. A failed read is no answer.
@@ -4856,6 +4859,28 @@ mod tests {
             assert!(marker_oid(&elsewhere, name).await.is_err());
             assert!(!ref_is_absent(&elsewhere, name).await, "a failed read");
         }
+    }
+
+    /// It breaks between the two reads, since git answers both alike from one state.
+    #[tokio::test]
+    async fn a_marker_that_is_there_and_cant_be_resolved_is_a_failed_read() {
+        let (dir, repo) = amend_fixture("gd-marker-breaks-", &[]).await;
+        let marked = commit_empty(&repo, "marked").await;
+        let name = "CHERRY_PICK_HEAD";
+        run(&repo, &["update-ref", "--no-deref", name, &marked]).await;
+        let marker = dir.path().join(".git").join(name);
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            if args == ["rev-parse", "--verify", "--quiet", name] {
+                std::fs::write(&marker, "garbage\n").unwrap();
+            }
+        });
+        let read = crate::git::runner::GIT_SPAWN_LOG
+            .scope(log, marker_oid(&repo, name))
+            .await;
+        assert!(
+            matches!(&read, Err(AppError::Command(said)) if said == "couldn't read CHERRY_PICK_HEAD"),
+            "{read:?}"
+        );
     }
 
     #[tokio::test]
