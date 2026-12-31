@@ -407,11 +407,9 @@ function draftAskedProblems(text) {
   return problems;
 }
 
-/** Problems with BranchRules' reseed, `[]` when pinned: it runs during render,
- *  directly in the component body, latched by a scope and repository held in
- *  state, follows the data only under an untouched draft, and is the only place
- *  the draft, and the rules a shared save is checked against, take the active
- *  scope's data. The session token is latched the same way. */
+/** Problems with BranchRules' reseed, `[]` when pinned: only it, during render, gives
+ *  the draft and the shown rules the active scope's data, and never over an edit. The
+ *  shown rules move once more, to a landed save's own when the draft changed under it. */
 function reseedProblems(text) {
   const masked = maskNonCode(text, true);
   const component = functionBody(masked, "BranchRulesDialog");
@@ -445,7 +443,14 @@ function reseedProblems(text) {
     problems.push("the session token isn't latched with the reseed");
   if ((masked.match(/\bsetDraft\(active\.data\)/g) ?? []).length !== 1)
     problems.push("the draft takes the scope's data somewhere else too");
-  if ((masked.match(/\bsetShown\(/g) ?? []).length !== 1)
+  if (
+    !/if \(useUiStore\.getState\(\)\.repoPath !== savedFor \|\| !stillShown\(\)\) return;\s*if \(JSON\.stringify\(latestDraft\.current\) !== JSON\.stringify\(draft\)\)\s*setShown\(draft\);\s*else onOpenChange\(false\);/.test(
+      masked,
+    ) ||
+    !/const latestDraft = useLatestRef\(draft\);/.test(masked)
+  )
+    problems.push("a landed save drops what changed under it");
+  if ((masked.match(/\bsetShown\(/g) ?? []).length !== 2)
     problems.push("the shown rules move without the draft");
   return problems;
 }
@@ -700,7 +705,7 @@ test("both rules dialogs title their failed saves by what survived", () => {
     once("useLatestRef(seedFor)", "useRef(seedFor)"),
     once("      if (!stillShown()) return;\n", ""),
     once("      if (stillShown()) toastError(e);", "      toastError(e);"),
-    once("=== savedFor && stillShown())", "=== savedFor)"),
+    once("!== savedFor || !stillShown()) return;", "!== savedFor) return;"),
     once("          ? e.nextStep\n", "          ? e.message\n"),
     once(
       '          : "Your changes are still here',
@@ -746,6 +751,15 @@ test("BranchRules reseeds a switch and an untouched draft during render", () => 
     // An edited draft following the data, or an untouched one left behind.
     once("(draft === shown && shown !== active.data)", "shown !== active.data"),
     once(" || (draft === shown && shown !== active.data)", ""),
+    // A landed save closing over an edit, never closing, comparing the draft it
+    // sent with itself, or leaving the edit on the rules from before it.
+    once(
+      "    if (JSON.stringify(latestDraft.current)",
+      "    if (false && JSON.stringify(latestDraft.current)",
+    ),
+    once("    else onOpenChange(false);\n", ""),
+    once("useLatestRef(draft)", "useRef(draft)"),
+    once("      setShown(draft);\n", "      setShown(shown);\n"),
     // The shown rules never taken, or following the query under an open draft.
     once("    setShown(active.data);\n", ""),
     once(

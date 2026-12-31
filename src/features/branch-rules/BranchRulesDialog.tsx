@@ -72,8 +72,8 @@ export function BranchRulesDialog({
     forgeFeatureReady(gh.data, "repoActions") && gh.data?.provider === "github";
   const [importing, setImporting] = useState(false);
   const [draft, setDraft] = useState<BranchRulesConfig>(EMPTY_BRANCH_RULES);
-  // The rules the draft was seeded from. A shared save is checked against these,
-  // never the query's data, which a refetch moves under an open draft.
+  // What the draft was made from: the rules that seeded it, or its own last save. A
+  // shared save is checked against these, never the query's data, which a refetch moves.
   const [shown, setShown] = useState<BranchRulesConfig>(EMPTY_BRANCH_RULES);
   const [testName, setTestName] = useState("");
   const patternInputId = useId();
@@ -86,13 +86,13 @@ export function BranchRulesDialog({
   const addPromotionRef = useRef<HTMLButtonElement>(null);
 
   const active = scope === "shared" ? shared : personal;
-  // Rules read before a failed re-read may no longer be the file's, so only a draft
-  // that somebody edited still shows. react-query keeps the error status while it
-  // reads again over data, so this holds until the file reads.
-  const unread =
-    isUnread(active) ||
-    (scope === "shared" && shared.isError && draft === shown);
-  const { hostRef, retryRef } = useRetryFocusRescue(open && unread);
+  // react-query keeps the error status while it reads again over data, so this holds
+  // until the file reads, but for the moment a save's own rules stand in the cache.
+  const readFailed = isUnread(active) || (scope === "shared" && shared.isError);
+  // Rules read before that may no longer be the file's, so of a form over them only
+  // one that somebody edited still shows, under the message.
+  const unread = readFailed && (isUnread(active) || draft === shown);
+  const { hostRef, retryRef } = useRetryFocusRescue(open && readFailed);
   const saving = scope === "shared" ? saveShared : savePersonal;
 
   const queryClient = useQueryClient();
@@ -134,6 +134,7 @@ export function BranchRulesDialog({
     }
   }, [open, seededFor]);
   const selected = useLatestRef(seedFor);
+  const latestDraft = useLatestRef(draft);
 
   /** Called as a save or an import starts. What it returns says whether the draft that
    *  asked is still there and on screen. */
@@ -303,8 +304,11 @@ export function BranchRulesDialog({
         ? "Saved to .gitdesktop/branch-rules.json — commit it to share with your team"
         : "Branch rules saved",
     );
-    if (useUiStore.getState().repoPath === savedFor && stillShown())
-      onOpenChange(false);
+    if (useUiStore.getState().repoPath !== savedFor || !stillShown()) return;
+    // What changed while the save ran stays, as an edit of the rules it saved.
+    if (JSON.stringify(latestDraft.current) !== JSON.stringify(draft))
+      setShown(draft);
+    else onOpenChange(false);
   }
 
   const promotionBranches = draft.promotionBranches;
@@ -374,13 +378,14 @@ export function BranchRulesDialog({
             </p>
           </div>
 
-          {unread ? (
+          {readFailed ? (
             <LoadFailed
               message="Couldn't load branch rules."
               onRetry={() => void active.refetch()}
               retryRef={retryRef}
             />
-          ) : active.isPending ? (
+          ) : null}
+          {unread ? null : active.isPending ? (
             <Skeleton className="h-24 w-full" />
           ) : (
             <div className="space-y-6">

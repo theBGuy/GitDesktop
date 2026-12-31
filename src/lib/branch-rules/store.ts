@@ -142,6 +142,18 @@ export class SharedBranchRulesError extends Error {
   }
 }
 
+/** Gives a protection a new id when its own isn't text or an earlier one has it, as in
+ *  a rule copied by hand: an edit goes by the id and would change both. */
+function withOwnIds(protections: BranchProtection[]): BranchProtection[] {
+  const taken = new Set<string>();
+  return protections.map((p) => {
+    const id =
+      typeof p.id === "string" && !taken.has(p.id) ? p.id : crypto.randomUUID();
+    taken.add(id);
+    return { ...p, id };
+  });
+}
+
 /** The rules in the file's text; no file and a blank one hold none. Any other text
  *  that isn't rules throws: read as "no rules", the next save would erase it. */
 function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
@@ -160,13 +172,20 @@ function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
   try {
     if (typeof parsed === "object" && parsed && !Array.isArray(parsed)) {
       const read = normalizeBranchRules(parsed);
-      // A null hint is none: refusing it would drop the file's protections too.
-      const naming = { ...read.naming, hint: read.naming.hint ?? "" };
-      const rules = { ...read, naming };
+      const naming = { ...read.naming };
+      // A hint is only shown, and a pattern counts only with naming on: refusing the
+      // file for either would leave its protections out of force.
+      if (typeof naming.hint !== "string") naming.hint = "";
+      if (!naming.enabled && typeof naming.pattern !== "string")
+        naming.pattern = "";
+      const rules = {
+        ...read,
+        naming,
+        protections: withOwnIds(read.protections),
+      };
       // Every reader trims these, so one that isn't text would throw there.
       const texts: unknown[] = [
-        rules.naming.pattern,
-        rules.naming.hint,
+        naming.pattern,
         ...rules.protections.map((p) => p.pattern),
       ];
       if (texts.every((text) => typeof text === "string"))

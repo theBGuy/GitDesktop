@@ -608,6 +608,115 @@ describe("saves that overlap, from two mounts", () => {
   });
 });
 
+describe("a protection copied by hand, id included", () => {
+  async function showCopies(user: User) {
+    disk = fileWith(protection("main", "a"), protection("dev", "a"));
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main", "dev"]));
+  }
+
+  it("is edited alone, and saved with an id of its own", async () => {
+    const user = userEvent.setup();
+    await showCopies(user);
+    await user.type(screen.getAllByPlaceholderText("main")[1], "/*");
+    await user.click(
+      screen.getAllByRole("checkbox", { name: "Require pull request" })[0],
+    );
+    expect(patterns()).toEqual(["main", "dev/*"]);
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(toast.error).not.toHaveBeenCalled();
+    const saved = onDisk().protections;
+    expect(saved).toMatchObject([
+      { id: "a", pattern: "main", requirePr: true },
+      { pattern: "dev/*", requirePr: false },
+    ]);
+    expect(saved[1].id).not.toBe("a");
+  });
+
+  it("is removed alone", async () => {
+    const user = userEvent.setup();
+    await showCopies(user);
+    await user.click(screen.getAllByRole("button", { name: "Remove" })[1]);
+    expect(patterns()).toEqual(["main"]);
+  });
+});
+
+describe("an edit made while a save runs", () => {
+  /** The saves that still run, oldest first. */
+  let land: (() => void)[];
+  beforeEach(() => {
+    land = [];
+    vi.mocked(writeRepoBranchRules).mockImplementation(
+      (_repo, contents) =>
+        new Promise<void>((resolve) => {
+          land.push(() => {
+            disk = contents;
+            resolve();
+          });
+        }),
+    );
+    vi.mocked(saveBranchRules).mockImplementation(
+      (_repo, config) =>
+        new Promise<void>((resolve) => {
+          land.push(() => {
+            vi.mocked(loadBranchRules).mockResolvedValue(config);
+            resolve();
+          });
+        }),
+    );
+  });
+
+  it.each([
+    ["Shared with repository", "Save to repository", () => onDisk()],
+    [
+      "Personal",
+      "Save changes",
+      () => vi.mocked(saveBranchRules).mock.lastCall?.[1],
+    ],
+  ])("on %s stays, and the next save takes it", async (tab, name, stored) => {
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole("button", { name: tab }));
+    await screen.findByText("Promotion branches");
+    await promote(user, "staging");
+    const press = () => user.click(screen.getByRole("button", { name }));
+    await press();
+    await waitFor(() => expect(land).toHaveLength(1));
+    await promote(user, "qa");
+    const field = screen.getAllByPlaceholderText("staging")[1];
+
+    await act(async () => land[0]());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    // The settle's own re-read brings the saved rules.
+    await settle();
+    expect(promotions()).toEqual(["staging", "qa"]);
+    expect(field).toHaveFocus();
+
+    await press();
+    await waitFor(() => expect(land).toHaveLength(2));
+    await act(async () => land[1]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(stored()?.promotionBranches).toEqual(["staging", "qa"]);
+    expect(toast.success).toHaveBeenCalledTimes(2);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("that was taken back lets the dialog close", async () => {
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    await promote(user, "staging");
+    await save(user);
+    await waitFor(() => expect(land).toHaveLength(1));
+    await user.type(screen.getByPlaceholderText("staging"), "x{Backspace}");
+    await act(async () => land[0]());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+});
+
 it("a refused personal save falls back to the rules of one that landed before it", async () => {
   const answers: { land: () => void; refuse: () => void }[] = [];
   vi.mocked(saveBranchRules).mockImplementation(
@@ -803,6 +912,28 @@ describe("an import from GitHub", () => {
     expect(toast.success).toHaveBeenCalledTimes(1);
   });
 
+  it("that answers while a save runs keeps the dialog open with its rules", async () => {
+    let land: () => void = nothing;
+    vi.mocked(saveBranchRules).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    await startImport(user);
+    await promote(user, "staging");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveBranchRules).toHaveBeenCalledTimes(1));
+    await act(async () => answer.resolve([FROM_GITHUB]));
+    await waitFor(() => expect(patterns()).toEqual(["live"]));
+    await act(async () => land());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(patterns()).toEqual(["live"]);
+    expect(promotions()).toEqual(["staging"]);
+  });
+
   it.each([
     ["rules", () => answer.resolve([FROM_GITHUB])],
     ["no rules", () => answer.resolve([])],
@@ -936,20 +1067,58 @@ describe("a shared file that can't be read as rules", () => {
     );
   });
 
-  it("leaves an edited draft on screen", async () => {
+  it("stands above an edited draft until the file reads again", async () => {
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    await promote(user, "staging");
+    const field = screen.getByPlaceholderText("staging");
+    const expectForm = () => {
+      expect(screen.getByPlaceholderText("staging")).toBe(field);
+      expect(field).toHaveValue("staging");
+      expect(patterns()).toEqual(["main"]);
+      expect(held()).toBe(false);
+    };
+    disk = MARKERS;
+    for (let i = 0; i < 2; i += 1) {
+      await reread();
+      const message = await screen.findByText("Couldn't load branch rules.");
+      expect(
+        message.compareDocumentPosition(field) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(field).toHaveFocus();
+      expectForm();
+    }
+
+    disk = MAIN;
+    await reread();
+    await waitFor(() =>
+      expect(screen.queryByText("Couldn't load branch rules.")).toBeNull(),
+    );
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(field).toHaveFocus();
+    expectForm();
+  });
+
+  it("hands the focus of a Retry above an edited draft to the dialog", async () => {
     const user = userEvent.setup();
     mount();
     await showShared(user);
     await waitFor(() => expect(patterns()).toEqual(["main"]));
     await promote(user, "staging");
     disk = MARKERS;
-    for (let i = 0; i < 2; i += 1) {
-      await reread();
-      await settle();
-      expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
-      expect(promotions()).toEqual(["staging"]);
-      expect(held()).toBe(false);
-    }
+    await reread();
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    disk = MAIN;
+    await user.click(retry);
+    await waitFor(() => expect(retry).not.toBeInTheDocument());
+    expect(promotions()).toEqual(["staging"]);
+    expect(document.activeElement).toHaveAttribute("tabindex", "-1");
+    expect(document.activeElement).toContainElement(
+      screen.getByText("Protected branches"),
+    );
   });
 
   it("leaves the Personal tab's form on screen", async () => {
@@ -964,8 +1133,7 @@ describe("a shared file that can't be read as rules", () => {
   });
 
   it.each([
-    ["naming.pattern", '{"naming":{"pattern":5}}'],
-    ["naming.hint", '{"naming":{"enabled":true,"pattern":"a/*","hint":5}}'],
+    ["naming.pattern", '{"naming":{"enabled":true,"pattern":5}}'],
     ["a protection's pattern", '{"protections":[{"pattern":["main"]}]}'],
     ["protections", '{"protections":{"pattern":"main"}}'],
     ["a protection", '{"protections":[null]}'],

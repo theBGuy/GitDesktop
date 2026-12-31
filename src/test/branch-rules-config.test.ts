@@ -132,10 +132,16 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     ["a string", '"text"', NO_RULES],
     ["protections of another shape", '{"protections":{}}', NO_RULES],
     ["a null protection", '{"protections":[null]}', NO_RULES],
-    ["a number for naming.pattern", '{"naming":{"pattern":5}}', NO_RULES],
-    ["null for naming.pattern", '{"naming":{"pattern":null}}', NO_RULES],
-    ["a list for naming.hint", '{"naming":{"hint":["a/b"]}}', NO_RULES],
-    ["a number for naming.hint", '{"naming":{"hint":5}}', NO_RULES],
+    [
+      "a number for the pattern that new names must match",
+      '{"naming":{"enabled":true,"pattern":5}}',
+      NO_RULES,
+    ],
+    [
+      "null for the pattern that new names must match",
+      '{"naming":{"enabled":true,"pattern":null}}',
+      NO_RULES,
+    ],
     [
       "a list for a protection's pattern",
       '{"protections":[{"pattern":"main"},{"pattern":["dev"]}]}',
@@ -188,6 +194,16 @@ describe("saveSharedBranchRules over the file as it is now", () => {
       { naming: { enabled: false, pattern: "", hint: null } },
       { naming: { enabled: false, pattern: "", hint: "" } },
     ],
+    [
+      "a list for the hint with naming on, as an empty one",
+      { naming: { ...RULES.naming, hint: ["a/b"] } },
+      { naming: { ...RULES.naming, hint: "" } },
+    ],
+    [
+      "numbers for the hint and the pattern with naming off, as empty ones",
+      { naming: { enabled: false, pattern: 5, hint: 5 } },
+      { naming: { enabled: false, pattern: "", hint: "" } },
+    ],
   ])("still loads and saves over %s", async (_label, change, healed) => {
     vi.mocked(readRepoBranchRules).mockResolvedValue(
       JSON.stringify({ ...RULES, ...change }),
@@ -196,6 +212,24 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     expect(loaded).toEqual({ ...shown, ...healed });
     await saveSharedBranchRules("C:/repo", NEXT, loaded);
     expect(writeRepoBranchRules).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the same id", "a", "a"],
+    ["an id that isn't text", "a", { a: 1 }],
+  ])("gives a protection with %s a new one", async (_label, first, second) => {
+    const protections = [
+      { ...rule, id: first },
+      { ...rule, id: second, pattern: "dev" },
+      { ...rule, id: "c", pattern: "qa" },
+    ];
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ ...RULES, protections }),
+    );
+    const loaded = (await loadSharedBranchRules("C:/repo")).protections;
+    expect(loaded.map((p) => p.pattern)).toEqual(["main", "dev", "qa"]);
+    expect(loaded.map((p) => p.id)).toEqual(["a", expect.any(String), "c"]);
+    expect(new Set(loaded.map((p) => p.id)).size).toBe(3);
   });
 
   it("reads such a personal record as before", () => {
