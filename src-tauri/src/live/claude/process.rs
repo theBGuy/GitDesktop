@@ -129,6 +129,10 @@ impl Wire {
             }
             waiting.controls.insert(id.clone(), waiter);
         }
+        if request["subtype"] == "set_model" {
+            // Ahead of the write: its answer can be read before that returns.
+            self.mapper().asks_for_model(&id);
+        }
         let message = control_request(&id, request);
         let asked = async {
             // A failed write is a process on its way out: its last lines still say why.
@@ -177,6 +181,8 @@ impl Wire {
     /// Returns once the process is gone. It reports nothing more.
     pub async fn close(self) {
         *lock(&self.shared.end) = EndNews::Muted;
+        // Now, since nobody hears what the process still says: a second try could begin with that.
+        self.mapper().cut_off();
         self.shared.handle.close_stdin();
         if self.shared.handle.wait(CLOSE_LIMIT).await.is_none() {
             self.process.kill().await;
@@ -262,6 +268,8 @@ async fn read(mut lines: Lines, shared: Arc<Shared>, sink: DriverSink) {
         waiting.controls.clear();
         waiting.copy = None;
     }
+    // Again for one that was closed: it can have been flagged with its last lines.
+    lock(&shared.mapper).cut_off();
     let info = shared.handle.wait(EXIT_LIMIT).await;
     let mut info = info.unwrap_or_else(|| ExitInfo {
         code: None,

@@ -55,6 +55,8 @@ let disk: Record<string, string>;
 /** The answers of the writes that still run, oldest first. */
 let running: { land: () => void; refuse: () => void }[];
 let draft: () => typeof settingsFormOpts.defaultValues;
+/** Puts a personal config into the Settings draft, as if it had been saved so. */
+let fillDraft: (config: SyntaxConfig) => void;
 
 beforeEach(() => {
   disk = {};
@@ -84,6 +86,10 @@ beforeEach(() => {
 function Host() {
   const form = useAppForm(settingsFormOpts);
   draft = () => form.state.values;
+  fillDraft = ({ syntaxMap, customLanguages }) => {
+    form.setFieldValue("syntaxMap", syntaxMap);
+    form.setFieldValue("customLanguages", customLanguages);
+  };
   return <SyntaxSection form={form} />;
 }
 
@@ -545,6 +551,7 @@ describe("a file with a wrong type in it", () => {
     ["customLanguages", { customLanguages: { nip: NIP } }],
     ["text for customLanguages", { customLanguages: "nip" }],
     ["a language's id", nip({ id: 5 })],
+    ["a list in place of a language", { customLanguages: [["nip"]] }],
   ])("shows as empty and is never replaced: %s", async (_, config) => {
     for (const mark of ["", MARK]) {
       const text = mark + JSON.stringify(config);
@@ -654,11 +661,15 @@ describe("a file with a wrong type in it", () => {
     disk["/repo"] = JSON.stringify({ ...EMPTY_SYNTAX, ...config });
     const file = onDisk();
     expect(await loadSharedSyntax("/repo")).toEqual(file);
-    const saved = saveSharedSyntax("/repo", (c) => c);
+    const saved = saveSharedSyntax("/repo", (c) => ({
+      ...c,
+      syntaxMap: { ...c.syntaxMap, x: "go" },
+    }));
     await waitFor(() => expect(running).toHaveLength(1));
     await answer("land");
     await saved;
-    expect(onDisk()).toEqual(file);
+    const syntaxMap = { ...file.syntaxMap, x: "go" };
+    expect(onDisk()).toEqual({ ...file, syntaxMap });
   });
 
   it("opens a language without a name for an edit", async () => {
@@ -667,6 +678,545 @@ describe("a file with a wrong type in it", () => {
     const user = await show("This repository");
     await user.click(await screen.findByRole("button", { name: /^Edit/ }));
     await user.type(nameField(), "Nip");
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    await answer("land");
+    expect(onDisk().customLanguages).toEqual([NIP]);
+  });
+});
+
+describe("languages that share an id, or have none", () => {
+  const twin = { ...NIP, name: "Old Nip", keywords: "let" };
+  const { id: _id, ...unnamed } = { ...NIP, name: "Python" };
+  /** With a mapping that names the first id a twin would get. */
+  const fileFor = (prefix: string) =>
+    ({
+      syntaxMap: { nip: "nip", x: `${prefix}-nip` },
+      customLanguages: [twin, { ...NIP, name: "Middle" }, unnamed, NIP],
+    }) as unknown as SyntaxConfig;
+  const FILE = fileFor("custom");
+  const ids = (config: SyntaxConfig) =>
+    config.customLanguages.map((l) => [l.name, l.id]);
+  const ownFor = (prefix: string) => [
+    ["Old Nip", `${prefix}-nip-2`],
+    ["Middle", `${prefix}-nip-3`],
+    ["Python", `${prefix}-python`],
+    ["Nip", "nip"],
+  ];
+  const OWN = ownFor("custom");
+
+  it("get one of their own, the same at every read, and the last keeps the shared one", async () => {
+    leaveOnDisk(FILE);
+    for (let i = 0; i < 2; i += 1) {
+      const loaded = await loadSharedSyntax("/repo");
+      expect(ids(loaded)).toEqual(OWN);
+      expect(loaded.syntaxMap).toEqual(FILE.syntaxMap);
+      // What a diff draws a .nip file with, and that .x still names no language.
+      const { customLanguages } = mergeSyntax(loaded, EMPTY_SYNTAX);
+      expect(customLanguages.find((l) => l.id === "nip")).toEqual(NIP);
+      expect(customLanguages.some((l) => l.id === "custom-nip")).toBe(false);
+    }
+  });
+
+  it.each([
+    ["no id and no name", [{ keywords: "fn" }], ["custom"]],
+    ["an empty id", [{ id: "", name: "C#" }], ["custom-c"]],
+    ["null for an id", [{ id: null, name: "Émile 2" }], ["custom-mile-2"]],
+    [
+      "no id, twice, with one name",
+      [{ name: "A" }, { name: "A" }],
+      ["custom-a", "custom-a-2"],
+    ],
+    [
+      "the id that another would get",
+      [{ id: "a" }, { id: "a" }, { id: "custom-a" }],
+      ["custom-a-2", "a", "custom-a"],
+    ],
+  ])("makes an id for a language with %s", async (_, customLanguages, own) => {
+    disk["/repo"] = JSON.stringify({ customLanguages });
+    const loaded = await loadSharedSyntax("/repo");
+    expect(loaded.customLanguages.map((l) => l.id)).toEqual(own);
+  });
+
+  /** The page's own list, for the scope that a test runs in. */
+  const SCOPES = [
+    ["This repository", "custom", () => onDisk()],
+    ["Just me", "personal", () => draft()],
+  ] as const;
+  async function showLanguages(
+    scope: (typeof SCOPES)[number][0],
+    prefix: string,
+  ) {
+    leaveOnDisk(FILE);
+    const user = await show(scope);
+    if (scope === "Just me") act(() => fillDraft(fileFor(prefix)));
+    await screen.findByRole("button", { name: "Edit Old Nip" });
+    for (const [, id] of ownFor(prefix))
+      expect(screen.getByText(id)).toBeVisible();
+    return user;
+  }
+
+  it.each(SCOPES)(
+    "under %s, an edit changes one alone",
+    async (scope, prefix, now) => {
+      const user = await showLanguages(scope, prefix);
+      await user.click(screen.getByRole("button", { name: "Edit Old Nip" }));
+      await user.type(await screen.findByLabelText("Keywords"), " var");
+      await user.click(screen.getByRole("button", { name: "Save language" }));
+      await answer("land");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const { syntaxMap, customLanguages } = now();
+      expect(syntaxMap).toEqual(fileFor(prefix).syntaxMap);
+      expect(ids(now())).toEqual(ownFor(prefix));
+      expect(customLanguages.map((l) => l.keywords)).toEqual([
+        "let var",
+        "fn",
+        "fn",
+        "fn",
+      ]);
+    },
+  );
+
+  it.each(SCOPES)(
+    "under %s, an edit doubles none that had no id",
+    async (scope, prefix, now) => {
+      const user = await showLanguages(scope, prefix);
+      const own = ownFor(prefix);
+      await user.click(screen.getByRole("button", { name: "Edit Python" }));
+      await user.type(await screen.findByLabelText("Keywords"), " def");
+      await user.click(screen.getByRole("button", { name: "Save language" }));
+      await answer("land");
+      expect(ids(now())).toEqual(own);
+      expect(now().customLanguages[2].keywords).toBe("fn def");
+    },
+  );
+
+  it.each(SCOPES)(
+    "under %s, a removal takes one alone, with its own mappings",
+    async (scope, prefix, now) => {
+      const user = await showLanguages(scope, prefix);
+      const own = ownFor(prefix);
+      await user.click(screen.getByRole("button", { name: "Remove Middle" }));
+      await answer("land");
+      expect(ids(now())).toEqual([own[0], own[2], own[3]]);
+      expect(now().syntaxMap).toEqual(fileFor(prefix).syntaxMap);
+
+      await user.click(screen.getByRole("button", { name: "Remove Nip" }));
+      await answer("land");
+      expect(ids(now())).toEqual([own[0], own[2]]);
+      expect(now().syntaxMap).toEqual({ x: `${prefix}-nip` });
+    },
+  );
+
+  // Both branches of a merge added a language with the id that the page showed alone.
+  const THEIRS = { ...NIP, name: "Theirs", keywords: "their" };
+  const MERGED = [
+    ["Nip", "custom-nip"],
+    ["Theirs", "nip"],
+  ];
+  it("edits the language it showed after a merge brings another with its id", async () => {
+    leaveOnDisk({ customLanguages: [NIP] });
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: "Edit Nip" }));
+    await user.type(await screen.findByLabelText("Keywords"), " var");
+    leaveOnDisk({ customLanguages: [NIP, THEIRS] });
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    await answer("land");
+    expect(ids(onDisk())).toEqual(MERGED);
+    expect(onDisk().customLanguages.map((l) => l.keywords)).toEqual([
+      "fn var",
+      "their",
+    ]);
+  });
+
+  it("removes the language it showed after such a merge, and leaves the mapping", async () => {
+    const syntaxMap = { nip: "nip" };
+    leaveOnDisk({ syntaxMap, customLanguages: [NIP] });
+    const user = await show("This repository");
+    const remove = await screen.findByRole("button", { name: "Remove Nip" });
+    leaveOnDisk({ syntaxMap, customLanguages: [NIP, THEIRS] });
+    await user.click(remove);
+    await answer("land");
+    expect(onDisk()).toEqual({ syntaxMap, customLanguages: [THEIRS] });
+  });
+
+  it.each([
+    ["Remove", []],
+    ["Edit", [{ ...NIP, id: "nip-2", keywords: "fn def" }]],
+  ])(
+    "%s leaves the other one alone once a pull took out the one it was pressed for",
+    async (action, added) => {
+      const syntaxMap = { nip: "nip" };
+      leaveOnDisk({ syntaxMap, customLanguages: [twin, NIP] });
+      const user = await show("This repository");
+      const button = await screen.findByRole("button", {
+        name: `${action} Nip`,
+      });
+      // The other one has the id now.
+      leaveOnDisk({ syntaxMap, customLanguages: [twin] });
+      await user.click(button);
+      if (action === "Edit") {
+        await user.type(await screen.findByLabelText("Keywords"), " def");
+        await user.click(screen.getByRole("button", { name: "Save language" }));
+      }
+      await answer("land");
+      const customLanguages = [twin, ...added];
+      expect(onDisk()).toEqual({ syntaxMap, customLanguages });
+    },
+  );
+
+  it.each([
+    ["Remove", []],
+    ["Edit", ["fn def"]],
+  ])(
+    "%s takes one that a pull made the same as another on the page",
+    async (action, changed) => {
+      const other = { ...NIP, id: "other", name: "Other" };
+      leaveOnDisk({ customLanguages: [NIP, other] });
+      const user = await show("This repository");
+      const button = await screen.findByRole("button", {
+        name: `${action} Nip`,
+      });
+      leaveOnDisk({ customLanguages: [{ ...other, id: "nip" }, other] });
+      await user.click(button);
+      if (action === "Edit") {
+        await user.type(await screen.findByLabelText("Keywords"), " def");
+        await user.click(screen.getByRole("button", { name: "Save language" }));
+      }
+      await answer("land");
+      expect(onDisk().customLanguages).toEqual([
+        ...changed.map((keywords) => ({ ...other, id: "nip", keywords })),
+        other,
+      ]);
+    },
+  );
+
+  it("takes out the mapping of a language that is gone, while no other has its id", async () => {
+    const syntaxMap = { nip: "nip", x: "go" };
+    leaveOnDisk({ syntaxMap, customLanguages: [NIP] });
+    const user = await show("This repository");
+    const remove = await screen.findByRole("button", { name: "Remove Nip" });
+    leaveOnDisk({ syntaxMap });
+    await user.click(remove);
+    await answer("land");
+    expect(onDisk()).toEqual({ syntaxMap: { x: "go" }, customLanguages: [] });
+  });
+
+  it("writes no file for a removal once a pull took the file out", async () => {
+    leaveOnDisk({ customLanguages: [NIP] });
+    const user = await show("This repository");
+    const remove = await screen.findByRole("button", { name: "Remove Nip" });
+    disk = {};
+    await user.click(remove);
+    await answer("land");
+    expect(writeRepoSyntax).not.toHaveBeenCalled();
+    await waitFor(() => expect(remove).not.toBeInTheDocument());
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  const pickCustom = async (user: User, picker: HTMLElement, name: RegExp) => {
+    await user.click(picker);
+    await user.click(await screen.findByRole("button", { name }));
+  };
+  it.each([
+    ["gives it another id", [{ ...NIP, id: "own" }]],
+    [
+      "gives its id to another one",
+      [
+        { ...NIP, id: "own" },
+        { ...THEIRS, id: "custom-nip" },
+      ],
+    ],
+  ])(
+    "maps an extension to the language it showed, though a pull %s",
+    async (_, pulled) => {
+      const { id: _none, ...bare } = NIP;
+      const syntaxMap = { x: "go" };
+      const customLanguages = [bare] as unknown as (typeof NIP)[];
+      leaveOnDisk({ syntaxMap, customLanguages });
+      const user = await show("This repository");
+      await screen.findByText("custom-nip");
+      await user.type(extension(), "dbj");
+      const picker = screen.getByRole("button", { name: "Pick a language" });
+      await pickCustom(user, picker, /^Nip\s*custom-nip$/);
+      leaveOnDisk({ syntaxMap, customLanguages: pulled });
+      await user.click(addButton());
+      await answer("land");
+      expect(onDisk()).toEqual({
+        syntaxMap: { x: "go", dbj: "own" },
+        customLanguages: pulled,
+      });
+    },
+  );
+
+  it("copies a personal language beside an equal one that the page shows", async () => {
+    const mine = { ...NIP, id: "mine" };
+    leaveOnDisk({ customLanguages: [NIP] });
+    const user = await show("This repository");
+    act(() => fillDraft({ syntaxMap: {}, customLanguages: [mine] }));
+    await user.type(extension(), "dbj");
+    const picker = screen.getByRole("button", { name: "Pick a language" });
+    await pickCustom(user, picker, /^Nip\s*mine$/);
+    await user.click(addButton());
+    await answer("land");
+    expect(onDisk()).toEqual({
+      syntaxMap: { dbj: "mine" },
+      customLanguages: [NIP, mine],
+    });
+  });
+
+  it("copies a personal language under an id free in both scopes once a pull gave its id away", async () => {
+    const mine = { ...NIP, id: "mine" };
+    const third = { ...NIP, id: "mine-2", name: "Third" };
+    leaveOnDisk({ customLanguages: [THEIRS] });
+    const user = await show("This repository");
+    act(() => fillDraft({ syntaxMap: {}, customLanguages: [mine, third] }));
+    await user.type(extension(), "dbj");
+    const picker = screen.getByRole("button", { name: "Pick a language" });
+    await pickCustom(user, picker, /^Nip\s*mine$/);
+    const pulled = { ...THEIRS, id: "mine" };
+    leaveOnDisk({ customLanguages: [pulled] });
+    await user.click(addButton());
+    await answer("land");
+    expect(onDisk()).toEqual({
+      syntaxMap: { dbj: "mine-3" },
+      customLanguages: [pulled, { ...mine, id: "mine-3" }],
+    });
+  });
+
+  it.each([
+    ["first", 0, { nip: "nip" }, "nip"],
+    ["last, with the mapping", 1, {}, "custom-nip"],
+  ])(
+    "removes, of two that are the same but for their ids, the %s",
+    async (_, nth, syntaxMap, id) => {
+      leaveOnDisk({ syntaxMap: { nip: "nip" }, customLanguages: [NIP, NIP] });
+      const user = await show("This repository");
+      const removes = await screen.findAllByRole("button", {
+        name: "Remove Nip",
+      });
+      await user.click(removes[nth]);
+      await answer("land");
+      expect(onDisk()).toEqual({
+        syntaxMap,
+        customLanguages: [{ ...NIP, id }],
+      });
+    },
+  );
+
+  it.each([
+    ["Edit", ["fn def", "fn"]],
+    ["Remove", ["fn"]],
+  ])(
+    "%s takes the first of two that were alike, though a pull changed it since",
+    async (action, keywords) => {
+      const copy = { ...NIP, id: "nip-2" };
+      const pulled = { ...NIP, icon: "nip.svg" };
+      leaveOnDisk({ customLanguages: [NIP, copy] });
+      const user = await show("This repository");
+      const buttons = await screen.findAllByRole("button", {
+        name: `${action} Nip`,
+      });
+      if (action === "Remove") leaveOnDisk({ customLanguages: [pulled, copy] });
+      await user.click(buttons[0]);
+      if (action === "Edit") {
+        await user.type(await screen.findByLabelText("Keywords"), " def");
+        leaveOnDisk({ customLanguages: [pulled, copy] });
+        await user.click(screen.getByRole("button", { name: "Save language" }));
+      }
+      await answer("land");
+      const { customLanguages } = onDisk();
+      expect(customLanguages.map((l) => l.keywords)).toEqual(keywords);
+      expect(customLanguages.at(-1)).toEqual(copy);
+    },
+  );
+
+  it("removes one of two that are alike once, however often it is pressed", async () => {
+    const copy = { ...NIP, id: "nip-2" };
+    const syntaxMap = { x: "nip", y: "nip-2" };
+    leaveOnDisk({ syntaxMap, customLanguages: [NIP, copy] });
+    const user = await show("This repository");
+    const [remove] = await screen.findAllByRole("button", {
+      name: "Remove Nip",
+    });
+    await user.click(remove);
+    await user.click(remove);
+    await answer("land");
+    await answer("land");
+    expect(onDisk()).toEqual({
+      syntaxMap: { y: "nip-2" },
+      customLanguages: [copy],
+    });
+  });
+
+  it("knows a language again that a merge wrote with its keys in another order", async () => {
+    const shown = {
+      ...NIP,
+      tmGrammar: { scopeName: "source.nip", patterns: [] },
+      builtins: { toString: "string conversion" },
+    };
+    leaveOnDisk({ customLanguages: [shown] });
+    const user = await show("This repository");
+    const remove = await screen.findByRole("button", { name: "Remove Nip" });
+    const { id, name, ...fields } = shown;
+    const tmGrammar = { patterns: [], scopeName: "source.nip" };
+    leaveOnDisk({
+      customLanguages: [{ ...fields, tmGrammar, name, id }, THEIRS],
+    });
+    await user.click(remove);
+    await answer("land");
+    expect(onDisk().customLanguages).toEqual([THEIRS]);
+  });
+
+  it("removes two in a row, pressed before the first is written", async () => {
+    const user = await showLanguages("This repository", "custom");
+    for (const name of ["Remove Old Nip", "Remove Middle"])
+      await user.click(screen.getByRole("button", { name }));
+    await answer("land");
+    await answer("land");
+    expect(ids(onDisk())).toEqual([OWN[2], OWN[3]]);
+  });
+
+  it("leaves the personal list as it is while nobody changes it", async () => {
+    await showLanguages("Just me", "personal");
+    expect(draft().customLanguages).toEqual(FILE.customLanguages);
+  });
+
+  it("makes a personal language's id with another prefix than the file's", async () => {
+    const theirs = { ...NIP, id: "custom-nip", name: "Theirs" };
+    leaveOnDisk({ customLanguages: [theirs] });
+    const user = await show("Just me");
+    act(() => fillDraft({ syntaxMap: {}, customLanguages: [twin, NIP] }));
+    await user.click(
+      await screen.findByRole("button", { name: "Edit Old Nip" }),
+    );
+    await user.type(await screen.findByLabelText("Keywords"), " var");
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    expect(ids(draft())).toEqual([
+      ["Old Nip", "personal-nip"],
+      ["Nip", "nip"],
+    ]);
+    const inForce = mergeSyntax(await loadSharedSyntax("/repo"), draft());
+    expect(inForce.customLanguages).toContainEqual(theirs);
+  });
+
+  it("takes a personal language whose name isn't text for one without a name", async () => {
+    const user = await show("Just me");
+    const languages = [{ ...NIP, name: 5 }] as unknown as (typeof NIP)[];
+    act(() => fillDraft({ syntaxMap: {}, customLanguages: languages }));
+    expect(
+      await screen.findByRole("button", { name: "Remove nip" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Edit nip" }));
+    await user.type(await screen.findByLabelText("Name"), "Nip");
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    expect(draft().customLanguages).toEqual([NIP]);
+  });
+
+  it("leaves personal languages as they are when a mapping goes", async () => {
+    const user = await show("Just me");
+    const languages = [
+      { ...NIP, id: 5 },
+      { ...NIP, name: 5 },
+    ] as unknown as (typeof NIP)[];
+    act(() =>
+      fillDraft({ syntaxMap: { x: "ada" }, customLanguages: languages }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Remove .x mapping" }),
+    );
+    expect(draft().syntaxMap).toEqual({});
+    expect(draft().customLanguages).toEqual(languages);
+  });
+
+  it.each([
+    ["no name", undefined],
+    ["a blank name", "  "],
+  ])("shows the id of a language with %s", async (_, name) => {
+    leaveOnDisk({ customLanguages: [{ ...NIP, name } as typeof NIP] });
+    await show("This repository");
+    const edit = await screen.findByRole("button", { name: "Edit nip" });
+    expect(screen.getByRole("button", { name: "Remove nip" })).toBeVisible();
+    expect(edit.parentElement?.parentElement?.firstChild).toHaveTextContent(
+      "nip",
+    );
+  });
+});
+
+describe("what a newer GitDesktop wrote into the file", () => {
+  const FILE = {
+    version: 2,
+    customLanguages: [{ icon: "nip.svg", ...NIP, nesting: { "{": "}" } }],
+    syntaxMap: { nip: "nip" },
+    themes: ["dark"],
+  };
+  const [language] = FILE.customLanguages;
+
+  it("stays through a new mapping, in its place", async () => {
+    disk["/repo"] = JSON.stringify(FILE);
+    const user = await show("This repository");
+    await screen.findByRole("button", { name: "Edit Nip" });
+    await typeMapping(user);
+    await user.click(addButton());
+    await answer("land");
+    expect(onDisk()).toEqual({
+      ...FILE,
+      syntaxMap: { nip: "nip", dbj: "javascript" },
+    });
+    expect(Object.keys(onDisk())).toEqual(Object.keys(FILE));
+  });
+
+  const { icon: _icon, ...plain } = language;
+  it.each<[string, object]>([
+    ["added", { ...language, folding: true }],
+    ["changed", { ...language, icon: "new.svg" }],
+    ["removed", plain],
+    ["changed one that this version knows", { ...language, lineComment: "#" }],
+  ])(
+    "stays as a colleague %s a field while the language was edited",
+    async (_, later) => {
+      disk["/repo"] = JSON.stringify(FILE);
+      const user = await show("This repository");
+      await user.click(await screen.findByRole("button", { name: "Edit Nip" }));
+      await user.type(await screen.findByLabelText("Keywords"), " let");
+      disk["/repo"] = JSON.stringify({ ...FILE, customLanguages: [later] });
+      await user.click(screen.getByRole("button", { name: "Save language" }));
+      await answer("land");
+      expect(onDisk()).toEqual({
+        ...FILE,
+        customLanguages: [{ ...later, keywords: "fn let" }],
+      });
+    },
+  );
+
+  it("is a name too, though the dialog trims the one it is given", async () => {
+    leaveOnDisk({ customLanguages: [{ ...NIP, name: " Nip " }] });
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: "Edit Nip" }));
+    await user.type(await screen.findByLabelText("Keywords"), " let");
+    leaveOnDisk({ customLanguages: [{ ...NIP, name: "Team Nip" }] });
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    await answer("land");
+    expect(onDisk().customLanguages).toEqual([
+      { ...NIP, name: "Team Nip", keywords: "fn let" },
+    ]);
+  });
+
+  it("goes with a language that was removed", async () => {
+    disk["/repo"] = JSON.stringify(FILE);
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: "Remove Nip" }));
+    await answer("land");
+    expect(onDisk()).toEqual({ ...FILE, customLanguages: [], syntaxMap: {} });
+  });
+
+  it("doesn't bring back a grammar that was taken out", async () => {
+    const tmGrammar = { scopeName: "source.nip" };
+    leaveOnDisk({ customLanguages: [{ ...NIP, tmGrammar }] });
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: "Edit Nip" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Remove grammar" }),
+    );
     await user.click(screen.getByRole("button", { name: "Save language" }));
     await answer("land");
     expect(onDisk().customLanguages).toEqual([NIP]);

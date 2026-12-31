@@ -14,14 +14,16 @@ use crate::forge::model::{
 };
 use crate::forge::session::{classify_gh_failure, GhFailure};
 use crate::forge::{
-    validate_owner, validate_repo_name, Forge, FORK_LIST_CAP, FORK_POLL_ATTEMPTS, FORK_POLL_DELAY,
+    validate_owner, validate_repo_name, Forge, LandedWrite, FORK_LIST_CAP, FORK_POLL_ATTEMPTS,
+    FORK_POLL_DELAY,
 };
 use crate::github::pr::{
     gh_list_repos, gh_status, gh_viewer_login, gh_viewer_login_fresh, repo_star_status_outcome,
     GhRepo, GhStatus,
 };
-use crate::github::repo_meta::{invalidate_repo_meta_after, repo_object_ok};
+use crate::github::repo_meta::repo_object_ok;
 use crate::github::runner::{run_gh, run_gh_raw, GH_NETWORK_TIMEOUT, GH_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 
 /// GitHub via the `gh` CLI. Unit struct — `gh` carries all the state (auth, host).
@@ -1282,12 +1284,12 @@ pub async fn fork_repo(owner: &str, name: &str) -> AppResult<ForgeForkResult> {
     validate_owner(owner)?;
     validate_repo_name(name)?;
     let source = format!("{owner}/{name}");
-    let result = run_gh(None, &fork_args(&source), GH_NETWORK_TIMEOUT).await;
-    invalidate_repo_meta_after(&source, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("fork"))
-    });
-    result?;
+    gh_write(
+        Evict::Repo(&source),
+        LandedWrite::Created("fork"),
+        run_gh(None, &fork_args(&source), GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     // The fork owner is the signed-in user.
     let login = gh_viewer_login_fresh().await?;
     if login.is_empty() {
@@ -1408,17 +1410,16 @@ pub async fn star_repo(owner: &str, name: &str, star: bool) -> AppResult<()> {
     validate_repo_name(name)?;
     let endpoint = format!("user/starred/{owner}/{name}");
     let method = if star { "PUT" } else { "DELETE" };
-    let result = run_gh(
-        None,
-        &["api", "--method", method, &endpoint],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&format!("{owner}/{name}")),
+        LandedWrite::Changed,
+        run_gh(
+            None,
+            &["api", "--method", method, &endpoint],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&format!("{owner}/{name}"), &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 

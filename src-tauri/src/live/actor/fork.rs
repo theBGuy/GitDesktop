@@ -55,7 +55,8 @@ impl<H: Host> Actor<H> {
             };
             turns.truncate(at + 1);
         }
-        let turns: Vec<Turn> = turns.into_iter().cloned().collect();
+        let mut turns: Vec<Turn> = turns.into_iter().cloned().collect();
+        unread_by_then(&mut turns, &self.session.turns);
         let commit = turns.iter().rev().find_map(|turn| match &turn.checkpoint {
             Some(Checkpoint::Commit { hash, .. }) => Some(hash.clone()),
             _ => None,
@@ -95,7 +96,9 @@ impl<H: Host> Actor<H> {
         }
         self.forking += 1;
         let (host, cwd) = (Arc::clone(&self.host), self.cwd());
+        let alone = Arc::clone(&self.alone);
         self.asides.push(Box::pin(async move {
+            let _alone = alone.lock().await;
             let copy = NativeMove::Copy;
             let id = moves_on(&*host, &run, &conversation, cwd, &after, copy).await;
             let _ = answer.send(Ok(forked.remembered(id, run.agent)));
@@ -294,6 +297,21 @@ async fn run_blocking<T: Send + 'static>(
     })
 }
 
+/// A message in `turns` that a turn of `all` read which isn't among them: as far as these go nobody
+/// did, so it is as one that went back to the user.
+fn unread_by_then(turns: &mut [Turn], all: &[Turn]) {
+    let kept: HashSet<&str> = turns.iter().map(|turn| &*turn.id).collect();
+    let left_out = all.iter().map(|turn| &*turn.id);
+    let left_out: HashSet<&str> = left_out.filter(|id| !kept.contains(id)).collect();
+    for item in turns.iter_mut().flat_map(|turn| &mut turn.items) {
+        if let Item::Steer { state, read_in, .. } = item {
+            if read_in.take_if(|id| left_out.contains(&**id)).is_some() {
+                *state = SteerState::Returned;
+            }
+        }
+    }
+}
+
 /// The ids of every file the turns' messages name.
 fn copied_files(turns: &[Turn]) -> Vec<String> {
     let steers = turns.iter().flat_map(|turn| &turn.items);
@@ -384,11 +402,11 @@ pub(super) fn parent_turns_at(
     })
 }
 
-/// The parent's turns up to `turn_id`, its open requests and its goal. No goal once any turn that
-/// counts for it was held back: the log says so before the goal's end, and the goal is most often
-/// that message.
+/// The parent's turns up to `turn_id`, its open requests and its goal. Hidden turns too: one of them
+/// can have read a message. No goal once any turn that counts for it was held back: the log says so
+/// before the goal's end, and the goal is most often that message.
 pub(super) fn turns_until(parent: &Path, turn_id: &str) -> (Vec<Turn>, Vec<Request>, Option<Goal>) {
-    let Ok(Some(mut parent)) = load(parent) else {
+    let Ok(Some(parent)) = load(parent) else {
         return Default::default();
     };
     let is_held_back = goal::active(&parent.record).is_some_and(|goal| {
@@ -396,8 +414,8 @@ pub(super) fn turns_until(parent: &Path, turn_id: &str) -> (Vec<Turn>, Vec<Reque
         shown.any(|turn| turn.withheld.is_some() && turn.index >= goal.from)
     });
     let last = parent.turns.iter().position(|turn| turn.id == turn_id);
-    parent.turns.truncate(last.map_or(0, |last| last + 1));
-    parent.turns.retain(|turn| !turn.hidden);
+    let mut turns = parent.turns[..last.map_or(0, |last| last + 1)].to_vec();
+    unread_by_then(&mut turns, &parent.turns);
     let goal = parent.record.goal.filter(|_| !is_held_back);
-    (parent.turns, parent.requests, goal)
+    (turns, parent.requests, goal)
 }

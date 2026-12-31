@@ -237,7 +237,7 @@ fn said(id: &str) -> DriverEvent {
 
 impl Rig {
     /// Idle with an open connection, after one turn.
-    async fn after_one() -> Self {
+    pub(super) async fn after_one() -> Self {
         let rig = Self::new(EDIT).await;
         rig.started("one").await;
         rig.emit(turn_done(Outcome::Done)).await;
@@ -247,7 +247,7 @@ impl Rig {
     }
 
     /// Sends "two" and leaves its call on the way to the driver.
-    async fn on_its_way(&self) -> tokio::task::JoinHandle<AppResult<Sent>> {
+    pub(super) async fn on_its_way(&self) -> tokio::task::JoinHandle<AppResult<Sent>> {
         self.script.hold("startTurn");
         let handle = self.handle.clone();
         let two = plain_prompt("two");
@@ -724,7 +724,7 @@ async fn a_message_the_driver_calls_unread_is_told_again() {
 }
 
 /// A message with a word in each of its parts that a hook could look for.
-fn with_a_word_everywhere() -> Prompt {
+pub(super) fn with_a_word_everywhere() -> Prompt {
     serde_json::from_value(json!({
         "text": "buy a pineapple", "attachments": [],
         "comments": [{ "path": "pineapple.rs", "side": "new", "line": 1, "excerpt": "pineapple",
@@ -737,7 +737,7 @@ fn with_a_word_everywhere() -> Prompt {
 
 impl Rig {
     /// The app's own history in place of the short one.
-    fn tells_the_real_history(&self) {
+    pub(super) fn tells_the_real_history(&self) {
         self.host.world(|world| world.real_history = true);
     }
 
@@ -777,7 +777,7 @@ impl Rig {
         (text, turns.unwrap_or_default())
     }
 
-    fn held_back_turns(&self) -> Vec<Option<Withheld>> {
+    pub(super) fn held_back_turns(&self) -> Vec<Option<Withheld>> {
         let turns = self.logged().turns.into_iter().filter(|turn| !turn.hidden);
         turns.map(|turn| turn.withheld).collect()
     }
@@ -941,7 +941,7 @@ async fn is_never_told_again(loses_connection: bool) {
 impl Rig {
     /// The user stops "a pineapple" while its driver has already said `events`, which nobody has
     /// taken in yet. Either its call is under way, or the agent has ignored the interrupt.
-    async fn stopped_ahead_of(in_a_call: bool, events: Vec<DriverEvent>) -> Self {
+    pub(super) async fn stopped_ahead_of(in_a_call: bool, events: Vec<DriverEvent>) -> Self {
         let rig = Self::after_one().await;
         rig.tells_the_real_history();
         let id = "n1".to_string();

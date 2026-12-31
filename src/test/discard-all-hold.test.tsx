@@ -297,7 +297,7 @@ async function mount(host: "branch menu" | "changes list") {
   };
 }
 
-/** Holds the next op-state reads open; the result answers the first one. */
+/** Holds the next op-state reads open; the result answers the latest one. */
 function heldRead() {
   let land: (s: RepoOpState) => void = () => undefined;
   const before = vi.mocked(gitOpState).mock.calls.length;

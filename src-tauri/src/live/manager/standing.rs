@@ -6,7 +6,7 @@ use crate::git::worktree::same_wt_path;
 use crate::live::contract::{
     Access, ApprovalAction, Artifact, Changes, Checkpoint, Item, LastTurn, Link, NoCheckpoint,
     Outcome, Phase, PlanState, Question, Request, Seen, SessionRecord, SessionSummary,
-    SubagentStatus, ToolStatus, Turn, WaitingFor, Workspace, WorkspaceMode,
+    SubagentStatus, ToolStatus, Turn, WaitingFor, Withheld, Workspace, WorkspaceMode,
 };
 use crate::live::goal;
 use crate::live::log::LoadedSession;
@@ -218,10 +218,19 @@ pub(crate) fn settle_unowned(session: &mut LoadedSession) {
     session.note_files_cut_off();
     session.requests.retain(|request| !blocks(request));
     for turn in &mut session.turns {
-        turn.outcome.get_or_insert(Outcome::Interrupted);
+        turn.outcome.get_or_insert(when_cut_off(turn.withheld));
     }
     if let Some(goal) = goal::at_rest(session) {
         session.record.goal = Some(goal);
+    }
+}
+
+/// How a turn ended whose end nobody saw. One whose message was held back has failed: as
+/// `Interrupted` it could be continued, and its goal with it, which is most often that message.
+pub(crate) fn when_cut_off(withheld: Option<Withheld>) -> Outcome {
+    match withheld {
+        Some(_) => Outcome::Failed,
+        None => Outcome::Interrupted,
     }
 }
 
@@ -236,6 +245,7 @@ fn cut_off(session: &LoadedSession) -> Option<i64> {
     let resumes = !record.kept
         && record.removing_since.is_none()
         && turn.agent == record.agent
+        && turn.withheld.is_none()
         && conversation.native_id.is_some();
     (resumes && turn.outcome.is_none()).then_some(turn.started_at)?
 }

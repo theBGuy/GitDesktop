@@ -581,6 +581,11 @@ async fn at_most_three_go_on_at_once_the_newest_first() {
     let mut kept = resumable(&rig);
     kept["kept"] = json!(true);
     write_session(&rig.dir("kept"), kept, &[cut_off_turn("t", now)]);
+    // Its safety check had stopped the message when the app went away.
+    let mut stopped = serde_json::to_value(cut_off_turn("t", now)).unwrap();
+    stopped["turn"]["withheld"] = json!("flagged");
+    let stopped = serde_json::from_value(stopped).unwrap();
+    write_session(&rig.dir("stopped"), resumable(&rig), &[stopped]);
 
     rig.manager.load().await.unwrap();
     let all = ["s1", "s2", "s3", "s4", "s5"];

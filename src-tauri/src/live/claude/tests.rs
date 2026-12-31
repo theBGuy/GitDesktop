@@ -23,6 +23,7 @@ use super::super::redact::Secrets;
 use super::auto::Auto;
 use super::mapper::{native, reset_words_at, Mapped, Mapper, Readable, Setup};
 use super::process::Unanswered;
+use super::process::Wire;
 use super::protocol::{self, changes, launch_args, supports_live, Start, Started, Step};
 use super::{own_rules, preview, tools, Asker};
 use crate::error::{AgentSessionRefusal, AppError};
@@ -245,6 +246,7 @@ fn check_turns(log: &[Entry]) -> Result<usize, String> {
             DriverEvent::Delta { .. }
             | DriverEvent::SteerRead { .. }
             | DriverEvent::Withheld { .. }
+            | DriverEvent::NotWithheld
             | DriverEvent::NativeTurn { .. } => true,
             _ => false,
         };
@@ -474,7 +476,10 @@ fn a_wake_up_that_ends_first_leaves_our_turn_open_and_its_cost_with_us() {
     let mut played = started();
     let wake = json!({ "origin": { "kind": "task-notification" },
         "model_usage_since_last_result": model_usage(5, 0.25) });
-    assert_eq!(played.json(result(wake)), [] as [Value; 0]);
+    assert_eq!(
+        played.json(result(wake)),
+        [json!({ "kind": "endedInFront" })]
+    );
     let ours = json!({ "user_message_uuids": ["u1"],
         "model_usage_since_last_result": model_usage(7, 0.5) });
     let events = played.json(result(ours));
@@ -804,6 +809,7 @@ fn led_to(name: &str, frames: &[Value]) -> Vec<String> {
         DriverEvent::SteerRead { item_id } => Some(format!("read {item_id}")),
         DriverEvent::SteerRefused { item_id } => Some(format!("refused {item_id}")),
         DriverEvent::Withheld { why } => Some(format!("withheld {why:?}")),
+        DriverEvent::NotWithheld => Some("not withheld".into()),
         DriverEvent::TurnDone {
             outcome,
             error,
@@ -816,7 +822,10 @@ fn led_to(name: &str, frames: &[Value]) -> Vec<String> {
         }
         _ => None,
     });
-    events.collect()
+    let mut events: Vec<String> = events.collect();
+    // One that is known early is said again right before the turn's end.
+    events.dedup_by(|event, before| event == before && event.starts_with("withheld"));
+    events
 }
 
 const HELD_BACK: &[&str] = &["withheld Hook", "Failed unread Some(\"Not this one\") []"];
@@ -1021,6 +1030,14 @@ fn a_message_a_hook_stops_is_marked_and_a_steer_comes_back() {
                 aborted(&["u1"]),
             ],
             vec!["withheld Hook", "Stopped unread None []"],
+        ),
+        (
+            "an abort nobody asked for behind the hook's answer",
+            vec![life("u1", "started"), hook_says(), aborted(&["u1"])],
+            vec![
+                "withheld Hook",
+                r#"Failed unread Some("Claude Code ended the turn without saying why.") []"#,
+            ],
         ),
         (
             "a Stop while the hook still thinks",
@@ -1880,20 +1897,17 @@ fn every_message_does_what_its_row_says() {
                 "model_refusal_fallback",
                 json!({ "fallback_model": "claude-opus-5-6" }),
             ),
-            vec![note(
-                "modelRerouted",
-                "Claude answered with claude-opus-5-6 instead.",
-            )],
+            vec![switched_to("claude-opus-5-6"), note_of_switch("Opus 5.6")],
         ),
         (
             system(
                 "model_refusal_no_fallback",
                 json!({ "original_model": "claude-fable-5-2" }),
             ),
-            vec![note(
-                "modelRefused",
-                "claude-fable-5-2 declined to answer this.",
-            )],
+            vec![
+                json!({ "kind": "withheld", "why": "flagged" }),
+                note("modelRefused", "Fable 5.2 declined to answer this."),
+            ],
         ),
         (
             system("session_writes_lost", json!({ "lost": ["transcript"] })),
@@ -2006,7 +2020,7 @@ fn every_message_does_what_its_row_says() {
         let mut played = started();
         assert_eq!(played.json(frame.clone()), expected, "{frame}");
         // Whatever it was, the turn around it goes on and ends.
-        played.json(result(json!({ "user_message_uuids": ["u1"] })));
+        played.json(answers(&["u1"]));
         assert_eq!(check_turns(&played.log), Ok(1), "{frame}");
     }
     let mut played = started();
@@ -4997,7 +5011,7 @@ const FAKE: &str = "GD_TEST_CLAUDE_FAKE";
 /// The file the stand-in's background command printed to, and the one it asks to read.
 const OUTPUT: &str = "GD_TEST_CLAUDE_OUTPUT";
 /// The version it names.
-const VERSION: &str = "GD_TEST_CLAUDE_VERSION";
+pub(in crate::live) const VERSION: &str = "GD_TEST_CLAUDE_VERSION";
 /// The folder where it leaves word of being asked and of its end, and waits for `go`.
 const LOOK: &str = "GD_TEST_CLAUDE_LOOK";
 
@@ -5032,8 +5046,7 @@ fn fake_cli() {
             std::process::exit(1);
         }
         "account" => {
-            say(json!({ "type": "result", "is_error": true, "num_turns": 0,
-                "errors": ["This session was started with another account"] }));
+            say(another_account());
             std::process::exit(1);
         }
         "flag" => {
@@ -5052,9 +5065,17 @@ fn fake_cli() {
         json!({ "type": "system", "subtype": "init", "session_id": id,
             "capabilities": ["interrupt_cancel_queued_v1"] })
     };
+    // As Claude does when its safety check flags a message.
+    let switch = |model: &str| {
+        say(goes_to(
+            model,
+            json!({ "scope": "session", "retracted_message_uuids": [] }),
+        ));
+    };
     let mut heard: Vec<Value> = Vec::new();
     let mut open = None;
     let mut queued: Option<Value> = None;
+    let mut last_words = None;
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let uuid = message["uuid"].clone();
@@ -5097,11 +5118,47 @@ fn fake_cli() {
                 continue;
             }
             let mut requesting = requesting();
-            requesting["user_message_uuids"] = json!([uuid]);
-            say(requesting);
+            if text != "declined in front" && text != "declined unnamed and gone" {
+                requesting["user_message_uuids"] = json!([uuid]);
+            }
+            say(requesting.clone());
+            if text.as_str().unwrap().starts_with("declined") {
+                say(refuses(match text == "declined in front" {
+                    true => Value::Null,
+                    false => uuid.clone(),
+                }));
+                say(refused_by("<synthetic>", ERROR));
+                match text.as_str().unwrap() {
+                    "declined and gone" | "declined unnamed and gone" | "declined in front" => {
+                        std::process::exit(3)
+                    }
+                    "declined, tried again and gone" => {
+                        say(requesting);
+                        streams().into_iter().for_each(say);
+                        std::process::exit(3)
+                    }
+                    "declined, taken up and gone" => {
+                        say(requesting);
+                        no_answers().into_iter().for_each(say);
+                        std::process::exit(3)
+                    }
+                    "declined and waits" => continue,
+                    "declined and tries again" => {
+                        last_words = Some(requesting);
+                        continue;
+                    }
+                    _ => {}
+                }
+                say(ends_declined(json!({ "user_message_uuids": [uuid] })));
+                continue;
+            }
+            if let Some(model) = text.as_str().unwrap().strip_prefix("goes to ") {
+                switch(model);
+            }
+            let by = text.as_str().unwrap().strip_prefix("is by ");
             let given = json!({ "args": args, "heard": heard, "content": content });
             say(
-                json!({ "type": "assistant", "uuid": "last", "message": { "id": uuid,
+                json!({ "type": "assistant", "uuid": "last", "message": { "id": uuid, "model": by,
                 "content": [{ "type": "text", "text": given.to_string() }] } }),
             );
             match text.as_str().unwrap() {
@@ -5166,6 +5223,11 @@ fn fake_cli() {
             );
         };
         heard.push(request.clone());
+        // What a finished task said comes ahead of any message.
+        let declines = kind == "declines" && request["subtype"] == "initialize";
+        let picked = heard.iter().rev().find(|h| h["subtype"] == "set_model");
+        let model = picked.map(|h| h["model"].clone());
+        let has_no_auto = model.unwrap_or(json!(value("--model"))) == NO_AUTO;
         if let Some(look) = &look {
             let told = json!({ "args": args, "cwd": std::env::current_dir().unwrap() });
             let asked = look.join(format!("asked-{}", std::process::id()));
@@ -5186,20 +5248,59 @@ fn fake_cli() {
                 },
                 "current_permission_mode": match kind.as_str() {
                     "stubborn" => Some("default".to_string()),
+                    // The flag's own mode is what an older one can still say of such a model.
+                    kind if has_no_auto && kind != "checks-late" => Some("default".to_string()),
                     _ => value("--permission-mode"),
                 },
                 "models": match kind.as_str() {
                     "unlisted" => Value::Null,
+                    "no-autos" => json!([{ "value": "default", "supportsAutoMode": false }]),
                     "loses-auto" | "keeps-auto" | "refuses-auto" => json!([
                         { "value": "default", "supportsAutoMode": true },
                         { "value": "other", "supportsAutoMode": true },
                         { "value": "none", "supportsAutoMode": true }]),
+                    kind if kind.starts_with("switches") => switching_models(),
                     _ => json!([{ "value": "default", "supportsAutoMode": true },
                         { "value": "small", "supportsAutoMode": false }]),
                 },
             })),
+            // It switches by itself while a change of ours is under way.
+            "set_model" if kind == "switches-on-model" => {
+                switch(UNLISTED);
+                match request["model"] == "none" {
+                    true => refuse("Model 'none' not found"),
+                    false => reply(json!({})),
+                }
+            }
+            "apply_flag_settings"
+                if kind == "switches-on-effort" && request["settings"]["effortLevel"] == "low" =>
+            {
+                switch(UNLISTED);
+                reply(json!({}));
+            }
+            "set_permission_mode" if kind == "switches-refuses" && request["mode"] == "auto" => {
+                refuse("Auto mode is unavailable for this model")
+            }
+            "set_permission_mode" if kind == "names-another" => reply(json!({ "mode": "default" })),
+            "set_permission_mode" if has_no_auto && request["mode"] == "auto" => {
+                refuse("Auto mode is unavailable for this model")
+            }
             "set_model" if request["model"] == "none" => refuse("Model 'none' not found"),
             "set_permission_mode" if kind == "mute" && request["mode"] == "acceptEdits" => {}
+            "set_permission_mode" if kind == "switches-at-auto" && request["mode"] == "auto" => {
+                if heard.iter().filter(|h| h["mode"] == "auto").count() == 1 {
+                    switch(UNLISTED);
+                }
+                reply(json!({ "mode": "auto" }));
+            }
+            "set_permission_mode"
+                if kind.starts_with("ends-at-auto") && request["mode"] == "auto" =>
+            {
+                if kind.ends_with("-says-why") {
+                    say(another_account());
+                }
+                std::process::exit(1)
+            }
             "set_permission_mode" if kind.starts_with("mute-auto") && request["mode"] == "auto" => {
             }
             // Something else changes the mode right after an answer.
@@ -5220,8 +5321,10 @@ fn fake_cli() {
                 std::io::stdout().write_all(both.as_bytes()).unwrap();
             }
             "set_permission_mode" if kind == "stubborn" => reply(json!({ "mode": "default" })),
-            "set_permission_mode" if kind == "mute-manual" && request["mode"] == "default" => {}
-            "set_model" if kind == "mute-model" => {}
+            "set_permission_mode"
+                if ["mute-manual", "switches-mute-manual"].contains(&kind.as_str())
+                    && request["mode"] == "default" => {}
+            "set_model" if ["mute-model", "switches-mute-model"].contains(&kind.as_str()) => {}
             // As Claude does for a model without Auto: the notice comes before the answer.
             "set_model" if kind == "loses-auto" => {
                 say(
@@ -5284,12 +5387,40 @@ fn fake_cli() {
             }
             _ => reply(json!({})),
         }
+        if declines {
+            say(requesting());
+            say(refused_by("<synthetic>", ERROR));
+            std::process::exit(3)
+        }
     }
+    last_words.into_iter().for_each(say);
     if let Some(look) = look {
         // Long enough to tell its input's end from its own.
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(look.join("ended"), "").unwrap();
     }
+}
+
+/// What it prints right before it ends without having started.
+fn another_account() -> Value {
+    json!({ "type": "result", "is_error": true, "num_turns": 0,
+        "errors": ["This session was started with another account"] })
+}
+
+/// A model Claude went to that its list doesn't name.
+pub(in crate::live) const UNLISTED: &str = "claude-opus-4-8";
+/// No list names this one either, and it has no Auto.
+pub(in crate::live) const NO_AUTO: &str = "claude-haiku-4-5-20251001";
+
+/// Several names for one model among them, as in Claude Code's own list.
+fn switching_models() -> Value {
+    let model = |value: &str, id: &str, auto: bool| json!({ "value": value, "resolvedModel": id, "supportsAutoMode": auto });
+    json!([
+        model("default", "claude-opus-5-6", true),
+        model("opus", "claude-opus-5-6", true),
+        model("fable", "claude-fable-5-2", true),
+        model("haiku", "claude-haiku-5-5", false),
+    ])
 }
 
 fn rules_go(request: &Value) -> bool {
@@ -5786,6 +5917,10 @@ async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
         assert_eq!(again, once_more, "{kind} {model}");
         fake.settings.model = model.into();
         if once_more == Applied::InPart {
+            // Auto with a model that is listed without it is refused in other words.
+            if !model.is_empty() {
+                fake.settings = manual;
+            }
             fake.is_given_up().await;
         } else {
             fake.ask("Hello").await;
@@ -6175,9 +6310,88 @@ async fn an_open_at_auto_needs_a_model_that_has_it() {
     // What it said still counts for every other model.
     let known = Auto::known_to(Asker::Page, "2.9.20");
     assert_eq!(known, Auto::For(vec!["default".into()]));
-    assert!(open("unlisted").await.is_err());
+    // Of one that its list doesn't name, Claude says it itself.
+    assert!(open(NO_AUTO).await.is_err());
+    let (_, capabilities) = open(UNLISTED).await.unwrap();
+    let both = vec!["default".to_string(), UNLISTED.into()];
+    assert_eq!(capabilities.auto_models, Some(both));
     let (_, capabilities) = open("").await.unwrap();
     assert!(capabilities.permissions.contains(&Permission::Auto));
+}
+
+#[tokio::test]
+async fn an_open_at_auto_goes_by_claudes_word_where_its_list_says_nothing() {
+    let auto = Permission::Auto;
+    let refused = Some(LACKS_AUTO);
+    // Nobody said no.
+    let unanswered = Some("Claude Code didn't change the permission: Claude Code didn't answer.");
+    let another = "Claude Code didn't start: This session was started with another account";
+    for (at, (kind, model, error)) in [
+        ("cli", UNLISTED, None),
+        ("no-autos", UNLISTED, None),
+        ("cli", NO_AUTO, refused),
+        ("checks-late", NO_AUTO, refused),
+        ("names-another", UNLISTED, refused),
+        ("mute-auto", UNLISTED, unanswered),
+        ("ends-at-auto", UNLISTED, unanswered),
+        ("ends-at-auto-and-says-why", UNLISTED, Some(another)),
+        // Nobody could look, and this one the list names.
+        ("unlisted", UNLISTED, refused),
+        ("no-autos", "default", refused),
+        ("no-autos", "", refused),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = format!("2.9.{}", 160 + at);
+        let is_held = error.is_none();
+        let opened = Fake::try_model(kind, model, auto, &version).await;
+        let Auto::For(known) = Auto::known_to(Asker::Page, &version) else {
+            let said = opened.err().map(|e| e.to_string());
+            assert!(!is_held, "{kind} {model}");
+            assert_eq!(said.as_deref(), error, "{kind} {model}");
+            continue;
+        };
+        assert_eq!(
+            known.contains(&model.to_string()),
+            is_held,
+            "{kind} {model}"
+        );
+        if !is_held {
+            let said = opened.err().map(|e| e.to_string());
+            assert_eq!(said.as_deref(), error, "{kind}");
+            continue;
+        }
+        let mut fake = opened.unwrap();
+        // The engine refuses a session whose abilities don't offer its level.
+        assert!(fake.capabilities.permissions.contains(&auto), "{kind}");
+        let names = fake.capabilities.auto_models.clone().unwrap();
+        assert!(names.contains(&model.to_string()), "{kind}");
+        assert_eq!(changes_heard(&fake.ask("Hello").await), ["auto"]);
+    }
+}
+
+/// The yes can be about the one it went to, so it is remembered for neither. The session opens.
+#[tokio::test]
+async fn a_yes_to_auto_during_a_switch_is_remembered_for_no_model() {
+    let (auto, before) = (Permission::Auto, "claude-opus-5");
+    let mut fake = Fake::with_model("switches-at-auto", before, auto, "2.9.180").await;
+    assert!(fake.capabilities.permissions.contains(&auto));
+    let offered = fake.capabilities.auto_models.clone().unwrap();
+    assert!(offered.contains(&before.to_string()), "{offered:?}");
+    let Auto::For(known) = Auto::known_to(Asker::Page, "2.9.180") else {
+        panic!("its list is known")
+    };
+    assert!(!known.iter().any(|one| one == before || one == UNLISTED));
+    fake.settings.model = UNLISTED.into();
+    assert_eq!(changes_heard(&fake.ask("Hello").await), ["auto", "auto"]);
+    let Auto::For(known) = Auto::known_to(Asker::Page, "2.9.180") else {
+        panic!("its list is known")
+    };
+    assert!(
+        known.contains(&UNLISTED.to_string()),
+        "asked again: {known:?}"
+    );
 }
 
 #[tokio::test]
@@ -6507,6 +6721,1414 @@ async fn a_model_that_keeps_auto_leaves_no_doubt() {
     }
     let given = fake.ask("Hello").await;
     assert_eq!(changes_heard(&given), ["other", "auto"]);
+}
+
+// ----------------------------------------------------------------- a switch of Claude's own
+
+#[test]
+fn a_model_reads_as_people_say_it() {
+    for (id, name) in [
+        ("claude-opus-4-8", "Opus 4.8"),
+        ("claude-opus-5", "Opus 5"),
+        ("claude-fable-5-2", "Fable 5.2"),
+        ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+        ("claude-opus-5-20270101", "Opus 5"),
+        ("claude-opus-4-8[1m]", "Opus 4.8"),
+        ("us.anthropic.claude-opus-4-8", "Opus 4.8"),
+        // These don't read that way.
+        ("claude-3-5-sonnet-20241022", "claude-3-5-sonnet-20241022"),
+        ("claude-opus", "claude-opus"),
+        ("claude-opus-4-8-1", "claude-opus-4-8-1"),
+        ("claude-opus-4-8-fast[1m]", "claude-opus-4-8-fast[1m]"),
+        ("claude-", "claude-"),
+        ("my-claude-opus-4-8", "my-claude-opus-4-8"),
+        ("opus", "opus"),
+        ("é", "é"),
+        ("", ""),
+    ] {
+        assert_eq!(protocol::model_name(id), name);
+    }
+}
+
+#[test]
+fn a_model_goes_by_the_name_its_list_has() {
+    let models = switching_models();
+    for (id, name) in [
+        ("claude-opus-5-6", "opus"),
+        ("claude-fable-5-2", "fable"),
+        ("fable", "fable"),
+        (UNLISTED, UNLISTED),
+    ] {
+        assert_eq!(protocol::listed_name(&models, id), name);
+    }
+    assert_eq!(protocol::listed_name(&Value::Null, "a"), "a");
+    // Only `default` stands for it, which names no model.
+    let alone = json!([{ "value": "default", "resolvedModel": "claude-opus-5-6" }]);
+    let name = protocol::listed_name(&alone, "claude-opus-5-6");
+    assert_eq!(name, "claude-opus-5-6");
+}
+
+fn goes_to(model: &str, more: Value) -> Value {
+    let mut frame = json!({ "type": "system", "subtype": "model_refusal_fallback",
+        "original_model": "claude-fable-5-2", "fallback_model": model });
+    let more = more.as_object().unwrap().clone();
+    frame.as_object_mut().unwrap().extend(more);
+    frame
+}
+
+fn switched_to(model: &str) -> Value {
+    json!({ "kind": "modelSwitched", "model": model })
+}
+
+fn note_of_switch(name: &str) -> Value {
+    let text = format!("Claude switched to {name}, because its safety check flagged this message.");
+    note("modelRerouted", &text)
+}
+
+/// A turn on a connection that has listed its models.
+fn started_with_models() -> Played {
+    let mut played = started();
+    played.json(
+        json!({ "type": "control_response", "response": { "subtype": "success",
+        "request_id": "i", "response": { "models": switching_models() } } }),
+    );
+    played
+}
+
+#[test]
+fn a_switch_is_told_once_a_turn_and_reported_each_time() {
+    let mut played = started_with_models();
+    let session = || json!({ "scope": "session" });
+    let opus = [switched_to("opus"), note_of_switch("Opus 5.6")];
+    assert_eq!(played.json(goes_to("claude-opus-5-6", session())), opus);
+    let again = played.json(goes_to("claude-opus-5-6", json!({})));
+    assert_eq!(again, opus[..1]);
+    let other = [switched_to(UNLISTED), note_of_switch("Opus 4.8")];
+    assert_eq!(played.json(goes_to(UNLISTED, session())), other);
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    assert_eq!(played.json(goes_to(UNLISTED, session())), other);
+}
+
+#[test]
+fn a_subagents_switch_changes_no_model() {
+    let mut played = started();
+    let text =
+        "A subagent answered with Opus 4.8, because Claude's safety check flagged its request.";
+    let told = played.json(goes_to(UNLISTED, json!({ "scope": "local" })));
+    assert_eq!(told, [note("modelRerouted", text)]);
+    assert_eq!(played.mapper.switched(), None);
+}
+
+/// The answer to a request of ours, by its id.
+fn model_answer(id: &str, subtype: &str) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": subtype, "request_id": id } })
+}
+
+#[test]
+fn whichever_model_came_last_counts() {
+    let is_left = |frames: &[&Value]| {
+        let mut played = started();
+        played.mapper.asks_for_model("m1");
+        for frame in frames {
+            played.json((*frame).clone());
+        }
+        played.mapper.switched().is_some()
+    };
+    let switch = goes_to(UNLISTED, json!({}));
+    let took = model_answer("m1", "success");
+    assert!(!is_left(&[&switch, &took]));
+    assert!(is_left(&[&took, &switch]));
+    assert!(is_left(&[&switch]), "no answer");
+    assert!(is_left(&[&switch, &model_answer("m1", "error")]));
+    assert!(is_left(&[&switch, &model_answer("e1", "success")]));
+}
+
+/// A message of the main thread, by `model`.
+fn by(id: &str, model: &str) -> Value {
+    let mut frame = assistant(id, json!({ "type": "text", "text": id }));
+    frame["message"]["model"] = json!(model);
+    frame
+}
+
+#[test]
+fn a_message_by_the_old_model_says_that_claude_is_back_there() {
+    const OLD: &str = "claude-fable-5-2";
+    let switches = |events: &[Value]| -> Vec<Value> {
+        let told = events.iter();
+        let told = told
+            .filter(|event| ["modelSwitched", "note"].contains(&event["kind"].as_str().unwrap()));
+        told.cloned().collect()
+    };
+    let begins = |model: &str| {
+        json!({ "type": "stream_event", "event": { "type": "message_start",
+        "message": { "id": "s", "model": model } } })
+    };
+    let with = |mut frame: Value, key: &str, value: Value| {
+        frame[key] = value;
+        frame
+    };
+    let after_leaving = |old: &str, frames: &[Value]| {
+        let mut played = started_with_models();
+        played.mapper.asks_for_model("m1");
+        // One of its own from before the switch says nothing.
+        assert!(switches(&played.json(by("m0", OLD))).is_empty());
+        let more = json!({ "scope": "session", "original_model": old });
+        let told = switches(&played.json(goes_to(UNLISTED, more)));
+        assert_eq!(told, [switched_to(UNLISTED), note_of_switch("Opus 4.8")]);
+        assert!(switches(&played.json(by("m2", UNLISTED))).is_empty());
+        let mut told = Vec::new();
+        for frame in frames {
+            told.extend(switches(&played.json(frame.clone())));
+        }
+        (told, played.mapper.switched().map(String::from))
+    };
+    let after = |frames: &[Value]| after_leaving(OLD, frames);
+    let fable = Some("fable".to_string());
+    let back = (vec![switched_to("fable")], fable);
+    assert_eq!(after(&[by("m3", OLD), by("m4", OLD)]), back);
+    assert_eq!(after(&[begins(OLD), by("s", OLD)]), back);
+    assert_eq!(after(&[model_answer("m1", "error"), by("m3", OLD)]), back);
+    // A message can name the model without what stands behind it, and the session gets it whole.
+    const LONG: &str = "claude-fable-5-2[1m]";
+    assert_eq!(after(&[by("m3", LONG)]), back);
+    let whole = (vec![switched_to(LONG)], Some(LONG.to_string()));
+    for model in [OLD, LONG] {
+        assert_eq!(after_leaving(LONG, &[by("m3", model)]), whole);
+    }
+
+    assert_eq!(
+        after(&[model_answer("m1", "success"), by("m3", OLD)]),
+        (vec![], None)
+    );
+    let of_subagent = |frame| with(frame, "parent_tool_use_id", json!("t"));
+    for frame in [
+        of_subagent(by("m3", OLD)),
+        of_subagent(begins(OLD)),
+        with(by("m3", OLD), "error", json!("unknown")),
+        by("m3", "<synthetic>"),
+        by("m3", "claude-opus-5-6"),
+    ] {
+        let still = (vec![], Some(UNLISTED.to_string()));
+        assert_eq!(after(std::slice::from_ref(&frame)), still, "{frame}");
+    }
+}
+
+/// The other model's reply can begin with a block that says who answers.
+#[test]
+fn a_block_that_says_who_answers_is_no_item() {
+    let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+    let who = json!({ "type": "fallback", "from": { "model": "a" }, "to": { "model": "b" } });
+    let words = json!({ "type": "text", "text": "Pineapple" });
+    let begin = |index: u64, block: &Value| {
+        stream(json!({ "type": "content_block_start", "index": index, "content_block": block }))
+    };
+    let stop = |index: u64| stream(json!({ "type": "content_block_stop", "index": index }));
+    let delta = stream(json!({ "type": "content_block_delta", "index": 1,
+        "delta": { "type": "text_delta", "text": "Pineapple" } }));
+    let start = stream(json!({ "type": "message_start", "message": { "id": "m" } }));
+    let empty = json!({ "type": "text", "text": "" });
+    let whole = |block: &Value| assistant("m", block.clone());
+    let mut both = whole(&who);
+    both["message"]["content"] = json!([who, words]);
+    for frames in [
+        vec![
+            start.clone(),
+            begin(0, &who),
+            whole(&who),
+            stop(0),
+            begin(1, &empty),
+            delta.clone(),
+            whole(&words),
+            stop(1),
+        ],
+        // Whole frames alone, and none for that block.
+        vec![whole(&who), whole(&words)],
+        vec![
+            start,
+            begin(0, &who),
+            stop(0),
+            begin(1, &empty),
+            delta,
+            whole(&words),
+            stop(1),
+        ],
+        vec![both],
+    ] {
+        let mut played = started();
+        for frame in frames {
+            played.json(frame);
+        }
+        let [Item::Text {
+            id,
+            text,
+            r#final: true,
+        }] = &played.items()[..]
+        else {
+            panic!("one text: {:?}", played.items())
+        };
+        assert_eq!((id.as_str(), text.as_str()), ("m:1", "Pineapple"));
+    }
+}
+
+// ----------------------------------------------------------------- a message nobody answered
+
+const ERROR: &str = "No pineapple for you";
+
+fn no_fallback() -> Value {
+    refuses(json!("u1"))
+}
+
+/// `message` = the user's message it is about, as the CLI says itself; `null` for a turn that
+/// nobody's message began.
+fn refuses(message: Value) -> Value {
+    json!({ "type": "system", "subtype": "model_refusal_no_fallback",
+        "original_model": "claude-fable-5-2", "refused_user_message_uuid": message })
+}
+
+/// An answer that ends as a refusal: a model's own, or the CLI's frame for an error.
+fn refused_by(model: &str, text: &str) -> Value {
+    let mut frame = assistant("refused", json!({ "type": "text", "text": text }));
+    frame["message"]["model"] = json!(model);
+    frame["message"]["stop_reason"] = json!("refusal");
+    if model == "<synthetic>" {
+        frame["error"] = json!("invalid_request");
+        frame["is_api_error_message"] = json!(true);
+    }
+    frame
+}
+
+fn ends_declined(more: Value) -> Value {
+    let mut end = result(
+        json!({ "is_error": true, "terminal_reason": "api_error", "result": ERROR,
+            "user_message_uuids": ["u1"] }),
+    );
+    let more = more.as_object().unwrap().clone();
+    end.as_object_mut().unwrap().extend(more);
+    end
+}
+
+/// The beginning of an answer, and words of it that only streamed.
+fn begins() -> Value {
+    json!({ "type": "stream_event", "event": { "type": "message_start",
+        "message": { "id": "m", "model": "claude-fable-5-2" } } })
+}
+
+fn streams() -> [Value; 3] {
+    let event = |event: Value| json!({ "type": "stream_event", "event": event });
+    [
+        begins(),
+        event(json!({ "type": "content_block_start", "index": 0,
+            "content_block": { "type": "text", "text": "" } })),
+        event(json!({ "type": "content_block_delta", "index": 0,
+            "delta": { "type": "text_delta", "text": "Half a pine" } })),
+    ]
+}
+
+/// Whole messages that say who answers now, or what the model thinks, and nothing yet.
+fn no_answers() -> [Value; 2] {
+    let who = json!({ "type": "fallback", "from": { "model": "a" }, "to": { "model": "b" } });
+    let thought = json!({ "type": "thinking", "thinking": "A pineapple", "signature": "" });
+    [assistant("m", who), assistant("m", thought)]
+}
+
+/// The attempt can still break off behind it.
+#[test]
+fn only_words_or_a_tool_take_the_mark_back() {
+    let words = || assistant("m", json!({ "type": "text", "text": "Pineapple" }));
+    let runs = || assistant("m", bash("t", "ls"));
+    let again = |played: &Played| {
+        let events = played.events();
+        events.contains(&DriverEvent::NotWithheld)
+    };
+    for quiet in no_answers() {
+        for answers in [words(), runs()] {
+            let mut played = started();
+            let error = refused_by("<synthetic>", ERROR);
+            for frame in [asking(&["u1"]), no_fallback(), error, asking(&["u1"])] {
+                played.json(frame);
+            }
+            played.json(quiet.clone());
+            assert!(!again(&played), "{quiet}");
+            // One frame can hold both.
+            let mut both = quiet.clone();
+            let block = answers["message"]["content"][0].clone();
+            both["message"]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(block);
+            played.json(both);
+            assert!(again(&played), "{quiet}");
+        }
+    }
+}
+
+#[test]
+fn a_message_the_safety_check_stopped_is_marked() {
+    let ends = || ends_declined(json!({}));
+    let error = || refused_by("<synthetic>", ERROR);
+    let first_try = || refused_by("claude-fable-5-2", "Half a pine");
+    let retried = || {
+        json!({ "type": "user", "message": { "content": "Again" },
+            "refused_message_id": "refused" })
+    };
+    let of_task = |mut end: Value| {
+        end["user_message_uuids"] = Value::Null;
+        end["origin"] = json!({ "kind": "task-notification" });
+        end
+    };
+    let twice = vec![
+        requesting(),
+        first_try(),
+        retried(),
+        requesting(),
+        first_try(),
+        no_fallback(),
+        error(),
+        ends(),
+    ];
+    let failed = r#"Failed Some("No pineapple for you") []"#;
+    let marked = vec!["withheld Flagged", failed];
+    for (name, frames) in [
+        (
+            "both frames",
+            vec![requesting(), no_fallback(), error(), ends()],
+        ),
+        ("the system's alone", vec![no_fallback(), ends()]),
+        ("the error's alone", vec![requesting(), error(), ends()]),
+        ("after a second try", twice),
+        (
+            "a refusal behind it",
+            vec![no_fallback(), first_try(), ends()],
+        ),
+        (
+            "other numbers in the result",
+            vec![
+                error(),
+                ends_declined(json!({ "num_turns": 0, "terminal_reason": null })),
+            ],
+        ),
+        (
+            "a result that says it went well",
+            vec![
+                no_fallback(),
+                ends_declined(json!({ "is_error": false, "terminal_reason": "completed" })),
+            ],
+        ),
+        (
+            "a hook that speaks up too",
+            vec![
+                error(),
+                hook_says(),
+                ends_declined(json!({ "num_turns": 0 })),
+            ],
+        ),
+        (
+            "an abort nobody asked for",
+            vec![
+                error(),
+                ends_declined(json!({ "terminal_reason": "aborted_streaming" })),
+            ],
+        ),
+        (
+            "behind a task's empty result",
+            vec![error(), of_task(result(json!({ "num_turns": 0 }))), ends()],
+        ),
+    ] {
+        assert_eq!(led_to(name, &frames), marked, "{name}");
+    }
+
+    let stopped = [error(), stops(), ends()];
+    assert_eq!(
+        led_to("stopped", &stopped),
+        ["withheld Flagged", "Stopped None []"]
+    );
+    let steer = [requesting(), sends("s"), error(), ends()];
+    let held = r#"Failed Some("No pineapple for you") ["s"]"#;
+    assert_eq!(led_to("a steer", &steer), ["withheld Flagged", held]);
+    // Only that one.
+    let next = json!({ "do": "turn", "uuid": "u2" });
+    let next = [error(), ends(), next, answers(&["u2"])];
+    let expected = ["withheld Flagged", failed, "Done None []"];
+    assert_eq!(led_to("the next", &next), expected);
+    // A turn of the CLI's own, which can say so only at its end.
+    let of_clis = of_task(ends_declined(json!({ "num_turns": 0 })));
+    for frames in [vec![requesting(), error()], vec![no_fallback()]] {
+        let frames = [vec![answers(&["u1"])], frames, vec![of_clis.clone()]].concat();
+        let expected = ["Done None []", "cli turn []", "withheld Flagged", failed];
+        assert_eq!(led_to("the CLI's own", &frames), expected);
+    }
+}
+
+#[test]
+fn a_message_that_was_answered_after_all_is_not_marked() {
+    let error = || refused_by("<synthetic>", ERROR);
+    // What is left of a first try before any word.
+    let first_try = || {
+        let mut frame = refused_by("claude-fable-5-2", "");
+        frame["message"]["content"] = json!([]);
+        frame
+    };
+    let words = || assistant("m", json!({ "type": "text", "text": "Pineapple" }));
+    let of_subagent = |mut frame: Value| {
+        frame["parent_tool_use_id"] = json!("t");
+        frame
+    };
+    for (name, frames) in [
+        (
+            "a second try",
+            vec![requesting(), first_try(), requesting(), words()],
+        ),
+        ("a refusal in front", vec![first_try(), words()]),
+        ("a refusal and no more", vec![requesting(), first_try()]),
+        (
+            "a request after it",
+            vec![no_fallback(), error(), requesting()],
+        ),
+        ("an answer after it", vec![no_fallback(), error(), words()]),
+        ("one that begins", vec![no_fallback(), begins()]),
+        (
+            "a switch",
+            vec![no_fallback(), goes_to(UNLISTED, json!({})), words()],
+        ),
+        ("a subagent's", vec![words(), of_subagent(error())]),
+    ] {
+        let mut played = started();
+        for frame in frames.iter().chain([&answers(&["u1"])]) {
+            played.json(frame.clone());
+        }
+        assert_eq!(played.ends(), [(Outcome::Done, None, vec![])], "{name}");
+        let mut is_held = false;
+        for event in played.events() {
+            is_held = match event {
+                DriverEvent::Withheld { .. } => true,
+                DriverEvent::NotWithheld => {
+                    assert!(is_held, "{name}: nothing to take back");
+                    false
+                }
+                _ => is_held,
+            };
+        }
+        assert!(!is_held, "{name}");
+        let is_text = |item: &&Item| matches!(item, Item::Text { .. });
+        let texts = played.items().iter().filter(is_text).count();
+        assert_eq!(texts, usize::from(frames.contains(&words())), "{name}");
+    }
+    let next = json!({ "do": "turn", "uuid": "u2" });
+    let between = [answers(&["u1"]), no_fallback(), next, answers(&["u2"])];
+    let expected = ["Done None []", "Done None []"];
+    assert_eq!(led_to("between two turns", &between), expected);
+    // The CLI's own turn that ends in front of ours is the flagged one.
+    let in_front = [
+        error(),
+        ends_declined(json!({ "user_message_uuids": ["other"] })),
+        answers(&["u1"]),
+    ];
+    let taken_back = ["withheld Flagged", "not withheld", "Done None []"];
+    assert_eq!(led_to("in front", &in_front), taken_back);
+    // Another failure, whatever its words say.
+    let mut other = error();
+    other["message"]["stop_reason"] = json!("stop_sequence");
+    let ends = ends_declined(json!({ "result": "Claude's safety check flagged this message" }));
+    assert_eq!(
+        led_to("another failure", &[other, ends]),
+        [r#"Failed Some("Claude's safety check flagged this message") []"#]
+    );
+}
+
+/// How the turn goes on from there can be a Stop, a quit or the end of the process, and none of them
+/// has a result.
+#[test]
+fn a_flagged_message_is_marked_as_soon_as_claude_says_so() {
+    let error = || refused_by("<synthetic>", ERROR);
+    let marks = |played: &mut Played, frame: Value| -> Vec<String> {
+        let events = played.json(frame).into_iter();
+        let marks = events.filter_map(|event| match event["kind"].as_str()? {
+            "withheld" => Some(event["why"].as_str()?.to_string()),
+            kind @ ("notWithheld" | "turnDone" | "steerRead") => Some(kind.to_string()),
+            _ => None,
+        });
+        marks.collect()
+    };
+    let none: &[&str] = &[];
+
+    let mut played = started();
+    for (frame, expected) in [
+        (asking(&["u1"]), none),
+        (no_fallback(), &["flagged"]),
+        (error(), none),
+        // The CLI tries again, and this one is flagged too.
+        (asking(&["u1"]), none),
+        (error(), none),
+        (ends_declined(json!({})), &["flagged", "turnDone"]),
+    ] {
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+
+    // Only an answer takes it back, or a result that says that there was one.
+    let words = assistant("m", json!({ "type": "text", "text": "Pineapple" }));
+    for (frame, expected) in [
+        (words, &["notWithheld"][..]),
+        (answers(&["u1"]), &["notWithheld", "turnDone"]),
+    ] {
+        let mut played = started();
+        for frame in [asking(&["u1"]), error(), asking(&["u1"]), begins()] {
+            let is_flagged = marks(&mut played, frame.clone()) == ["flagged"];
+            assert_eq!(is_flagged, frame == error(), "{frame}");
+        }
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+
+    // Nothing had said whose it was, and the next request leaves ours out.
+    let mut played = started();
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+    assert_eq!(marks(&mut played, requesting()), ["notWithheld"]);
+
+    // A turn of the CLI's own in front of ours names nothing of ours, and ours is still to come.
+    let mut played = started();
+    for (frame, expected) in [
+        (requesting(), none),
+        (refuses(Value::Null), none),
+        (error(), none),
+        (ends_declined(json!({ "user_message_uuids": null })), none),
+    ] {
+        // Its result says whose it is by its origin.
+        let mut frame = frame;
+        if frame["type"] == "result" {
+            frame["origin"] = json!({ "kind": "task-notification" });
+        }
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+    assert_eq!(marks(&mut played, asking(&["u1"])), none);
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+
+    // The refusal says itself whose it is, whatever the request before it named. Claude has read
+    // the steer that it names.
+    for (request, message, expected) in [
+        (requesting(), json!("u1"), &["flagged"][..]),
+        (requesting(), json!("other"), none),
+        // The CLI never reads it ahead of ours: this only shows that nothing breaks.
+        (requesting(), json!("s"), &["steerRead"]),
+        (requesting(), Value::Null, none),
+        (asking(&["u1"]), json!("s"), &["steerRead", "flagged"]),
+        (asking(&["u1"]), Value::Null, &["flagged"]),
+        (
+            json!({ "type": "system", "subtype": "none" }),
+            json!("other"),
+            none,
+        ),
+    ] {
+        let mut played = started();
+        played.act(&sends("s"));
+        played.json(request.clone());
+        let refusal = refuses(message.clone());
+        assert_eq!(marks(&mut played, refusal), expected, "{request} {message}");
+    }
+
+    // The Stop took ours out of the queue while that one ran, before any request said whose it is.
+    let mut played = started();
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+    interrupts(&mut played);
+    let ended = marks(&mut played, cancelled(&["u1"]));
+    assert_eq!(ended, ["notWithheld", "turnDone"]);
+
+    // No turn runs.
+    let mut played = started();
+    played.json(answers(&["u1"]));
+    assert_eq!(marks(&mut played, no_fallback()), none);
+}
+
+/// A request and the beginning of a message are no answer. How the turn ends goes by this attempt.
+#[test]
+fn a_second_attempt_that_breaks_off_leaves_the_mark() {
+    let error = |kind: Option<&str>, reason: &str, text: &str| {
+        let mut frame = refused_by("<synthetic>", text);
+        frame["message"]["stop_reason"] = json!(reason);
+        frame["error"] = json!(kind);
+        frame
+    };
+    let fails = |text: &str, status: i64| {
+        ends_declined(json!({ "result": text, "api_error_status": status }))
+    };
+    let failed = |words: &str| (Outcome::Failed, Some(words.to_string()));
+    let overloaded = || {
+        (
+            error(None, "stop_sequence", "Overloaded"),
+            fails("Overloaded", 529),
+        )
+    };
+    let limit = "5-hour limit reached ∙ resets 3am";
+    let limited = (
+        error(Some("rate_limit"), "stop_sequence", limit),
+        fails(limit, 429),
+    );
+    let other = Some("invalid_request");
+    let broken_off = "nobody's Stop";
+    let words = "It broke off";
+    let mut breaks_off = aborted(&["u1"]);
+    breaks_off["result"] = json!(words);
+    for (how, first, second, ends_as, is_limited) in [
+        ("the process ends", other, None, None, false),
+        ("a Stop", other, None, Some((Outcome::Stopped, None)), false),
+        (
+            "another error",
+            other,
+            Some(overloaded()),
+            Some(failed("Overloaded")),
+            false,
+        ),
+        ("a limit", other, Some(limited), Some(failed(limit)), true),
+        (
+            broken_off,
+            other,
+            Some((begins(), breaks_off)),
+            Some(failed(words)),
+            false,
+        ),
+        // The first one's limit says nothing of the second.
+        (
+            "an error behind a limit",
+            Some("rate_limit"),
+            Some(overloaded()),
+            Some(failed("Overloaded")),
+            false,
+        ),
+    ] {
+        for is_flagged in [true, false] {
+            let readable = Readable::default();
+            let setup = Setup {
+                readable: readable.clone(),
+                ..setup()
+            };
+            let mut played = Played::new(setup);
+            played.json(init());
+            played.act(&json!({ "do": "turn", "uuid": "u1" }));
+            let file = PathBuf::from("C:/a.zip");
+            played.mapper.allow_read("u1", vec![file.clone()]);
+            let reason = if is_flagged {
+                "refusal"
+            } else {
+                "stop_sequence"
+            };
+            for frame in [
+                asking(&["u1"]),
+                error(first, reason, ERROR),
+                asking(&["u1"]),
+            ] {
+                played.json(frame);
+            }
+            for frame in streams() {
+                played.json(frame);
+            }
+            assert!(readable.holds(&file), "{how}: it can still be answered");
+            match (&ends_as, &second) {
+                (_, Some((error, end))) => {
+                    played.json(error.clone());
+                    played.json(end.clone());
+                }
+                (Some(_), None) => {
+                    interrupts(&mut played);
+                    played.json(aborted(&["u1"]));
+                }
+                (None, None) => played.mapper.cut_off(),
+            }
+            let ends = played
+                .ends()
+                .into_iter()
+                .map(|(outcome, error, _)| (outcome, error));
+            let mut expected: Vec<_> = ends_as.clone().into_iter().collect();
+            if how == broken_off && !is_flagged {
+                expected[0].0 = Outcome::Interrupted;
+            }
+            assert_eq!(ends.collect::<Vec<_>>(), expected, "{how}");
+            let events = played.events();
+            let says_limit = |event: &DriverEvent| matches!(event, DriverEvent::Note { code, .. } if code == "limit");
+            if is_flagged {
+                assert_eq!(events.iter().any(says_limit), is_limited, "{how}");
+            }
+            assert_eq!(events.iter().any(self::is_flagged), is_flagged, "{how}");
+            assert!(!events.contains(&DriverEvent::NotWithheld), "{how}");
+            assert_eq!(readable.holds(&file), !is_flagged, "{how}");
+        }
+    }
+}
+
+/// The CLI's own turn was flagged, and tries again with our message in it. That one breaks off.
+#[test]
+fn what_was_flagged_before_our_message_was_read_isnt_ours() {
+    let error = refused_by("<synthetic>", ERROR);
+    let readable = Readable::default();
+    let setup = Setup {
+        readable: readable.clone(),
+        ..setup()
+    };
+    let mut played = Played::new(setup);
+    played.json(init());
+    played.act(&json!({ "do": "turn", "uuid": "u1" }));
+    let file = PathBuf::from("C:/a.zip");
+    played.mapper.allow_read("u1", vec![file.clone()]);
+    for frame in [requesting(), error, asking(&["u1"])] {
+        played.json(frame);
+    }
+    played.mapper.cut_off();
+    assert!(readable.holds(&file));
+    assert!(!played.events().iter().any(is_flagged));
+}
+
+/// The Stop takes ours out of the queue while Claude works on another message.
+#[test]
+fn a_stop_takes_back_the_files_of_what_was_flagged_in_front() {
+    for is_flagged in [true, false] {
+        let readable = Readable::default();
+        let setup = Setup {
+            readable: readable.clone(),
+            ..setup()
+        };
+        let mut played = Played::new(setup);
+        played.json(init());
+        played.act(&json!({ "do": "turn", "uuid": "u1" }));
+        played.act(&sends("s"));
+        let (ours, front) = (PathBuf::from("C:/a.zip"), PathBuf::from("C:/b.zip"));
+        played.mapper.allow_read("u1", vec![ours.clone()]);
+        played.mapper.allow_read("s", vec![front.clone()]);
+        played.json(asking(&["s"]));
+        if is_flagged {
+            played.json(refused_by("<synthetic>", ERROR));
+        }
+        assert!(readable.holds(&ours) && readable.holds(&front));
+        interrupts(&mut played);
+        played.json(cancelled(&["u1"]));
+        assert_eq!(played.ends(), [(Outcome::Stopped, None, vec![])]);
+        assert!(!readable.holds(&ours), "nobody read it");
+        assert_eq!(readable.holds(&front), !is_flagged, "{is_flagged}");
+        if !is_flagged {
+            // It can be refused behind the Stop as well.
+            played.json(refuses(json!("s")));
+            assert!(!readable.holds(&front));
+        }
+    }
+}
+
+#[test]
+fn a_flagged_message_that_names_a_limit_is_no_limit() {
+    let text = "5-hour limit reached ∙ resets 3am";
+    for is_flagged in [true, false] {
+        let mut played = started();
+        let mut error = refused_by("<synthetic>", text);
+        error["error"] = json!("rate_limit");
+        if !is_flagged {
+            error["message"]["stop_reason"] = json!("stop_sequence");
+        }
+        played.json(error);
+        let end = json!({ "result": text, "api_error_status": 429 });
+        let events = played.json(ends_declined(end));
+        let has = |key: &str, value: &str| events.iter().any(|event| event[key] == value);
+        assert_eq!(has("kind", "withheld"), is_flagged);
+        assert_eq!(has("code", "limit"), !is_flagged, "{events:?}");
+    }
+}
+
+/// A steer that waits behind our turn, which brought `file`. That turn is over, or a Stop took our
+/// message back while Claude worked on another one.
+fn with_a_steer_left(file: &Path, is_stopped: bool) -> (Played, Readable) {
+    let readable = Readable::default();
+    let setup = Setup {
+        readable: readable.clone(),
+        ..setup()
+    };
+    let mut played = Played::new(setup);
+    played.json(init());
+    played.act(&json!({ "do": "turn", "uuid": "u1" }));
+    played.act(&sends("s"));
+    played.mapper.allow_read("s", vec![file.to_path_buf()]);
+    if is_stopped {
+        interrupts(&mut played);
+        played.json(cancelled(&["u1"]));
+    } else {
+        played.json(answers(&["u1"]));
+    }
+    assert!(played.mapper.is_idle());
+    (played, readable)
+}
+
+/// What `events` say, without the notes.
+fn kinds_of(events: &[Value]) -> Vec<&str> {
+    let kinds = events.iter().map(|event| event["kind"].as_str().unwrap());
+    kinds.filter(|kind| *kind != "note").collect()
+}
+
+#[test]
+fn a_refusal_that_names_a_waiting_steer_begins_its_turn() {
+    let file = Path::new("C:/a.zip");
+    for is_cut_off in [false, true] {
+        let (mut played, readable) = with_a_steer_left(file, false);
+        let events = played.json(refuses(json!("s")));
+        assert_eq!(kinds_of(&events), ["turnStarted", "withheld"]);
+        assert_eq!(events[0]["steerIds"], json!(["s"]), "{events:?}");
+        assert!(readable.holds(file), "a second try would need it");
+        if is_cut_off {
+            played.mapper.cut_off();
+        } else {
+            let mut end = ends_declined(json!({}));
+            end["user_message_uuids"] = Value::Null;
+            assert_eq!(kinds_of(&played.json(end)), ["withheld", "turnDone"]);
+            assert_eq!(played.ends()[1].0, Outcome::Failed);
+            assert_eq!(check_turns(&played.log), Ok(2));
+        }
+        assert!(!readable.holds(file), "cut off: {is_cut_off}");
+    }
+}
+
+#[test]
+fn a_refusal_that_names_no_waiting_steer_begins_no_turn() {
+    let (file, none) = (Path::new("C:/a.zip"), [""; 0]);
+    for named in [Value::Null, json!("u1"), json!("other")] {
+        let (mut played, _) = with_a_steer_left(file, false);
+        let events = played.json(refuses(named.clone()));
+        assert_eq!(kinds_of(&events), none, "{named}");
+        assert!(played.mapper.is_idle(), "{named}");
+        // The steer still waits for its own.
+        let events = played.json(asking(&["s"]));
+        assert_eq!(events[0]["steerIds"], json!(["s"]), "{named}");
+    }
+}
+
+/// Claude read it into the turn that the Stop ended, so no second try needs its files.
+#[test]
+fn a_refusal_behind_a_stop_takes_the_steers_files_back() {
+    let (file, shared) = (Path::new("C:/a.zip"), Path::new("C:/b.zip"));
+    for next in ["its result", "the process ends", "a turn of ours"] {
+        let (mut played, readable) = with_a_steer_left(file, true);
+        for uuid in ["s", "other"] {
+            played.mapper.allow_read(uuid, vec![shared.to_path_buf()]);
+        }
+        let events = played.json(refuses(json!("s")));
+        assert_eq!(kinds_of(&events), ["steerRead"]);
+        assert!(played.mapper.is_idle());
+        assert!(!readable.holds(file), "ahead of {next}");
+        match next {
+            "its result" => {
+                let last_words = ends_declined(json!({ "user_message_uuids": ["s"] }));
+                assert_eq!(kinds_of(&played.json(last_words)), [""; 0]);
+            }
+            "the process ends" => played.mapper.cut_off(),
+            _ => {
+                played.act(&json!({ "do": "turn", "uuid": "u2" }));
+            }
+        }
+        assert!(!readable.holds(file), "behind {next}");
+        assert!(readable.holds(shared), "another message brought it too");
+    }
+}
+
+/// Which message the end of such a turn is known by.
+#[test]
+fn a_flagged_turn_ends_at_the_last_message_claude_showed() {
+    let known_by = |frames: &[Value]| {
+        let mut played = started();
+        for frame in frames {
+            played.json(frame.clone());
+        }
+        played.json(ends_declined(json!({})));
+        let mut ids = played.events().into_iter().filter_map(|event| match event {
+            DriverEvent::NativeTurn { native_id } => Some(native_id),
+            _ => None,
+        });
+        ids.next()
+    };
+    let words = assistant("m", json!({ "type": "text", "text": "Half a pine" }));
+    let retracted = goes_to(UNLISTED, json!({ "retracted_message_uuids": ["m-uuid"] }));
+    let error = refused_by("<synthetic>", ERROR);
+    let id = |id: &str| Some(id.to_string());
+    assert_eq!(known_by(&[no_fallback()]), None);
+    let told = [no_fallback(), error.clone()];
+    assert_eq!(known_by(&told), id("refused-uuid"));
+    let gone = [words.clone(), retracted.clone(), no_fallback()];
+    assert_eq!(known_by(&gone), None, "Claude has it no more");
+    let told = [words.clone(), retracted.clone(), no_fallback(), error];
+    assert_eq!(known_by(&told), id("refused-uuid"));
+    // One that wasn't taken back is the end, and an earlier one never is.
+    let more = |id: &str| assistant(id, json!({ "type": "text", "text": "Pine" }));
+    let newer = [words.clone(), more("m2"), retracted.clone()];
+    assert_eq!(known_by(&newer), id("m2-uuid"));
+    assert_eq!(known_by(&[more("m0"), words, retracted]), None);
+}
+
+/// What the driver says of a turn in which a tool ran, and whose last message Claude took back.
+pub(in crate::live) fn a_tool_and_a_message_taken_back() -> Vec<DriverEvent> {
+    let mut played = started();
+    let from = played.events().len();
+    for frame in [
+        asking(&["u1"]),
+        assistant("m", bash("t", "ls")),
+        tool_result("t", json!("a"), Value::Null),
+        goes_to(UNLISTED, json!({ "retracted_message_uuids": ["m-uuid"] })),
+        no_fallback(),
+        ends_declined(json!({})),
+    ] {
+        played.json(frame);
+    }
+    played.events().split_off(from)
+}
+
+#[tokio::test]
+async fn a_flagged_message_leaves_none_of_its_files_readable() {
+    let (_folder, file) = binary_file();
+    for (how, known) in [
+        ("declined", false),
+        ("declined", true),
+        ("declined and gone", false),
+        ("declined unnamed and gone", false),
+        ("declined, tried again and gone", false),
+        ("declined, taken up and gone", false),
+    ] {
+        let id = format!("{how} {known}");
+        let mut fake = Fake::on("cli", &id, &file).await;
+        if known {
+            fake.turn_with("Hello", &file).await.unwrap();
+            fake.answered().await;
+        }
+        fake.turn_with(how, &file).await.unwrap();
+        fake.until(is_flagged).await;
+        let ended = |event: &DriverEvent| match event {
+            DriverEvent::TurnDone {
+                outcome, unread, ..
+            } => how == "declined" && (*outcome, *unread) == (Outcome::Failed, false),
+            DriverEvent::Exited { .. } => how.ends_with("and gone"),
+            _ => false,
+        };
+        fake.until(ended).await;
+        assert_eq!(fake.may_read(&file), known, "{id}");
+        fake.claude.close().await;
+        let next = Fake::on("cli", &id, &file).await.reads().await;
+        assert_eq!(next, known, "{id}, on the next connection");
+    }
+}
+
+fn is_flagged(event: &DriverEvent) -> bool {
+    let why = Withheld::Flagged;
+    *event == DriverEvent::Withheld { why }
+}
+
+/// A second try would need them.
+#[tokio::test]
+async fn the_files_of_a_flagged_message_stay_until_nothing_can_answer_it() {
+    let (_folder, file) = binary_file();
+    let mut fake = Fake::on("cli", "flagged, closed", &file).await;
+    fake.turn_with("declined and waits", &file).await.unwrap();
+    fake.until(is_flagged).await;
+    assert!(fake.may_read(&file));
+    fake.claude.close().await;
+    let next = Fake::on("cli", "flagged, closed", &file).await;
+    assert!(!{ next }.reads().await);
+
+    // Once it is being closed, nobody hears that the process begins again.
+    let id = "flagged, closed, tried again";
+    let mut fake = Fake::on("cli", id, &file).await;
+    fake.turn_with("declined and tries again", &file)
+        .await
+        .unwrap();
+    fake.until(is_flagged).await;
+    fake.claude.close().await;
+    assert!(!super::attached_to(id).holds(&file));
+    assert!(!{ Fake::on("cli", id, &file).await }.reads().await);
+}
+
+/// Claude had read the message that brought the file, and one that came later is flagged.
+#[tokio::test]
+async fn a_flagged_turn_takes_back_the_files_of_every_message_in_it() {
+    let (_folder, file) = binary_file();
+    for (how, known) in [
+        ("declined and gone", false),
+        ("declined and gone", true),
+        // Only the refusal says that Claude read it.
+        ("declined unnamed and gone", false),
+        ("declined and waits", false),
+    ] {
+        let id = format!("steered: {how} {known}");
+        let mut fake = Fake::on("cli", &id, &file).await;
+        if known {
+            fake.turn_with("Hello", &file).await.unwrap();
+            fake.answered().await;
+        }
+        fake.turn("wait", None).await.unwrap();
+        fake.steer_with(how, &file).await.unwrap();
+        fake.until(is_flagged).await;
+        if how.ends_with("and gone") {
+            fake.ends().await;
+            assert_eq!(fake.may_read(&file), known, "{id}");
+        }
+        fake.claude.close().await;
+        let next = Fake::on("cli", &id, &file).await.reads().await;
+        assert_eq!(next, known, "{id}, on the next connection");
+    }
+}
+
+/// The process ends in a turn that Claude began by itself, with ours waiting behind it.
+#[tokio::test]
+async fn the_clis_own_flagged_turn_marks_no_message_of_ours() {
+    let (_folder, file) = binary_file();
+    let mut fake = Fake::on("cli", "flagged in front", &file).await;
+    fake.turn_with("declined in front", &file).await.unwrap();
+    let mut events = Vec::new();
+    while !matches!(events.last(), Some(DriverEvent::Exited { .. })) {
+        events.push(fake.next().await);
+    }
+    let is_note = |event: &DriverEvent| matches!(event, DriverEvent::Note { code, .. } if code == "modelRefused");
+    assert!(events.iter().any(is_note), "{events:?}");
+    assert!(!events.iter().any(is_flagged), "{events:?}");
+}
+
+/// Whoever opens the connection hears of its end first, and then nobody asks the driver any more.
+#[tokio::test]
+async fn a_turn_that_is_flagged_while_the_connection_opens_is_marked() {
+    let settings = fake_settings(Permission::AskAll);
+    let request = fake_request("declines", &settings, Some("s1"));
+    let args = launch_args(&settings, Start::Resume("s1"), None, &[]).unwrap();
+    let setup = super::setup(&request.launch, &settings, "flagged early", Some("s1"));
+    let (sink, mut events) = DriverSink::channel();
+    let wire = Wire::start(&request.launch, args, Mapper::new(setup), sink);
+    let wire = wire.await.unwrap();
+    let request = json!({ "subtype": "initialize" });
+    wire.control(request, HANG_GUARD).await.unwrap();
+    let mut heard = Vec::new();
+    while !heard.iter().any(is_flagged) {
+        let event = tokio::time::timeout(HANG_GUARD, events.recv()).await;
+        heard.push(event.expect("an event in time").unwrap());
+    }
+    let is_start = |event: &DriverEvent| matches!(event, DriverEvent::TurnStarted { .. });
+    assert_eq!(heard.iter().filter(|event| is_start(event)).count(), 1);
+}
+
+#[test]
+fn a_text_that_is_taken_back_ends_empty() {
+    let words = |id: &str, text: &str| assistant(id, json!({ "type": "text", "text": text }));
+    let thought = json!({ "type": "thinking", "thinking": "Hm" });
+    let first = || {
+        let mut played = started();
+        played.json(words("m1", "Half a pine"));
+        played.json(assistant("m2", bash("t", "ls")));
+        played.json(tool_result("t", json!("a"), Value::Null));
+        played.json(assistant("m3", thought.clone()));
+        played
+    };
+    let retracted = json!({ "retracted_message_uuids": ["m1-uuid", "m2-uuid", "m3-uuid", "x"] });
+    let switch = goes_to(UNLISTED, retracted);
+    // It comes ahead of the other model's answer or behind it.
+    for is_ahead in [true, false] {
+        let mut played = first();
+        let told = |played: &mut Played| {
+            let told = played.json(switch.clone());
+            let empty = json!({ "type": "text", "id": "m1:0", "text": "", "final": true });
+            assert_eq!((told.len(), &told[2]["item"]), (3, &empty));
+        };
+        if is_ahead {
+            told(&mut played);
+        }
+        played.json(words("m4", "Pineapple"));
+        if !is_ahead {
+            told(&mut played);
+        }
+        let Item::Text { text, .. } = played.item("m4:0") else {
+            panic!("a text")
+        };
+        assert_eq!(text, "Pineapple");
+        assert_eq!(tool_status(&played.item("t")), ToolStatus::Done);
+        let Item::Reasoning { text, .. } = played.item("m3:0") else {
+            panic!("a thought")
+        };
+        assert_eq!(text, "Hm", "the page would keep an empty row");
+    }
+    // A text of an earlier turn stays.
+    let mut played = first();
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    assert_eq!(played.json(switch).len(), 2);
+}
+
+impl Fake {
+    /// Its process runs on `model` and names a version that no other test has where that counts.
+    async fn with_model(kind: &str, model: &str, permission: Permission, version: &str) -> Self {
+        let opened = Self::try_model(kind, model, permission, version).await;
+        opened.unwrap()
+    }
+
+    async fn try_model(
+        kind: &str,
+        model: &str,
+        permission: Permission,
+        version: &str,
+    ) -> Result<Self, AppError> {
+        let settings = TurnSettings {
+            model: model.into(),
+            ..fake_settings(permission)
+        };
+        let mut request = fake_request(kind, &settings, None);
+        request.launch.env.push((VERSION.into(), version.into()));
+        let (sink, events) = DriverSink::channel();
+        let (claude, capabilities) = Connection::open(request, sink).await?;
+        Ok(Self {
+            claude,
+            capabilities,
+            events,
+            settings,
+        })
+    }
+
+    /// A turn after whose `text` Claude says that it has the model `name`.
+    async fn switches(&mut self, text: &str, name: &str) {
+        self.turn(text, None).await.unwrap();
+        let (_, events) = self.answered().await;
+        let model = name.to_string();
+        assert!(events.contains(&DriverEvent::ModelSwitched { model }));
+    }
+
+    async fn goes_to(&mut self, id: &str, name: &str) {
+        self.switches(&format!("goes to {id}"), name).await;
+    }
+
+    fn by_model(&self, model: &str) -> TurnSettings {
+        TurnSettings {
+            model: model.into(),
+            ..self.settings.clone()
+        }
+    }
+
+    fn at_low(&self, model: &str) -> TurnSettings {
+        TurnSettings {
+            effort: "low".into(),
+            ..self.by_model(model)
+        }
+    }
+}
+
+const LACKS_AUTO: &str = "Claude Code can't run this session at “Auto”.";
+
+#[tokio::test]
+async fn the_model_claude_switched_to_stays() {
+    for (id, name) in [(UNLISTED, UNLISTED), ("claude-opus-5-6", "opus")] {
+        let freely = Permission::EditFreely;
+        let mut fake = Fake::with_model("switches", "fable", freely, "2.1.354").await;
+        fake.goes_to(id, name).await;
+        assert_eq!(fake.claude.model().as_deref(), Some(name));
+        // As the engine sends the next message.
+        fake.settings.model = name.into();
+        assert_eq!(changes_heard(&fake.ask("Hello").await), [""; 0]);
+        for (at, pick) in ["fable", "haiku"].into_iter().enumerate() {
+            fake.settings.model = pick.into();
+            for _ in 0..2 {
+                let next = fake.settings.clone();
+                assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
+            }
+            let heard = changes_heard(&fake.ask("Hello").await);
+            assert_eq!(heard, ["fable", "haiku"][..=at]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_way_back_that_claude_took_itself_is_followed_too() {
+    for (permission, heard) in [
+        (Permission::EditFreely, &[][..]),
+        (Permission::Auto, &["auto"; 2]),
+    ] {
+        let mut fake = Fake::with_model("switches", "fable", permission, "2.9.45").await;
+        fake.goes_to("claude-opus-5-6", "opus").await;
+        fake.settings.model = "opus".into();
+        fake.switches("is by claude-fable-5-2", "fable").await;
+        fake.settings.model = "fable".into();
+        assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
+    }
+}
+
+#[tokio::test]
+async fn a_switch_during_a_change_counts_only_behind_its_model() {
+    let freely = Permission::EditFreely;
+    // Its frame comes before the answer about the model.
+    let mut fake = Fake::with_model("switches-on-model", "fable", freely, "2.1.354").await;
+    let opus = fake.by_model("opus");
+    assert_eq!(fake.change(&opus).await.unwrap(), Applied::Now);
+    assert_eq!(fake.claude.model().as_deref(), Some("opus"));
+    fake.settings = opus;
+    assert_eq!(changes_heard(&fake.ask("Hello").await), ["opus"]);
+    let missing = fake.by_model("none");
+    assert!(fake.change(&missing).await.is_err());
+    let has = fake.claude.model();
+    assert_eq!(has.as_deref(), Some(UNLISTED), "that one was refused");
+
+    // After it, and with no model in the change at all.
+    for (pick, heard) in [
+        ("opus", &["opus", "low", "opus"][..]),
+        ("fable", &["low", "fable"]),
+    ] {
+        let mut fake = Fake::with_model("switches-on-effort", "fable", freely, "2.1.354").await;
+        let next = fake.at_low(pick);
+        assert_eq!(fake.change(&next).await.unwrap(), Applied::InPart);
+        let has = fake.at_low(UNLISTED);
+        assert!(fake.live().settings == has);
+        assert_eq!(fake.live().doubt, None);
+        // Picked again, it goes out.
+        assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
+        fake.settings = next;
+        assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
+    }
+}
+
+#[tokio::test]
+async fn a_copy_has_the_model_claude_switched_to() {
+    let mut fake = Fake::with_model("switches", "fable", Permission::EditFreely, "2.1.354").await;
+    fake.goes_to(UNLISTED, UNLISTED).await;
+    assert!(fake.claude.rewind(Some("last")).await.unwrap());
+    fake.settings.model = UNLISTED.into();
+    let given = fake.ask("Hello").await;
+    let args = given["args"].as_array().unwrap();
+    let at = args.iter().position(|arg| arg == "--model").unwrap();
+    assert_eq!(args[at + 1], UNLISTED);
+}
+
+#[tokio::test]
+async fn claude_says_itself_whether_its_own_model_has_auto() {
+    let auto = Permission::Auto;
+    let version = "2.9.40 (Claude Code)";
+    // Another repository's list names one, which says nothing here.
+    let elsewhere = json!([{ "value": NO_AUTO, "supportsAutoMode": true }]);
+    super::auto::add_auto(version, &elsewhere);
+    let refused = Fake::try_model("switches", NO_AUTO, auto, version).await;
+    assert_eq!(refused.err().unwrap().to_string(), LACKS_AUTO);
+
+    let mut fake = Fake::with_model("switches", "fable", auto, version).await;
+    fake.goes_to(UNLISTED, UNLISTED).await;
+    assert!(fake.claude.is_unsure_of_permission());
+    fake.settings.model = UNLISTED.into();
+    let same = fake.settings.clone();
+    assert_eq!(fake.change(&same).await.unwrap(), Applied::Now);
+    assert!(!fake.claude.is_unsure_of_permission());
+    let DriverEvent::Capabilities { capabilities } = fake.next().await else {
+        panic!("what it can do")
+    };
+    let mut models = fake.capabilities.auto_models.clone().unwrap();
+    models.push(UNLISTED.into());
+    assert_eq!(capabilities.auto_models, Some(models));
+    // Asked once: it holds until the next switch.
+    assert_eq!(fake.change(&same).await.unwrap(), Applied::Now);
+    assert_eq!(changes_heard(&fake.ask("Hello").await), ["auto"]);
+
+    // Every later connection counts it too, and what is said before one opens.
+    let mut later = Fake::with_model("switches", UNLISTED, auto, version).await;
+    assert_eq!(later.capabilities, capabilities);
+    assert_eq!(changes_heard(&later.ask("Hello").await), ["auto"]);
+    let Auto::For(known) = Auto::known_to(Asker::Page, version) else {
+        panic!("it is known")
+    };
+    assert!(known.contains(&UNLISTED.to_string()));
+
+    // One that the user typed is asked for the same way.
+    let typed = fake.by_model("typed");
+    assert_eq!(fake.change(&typed).await.unwrap(), Applied::Now);
+    let missing = fake.by_model(NO_AUTO);
+    let refused = fake.change(&missing).await.unwrap_err();
+    assert_eq!(refused.to_string(), LACKS_AUTO);
+    assert!(fake.claude.is_unsure_of_permission());
+}
+
+/// Claude's yes is about the model its process has, and after a message about the model without an
+/// answer nobody knows which that is.
+#[tokio::test]
+async fn auto_is_remembered_only_for_a_model_the_process_surely_has() {
+    let (full, auto) = (Permission::Full, Permission::Auto);
+    for (kind, version, is_sure) in [
+        ("switches-mute-model", "2.9.46", false),
+        ("switches-mute-manual", "2.9.47", true),
+    ] {
+        let mut fake = Fake::with_model(kind, "fable", full, version).await;
+        fake.goes_to(UNLISTED, UNLISTED).await;
+        fake.settings.model = UNLISTED.into();
+        let unanswered = match is_sure {
+            true => fake.at(Permission::AskAll),
+            false => fake.by_model("opus"),
+        };
+        assert!(fake.change(&unanswered).await.is_err(), "{kind}");
+        let at_auto = fake.at(auto);
+        assert_eq!(fake.change(&at_auto).await.unwrap(), Applied::InPart);
+        assert_eq!(fake.live().settings.permission, auto, "{kind}: it said yes");
+        let Auto::For(known) = Auto::known_to(Asker::Page, version) else {
+            panic!("its list")
+        };
+        assert_eq!(known.contains(&UNLISTED.to_string()), is_sure, "{kind}");
+    }
+}
+
+/// Also where nothing asked for the level in between.
+#[tokio::test]
+async fn a_message_after_a_switch_at_auto_asks_for_it_first() {
+    let mut fake = Fake::with_model("switches", "fable", Permission::Auto, "2.9.42").await;
+    for heard in [&["auto"][..], &["auto", "auto"]] {
+        fake.goes_to("claude-opus-5-6", "opus").await;
+        fake.settings.model = "opus".into();
+        for _ in 0..2 {
+            assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_model_without_auto_ends_the_level_until_another_is_picked() {
+    let (auto, freely) = (Permission::Auto, Permission::EditFreely);
+    let version = "2.9.43";
+    // Claude refuses it.
+    let mut fake = Fake::with_model("switches-refuses", "fable", auto, version).await;
+    fake.goes_to(UNLISTED, UNLISTED).await;
+    fake.settings.model = UNLISTED.into();
+    let same = fake.settings.clone();
+    let refused = fake.change(&same).await.unwrap_err();
+    assert_eq!(refused.to_string(), LACKS_AUTO);
+    assert!(fake.claude.is_unsure_of_permission());
+    assert_eq!(fake.change(&same).await.unwrap(), Applied::Reopen);
+    fake.is_given_up().await;
+    let reopened = Fake::try_model("switches-refuses", UNLISTED, auto, version).await;
+    assert_eq!(reopened.err().unwrap().to_string(), LACKS_AUTO);
+    let stricter = fake.at(freely);
+    assert_eq!(fake.change(&stricter).await.unwrap(), Applied::InPart);
+    let heard = ["auto", "rules", "acceptEdits"];
+    assert_eq!(fake.overheard().await, heard);
+    let mut again = Fake::with_model("switches-refuses", UNLISTED, freely, version).await;
+    again.ask("Hello").await;
+
+    // Its own list says so, to a change and to a message alike, and neither reaches Claude.
+    for starts in [false, true] {
+        let mut fake = Fake::with_model("switches", "fable", auto, version).await;
+        fake.goes_to("claude-haiku-5-5", "haiku").await;
+        fake.settings.model = "haiku".into();
+        let same = fake.settings.clone();
+        for _ in 0..2 {
+            let refused = match starts {
+                true => fake.turn("Hello", None).await.err(),
+                false => fake.change(&same).await.err(),
+            };
+            let refused = refused.map(|error| error.to_string());
+            assert_eq!(refused.as_deref(), Some(LACKS_AUTO), "starts: {starts}");
+            assert!(fake.claude.is_unsure_of_permission());
+        }
+        fake.settings = fake.at(freely);
+        let stricter = fake.settings.clone();
+        assert_eq!(fake.change(&stricter).await.unwrap(), Applied::Now);
+        assert!(!fake.claude.is_unsure_of_permission());
+        let given = fake.ask("Again").await;
+        assert_eq!(changes_heard(&given), ["rules", "acceptEdits"]);
+        assert_eq!(texts(&given), ["Again"]);
+    }
+}
+
+/// What fails after the switch, before Claude named its mode again, leaves that open.
+#[tokio::test]
+async fn a_doubt_keeps_that_auto_may_be_left() {
+    let mut fake = Fake::with_model("switches", "fable", Permission::Auto, "2.9.44").await;
+    fake.goes_to(UNLISTED, UNLISTED).await;
+    let live = fake.live();
+    assert!(live.follow_switch());
+    let _ = live.failed(Unanswered::TimedOut, "It didn't");
+    assert_eq!(live.doubt, Some(vec![Permission::AskAll]));
+    assert!(fake.claude.is_unsure_of_permission());
 }
 
 #[tokio::test]

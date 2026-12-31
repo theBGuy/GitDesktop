@@ -178,8 +178,20 @@ function saveHookProblems(files) {
           );
       const landed =
         members.onSuccess && callbackCode(masked, members.onSuccess.masked);
-      if (shares && !/\bctx\.baseline\.rules = config;/.test(landed ?? ""))
+      if (
+        shares &&
+        !/\bctx\.baseline\.rules = \{ \.\.\.config, invalid: undefined \};/.test(
+          landed ?? "",
+        )
+      )
         problems.push(`${where} lands without moving the baseline`);
+      if (
+        shares &&
+        !/\(_d, (config|\{ config \}), ctx\) => landRules\(ctx, config\)/.test(
+          members.onSuccess?.masked ?? "",
+        )
+      )
+        problems.push(`${where} lands other rules than it saved`);
       const restore =
         /\bgetQueryData\(([\w$.]+)\)\s*===\s*ctx\.optimistic\s*\)\s*queryClient\.setQueryData\(\1,\s*ctx\.([\w.]+)\)/.exec(
           rollback ?? "",
@@ -510,8 +522,8 @@ test("every rules save hook patches at mutate time and rolls back only its own p
     [
       RULES_QUERIES,
       once(
-        "  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return {\n    key,\n    baseline,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
-        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return { key, baseline, optimistic };",
+        "  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });\n  return {\n    key,\n    baseline,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
+        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });\n  return { key, baseline, optimistic };",
       ),
     ],
     // A baseline per save, or one that a landed save or a re-read leaves behind.
@@ -544,7 +556,10 @@ test("every rules save hook patches at mutate time and rolls back only its own p
         "",
       ),
     ],
-    [RULES_QUERIES, once("  ctx.baseline.rules = config;\n", "")],
+    [
+      RULES_QUERIES,
+      once("  ctx.baseline.rules = { ...config, invalid: undefined };\n", ""),
+    ],
     [RULES_QUERIES, once("    baseline.rules = rules;\n", "    void rules;\n")],
     [RULES_QUERIES, once("ctx.baseline.rules);", "ctx.optimistic);")],
     // An unguarded rollback.
@@ -586,7 +601,26 @@ test("every rules save hook patches at mutate time and rolls back only its own p
         "      queryClient.invalidateQueries",
       ),
     ],
-    [RULES_QUERIES, once("      !saveQueued(queryClient, ctx.key) &&\n", "")],
+    [
+      RULES_QUERIES,
+      once("      if (!saveQueued(queryClient, ctx.key))\n", ""),
+    ],
+    // A landed save that moves the baseline to the rules it started from.
+    [
+      RULES_QUERIES,
+      once(
+        "(_d, { config }, ctx) => landRules(ctx, config)",
+        "(_d, { shown }, ctx) => landRules(ctx, shown)",
+      ),
+    ],
+    // The same, with the right call in a comment beside it.
+    [
+      RULES_QUERIES,
+      once(
+        "(_d, { config }, ctx) => landRules(ctx, config)",
+        "/* (_d, { config }, ctx) => landRules(ctx, config) */ (_d, { shown }, ctx) => landRules(ctx, shown)",
+      ),
+    ],
     [
       AUTO_QUERIES,
       once(
@@ -607,8 +641,8 @@ test("every rules save hook patches at mutate time and rolls back only its own p
     [
       RULES_QUERIES,
       once(
-        "      queryClient.invalidateQueries({ queryKey: ctx.key }),",
-        "      undefined,",
+        "        return queryClient.invalidateQueries({ queryKey: ctx.key });",
+        "        return;",
       ),
     ],
     [

@@ -33,7 +33,7 @@ impl<H: Host> Actor<H> {
                 self.gone.insert(request_id);
                 Ok(())
             }
-            DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id]),
+            DriverEvent::SteerRead { item_id } => self.read_in_turn(&[item_id]),
             DriverEvent::SteerRefused { item_id } => self.refuse_steer(item_id),
             DriverEvent::TurnStarted { prompt, steer_ids } => self.on_cli_turn(prompt, &steer_ids),
             DriverEvent::NativeTurn { native_id } => {
@@ -45,11 +45,14 @@ impl<H: Host> Actor<H> {
                     turn_id: turn.id.clone(),
                     native_id: Some(native_id),
                     before: None,
+                    outlived_others: None,
                 })
             }
-            DriverEvent::Withheld { why } => {
-                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.takes_events()) {
-                    turn.withheld = Some(why);
+            DriverEvent::Withheld { why } => self.withhold(Some(why)),
+            DriverEvent::NotWithheld => self.withhold(None),
+            DriverEvent::EndedInFront => {
+                if let Some(turn) = &mut self.turn {
+                    turn.outlived_others = true;
                 }
                 Ok(())
             }
@@ -99,6 +102,7 @@ impl<H: Host> Actor<H> {
                 let id = turn.id.clone();
                 self.note(&id, &code, &text)
             }
+            DriverEvent::ModelSwitched { model } => self.model_switched(model),
             DriverEvent::Capabilities { capabilities } => {
                 self.set_capabilities(capabilities);
                 Ok(())
@@ -133,10 +137,55 @@ impl<H: Host> Actor<H> {
             }
             DriverEvent::NativeTurn { .. }
             | DriverEvent::Withheld { .. }
+            | DriverEvent::NotWithheld
+            | DriverEvent::EndedInFront
             | DriverEvent::TurnDone { .. }
             | DriverEvent::Note { .. } => true,
             _ => false,
         }
+    }
+
+    /// What the running turn's message is held back for, as far as that is known by now. The agent
+    /// can still go on with a flagged one, so nothing but what others are told goes by it before
+    /// the turn is over.
+    fn withhold(&mut self, why: Option<Withheld>) -> AppResult<()> {
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.takes_events()) {
+            turn.withheld = why;
+        }
+        self.log_mark()
+    }
+
+    /// The log says so too, where a side chat reads it and a crash leaves it.
+    pub(super) fn log_mark(&mut self) -> AppResult<()> {
+        let Some(running) = self.turn.as_ref().filter(|turn| turn.takes_events()) else {
+            return Ok(());
+        };
+        let (withheld, outlives) = (running.withheld, running.outlived_others);
+        let Some(logged) = self.turn_record(&running.id) else {
+            return Ok(());
+        };
+        let is_first = outlives && !logged.outlived_others;
+        if !is_first && logged.withheld == withheld {
+            return Ok(());
+        }
+        let id = running.id.clone();
+        if is_first {
+            self.record(SessionEvent::TurnPatched {
+                turn_id: id.clone(),
+                native_id: None,
+                before: None,
+                outlived_others: Some(true),
+            })?;
+        }
+        let logged = self.turn_record(&id);
+        let Some(logged) = logged.filter(|turn| turn.withheld != withheld) else {
+            return Ok(());
+        };
+        let turn = Turn {
+            withheld,
+            ..logged.clone()
+        };
+        self.record(SessionEvent::TurnStarted { turn })
     }
 
     /// The same words in the same turn say nothing new.
@@ -187,6 +236,13 @@ impl<H: Host> Actor<H> {
             } => self.seen.get(parent).cloned(),
             _ => None,
         }
+    }
+
+    /// Not a step of an earlier turn's, which goes on in the background.
+    pub(super) fn is_of_running(&self, item: &Item) -> bool {
+        let known = item.id().and_then(|id| self.seen.get(id)).cloned();
+        let owner = known.or_else(|| self.turn_of_parent(item));
+        owner.is_none_or(|id| self.is_current(&id))
     }
 
     /// Where a subagent belongs that begins while no turn runs. It doesn't say who started it,
@@ -287,6 +343,9 @@ impl<H: Host> Actor<H> {
         self.save_refused = false;
         if let Some(work) = &mut self.work {
             work.missed = true;
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.outlived_others = true;
         }
     }
 
@@ -465,7 +524,7 @@ impl<H: Host> Actor<H> {
         match &self.turn {
             // One turn at a time.
             Some(turn) if turn.heard || (turn.sent && turn.stopping) => {
-                return self.read_steers(steer_ids)
+                return self.read_in_turn(steer_ids)
             }
             Some(turn) if turn.stopping => return Ok(()),
             Some(turn) => {
@@ -474,17 +533,17 @@ impl<H: Host> Actor<H> {
             }
             None => {}
         }
-        self.read_steers(steer_ids)?;
+        let id = new_id();
+        self.read_steers(steer_ids, Some(&id))?;
         // The rest waits with the CLI for the end of this turn, which says so again.
         self.held.clear();
         let prompt = plain_prompt(&prompt.unwrap_or_default());
-        let mut turn = self.new_turn(new_id(), prompt.clone(), Trigger::Agent);
+        let mut turn = self.new_turn(id.clone(), prompt.clone(), Trigger::Agent);
         // The record and the driver may already have what waits for the next turn of ours.
         let has = self.cli_has.clone();
         let has = has.unwrap_or_else(|| Has::of(&self.session.record));
         has.write_to(&mut turn);
         self.others.begins();
-        let id = turn.id.clone();
         self.record(SessionEvent::TurnStarted { turn })?;
         let mut running = Running::new(id.clone(), prompt, has);
         (running.asked, running.sent, running.heard) = (true, true, true);
@@ -649,6 +708,11 @@ pub(super) fn is_running(item: &Item) -> bool {
             ..
         }
     )
+}
+
+/// How a driver takes back words that it had already given.
+pub(super) fn is_taken_back(item: &Item) -> bool {
+    matches!(item, Item::Text { text, r#final: true, .. } if text.is_empty())
 }
 
 /// Nothing more is expected of it, so the log takes it now and not at the turn's end.

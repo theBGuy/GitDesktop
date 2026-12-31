@@ -275,7 +275,7 @@ describe("applyEvent", () => {
     }
   });
 
-  it("patches a turn's native id and its starting point one at a time", () => {
+  it("patches each field of a turn by itself", () => {
     const state = twoTurns();
     const patch = (fields: object) =>
       applyEvent(state, { kind: "turnPatched", turnId: "t1", ...fields });
@@ -289,6 +289,17 @@ describe("applyEvent", () => {
     expect(patch({ nativeId: "n2" }).turns[0]).toMatchObject({
       nativeId: "n2",
       before,
+    });
+    const marked = patch({ outlivedOthers: true });
+    expect(marked.turns[0]).toMatchObject({
+      nativeId,
+      before,
+      outlivedOthers: true,
+    });
+    const later = { kind: "turnPatched", turnId: "t1", before: "b3" } as const;
+    expect(applyEvent(marked, later).turns[0]).toMatchObject({
+      before: "b3",
+      outlivedOthers: true,
     });
   });
 

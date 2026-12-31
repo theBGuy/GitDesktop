@@ -1232,7 +1232,8 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Change the agent or model in the middle of a session",
+    label:
+      "Change the agent or model in the middle of a session, and see which model Claude is on after it switches by itself",
   },
   {
     group: "AI · agents & sessions",

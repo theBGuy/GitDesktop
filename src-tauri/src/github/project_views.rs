@@ -10,6 +10,7 @@ use crate::github::gh_unreadable;
 use crate::github::project::{created_from_reply, project_reply, project_write, required_text};
 use crate::github::project_item_edits::graphql_input;
 use crate::github::runner::{map_scope_error, run_gh, GH_NETWORK_TIMEOUT, PROJECT_READ_SCOPE};
+use crate::github::write::Evict;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -326,8 +327,14 @@ async fn write_view_update(
     update: &ViewUpdate,
 ) -> AppResult<ProjectViewDef> {
     let input = update_view_input(view_id, update)?;
-    let landed = LandedWrite::Saved("view");
-    let value = project_write(repo_path, &input, "the updated view", landed).await?;
+    let value = project_write(
+        Evict::Nothing,
+        LandedWrite::Saved("view"),
+        repo_path,
+        &input,
+        "the updated view",
+    )
+    .await?;
     response_view(&value, UPDATE_VIEW_POINTER, "the updated view")
 }
 
@@ -340,8 +347,13 @@ pub async fn gh_create_view(
     layout: String,
 ) -> AppResult<ProjectViewDef> {
     let input = create_view_input(&project_id, &name, &layout)?;
-    let landed = LandedWrite::Created("view");
-    let reply = project_reply(&repo_path, &input, landed).await?;
+    let reply = project_reply(
+        Evict::Nothing,
+        LandedWrite::Created("view"),
+        &repo_path,
+        &input,
+    )
+    .await?;
     created_from_reply(&reply, "view", |value| {
         response_view(value, CREATE_VIEW_POINTER, "the new view")
     })
@@ -363,7 +375,14 @@ pub async fn gh_update_view(
 #[tauri::command]
 pub async fn gh_delete_view(repo_path: String, view_id: String) -> AppResult<()> {
     let input = delete_view_input(&view_id);
-    let value = project_write(&repo_path, &input, "the deleted view", LandedWrite::Changed).await?;
+    let value = project_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        &repo_path,
+        &input,
+        "the deleted view",
+    )
+    .await?;
     if value
         .pointer(DELETE_VIEW_POINTER)
         .is_some_and(Value::is_object)
@@ -389,8 +408,13 @@ pub async fn gh_duplicate_view(
     let name = duplicate_name(&source.name);
     let input = create_view_input(&project_id, &name, &source.layout)?;
     let followup = duplicate_followup(&source);
-    let landed = LandedWrite::Created("copy");
-    let reply = project_reply(&repo_path, &input, landed).await?;
+    let reply = project_reply(
+        Evict::Nothing,
+        LandedWrite::Created("copy"),
+        &repo_path,
+        &input,
+    )
+    .await?;
     let created = created_from_reply(&reply, "copy", |value| {
         response_view(value, CREATE_VIEW_POINTER, "the new view")
     })?;
