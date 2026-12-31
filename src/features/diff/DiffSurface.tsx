@@ -173,7 +173,6 @@ import {
   HIGHLIGHT_MAX_CHARS_HLJS,
   HIGHLIGHT_MAX_CHARS_SHIKI,
 } from "./highlight-budget";
-import { djb2 } from "./highlight-worker-shared";
 import {
   hunkScopedHljsHighlighter,
   installHljsGapIsolation,
@@ -743,10 +742,11 @@ const EMPTY_WORKER_AST: DiffAST = { type: "root", children: [] };
 
 /**
  * A @git-diff-view highlighter backed by ASTs the worker already tokenized:
- * `getAST` looks the side up by the raw text's djb2 hash — no engine on the
- * main thread; a miss returns the empty AST (that side plain). Handed to the
- * view as `registerHighlighter`, whose effect runs `initSyntax` on the view's
- * OWN clone in place — so the ASTs paint without rebuilding the DiffFile.
+ * `getAST` looks the side up by its raw text, never by a hash of it: the view
+ * draws the tree's own text. No engine on the main thread; a miss returns the
+ * empty AST (that side plain). Handed to the view as
+ * `registerHighlighter`, whose effect runs `initSyntax` on the view's OWN clone
+ * in place — so the ASTs paint without rebuilding the DiffFile.
  * `name`/`type` must stay `"shiki"`/`"style"`: the core's re-entry guards
  * (DiffFile.initSyntax, File.doSyntax) bail on a highlighter matching the one
  * already applied, so a pair matching the interim "lowlight" pass would keep it.
@@ -762,7 +762,7 @@ function precomputedHighlighter(asts: WorkerAsts): DiffFileHighlighter {
     ignoreSyntaxHighlightList: [],
     setIgnoreSyntaxHighlightList: () => undefined,
     getAST: (raw: string) =>
-      asts.sides.find((s) => s.rawHash === djb2(raw))?.ast ?? EMPTY_WORKER_AST,
+      asts.sides.find((s) => s.raw === raw)?.ast ?? EMPTY_WORKER_AST,
     processAST: hunkScopedProcessAST,
     hasRegisteredCurrentLang: () => true,
   };
