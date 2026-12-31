@@ -32,6 +32,9 @@ paths:
 - User input → git refspecs/argv routes through the existing chokepoints
   (`validate_ref_name`, `validate_tag_name`, `build_push_args`,
   `forge::validate_compare_branch`) — never an inline refspec.
+- A file in `.git` that we replace by rename keeps the permissions Git gave it
+  (`core.sharedRepository`): a new file has only what the umask leaves. Copy them from the
+  file git wrote, as `IndexLock::put` (`git/repo.rs`) does for the index.
 - Tests never read the real settings store — `TEST_STORE_DIR` seam in `app_store.rs`;
   new store modules mirror an existing seam and adopt `store_lock` when a second process
   writes.

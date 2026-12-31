@@ -4011,6 +4011,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A link that stays in the repository and out of its Git folder is fine, a link
   that lies outside the working tree or in `.git` is the user's own, and what
   can't be told in the working tree is refused or an error.
+- **A file in `.git` that we replace by rename keeps the permissions Git gave
+  it:** Git gives its files the rights that `core.sharedRepository` asks for, and
+  a new file has only what the umask leaves, so the others in the group can lose
+  access until Git writes that file again. On Unix copy the mode, before the
+  rename, from the file Git wrote: `IndexLock::put` (`git/repo.rs`) does it for
+  an index, and `fsops::open_up_like` takes the group along too. A file system
+  that refuses the change is no reason to fail the write.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of
