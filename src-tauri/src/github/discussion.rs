@@ -3,12 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::error::{AppError, AppResult};
-use crate::forge::{timed_out_write, LandedWrite};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
 use crate::github::issue::{map_reaction_groups, IssueReactions};
 use crate::github::pr::{PrAuthor, PrRef, RepoLabel};
 use crate::github::project_item_edits::{graphql_input, GRAPHQL_INPUT_ARGS};
 use crate::github::runner::{map_scope_error, run_gh, run_gh_input, GhOutput, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 
 /// Discussions are Labelable, so labels come back as a `{ nodes: [...] }`
 /// connection (name + color; id stays empty, like PR-embedded labels).
@@ -618,33 +619,43 @@ fn discussion_scope_error(e: AppError) -> AppError {
     map_scope_error(e, "write:discussion", DISCUSSION_SCOPE_HINT)
 }
 
-/// A discussion write's run Err: a timeout as the generic may-have-landed hedge, then the
-/// scope hint. Every discussion write maps through here.
-fn discussion_write_error(e: AppError) -> AppError {
-    discussion_scope_error(timed_out_write(e, "GitHub", LandedWrite::Changed))
-}
-
-/// The post-spawn mapping both mutation forms end in.
-fn mutation_result(run: AppResult<GhOutput>) -> AppResult<GhOutput> {
-    run.map_err(discussion_write_error)
-}
-
-async fn run_mutation(repo_path: &str, args: &[&str]) -> AppResult<GhOutput> {
-    mutation_result(run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await)
+/// Runs one discussion mutation through the write entry. Every write in this file goes
+/// through here or `run_mutation_input`, so each one names a missing scope.
+async fn run_mutation(
+    evict: Evict<'_>,
+    landed: LandedWrite,
+    repo_path: &str,
+    args: &[&str],
+) -> AppResult<GhOutput> {
+    gh_write(
+        evict,
+        landed,
+        run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT),
+    )
+    .await
+    .map_err(discussion_scope_error)
 }
 
 /// A mutation whose `{"query","variables"}` body rides stdin, so user text never
 /// reaches gh's command line (Windows' length cap, `.cmd` shims refusing newlines).
-async fn run_mutation_input(repo_path: &str, input: &str) -> AppResult<GhOutput> {
-    mutation_result(
+async fn run_mutation_input(
+    evict: Evict<'_>,
+    landed: LandedWrite,
+    repo_path: &str,
+    input: &str,
+) -> AppResult<GhOutput> {
+    gh_write(
+        evict,
+        landed,
         run_gh_input(
             Some(repo_path),
             &GRAPHQL_INPUT_ARGS,
             input,
             GH_NETWORK_TIMEOUT,
-        )
-        .await,
+        ),
     )
+    .await
+    .map_err(discussion_scope_error)
 }
 
 const CREATE_MUTATION: &str = "mutation($repoId:ID!,$categoryId:ID!,$title:String!,$body:String!){ createDiscussion(input:{repositoryId:$repoId, categoryId:$categoryId, title:$title, body:$body}){ discussion{ number url } } }";
@@ -668,9 +679,13 @@ pub async fn gh_discussion_create(
         return Err(AppError::InvalidArgument("a category is required".into()));
     }
     let input = create_input(&repo_id, &category_id, title, &body);
-    let out = run_mutation_input(&repo_path, &input)
-        .await
-        .map_err(|e| timed_out_write(e, "GitHub", LandedWrite::Created("discussion")))?;
+    let out = run_mutation_input(
+        Evict::Nothing,
+        LandedWrite::Created("discussion"),
+        &repo_path,
+        &input,
+    )
+    .await?;
     created_discussion_ref(&out.stdout_lossy())
 }
 
@@ -725,9 +740,7 @@ pub async fn gh_discussion_add_comment(
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
     let input = add_comment_input(&discussion_id, &body, reply_to_id.as_deref());
-    run_mutation_input(&repo_path, &input)
-        .await
-        .map_err(|e| timed_out_write(e, "GitHub", LandedWrite::Posted))?;
+    run_mutation_input(Evict::Nothing, LandedWrite::Posted, &repo_path, &input).await?;
     Ok(())
 }
 
@@ -744,6 +757,8 @@ fn add_comment_input(discussion_id: &str, body: &str, reply_to_id: Option<&str>)
 #[tauri::command]
 pub async fn gh_discussion_mark_answer(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -761,6 +776,8 @@ pub async fn gh_discussion_mark_answer(repo_path: String, comment_id: String) ->
 #[tauri::command]
 pub async fn gh_discussion_unmark_answer(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -785,9 +802,13 @@ pub async fn gh_discussion_update_comment(
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
     let input = update_comment_input(&comment_id, &body);
-    run_mutation_input(&repo_path, &input)
-        .await
-        .map_err(|e| timed_out_write(e, "GitHub", LandedWrite::Saved("comment")))?;
+    run_mutation_input(
+        Evict::Nothing,
+        LandedWrite::Saved("comment"),
+        &repo_path,
+        &input,
+    )
+    .await?;
     Ok(())
 }
 
@@ -803,6 +824,8 @@ fn update_comment_input(comment_id: &str, body: &str) -> String {
 #[tauri::command]
 pub async fn gh_discussion_delete_comment(repo_path: String, comment_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -831,6 +854,8 @@ pub async fn gh_discussion_set_upvote(
         "query=mutation($id:ID!){ removeUpvote(input:{subjectId:$id}){ clientMutationId } }"
     };
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -927,13 +952,15 @@ pub async fn gh_discussion_lock(
         args.push(format!("reason={r}"));
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_mutation(&repo_path, &arg_refs).await?;
+    run_mutation(Evict::Nothing, LandedWrite::Changed, &repo_path, &arg_refs).await?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn gh_discussion_unlock(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -966,6 +993,8 @@ pub async fn gh_discussion_close(
         }
     };
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -985,6 +1014,8 @@ pub async fn gh_discussion_close(
 #[tauri::command]
 pub async fn gh_discussion_reopen(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -1003,6 +1034,8 @@ pub async fn gh_discussion_reopen(repo_path: String, discussion_id: String) -> A
 #[tauri::command]
 pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> AppResult<()> {
     run_mutation(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &[
             "api",
@@ -1021,334 +1054,171 @@ pub async fn gh_discussion_delete(repo_path: String, discussion_id: String) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{appended, flips, open_text, tokens, Kind, Node, Scan};
+    use crate::source_scan::{appended, flips, open_text, spliced, tokens, Kind, Node, Scan};
 
     const LABEL: &str = "github/discussion.rs";
 
-    /// The one function whose run Err maps through `discussion_write_error`.
-    const MAPPED_IN: &str = "mutation_result";
-
-    /// The writes that re-lead the generic hedge with their own noun, one map each.
-    const RE_LEADS: [(&str, &str); 3] = [
-        (
-            "gh_discussion_create",
-            "LandedWrite::Created(\"discussion\")",
-        ),
-        ("gh_discussion_add_comment", "LandedWrite::Posted"),
-        (
-            "gh_discussion_update_comment",
-            "LandedWrite::Saved(\"comment\")",
-        ),
+    /// The writes that send a user's text.
+    const TEXT_WRITES: [&str; 3] = [
+        "gh_discussion_create",
+        "gh_discussion_add_comment",
+        "gh_discussion_update_comment",
     ];
 
-    /// Discussion writes hedge a timeout in one place: `discussion_write_error` nests the
-    /// generic `timed_out_write` inside its scope map and is named once outside its
-    /// definition, in `MAPPED_IN`, the one map both spawn forms end in; the only other
-    /// hedges are the `RE_LEADS` rows' own, each on its run's `map_err`. The clauses run
-    /// stricter-first, so each control names its own. Each control must flip.
+    /// Every discussion write names a missing scope: the file's only entry calls are the two
+    /// helpers', each around its own spawn and mapped by `discussion_scope_error` behind it.
     #[test]
-    fn discussion_writes_hedge_their_timeout_in_one_place() {
-        use crate::github::repo_meta::tests::wiring_body;
+    fn every_discussion_write_names_a_missing_scope() {
         let full = include_str!("discussion.rs").replace("\r\n", "\n");
-        let holds = |full: &str| -> Result<(), String> {
+        const HELPERS: [(&str, &str); 2] = [
+            ("run_mutation", "run_gh"),
+            ("run_mutation_input", "run_gh_input"),
+        ];
+        let hinted = |full: &str| -> Result<(), String> {
             let src = full.split("\nmod tests {").next().unwrap();
-            let of = |name: &str| Scan::of_fn(LABEL, src, name);
-            let mapper = of("discussion_write_error");
-            let hedges = mapper.reach("timed_out_write");
-            let nested = hedges.len() == 1
-                && hedges.first().is_some_and(|h| {
-                    h.kind() == Kind::Call
-                        && h.is_named("timed_out_write")
-                        && mapper.calls("discussion_scope_error").iter().any(|s| {
-                            s.args().len() == 1 && s.arg(0).is_some_and(|a| a.at() == h.at())
-                        })
-                });
-            if !nested {
-                return Err("mapper: discussion_write_error".into());
-            }
-            // A run read by token shape panics on its chain read (none today), failing closed.
-            for (name, token) in RE_LEADS {
-                let body = of(name);
-                let (hedges, runs) = (
-                    body.reach("timed_out_write"),
-                    body.reach("run_mutation_input"),
-                );
-                let led = hedges.len() == 1
-                    && runs.len() == 1
-                    && hedges.first().zip(runs.first()).is_some_and(|(h, run)| {
-                        h.path() == "timed_out_write"
-                            && h.args_are(&["e", "\"GitHub\"", token])
-                            && run.path() == "run_mutation_input"
-                            && run.chain_names() == ["await", "map_err", "?"]
-                            && run.chain().get(1).is_some_and(|m| {
-                                m.args().len() == 1
-                                    && m.arg(0).is_some_and(|c| {
-                                        c.text().starts_with("| e |")
-                                            && c.body().is_some_and(|b| b.at() == h.at())
-                                    })
-                            })
+            for (name, spawn) in HELPERS {
+                let body = Scan::of_fn(LABEL, src, name);
+                let (entries, spawns) = (body.reach("gh_write"), body.reach(spawn));
+                let Some(entry) = entries.first().filter(|e| {
+                    entries.len() == 1 && e.kind() == Kind::Call && e.path() == "gh_write"
+                }) else {
+                    return Err(format!("{name}: one entry"));
+                };
+                let held = spawns.len() == 1
+                    && spawns.first().is_some_and(|run| {
+                        run.kind() == Kind::Call
+                            && run.path() == spawn
+                            && entry.arg(2).is_some_and(|a| a.at() == run.at())
                     });
-                if !led {
-                    return Err(format!("re-leads: {name}"));
+                if !held {
+                    return Err(format!("{name}: the entry runs its spawn"));
+                }
+                let mapped = entry.chain_names() == ["await", "map_err"]
+                    && entry.chain()[1].args_are(&["discussion_scope_error"]);
+                if !mapped {
+                    return Err(format!("{name}: the scope hint follows the entry"));
                 }
             }
-            for (name, spawn) in [
-                ("run_mutation", "run_gh"),
-                ("run_mutation_input", "run_gh_input"),
-            ] {
-                let body = of(name);
-                let maps = body.reach("mutation_result");
-                let ends = maps.len() == 1
-                    && maps.first().is_some_and(|m| {
-                        m.kind() == Kind::Call
-                            && m.is_named("mutation_result")
-                            && !body.calls(spawn).within(&m).is_empty()
-                    });
-                if !ends {
-                    return Err(format!("spawns end in the map: {name}"));
-                }
-            }
-            if of(MAPPED_IN).idents("discussion_write_error").len() != 1 {
-                return Err(format!("host maps: {MAPPED_IN}"));
-            }
-            // The definition and the one use in `MAPPED_IN`.
-            let whole = Scan::file(LABEL, src);
-            if whole.idents("discussion_write_error").len() != 2 {
-                return Err("one use".into());
-            }
-            if whole.reach("timed_out_write").len() != 1 + RE_LEADS.len() {
-                return Err("four hedges".into());
+            // The import and the two helpers' calls, a worded entry counted too.
+            let named = Scan::file(LABEL, src).idents("gh_write").len();
+            if named != 1 + HELPERS.len() {
+                return Err("two entry calls".into());
             }
             Ok(())
         };
-        if let Err(clause) = holds(&full) {
+        if let Err(clause) = hinted(&full) {
             panic!("{LABEL}: {clause}");
         }
         let flips_full = |mutant: &str, what: &str, clause: &str| {
             assert_ne!(mutant, full, "{LABEL}: {what}");
-            let got = holds(mutant).expect_err(&format!("{LABEL}: {what} must flip"));
+            let got = hinted(mutant).expect_err(&format!("{LABEL}: {what} must flip"));
             assert_eq!(got, clause, "{LABEL}: {what}");
         };
-        let label = |name: &str| format!("{LABEL}: {name}");
-        // An edit reaches only fn `name`'s open text, so a control cannot move another fn.
-        let in_fn = |name: &str, edit: &dyn Fn(&str) -> String| {
-            let body = open_text(&Scan::of_fn(LABEL, &full, name));
-            full.replacen(&body, &edit(&body), 1)
-        };
-        let host = wiring_body(&full, MAPPED_IN);
-        let unmapped = full.replacen(
-            &host,
-            &host.replace("discussion_write_error", "discussion_scope_error"),
-            1,
-        );
-        flips_full(&unmapped, "an unmapped run", "host maps: mutation_result");
-        let remapped = in_fn(MAPPED_IN, &|b| {
-            appended(&label(MAPPED_IN), b, "let _ = discussion_write_error")
-        });
-        flips_full(
-            &remapped,
-            "a second map in the host",
-            "host maps: mutation_result",
-        );
-        let method = full.replacen(
-            "fn discussion_scope_error(",
-            "fn x() { y.timed_out_write(); }\nfn discussion_scope_error(",
-            1,
-        );
-        flips_full(&method, "a hedge method", "four hedges");
-        let doubled = full.replacen(
-            "fn discussion_scope_error(",
-            "fn x() { timed_out_write(); }\nfn discussion_scope_error(",
-            1,
-        );
-        flips_full(&doubled, "a second map", "four hedges");
-        let spawn =
-            "    mutation_result(run_gh(Some(repo_path), args, GH_NETWORK_TIMEOUT).await)\n}";
-        let in_macro = full.replacen(
-            spawn,
-            &format!(
-                "    macro_rules! hedged {{\n        ($r:expr) => {{\n            \
-                 $r.map_err(|e| timed_out_write(e, \"GitHub\", LandedWrite::Changed))\n        \
-                 }};\n    }}\n    hedged!({})\n}}",
-                spawn.trim_start().trim_end_matches("\n}")
-            ),
-            1,
-        );
-        flips_full(&in_macro, "a hedge in a local macro", "four hedges");
-        let reused = full.replacen(
-            "fn discussion_scope_error(",
-            "fn x() { let _ = discussion_write_error; }\nfn discussion_scope_error(",
-            1,
-        );
-        flips_full(&reused, "a second use", "one use");
-        let bypass = full.replacen("mutation_result(run_gh(", "Ok::<_, AppError>(run_gh(", 1);
-        flips_full(
-            &bypass,
-            "an argv run past the mapping",
-            "spawns end in the map: run_mutation",
-        );
-        let outside = full.replacen(
-            "    mutation_result(\n        run_gh_input(",
-            "    mutation_result(prior);\n    drop(\n        run_gh_input(",
-            1,
-        );
-        flips_full(
-            &outside,
-            "a stdin run outside the map",
-            "spawns end in the map: run_mutation_input",
-        );
-        let nested = full.replacen(
-            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed))",
-            "timed_out_write(discussion_scope_error(e), \"GitHub\", LandedWrite::Changed)",
-            1,
-        );
-        let mapper = "mapper: discussion_write_error";
-        flips_full(&nested, "a hedge outside the scope map", mapper);
-        let twice = in_fn("discussion_write_error", &|b| {
-            appended(&label("discussion_write_error"), b, "timed_out_write(a)")
-        });
-        flips_full(&twice, "a second hedge in the mapper", mapper);
-        let suffixed = full.replacen(
-            "discussion_scope_error(timed_out_write(",
-            "discussion_scope_error(xtimed_out_write(",
-            1,
-        );
-        flips_full(&suffixed, "a suffix-named hedge in the mapper", mapper);
-        let method = full.replacen(
-            "discussion_scope_error(timed_out_write(",
-            "discussion_scope_error(e.timed_out_write(",
-            1,
-        );
-        flips_full(&method, "a hedge method in the mapper", mapper);
-        let second = full.replacen(
-            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed))",
-            "discussion_scope_error(timed_out_write(e, \"GitHub\", LandedWrite::Changed), e)",
-            1,
-        );
-        flips_full(&second, "a second scope-map argument", mapper);
-        let suffixed = in_fn("run_mutation", &|b| {
-            b.replacen("mutation_result(", "xmutation_result(", 1)
-        });
-        flips_full(
-            &suffixed,
-            "a suffix-named map",
-            "spawns end in the map: run_mutation",
-        );
-        let method = in_fn("run_mutation", &|b| {
-            b.replacen("mutation_result(", "x.mutation_result(", 1)
-        });
-        flips_full(
-            &method,
-            "a map method",
-            "spawns end in the map: run_mutation",
-        );
-        let remapped = in_fn("run_mutation_input", &|b| {
-            appended(&label("run_mutation_input"), b, "mutation_result(x)")
-        });
-        flips_full(
-            &remapped,
-            "a second map",
-            "spawns end in the map: run_mutation_input",
-        );
-        for (name, token) in RE_LEADS {
-            let site = format!(".map_err(|e| timed_out_write(e, \"GitHub\", {token}))");
-            let lead = format!("re-leads: {name}");
-            let at = label(name);
-            for (edit, what) in [
+        const HINT: &str = ".map_err(discussion_scope_error)";
+        for (name, spawn) in HELPERS {
+            let scan = Scan::of_fn(LABEL, &full, name);
+            let body = open_text(&scan);
+            let label = scan.label();
+            // An edit reaches only this fn's open text, so a control cannot move another fn.
+            let with = |mutant: &str| full.replacen(&body, mutant, 1);
+            let entry = scan.calls("gh_write").expect_one();
+            let run = entry.arg(2).unwrap();
+            let outside = spliced(&body, run.at(), "run");
+            let start = entry.at().start;
+            let outside = spliced(
+                &outside,
+                start..start,
+                &format!("let run = {};\n    ", run.src()),
+            );
+            let hint = format!("{name}: the scope hint follows the entry");
+            let runs = format!("{name}: the entry runs its spawn");
+            let one = format!("{name}: one entry");
+            for (what, mutant, clause) in [
+                ("a dropped map", body.replacen(HINT, "", 1), &hint),
                 (
-                    &(|b: &str| {
-                        appended(
-                            &at,
-                            b,
-                            "timed_out_write(e, \"GitHub\", LandedWrite::Posted)",
-                        )
-                    }) as &dyn Fn(&str) -> String,
-                    "a second hedge",
+                    "another map",
+                    body.replacen(HINT, ".map_err(other_scope_error)", 1),
+                    &hint,
                 ),
                 (
-                    &|b: &str| {
-                        let extra =
-                            format!(".map_err(|e| timed_out_write(e, \"GitHub\", {token}), x)");
-                        b.replacen(&site, &extra, 1)
-                    },
-                    "a second map_err argument",
+                    "a second map argument",
+                    body.replacen(HINT, ".map_err(discussion_scope_error, x)", 1),
+                    &hint,
                 ),
                 (
-                    &|b: &str| b.replacen("|e| timed_out_write(", "|e| forge::timed_out_write(", 1),
-                    "a path-qualified hedge",
+                    "a `?` ahead of the map",
+                    body.replacen(".await\n", ".await?\n", 1),
+                    &hint,
                 ),
                 (
-                    &|b: &str| b.replacen("run_mutation_input(", "xrun_mutation_input(", 1),
-                    "a suffix-named run",
+                    "the map on another method",
+                    body.replacen(HINT, ".or_else(discussion_scope_error)", 1),
+                    &hint,
+                ),
+                ("a spawn outside the entry", outside, &runs),
+                (
+                    "a second spawn",
+                    appended(label, &body, &format!("{spawn}(a)")),
+                    &runs,
                 ),
                 (
-                    &|b: &str| b.replacen(&format!("{site}?"), &site, 1),
-                    "a run left wrapped",
+                    "a suffix-named spawn",
+                    body.replacen(&format!("{spawn}("), &format!("x{spawn}("), 1),
+                    &runs,
                 ),
                 (
-                    &|b: &str| {
-                        let held = format!(
-                            ".map_err(|e| {{ let x = timed_out_write(e, \"GitHub\", {token}); x }})"
-                        );
-                        b.replacen(&site, &held, 1)
-                    },
-                    "a hedge off the closure's body",
+                    "a spawn method",
+                    body.replacen(&format!("{spawn}("), &format!("x.{spawn}("), 1),
+                    &runs,
                 ),
                 (
-                    &|b: &str| b.replacen("|e| timed_out_write(", "|err| timed_out_write(", 1),
-                    "a map closure of another parameter",
+                    "a second entry",
+                    appended(label, &body, "gh_write(a, b, c)"),
+                    &one,
                 ),
                 (
-                    &|b: &str| b.replacen("|e| timed_out_write(", "move |e| timed_out_write(", 1),
-                    "a `move` map closure",
+                    "an entry method",
+                    body.replacen("gh_write(", "x.gh_write(", 1),
+                    &one,
+                ),
+                (
+                    "a suffix-named entry",
+                    body.replacen("gh_write(", "xgh_write(", 1),
+                    &one,
                 ),
             ] {
-                flips_full(&in_fn(name, edit), &format!("{name}: {what}"), &lead);
+                flips_full(&with(&mutant), &format!("{name}: {what}"), clause);
             }
-            let dropped = in_fn(name, &|b| b.replacen(&site, "", 1));
-            flips_full(
-                &dropped,
-                &format!("{name}: a dropped re-lead"),
-                &format!("re-leads: {name}"),
-            );
-            let renamed = in_fn(name, &|b| b.replacen(token, "LandedWrite::Changed", 1));
-            flips_full(
-                &renamed,
-                &format!("{name}: a swapped noun"),
-                &format!("re-leads: {name}"),
-            );
-            let rerun = in_fn(name, &|b| appended(&at, b, "run_mutation_input(a, b)"));
-            flips_full(
-                &rerun,
-                &format!("{name}: a second run"),
-                &format!("re-leads: {name}"),
+            // A string spelling the markers satisfies, counts toward and moves nothing.
+            let decoy = format!("let _ = \"gh_write(x) {spawn}(x) {HINT}\"");
+            assert_eq!(
+                hinted(&with(&appended(label, &body, &decoy))),
+                Ok(()),
+                "{label}: a decoy literal must not flip"
             );
         }
-        // A string spelling the markers satisfies, counts toward and moves nothing, in a
-        // re-lead fn and in the host of each per-fn clause.
-        let decoy = "let _ = \"timed_out_write(e) discussion_write_error mutation_result(x) run_mutation_input(a, b)\"";
-        for name in [
-            "gh_discussion_create",
-            MAPPED_IN,
-            "run_mutation_input",
-            "run_mutation",
+        for (what, item) in [
+            ("a third entry call", "fn x() { gh_write(a, b, c); }"),
+            (
+                "a worded entry call",
+                "fn x() { write::gh_write_worded(a, b, c); }",
+            ),
+            ("an entry passed on", "fn x() { let _ = gh_write; }"),
         ] {
-            let decoyed = in_fn(name, &|b| appended(&label(name), b, decoy));
-            assert_ne!(decoyed, full, "{LABEL}: {name}: decoy");
-            assert_eq!(
-                holds(&decoyed),
-                Ok(()),
-                "{LABEL}: {name}: a decoy literal must not flip"
+            let mutant = full.replacen(
+                "fn discussion_scope_error(",
+                &format!("{item}\nfn discussion_scope_error("),
+                1,
             );
+            flips_full(&mutant, what, "two entry calls");
         }
     }
 
-    /// Each re-lead turns the generic hedge into its own nouned sentence, CLI line kept.
-    #[test]
-    fn discussion_writes_re_lead_a_timeout_with_their_noun() {
-        let generic = || discussion_write_error(AppError::Timeout(30));
+    /// Each noun a discussion write names gives its own sentence, gh's own line kept behind it.
+    #[tokio::test]
+    async fn a_timed_out_discussion_write_says_what_may_have_landed() {
         let cli = "\nGitHub CLI timed out after 30s.";
-        for (write, lead) in [
+        for (landed, lead) in [
             (
                 LandedWrite::Created("discussion"),
                 "GitHub didn't answer in time, so the discussion may still have been created. Check for it before trying again.",
@@ -1362,7 +1232,11 @@ mod tests {
                 "GitHub didn't answer in time, so your changes may still have been saved. Check the comment before saving again.",
             ),
         ] {
-            let e = timed_out_write(generic(), "GitHub", write);
+            let run = std::future::ready(Err::<(), _>(AppError::Timeout(30)));
+            let e = gh_write(Evict::Nothing, landed, run)
+                .await
+                .map_err(discussion_scope_error)
+                .unwrap_err();
             assert!(matches!(e, AppError::WriteTimedOut(_)), "{e:?}");
             assert_eq!(e.to_string(), format!("{lead}{cli}"));
         }
@@ -1429,7 +1303,7 @@ mod tests {
             }
             Ok(())
         };
-        for (name, _) in RE_LEADS {
+        for name in TEXT_WRITES {
             let scan = Scan::of_fn(LABEL, src, name);
             if let Err(clause) = sends_json(&scan) {
                 panic!("{}: {clause}", scan.label());
@@ -1480,8 +1354,9 @@ mod tests {
             );
         }
         let ends_in_map = |s: &Scan| -> Result<(), String> {
-            if s.calls("mutation_result").is_empty() {
-                return Err("mutation result".into());
+            let maps = s.methods("map_err");
+            if !maps.iter().any(|m| m.args_are(&["discussion_scope_error"])) {
+                return Err("scope map".into());
             }
             Ok(())
         };
@@ -1541,28 +1416,29 @@ mod tests {
             "a spawn method",
             "const on the spawn",
         );
-        let unmapped = body.replacen("mutation_result(", "Ok::<_, AppError>(", 1);
+        const MAP: &str = ".map_err(discussion_scope_error)";
+        let unmapped = body.replacen(MAP, "", 1);
         flips(
             &helper_holds,
             &helper,
             &unmapped,
             "an unmapped spawn",
-            "mutation result",
+            "scope map",
         );
         let argv = Scan::of_fn(LABEL, src, "run_mutation");
         if let Err(clause) = ends_in_map(&argv) {
             panic!("{}: {clause}", argv.label());
         }
-        let bypass = open_text(&argv).replacen("mutation_result(", "Ok::<_, AppError>(", 1);
+        let bypass = open_text(&argv).replacen(MAP, "", 1);
         flips(
             &ends_in_map,
             &argv,
             &bypass,
             "an unmapped spawn",
-            "mutation result",
+            "scope map",
         );
         // A string spelling the markers satisfies, counts toward and moves nothing.
-        let scan = Scan::of_fn(LABEL, src, RE_LEADS[0].0);
+        let scan = Scan::of_fn(LABEL, src, TEXT_WRITES[0]);
         let decoyed = appended(
             scan.label(),
             &open_text(&scan),
@@ -1574,13 +1450,13 @@ mod tests {
             "{}: a decoy literal must not flip",
             scan.label()
         );
-        let decoyed = appended(helper.label(), &unmapped, "let _ = \"mutation_result(x)\"");
+        let decoyed = appended(helper.label(), &unmapped, &format!("let _ = \"{MAP}\""));
         flips(
             &helper_holds,
             &helper,
             &decoyed,
             "a decoy beside an unmapped spawn",
-            "mutation result",
+            "scope map",
         );
     }
 
@@ -1646,8 +1522,7 @@ mod tests {
             "a renamed reader",
             "reader call",
         );
-        // The reader reads only the run's `?`-unwrapped Ok, so a rejected write never reaches it
-        // (the re-lead sits between the `.await` and its `?`).
+        // The reader reads only the run's `?`-unwrapped Ok, so a rejected write never reaches it.
         // The first run and reader of any suffix are read, and that run must be a
         // `run_mutation_input` call.
         // A run read by token shape panics on its `chain_names()` read (none today), failing
@@ -1665,14 +1540,8 @@ mod tests {
             if run.kind() != Kind::Call || !run.is_named("run_mutation_input") {
                 return Err("the first run is a run_mutation_input call".into());
             }
-            let chain = run.chain_names();
-            if chain.first().map(String::as_str) != Some("await")
-                || chain.last().map(String::as_str) != Some("?")
-            {
+            if run.chain_names() != ["await", "?"] {
                 return Err("run awaited then unwrapped".into());
-            }
-            if chain != ["await", "map_err", "?"] {
-                return Err("the run's `?` follows its `map_err`".into());
             }
             // Implied by the arm below (same clause): a call in a fn body always sits in a
             // statement, a block's tail included, so no mutant reaches this arm.
@@ -1714,7 +1583,7 @@ mod tests {
             "a renamed reader",
             "a run and a reader in reach",
         );
-        let kept = body.replacen(")))?;", ")));", 1);
+        let kept = body.replacen(".await?;", ".await;", 1);
         flips(
             &after_run,
             &create,
@@ -1728,7 +1597,7 @@ mod tests {
                 "let out = Some(run_mutation_input(",
                 1,
             )
-            .replacen(")))?;", ")))?);", 1);
+            .replacen(".await?;", ".await?);", 1);
         flips(
             &after_run,
             &create,
@@ -1736,17 +1605,13 @@ mod tests {
             "a wrapped run",
             "run statement ends at its ?",
         );
-        let unmapped = body.replacen(
-            ".map_err(|e| timed_out_write(e, \"GitHub\", LandedWrite::Created(\"discussion\")))?;",
-            "?;",
-            1,
-        );
+        let recovered = body.replacen(".await?;", ".await.or(x)?;", 1);
         flips(
             &after_run,
             &create,
-            &unmapped,
-            "a run without its mapper",
-            "the run's `?` follows its `map_err`",
+            &recovered,
+            "a run recovered ahead of its ?",
+            "run awaited then unwrapped",
         );
         let summed = body.replacen(
             "let out = run_mutation_input(",
@@ -1760,11 +1625,13 @@ mod tests {
             "a run inside a larger initializer",
             "run statement ends at its ?",
         );
-        let inside = body.replacen(
-            "run_mutation_input(&repo_path, &input)",
-            "run_mutation_input(&repo_path, &created_discussion_ref(&input))",
-            1,
-        );
+        let sent = create
+            .calls("run_mutation_input")
+            .expect_one()
+            .last_arg()
+            .unwrap();
+        assert!(sent.is("&input"), "{}: the run's input", create.label());
+        let inside = spliced(&body, sent.at(), "&created_discussion_ref(&input)");
         flips(
             &after_run,
             &create,
@@ -1775,8 +1642,8 @@ mod tests {
         let run_at = "let out = run_mutation_input(";
         for (from, to, what, clause) in [
             (
-                "run_mutation_input(&repo_path, &input)",
-                "run_mutation_input(&repo_path, &input).clone()",
+                ".await?;",
+                ".clone().await?;",
                 "a run read before its await",
                 "run awaited then unwrapped",
             ),
@@ -1815,7 +1682,7 @@ mod tests {
         }
         let blocked = body
             .replacen(run_at, "let out = { run_mutation_input(", 1)
-            .replacen(")))?;", ")))? };", 1);
+            .replacen(".await?;", ".await? };", 1);
         flips(
             &after_run,
             &create,
@@ -1823,7 +1690,7 @@ mod tests {
             "a run as a block's tail",
             "run statement ends at its ?",
         );
-        let let_else = body.replacen(")))?;", ")))? else { todo!() };", 1);
+        let let_else = body.replacen(".await?;", ".await? else { todo!() };", 1);
         flips(
             &after_run,
             &create,

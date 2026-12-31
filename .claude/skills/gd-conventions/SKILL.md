@@ -80,11 +80,10 @@ the length of the run; its exit code is the suite's.
   `cargo test --manifest-path src-tauri/Cargo.toml -- git::branches:: git::remote::`),
   plus the modules that CALL each changed item, found with
   `git grep -n "<item>" -- src-tauri/src`. A test that only NAMES the item
-  counts as a caller: source-scan rosters (`include_str!` over a sibling file,
-  such as `github/repo_meta.rs`'s timeout-hedge roster) find a write by an
-  anchor inside its function (a call, or for some rows adjacent argv literals
-  such as `gh_pr_merge`'s `"pr", "merge"`), so moving that anchor into a
-  helper reds them.
+  counts as a caller: source-scan rosters (tests that read other files' source,
+  such as `ROSTER` in `github/write.rs`) list functions by name with the calls
+  each one makes, so renaming a function or moving its call into a helper reds
+  them.
   Take the module set from the grep's output, never from memory. Frontend:
   `pnpm exec vitest related --run <changed src files> <edited test files>`,
   plus `node scripts/check-banned-patterns.mjs` on every frontend step: it
@@ -2166,23 +2165,29 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Bitbucket or Jira request that was sent and not answered (never a connect
   timeout; `send_error` in forge/http.rs builds it). A CLI write hedges only
   when its Err passes through `timed_out_write`, which also re-leads a generic
-  sentence with its caller's noun: at a helper (`glab_write`,
-  `glab_write_fields`, `run_gh_api_write` / `run_gh_api_write_json`,
-  `discussion_write_error`, the Projects reply helpers `project_reply`,
-  `write_reply` and `bulk_response`) or in a direct call at the write (the
-  GitHub issue create and REST edits, the webhook saves, a card's field edit,
-  the Bitbucket repository create, GitLab's positioned commit comment). Direct
-  calls also cover every other GitHub write under `src-tauri/src/github` and
-  forge/github.rs, one roster row each in
-  `every_listed_github_write_hedges_its_timeout` (github/repo_meta.rs, which
-  sees only its rows), and GitLab's JSON-body and raw writes (a new review
+  sentence with its caller's noun. A GitHub write never calls it by hand: it
+  runs inside `gh_write(evict, landed, run)` (github/write.rs), which drops the
+  cached reads the write made stale (*Cached GitHub reads stay true*), then
+  hedges. A helper whose callers differ in reach or noun takes the two as its
+  first arguments and hands them on
+  (`run_gh_api_write_json`, `project_reply`). `gh_write_worded` is for a write
+  that words its own timeout: the publish create, and `run_gh_maybe_attached`,
+  which maps through `gh_write_error` (github/pr.rs). Debug and test builds
+  refuse a GitHub write sent to a runner outside the entry; that check takes a
+  gh command it doesn't know for a write, so a new kind of read joins the list
+  in `writes_to_github`. It can't see a second write inside one `run`: each
+  write gets its own entry. A new write adds its row to `ROSTER` in
+  github/write.rs in the same change (that test reads `github/` and
+  forge/github.rs, so keep GitHub writes there). A GitLab write maps at its
+  helper (`glab_write`, `glab_write_fields`) or in a direct call at the write:
+  the positioned commit comment, the JSON-body and raw writes (a new review
   thread, a pipeline run, the webhook saves, a CI variable, the merge, fork and
-  star) and its reviewer save (`set_pr_reviewers`), a set
-  `every_gitlab_write_route_hedges_or_is_listed` (forge/gitlab.rs) closes for
-  writes whose method token is a literal in their own function. A new GitHub or
-  GitLab write adds its map and its roster row in the same change.
-  `run_gh_maybe_attached` maps through `gh_write_error` (github/pr.rs). A write
-  with no noun at its helper takes `LandedWrite::Changed`. A write reported
+  star) and the reviewer save (`set_pr_reviewers`).
+  `every_gitlab_write_route_hedges_or_is_listed` (forge/gitlab.rs) closes that
+  set for writes whose method token is a literal in their own function, and a
+  new GitLab write adds its map and its roster row in the same change. The
+  Bitbucket repository create calls `timed_out_write` directly. A write
+  with no noun of its own takes `LandedWrite::Changed`. A write reported
   inside another sentence hedges too, and that sentence never says a timed-out
   write failed: the head-branch delete after a merge gives a timeout its own
   may-or-may-not sentence (`head_delete_warning`), and the follow-ups of an
@@ -3738,8 +3743,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   from the `-i` status line only, and never cache a failure; `bypasses()`
   sends paginated, jq/template, include/cache, non-GET and field-without-GET
   argv straight through. An in-app write that moves a cached repos/{slug} or
-  stack field evicts after the attempt (`invalidate_repo_meta_after` /
-  `invalidate_stack_memo_after` on the spawn's result), and form-feeding
+  stack field names it in the `Evict` it hands to `gh_write` (github/write.rs),
+  which evicts after the attempt and before the error goes up, and form-feeding
   reads stay fresh. Account-derived memos read the epoch before the fetch,
   keep it in the value, and always carry a TTL (a terminal `gh auth` is
   invisible to the app).
@@ -4163,8 +4168,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   clause or list exactly, through `flips` or an exact `assert_eq!`. Some
   checks still match spellings (a whole-file substring count of a helper or
   endpoint name over the production text, some with full-line `//` comments
-  dropped and some with comments kept), and some roster rows anchor on
-  adjacent argv literals rather than a call; a new pin reads nodes. A control
+  dropped and some with comments kept); a new pin reads nodes. A control
   may fail loudly (a red test) on a production spelling the code does not
   use, and is fixed when that spelling lands.
 - **A test that writes a script and then runs it as a program** (a git hook, a
