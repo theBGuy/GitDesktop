@@ -4363,6 +4363,9 @@ longer list item is the exception). A heading over AI-only text sits inside the
   exemption and the cycle was passing the dependency in from the caller
   (`toastComposedError`'s required `view.open`). Before ruling, run every test
   file that mocks either module of the would-be cycle.
+- Under `scripts/`, replace a file another process may read with `renameOver`
+  (blocks) or `renameOverAsync` (awaits) from `full-suite.mjs`, never a bare
+  `renameSync`: Windows refuses the rename while the file is open.
 
 ## Definition of done
 
