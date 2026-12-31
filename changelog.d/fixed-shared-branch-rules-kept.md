@@ -1,3 +1,4 @@
-- Your team's shared branch rules stay in place when `.gitdesktop/branch-rules.json`
-  isn't valid JSON, such as one with merge conflict markers, or changed after you
-  opened **Branch rules**. Saving leaves the file as it is and tells you.
+- Saving shared rules in **Branch rules** leaves your team's
+  `.gitdesktop/branch-rules.json` as it is when the file isn't valid JSON, such as one
+  with merge conflict markers, or when its rules changed after you opened the dialog.
+  GitDesktop tells you what to do.

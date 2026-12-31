@@ -142,12 +142,12 @@ export class SharedBranchRulesError extends Error {
   }
 }
 
-/** The rules in the file's text; no file and an empty one hold none. Any other text
+/** The rules in the file's text; no file and a blank one hold none. Any other text
  *  that isn't rules throws: read as "no rules", the next save would erase it. */
 function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
   // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
   const text = raw?.replace(/^\uFEFF/, "");
-  if (!text) return EMPTY_BRANCH_RULES;
+  if (!text?.trim()) return EMPTY_BRANCH_RULES;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -158,10 +158,22 @@ function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
     );
   }
   try {
-    if (typeof parsed === "object" && parsed && !Array.isArray(parsed))
-      // The delete-after-merge start is personal only, so a hand-edited shared
-      // value never reaches the Shared draft.
-      return { ...normalizeBranchRules(parsed), deleteHeadAfterMerge: false };
+    if (typeof parsed === "object" && parsed && !Array.isArray(parsed)) {
+      const read = normalizeBranchRules(parsed);
+      // A null hint is none: refusing it would drop the file's protections too.
+      const naming = { ...read.naming, hint: read.naming.hint ?? "" };
+      const rules = { ...read, naming };
+      // Every reader trims these, so one that isn't text would throw there.
+      const texts: unknown[] = [
+        rules.naming.pattern,
+        rules.naming.hint,
+        ...rules.protections.map((p) => p.pattern),
+      ];
+      if (texts.every((text) => typeof text === "string"))
+        // The delete-after-merge start is personal only, so a hand-edited shared
+        // value never reaches the Shared draft.
+        return { ...rules, deleteHeadAfterMerge: false };
+    }
   } catch {
     // Refused below, like any other shape.
   }
@@ -193,8 +205,8 @@ export async function loadSharedBranchRules(
 }
 
 /** Replaces the committed file with `config`, but only while it still holds `shown`,
- *  the rules `config` was edited from: anything newer in it would be erased. Run one
- *  repo's saves in turn, since each reads the file before it writes. */
+ *  the rules `config` was edited from. Run one repo's saves in turn: the check and the
+ *  write are two steps, so another program's edit between them is still replaced. */
 export async function saveSharedBranchRules(
   repo: string,
   config: BranchRulesConfig,

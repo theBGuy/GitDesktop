@@ -113,6 +113,8 @@ describe("saveSharedBranchRules over the file as it is now", () => {
   const NEXT: BranchRulesConfig = { ...shown, promotionBranches: ["qa"] };
   const WRITTEN = `${JSON.stringify({ ...RULES, promotionBranches: ["qa"] }, null, 2)}\n`;
   const [rule] = RULES.protections;
+  // Built at runtime: an editor shows no byte-order mark.
+  const MARK = String.fromCharCode(0xfeff);
   const INVALID = ".gitdesktop/branch-rules.json isn't valid JSON";
   const NO_RULES = ".gitdesktop/branch-rules.json doesn't hold branch rules";
   const FIX =
@@ -130,25 +132,81 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     ["a string", '"text"', NO_RULES],
     ["protections of another shape", '{"protections":{}}', NO_RULES],
     ["a null protection", '{"protections":[null]}', NO_RULES],
+    ["a number for naming.pattern", '{"naming":{"pattern":5}}', NO_RULES],
+    ["null for naming.pattern", '{"naming":{"pattern":null}}', NO_RULES],
+    ["a list for naming.hint", '{"naming":{"hint":["a/b"]}}', NO_RULES],
+    ["a number for naming.hint", '{"naming":{"hint":5}}', NO_RULES],
+    [
+      "a list for a protection's pattern",
+      '{"protections":[{"pattern":"main"},{"pattern":["dev"]}]}',
+      NO_RULES,
+    ],
   ])("refuses %s, on a load and on a save", async (_label, raw, message) => {
-    vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
-    // Shown as empty, which is what such a file must never be taken for.
-    for (const run of [
-      () => loadSharedBranchRules("C:/repo"),
-      () => saveSharedBranchRules("C:/repo", NEXT, EMPTY_BRANCH_RULES),
-    ]) {
-      const error = await run().catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(SharedBranchRulesError);
-      expect(error).toMatchObject({ message, nextStep: FIX });
+    for (const text of [raw, MARK + raw]) {
+      vi.mocked(readRepoBranchRules).mockResolvedValue(text);
+      // Shown as empty, which is what such a file must never be taken for.
+      for (const run of [
+        () => loadSharedBranchRules("C:/repo"),
+        () => saveSharedBranchRules("C:/repo", NEXT, EMPTY_BRANCH_RULES),
+      ]) {
+        const error = await run().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(SharedBranchRulesError);
+        expect(error).toMatchObject({ message, nextStep: FIX });
+      }
     }
     expect(writeRepoBranchRules).not.toHaveBeenCalled();
   });
 
-  // Built at runtime: an editor shows no byte-order mark.
-  const MARK = String.fromCharCode(0xfeff);
+  it.each([
+    [
+      "merge methods of another type, as none",
+      { protections: [{ ...rule, allowedMergeMethods: "squash" }] },
+      { protections: [{ ...rule, allowedMergeMethods: [] }] },
+    ],
+    [
+      "promotion branches of another type, as none",
+      { promotionBranches: "staging" },
+      { promotionBranches: [] },
+    ],
+    [
+      "a flag that is only truthy",
+      { protections: [{ ...rule, blockDeletion: "yes" }] },
+      { protections: [{ ...rule, blockDeletion: "yes" }] },
+    ],
+    [
+      "a null pattern, as an empty one",
+      { protections: [rule, { ...rule, id: "b", pattern: null }] },
+      { protections: [rule, { ...rule, id: "b", pattern: "" }] },
+    ],
+    [
+      "a null hint with naming on, as an empty one",
+      { naming: { ...RULES.naming, hint: null } },
+      { naming: { ...RULES.naming, hint: "" } },
+    ],
+    [
+      "a null hint with naming off, as an empty one",
+      { naming: { enabled: false, pattern: "", hint: null } },
+      { naming: { enabled: false, pattern: "", hint: "" } },
+    ],
+  ])("still loads and saves over %s", async (_label, change, healed) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ ...RULES, ...change }),
+    );
+    const loaded = await loadSharedBranchRules("C:/repo");
+    expect(loaded).toEqual({ ...shown, ...healed });
+    await saveSharedBranchRules("C:/repo", NEXT, loaded);
+    expect(writeRepoBranchRules).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads such a personal record as before", () => {
+    const saved = { ...RULES, naming: { ...RULES.naming, pattern: 5 } };
+    expect(normalizeBranchRules(saved).protections).toEqual(shown.protections);
+  });
+
   it.each([
     ["the rules after a byte-order mark", MARK + FILE, shown],
     ["no rules in a file of only the mark", MARK, EMPTY_BRANCH_RULES],
+    ["no rules after the mark, a blank line", `${MARK}\n`, EMPTY_BRANCH_RULES],
   ])("loads %s", async (_label, raw, rules) => {
     vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
     expect(await loadSharedBranchRules("C:/repo")).toEqual(rules);
@@ -160,6 +218,7 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     ["an unchanged file", FILE, shown],
     ["a file with a byte-order mark, without it", MARK + FILE, shown],
     ["a file of only the mark, without it", MARK, EMPTY_BRANCH_RULES],
+    ["a file of the mark and a blank line", `${MARK}\n`, EMPTY_BRANCH_RULES],
     [
       "a file that only sets the personal delete choice",
       JSON.stringify({ ...RULES, deleteHeadAfterMerge: true }),

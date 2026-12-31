@@ -13,29 +13,64 @@ export const EMPTY_SYNTAX: SyntaxConfig = {
   customLanguages: [],
 };
 
-/** The config in the file's text, or null for text that isn't a JSON object. */
-function parseSyntax(raw: string | null): SyntaxConfig | null {
+const isText = (value: unknown) => value == null || typeof value === "string";
+
+/** Whether every reader gets through the config, and a save keeps what it holds. A wrong
+ *  type elsewhere, in a language's keywords say, costs only that language's colors. */
+function isReadable({ syntaxMap, customLanguages }: SyntaxConfig): boolean {
+  return (
+    typeof syntaxMap === "object" &&
+    !Array.isArray(syntaxMap) &&
+    // The diff takes any falsy mapping for none.
+    Object.values(syntaxMap).every((lang) => !lang || isText(lang)) &&
+    Array.isArray(customLanguages) &&
+    customLanguages.every(
+      (lang: unknown) =>
+        typeof lang === "object" &&
+        lang !== null &&
+        isText((lang as Partial<CustomLanguage>).id) &&
+        isText((lang as Partial<CustomLanguage>).name),
+    )
+  );
+}
+
+const refusal = (why: string) =>
+  new Error(
+    `GitDesktop didn't change .gitdesktop/syntax.json: ${why}. Fix the file, then try again.`,
+  );
+
+/** The config in the file's text; no file and a blank one hold none. Any other text
+ *  throws the sentence that a save it refuses shows. */
+function parseSyntax(raw: string | null): SyntaxConfig {
   // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
   const text = raw?.replace(/^\uFEFF/, "");
-  if (!text) return EMPTY_SYNTAX;
+  if (!text?.trim()) return EMPTY_SYNTAX;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(text);
-    if (typeof parsed !== "object" || !parsed || Array.isArray(parsed))
-      return null;
+    parsed = JSON.parse(text);
+  } catch {
+    throw refusal("it isn't valid JSON");
+  }
+  if (typeof parsed === "object" && parsed && !Array.isArray(parsed)) {
     const { syntaxMap, customLanguages } = parsed as Partial<SyntaxConfig>;
-    return {
+    const config = {
       syntaxMap: syntaxMap ?? {},
       customLanguages: customLanguages ?? [],
     };
-  } catch {
-    return null;
+    if (isReadable(config)) return config;
   }
+  throw refusal("it doesn't hold syntax settings");
 }
 
-/** Read the repo's shared config from `.gitdesktop/syntax.json`. One that can't be
- *  parsed shows as empty. */
+/** Read the repo's shared config from `.gitdesktop/syntax.json`. One that holds
+ *  something else shows as empty. */
 export async function loadSharedSyntax(repo: string): Promise<SyntaxConfig> {
-  return parseSyntax(await readRepoSyntax(repo)) ?? EMPTY_SYNTAX;
+  const raw = await readRepoSyntax(repo);
+  try {
+    return parseSyntax(raw);
+  } catch {
+    return EMPTY_SYNTAX;
+  }
 }
 
 /** One change to a syntax config. It is applied to the config as it is when the
@@ -44,17 +79,13 @@ export type SyntaxChange = (current: SyntaxConfig) => SyntaxConfig;
 
 /** Make `change` to the repo's shared config as the file has it now, and write it
  *  back pretty-printed, so the commit is readable. The whole file is replaced, so of
- *  two at once one would be lost: run them in turn. A file that can't be parsed (one
- *  with conflict markers, say) is refused, since the write would erase it. */
+ *  two at once one would be lost: run them in turn. A file that holds something
+ *  else (conflict markers, say) is refused, since the write would erase it. */
 export async function saveSharedSyntax(
   repo: string,
   change: SyntaxChange,
 ): Promise<void> {
   const current = parseSyntax(await readRepoSyntax(repo));
-  if (!current)
-    throw new Error(
-      "GitDesktop didn't change .gitdesktop/syntax.json: it isn't valid JSON. Fix the file, then try again.",
-    );
   const config = change(current);
   const json = JSON.stringify(
     { syntaxMap: config.syntaxMap, customLanguages: config.customLanguages },

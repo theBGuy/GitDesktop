@@ -197,7 +197,7 @@ export function AgentSandboxField({
           {repoPath && (
             <CustomImageSection
               repoPath={repoPath}
-              basePresent={!!status.data?.imagePresent}
+              basePresent={!status.data?.ready || status.data.imagePresent}
             />
           )}
         </div>
@@ -375,8 +375,9 @@ function CustomImageSection({
   basePresent,
 }: {
   repoPath: string;
-  /** Whether the managed base image is built — the custom image is `FROM` it, so a build
-   *  can't run until it exists. Scaffolding/reviewing stays available regardless. */
+  /** False only once a ready engine says that the managed base image is missing: the custom
+   *  image is `FROM` it, so a build can't run. Without a ready engine nothing is known, and
+   *  the build's own error names the cause. */
   basePresent: boolean;
 }) {
   const queryClient = useQueryClient();
@@ -506,6 +507,7 @@ function CustomImageSection({
 }
 
 const CHECKING = "Checking the Dockerfile again…";
+const BASE_MISSING = "Build the base agent image first.";
 
 const isBuildable = (s: CustomImageStatus) =>
   s.state === "needsBuild" || s.state === "built";
@@ -618,7 +620,16 @@ function ReviewDialog({
               type="button"
               size="sm"
               disabled={building || checking || !basePresent}
-              reason={checking ? CHECKING : null}
+              reason={(() => {
+                switch (true) {
+                  case checking:
+                    return CHECKING;
+                  case !building && !basePresent:
+                    return BASE_MISSING;
+                  default:
+                    return null;
+                }
+              })()}
               onClick={onBuild}
             >
               {building ? (

@@ -5505,11 +5505,11 @@ opencode 2, a container session copies its opencode sign-ins in at the start, an
 conversation says so when that couldn't be done or there was nothing to copy.
 
 A repo can also layer **extra tools** into the agent container: commit a
-\`.gitdesktop/agent.Dockerfile\` (it must start \`FROM gitdesktop-agent:latest\`), and,
-after you review and confirm it in **Settings → AI**, GitDesktop builds it into a
-per-repo image this repo's container sessions then run in. When that file can't be read
-or starts differently, a session runs in the base image, and a note in the conversation
-says why.
+\`.gitdesktop/agent.Dockerfile\` (a plain UTF-8 text file of up to 1 MB that starts
+\`FROM gitdesktop-agent:latest\`), and, after you review and confirm it in
+**Settings → AI**, GitDesktop builds it into a per-repo image this repo's container
+sessions then run in. When that file can't be read or starts differently, a session runs
+in the base image, and a note in the conversation says why.
 
 A CLI that is too old for a live session, or doesn't start one, can also run one turn at
 a time on this computer, with much the same limits. Codex stays in its sandbox there:

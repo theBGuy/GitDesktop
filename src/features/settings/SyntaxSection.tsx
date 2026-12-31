@@ -16,6 +16,7 @@ import {
 } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LabeledGroup } from "@/components/form/labeled-group";
+import { HeldSwitch } from "@/components/held-switch";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,7 +29,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
-import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { LanguagePicker } from "@/features/diff/LanguagePicker";
 import {
@@ -131,11 +131,14 @@ function ImportSlot({
   kind,
   hint,
   fileName,
+  saving,
   onChoose,
 }: {
   kind: string;
   hint: string;
   fileName?: string;
+  /** The dialog's own save runs, so nothing may change its draft. */
+  saving: boolean;
   onChoose: () => void;
 }) {
   return (
@@ -144,15 +147,18 @@ function ImportSlot({
         {fileName ? `✓ ${fileName}` : kind}
       </p>
       <p className="text-[11px] text-muted-foreground">{hint}</p>
-      <Button
+      <DisabledReasonButton
         type="button"
         variant="outline"
         size="sm"
-        className="mt-0.5 w-full"
+        wrapperClassName="mt-0.5 w-full"
+        className="w-full"
+        disabled={saving}
+        reason="Saving…"
         onClick={onChoose}
       >
         <UploadSimpleIcon /> {fileName ? "Replace…" : "Choose file…"}
-      </Button>
+      </DisabledReasonButton>
     </div>
   );
 }
@@ -170,12 +176,17 @@ function CustomLanguageDialog({
   initial: CustomLanguage | null;
   /** A write of the repository's file runs, this dialog's or another. */
   held: boolean;
-  /** The running write is this dialog's own. */
+  /** The running write is this dialog's own. It saves the draft as it was, so nothing
+   *  in the form changes until it answers. */
   saving: boolean;
   onSave: (lang: CustomLanguage) => void;
   onClose: () => void;
 }) {
-  const [draft, setDraft] = useState<CustomLanguage>(initial ?? EMPTY_LANG);
+  // A shared file may hold a language without a name.
+  const [draft, setDraft] = useState<CustomLanguage>(
+    initial ? { ...initial, name: initial.name ?? "" } : EMPTY_LANG,
+  );
+  const savingNow = useLatestRef(saving);
   // Filenames imported into each slot, for inline confirmation.
   const [imported, setImported] = useState<{ lc?: string; tm?: string }>({});
   const set = <K extends keyof CustomLanguage>(
@@ -203,6 +214,8 @@ function CustomLanguageDialog({
         toast.error("Couldn't read a grammar from that file");
         return;
       }
+      // Started before Save: the draft that is being saved stays as it is.
+      if (savingNow.current) return;
       setDraft((d) => ({
         ...d,
         ...result.fields,
@@ -261,12 +274,14 @@ function CustomLanguageDialog({
                 kind="language-configuration.json"
                 hint="comments & strings"
                 fileName={imported.lc}
+                saving={saving}
                 onChoose={importFile}
               />
               <ImportSlot
                 kind=".tmLanguage.json"
                 hint="keywords, comments & strings"
                 fileName={imported.tm}
+                saving={saving}
                 onChoose={importFile}
               />
             </div>
@@ -278,15 +293,17 @@ function CustomLanguageDialog({
                 ✓ Full TextMate grammar loaded — rendered with Shiki (VSCode
                 fidelity). The fields below are ignored while it's loaded.
               </span>
-              <Button
+              <DisabledReasonButton
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="shrink-0"
+                wrapperClassName="shrink-0"
+                disabled={saving}
+                reason="Saving…"
                 onClick={() => set("tmGrammar", undefined)}
               >
                 Remove grammar
-              </Button>
+              </DisabledReasonButton>
             </div>
           )}
 
@@ -302,6 +319,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-name">Name</Label>
                 <Input
                   id="cl-name"
+                  readOnly={saving}
                   autoFocus
                   value={draft.name}
                   onChange={(e) => set("name", e.target.value)}
@@ -318,6 +336,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-keywords">Keywords</Label>
                 <Textarea
                   id="cl-keywords"
+                  readOnly={saving}
                   value={draft.keywords}
                   onChange={(e) => set("keywords", e.target.value)}
                   placeholder="fn let const if else return match while …"
@@ -342,6 +361,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-line"
+                      readOnly={saving}
                       value={draft.lineComment}
                       onChange={(e) => set("lineComment", e.target.value)}
                       placeholder="//"
@@ -357,6 +377,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-block-start"
+                      readOnly={saving}
                       value={draft.blockCommentStart}
                       onChange={(e) => set("blockCommentStart", e.target.value)}
                       placeholder="/*"
@@ -372,6 +393,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-block-end"
+                      readOnly={saving}
                       value={draft.blockCommentEnd}
                       onChange={(e) => set("blockCommentEnd", e.target.value)}
                       placeholder="*/"
@@ -385,6 +407,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-strings">String delimiters</Label>
                 <Input
                   id="cl-strings"
+                  readOnly={saving}
                   value={draft.stringDelimiters}
                   onChange={(e) => set("stringDelimiters", e.target.value)}
                   placeholder={"\"'`"}
@@ -395,8 +418,13 @@ function CustomLanguageDialog({
                 </p>
               </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-xs">
-                <Switch
+              <label
+                className="flex cursor-pointer items-center gap-2 text-xs"
+                title={saving ? "Saving…" : undefined}
+              >
+                <HeldSwitch
+                  inLabel
+                  heldReason={saving ? "Saving…" : undefined}
                   checked={draft.caseInsensitive}
                   onCheckedChange={(checked) => set("caseInsensitive", checked)}
                 />

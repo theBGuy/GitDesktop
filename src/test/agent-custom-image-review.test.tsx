@@ -155,6 +155,60 @@ describe("Settings > AI, the review of an agent Dockerfile that can be built", (
     expect(build(dialog)).toBeEnabled();
   });
 
+  it("holds the build with its reason while the base image is missing", async () => {
+    vi.mocked(detectContainerSandbox).mockResolvedValue({
+      runtime: "docker",
+      ready: true,
+      imagePresent: false,
+      imageMatches: false,
+      opencodeOutdated: false,
+    });
+    const held = build(await review());
+    expect(held).toHaveAttribute("aria-disabled", "true");
+    expect(held).toHaveAccessibleDescription(
+      "Build the base agent image first.",
+    );
+    held.focus();
+    expect(held).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    fireEvent.click(held);
+    expect(buildCustomImage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "the engine isn't ready",
+      () =>
+        vi.mocked(detectContainerSandbox).mockResolvedValue({
+          runtime: "docker",
+          ready: false,
+          imagePresent: false,
+          imageMatches: false,
+          opencodeOutdated: false,
+        }),
+    ],
+    [
+      "the engine hasn't answered",
+      () =>
+        vi
+          .mocked(detectContainerSandbox)
+          .mockReturnValue(new Promise(() => undefined)),
+    ],
+  ])(
+    "offers the build while %s, whose error names the cause",
+    async (_, arrange) => {
+      arrange();
+      const dialog = await review();
+      expect(dialog.textContent).not.toMatch(
+        /Build the base agent image first/,
+      );
+      refuseBuild();
+      await userEvent.click(build(dialog));
+      expect(buildCustomImage).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    },
+  );
+
   it("closes after a refusal over a changed file, and opens with the new text", async () => {
     const dialog = await review();
     refuseBuild();

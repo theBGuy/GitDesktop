@@ -2263,7 +2263,7 @@ pub(crate) fn build_run_args_full(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fsops::link_cases::{self, link, put, slashed, Room};
+    use crate::fsops::link_cases::{self, link, slashed, Room};
 
     #[test]
     fn discard_script_on_err_removes_only_an_unlaunched_script() {
@@ -5064,7 +5064,7 @@ mod tests {
 
     fn put_dockerfile(room: &Room, folder: &str, text: impl AsRef<[u8]>) {
         let file = room.base.join(folder).join("agent.Dockerfile");
-        put(&file, "");
+        link_cases::put(&file, "");
         std::fs::write(file, text).unwrap();
     }
 
@@ -5087,7 +5087,7 @@ mod tests {
             ("nothing there", |_| {}, Ok(None)),
             (
                 "a file in the folder's place",
-                |room| put(&room.base.join("repo/.gitdesktop"), ""),
+                |room| link_cases::put(&room.base.join("repo/.gitdesktop"), ""),
                 Ok(None),
             ),
             (

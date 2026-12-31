@@ -44,6 +44,7 @@ import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { isUnread } from "@/lib/unread-store";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 
 export function BranchRulesDialog({
@@ -85,7 +86,12 @@ export function BranchRulesDialog({
   const addPromotionRef = useRef<HTMLButtonElement>(null);
 
   const active = scope === "shared" ? shared : personal;
-  const unread = isUnread(active);
+  // Rules read before a failed re-read may no longer be the file's, so only a draft
+  // that somebody edited still shows. react-query keeps the error status while it
+  // reads again over data, so this holds until the file reads.
+  const unread =
+    isUnread(active) ||
+    (scope === "shared" && shared.isError && draft === shown);
   const { hostRef, retryRef } = useRetryFocusRescue(open && unread);
   const saving = scope === "shared" ? saveShared : savePersonal;
 
@@ -110,11 +116,9 @@ export function BranchRulesDialog({
     setDraft(active.data);
     setShown(active.data);
   }
-  // Open-session token, reminted for each scope and repository: the dialog stays
-  // mounted and Cancel is live mid-save, so a settle closes only the draft that
-  // submitted. Dropped only in `!open`, never by a cleanup: an `<Activity>` hide
-  // runs those (and replays this effect on show, which `sessionFor` keeps from
-  // reminting).
+  // Open-session token, one for each seeded draft. A tab without rules seeds none, so
+  // the draft outlives a visit there, and `draftAsked` compares the selection as well.
+  // Dropped only in `!open`, never by a cleanup, which an `<Activity>` hide runs.
   const session = useRef<object | null>(null);
   const sessionFor = useRef<string | null>(null);
   useEffect(() => {
@@ -129,6 +133,17 @@ export function BranchRulesDialog({
       sessionFor.current = seededFor;
     }
   }, [open, seededFor]);
+  const selected = useLatestRef(seedFor);
+
+  /** Called as a save or an import starts. What it returns says whether the draft that
+   *  asked is still there and on screen. */
+  function draftAsked() {
+    const asked = session.current;
+    return () =>
+      asked !== null &&
+      session.current === asked &&
+      selected.current === seedFor;
+  }
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(active.data ?? null);
 
@@ -231,13 +246,13 @@ export function BranchRulesDialog({
   // for the user to review and save. Read-only against GitHub. An answer that
   // comes after the user left that draft is dropped, a failure included.
   async function importFromGitHub() {
-    const asked = session.current;
+    const stillShown = draftAsked();
     setImporting(true);
     try {
       const mapped = githubProtectionsToRules(
         await ghBranchProtections(repoPath),
       );
-      if (session.current !== asked) return;
+      if (!stillShown()) return;
       if (mapped.length === 0) {
         toast.info(
           "No branch protection rules found on GitHub (reading them needs repo-admin access).",
@@ -253,7 +268,7 @@ export function BranchRulesDialog({
         `Imported ${mapped.length} rule${mapped.length === 1 ? "" : "s"} from GitHub — review and save`,
       );
     } catch (e) {
-      if (session.current === asked) toastError(e);
+      if (stillShown()) toastError(e);
     } finally {
       setImporting(false);
     }
@@ -264,7 +279,7 @@ export function BranchRulesDialog({
     // went, and a save landing after a repo switch must not close the next
     // repo's dialog (RepositoryView is one instance across switches).
     const savedFor = repoPath;
-    const submitted = session.current;
+    const stillShown = draftAsked();
     const savedShared = scope === "shared";
     try {
       await (savedShared
@@ -277,11 +292,8 @@ export function BranchRulesDialog({
           : "Your changes are still here. Save again to retry.";
       toastComposedError({
         title: `Couldn't save ${savedShared ? "shared branch rules" : "branch rules"}: ${presentError(e).summary}`,
-        // Truthful at settle: a closed (or reseeded) session has dropped the draft.
-        description:
-          submitted !== null && session.current === submitted
-            ? nextStep
-            : "Your changes weren't saved.",
+        // Asked at settle: the draft may be gone, or another tab on screen.
+        description: stillShown() ? nextStep : "Your changes weren't saved.",
         errors: [e],
       });
       return;
@@ -291,11 +303,7 @@ export function BranchRulesDialog({
         ? "Saved to .gitdesktop/branch-rules.json — commit it to share with your team"
         : "Branch rules saved",
     );
-    if (
-      useUiStore.getState().repoPath === savedFor &&
-      submitted !== null &&
-      session.current === submitted
-    )
+    if (useUiStore.getState().repoPath === savedFor && stillShown())
       onOpenChange(false);
   }
 

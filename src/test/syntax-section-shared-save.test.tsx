@@ -1,6 +1,7 @@
 // Settings > Syntax, "This repository": each change writes .gitdesktop/syntax.json at once, so
 // typed text stays until that write is through, and a late answer touches only its own form.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { open as openFilePicker } from "@tauri-apps/plugin-dialog";
 import {
   act,
   cleanup,
@@ -12,24 +13,31 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SyntaxSection } from "@/features/settings/SyntaxSection";
 import { settingsFormOpts } from "@/features/settings/settings-form";
 import { useAppForm } from "@/lib/form";
-import { readRepoSyntax, writeRepoSyntax } from "@/lib/git/api";
+import { readRepoSyntax, readTextFile, writeRepoSyntax } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { useSaveSharedSyntax } from "@/lib/syntax/queries";
 import {
   EMPTY_SYNTAX,
   loadSharedSyntax,
+  mergeSyntax,
   type SyntaxConfig,
   saveSharedSyntax,
 } from "@/lib/syntax/store";
 import { toastError } from "@/lib/toast";
 
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   readRepoSyntax: vi.fn(),
+  readTextFile: vi.fn(),
   writeRepoSyntax: vi.fn(),
 }));
 vi.mock("@/lib/toast", async (importOriginal) => ({
@@ -50,7 +58,8 @@ let draft: () => typeof settingsFormOpts.defaultValues;
 beforeEach(() => {
   disk = {};
   running = [];
-  vi.mocked(toastError).mockClear();
+  for (const mock of [toastError, toast.success, openFilePicker, readTextFile])
+    vi.mocked(mock).mockReset();
   vi.mocked(readRepoSyntax).mockImplementation(
     async (repo) => disk[repo] ?? null,
   );
@@ -221,6 +230,108 @@ describe("a custom language for the repository", () => {
   });
 });
 
+describe("the language dialog while its own save runs", () => {
+  const LINE_COMMENT = JSON.stringify({ comments: { lineComment: "//" } });
+  const lineComment = () => screen.getByLabelText("Line");
+  const importButtons = () =>
+    screen.getAllByRole("button", { name: "Choose file…" });
+
+  it("changes nothing, keeps the focus on Save, and unlocks on a refusal", async () => {
+    leaveOnDisk({
+      customLanguages: [{ ...NIP, tmGrammar: { scopeName: "source.nip" } }],
+    });
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: "Edit Nip" }));
+    const form = within(await screen.findByRole("dialog"));
+    const texts = form.getAllByRole("textbox");
+    expect(texts).toHaveLength(6);
+    await user.type(form.getByLabelText("Keywords"), " let");
+    const before = texts.map((el) => (el as HTMLInputElement).value);
+    const save = form.getByRole("button", { name: "Save language" });
+    await user.click(save);
+    expect(writeRepoSyntax).toHaveBeenCalledTimes(1);
+    expect(save).toHaveFocus();
+    await user.keyboard("x");
+
+    const held = [
+      ...importButtons(),
+      form.getByRole("button", { name: "Remove grammar" }),
+      form.getByRole("switch"),
+    ];
+    expect(held).toHaveLength(4);
+    for (const el of texts) await user.type(el, "x");
+    for (const el of held) {
+      expect(el).toHaveAttribute("aria-disabled", "true");
+      expect(el).toHaveAccessibleDescription("Saving…");
+      fireEvent.click(el);
+    }
+    expect(texts.map((el) => (el as HTMLInputElement).value)).toEqual(before);
+    expect(openFilePicker).not.toHaveBeenCalled();
+    expect(form.getByRole("switch")).not.toBeChecked();
+    expect(form.getByText(/Full TextMate grammar loaded/)).toBeInTheDocument();
+
+    await answer("refuse");
+    expect(texts.map((el) => (el as HTMLInputElement).value)).toEqual(before);
+    for (const el of texts) {
+      await user.type(el, "x");
+      expect((el as HTMLInputElement).value).toMatch(/x$/);
+    }
+    await user.click(form.getByRole("switch"));
+    expect(form.getByRole("switch")).toBeChecked();
+    await user.click(form.getByRole("button", { name: "Remove grammar" }));
+    expect(form.queryByText(/Full TextMate grammar loaded/)).toBeNull();
+    for (const el of importButtons()) await user.click(el);
+    expect(openFilePicker).toHaveBeenCalledTimes(2);
+  });
+
+  it("still closes on Cancel", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("drops an import that was started before Save", async () => {
+    const user = await show("This repository");
+    await typeLanguage(user, "Nip");
+    let read: (text: string) => void = () => undefined;
+    vi.mocked(openFilePicker).mockResolvedValue("C:/nip.json");
+    vi.mocked(readTextFile).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          read = resolve;
+        }),
+    );
+    await user.click(importButtons()[0]);
+    await user.click(saveButton());
+    await act(async () => read(LINE_COMMENT));
+    expect(lineComment()).toHaveValue("");
+    expect(importButtons()).toHaveLength(2);
+    expect(toast.success).not.toHaveBeenCalled();
+
+    await answer("refuse");
+    expect(lineComment()).toHaveValue("");
+    await user.click(importButtons()[0]);
+    await act(async () => read(LINE_COMMENT));
+    expect(lineComment()).toHaveValue("//");
+    expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays open to edits while only another write runs", async () => {
+    const user = await show("This repository");
+    await typeMapping(user);
+    await user.click(addButton());
+    await typeLanguage(user, "Nip");
+    expect(nameField()).toHaveValue("Nip");
+    expect(saveButton()).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getByRole("switch"));
+    expect(screen.getByRole("switch")).toBeChecked();
+    for (const el of importButtons()) await user.click(el);
+    expect(openFilePicker).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("an extension mapping for the repository", () => {
   it("keeps its fields when the save is refused, and empties them once one lands", async () => {
     const user = await show("This repository");
@@ -366,6 +477,11 @@ describe("two changes to the repository's file at once", () => {
   });
 });
 
+const NOT_JSON =
+  "GitDesktop didn't change .gitdesktop/syntax.json: it isn't valid JSON. Fix the file, then try again.";
+const NO_SETTINGS =
+  "GitDesktop didn't change .gitdesktop/syntax.json: it doesn't hold syntax settings. Fix the file, then try again.";
+
 it.each([
   [
     "with conflict markers",
@@ -375,48 +491,117 @@ it.each([
 { "syntaxMap": { "nim": "ruby" } }
 >>>>>>> other
 `,
+    NOT_JSON,
   ],
-  ["that holds no object", "[]\n"],
-])("a file %s is never replaced, and what was typed stays", async (_, text) => {
-  disk["/repo"] = text;
-  const user = await show("This repository");
-  const refused = (times: number) =>
-    waitFor(() =>
-      expect(
-        vi.mocked(toastError).mock.calls.map(([e]) => (e as Error).message),
-      ).toEqual(
-        Array(times).fill(
-          "GitDesktop didn't change .gitdesktop/syntax.json: it isn't valid JSON. Fix the file, then try again.",
-        ),
-      ),
-    );
-  await typeLanguage(user, "Nip");
-  await user.click(saveButton());
-  // Lands a write if there is one.
-  await answer("land");
-  expect(disk["/repo"]).toBe(text);
-  await refused(1);
-  expect(nameField()).toHaveValue("Nip");
-  expect(screen.getByLabelText("Keywords")).toHaveValue("fn let");
-  await user.keyboard("{Escape}");
+  ["that holds no object", "[]\n", NO_SETTINGS],
+])(
+  "a file %s is never replaced, and what was typed stays",
+  async (_, text, sentence) => {
+    disk["/repo"] = text;
+    const user = await show("This repository");
+    const refused = (times: number) =>
+      waitFor(() =>
+        expect(
+          vi.mocked(toastError).mock.calls.map(([e]) => (e as Error).message),
+        ).toEqual(Array(times).fill(sentence)),
+      );
+    await typeLanguage(user, "Nip");
+    await user.click(saveButton());
+    // Lands a write if there is one.
+    await answer("land");
+    expect(disk["/repo"]).toBe(text);
+    await refused(1);
+    expect(nameField()).toHaveValue("Nip");
+    expect(screen.getByLabelText("Keywords")).toHaveValue("fn let");
+    await user.keyboard("{Escape}");
 
-  await typeMapping(user);
-  await user.click(addButton());
-  await refused(2);
-  expect(extension()).toHaveValue("dbj");
-  expect(screen.queryByRole("button", { name: "Pick a language" })).toBeNull();
+    await typeMapping(user);
+    await user.click(addButton());
+    await refused(2);
+    expect(extension()).toHaveValue("dbj");
+    expect(
+      screen.queryByRole("button", { name: "Pick a language" }),
+    ).toBeNull();
 
-  expect(writeRepoSyntax).not.toHaveBeenCalled();
-  expect(disk).toEqual({ "/repo": text });
+    expect(writeRepoSyntax).not.toHaveBeenCalled();
+    expect(disk).toEqual({ "/repo": text });
+  },
+);
+
+// Built at runtime: an editor shows no byte-order mark.
+const MARK = String.fromCharCode(0xfeff);
+
+describe("a file with a wrong type in it", () => {
+  const nip = (change: object) => ({
+    customLanguages: [{ ...NIP, ...change }],
+  });
+
+  it.each([
+    ["a mapping", { syntaxMap: { nim: "python", nip: { id: "nip" } } }],
+    ["a list of mappings", { syntaxMap: ["python"] }],
+    ["text for the mappings", { syntaxMap: "nim" }],
+    ["customLanguages", { customLanguages: { nip: NIP } }],
+    ["text for customLanguages", { customLanguages: "nip" }],
+    ["a language", { customLanguages: [NIP, null] }],
+    ["a language's id", nip({ id: 5 })],
+    ["a language's name", nip({ name: { en: "Nip" } })],
+  ])("shows as empty and is never replaced: %s", async (_, config) => {
+    for (const mark of ["", MARK]) {
+      const text = mark + JSON.stringify(config);
+      disk["/repo"] = text;
+      const loaded = await loadSharedSyntax("/repo");
+      // What every diff reads.
+      expect(mergeSyntax(loaded, EMPTY_SYNTAX)).toEqual(EMPTY_SYNTAX);
+      await expect(saveSharedSyntax("/repo", (c) => c)).rejects.toThrow(
+        NO_SETTINGS,
+      );
+      expect(writeRepoSyntax).not.toHaveBeenCalled();
+      expect(disk["/repo"]).toBe(text);
+    }
+    await show("This repository");
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(screen.getByText("No mappings yet. Add one below.")).toBeVisible();
+  });
+
+  it.each([
+    ["keywords", nip({ keywords: 5 })],
+    ["a comment", nip({ lineComment: 5 })],
+    ["the string delimiters", nip({ stringDelimiters: null })],
+    ["a name that is missing", nip({ name: undefined })],
+    ["an unset mapping", { syntaxMap: { nim: null } }],
+    [
+      "a mapping of false or 0",
+      { syntaxMap: { nim: "python", a: false, b: 0 } },
+    ],
+  ])("still loads and saves where no reader fails: %s", async (_, config) => {
+    disk["/repo"] = JSON.stringify({ ...EMPTY_SYNTAX, ...config });
+    const file = onDisk();
+    expect(await loadSharedSyntax("/repo")).toEqual(file);
+    const saved = saveSharedSyntax("/repo", (c) => c);
+    await waitFor(() => expect(running).toHaveLength(1));
+    await answer("land");
+    await saved;
+    expect(onDisk()).toEqual(file);
+  });
+
+  it("opens a language without a name for an edit", async () => {
+    const { name: _name, ...nameless } = NIP;
+    disk["/repo"] = JSON.stringify({ customLanguages: [nameless] });
+    const user = await show("This repository");
+    await user.click(await screen.findByRole("button", { name: /^Edit/ }));
+    await user.type(nameField(), "Nip");
+    await user.click(screen.getByRole("button", { name: "Save language" }));
+    await answer("land");
+    expect(onDisk().customLanguages).toEqual([NIP]);
+  });
 });
 
 describe("a file that opens with a byte-order mark", () => {
-  // Built at runtime: an editor shows no such mark.
-  const MARK = String.fromCharCode(0xfeff);
   const NIM = { syntaxMap: { nim: "python" }, customLanguages: [] };
   const rows: [string, string, SyntaxConfig][] = [
     ["its config", MARK + JSON.stringify(NIM), NIM],
     ["an empty config when it holds nothing else", MARK, EMPTY_SYNTAX],
+    ["an empty config when a blank line follows", `${MARK}\n`, EMPTY_SYNTAX],
   ];
 
   it.each(rows)("loads as %s", async (_, text, config) => {

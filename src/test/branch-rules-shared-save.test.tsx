@@ -13,12 +13,14 @@ import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BranchRulesDialog } from "@/features/branch-rules/BranchRulesDialog";
+import { isDeletionBlocked, namingRequirement } from "@/lib/branch-rules/match";
 import {
   branchRulesOptions,
+  effectiveBranchRulesNow,
   sharedBranchRulesOptions,
   useEffectiveBranchRules,
 } from "@/lib/branch-rules/queries";
-import { loadBranchRules } from "@/lib/branch-rules/store";
+import { loadBranchRules, saveBranchRules } from "@/lib/branch-rules/store";
 import {
   type BranchRulesConfig,
   EMPTY_BRANCH_RULES,
@@ -51,6 +53,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/branch-rules/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/branch-rules/store")>()),
   loadBranchRules: vi.fn(),
+  saveBranchRules: vi.fn(),
 }));
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -58,6 +61,7 @@ vi.setConfig({ testTimeout: 20_000 });
 const REPO = "C:/repo";
 const OTHER = "C:/other";
 const REREAD_MS = 5_000;
+const nothing = () => undefined;
 const NOT_JSON = {
   title:
     "Couldn't save shared branch rules: .gitdesktop/branch-rules.json isn't valid JSON",
@@ -107,6 +111,7 @@ beforeEach(() => {
   otherDisk = null;
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   vi.mocked(loadBranchRules).mockReset().mockResolvedValue(EMPTY_BRANCH_RULES);
+  vi.mocked(saveBranchRules).mockReset().mockResolvedValue(undefined);
   vi.mocked(forgeStatus)
     .mockReset()
     .mockResolvedValue({ provider: "github" } as ForgeStatus);
@@ -473,6 +478,267 @@ describe("a dialog reopened during a save", () => {
   });
 });
 
+describe("saves that overlap, from two mounts", () => {
+  const inForce = () => {
+    const { config } = effectiveBranchRulesNow(client, REPO);
+    return {
+      patterns: config.protections.map((p) => p.pattern),
+      promotions: config.promotionBranches,
+    };
+  };
+  const idle = () =>
+    waitFor(() => expect(client.isMutating() + client.isFetching()).toBe(0));
+  const sharedStatus = () =>
+    client.getQueryState(sharedBranchRulesOptions(REPO).queryKey)?.status;
+  /** Keeps the next read of the file, a save's own, open until it is called. */
+  function holdNextRead() {
+    let release: () => void = nothing;
+    vi.mocked(readRepoBranchRules).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(disk);
+        }),
+    );
+    return () => act(async () => release());
+  }
+  /** Shows the Shared tab in a new mount, adds a promotion branch and saves. */
+  async function saveFromNewMount(user: User, name: string, rules: string[]) {
+    const page = mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(rules));
+    await promote(user, name);
+    return { page, press: () => save(user) };
+  }
+
+  it("fall back to the rules read last when both are refused", async () => {
+    const user = userEvent.setup();
+    const first = await saveFromNewMount(user, "staging", ["main"]);
+    const release = holdNextRead();
+    await first.press();
+    first.page.unmount();
+    const second = await saveFromNewMount(user, "qa", ["main"]);
+    await second.press();
+    expect(inForce().promotions).toEqual(["staging", "qa"]);
+
+    disk = MARKERS;
+    await release();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+    await idle();
+    expect(sharedStatus()).toBe("error");
+    expect(inForce()).toEqual({ patterns: ["main"], promotions: [] });
+    expect(disk).toBe(MARKERS);
+  });
+
+  it("fall back to rules that were read while the first ran", async () => {
+    const user = userEvent.setup();
+    const first = await saveFromNewMount(user, "staging", ["main"]);
+    const release = holdNextRead();
+    await first.press();
+    first.page.unmount();
+    disk = REPAIRED;
+    await reread();
+    const second = await saveFromNewMount(user, "qa", ["main", "release/*"]);
+    await second.press();
+
+    disk = MARKERS;
+    await release();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
+    await idle();
+    expect(sharedStatus()).toBe("error");
+    expect(inForce()).toEqual({
+      patterns: ["main", "release/*"],
+      promotions: [],
+    });
+  });
+
+  it("fall back to the first one's rules when only the second is refused", async () => {
+    let land: () => void = nothing;
+    vi.mocked(writeRepoBranchRules).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    const first = await saveFromNewMount(user, "staging", ["main"]);
+    await first.press();
+    await waitFor(() => expect(writeRepoBranchRules).toHaveBeenCalledTimes(1));
+    first.page.unmount();
+    const second = await saveFromNewMount(user, "qa", ["main"]);
+    await second.press();
+
+    disk = MARKERS;
+    await act(async () => land());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    await idle();
+    expect(sharedStatus()).toBe("error");
+    expect(inForce()).toEqual({ patterns: ["main"], promotions: ["staging"] });
+  });
+
+  it.each([
+    ["one refused personal save", ["staging"]],
+    ["two refused personal saves", ["staging", "qa"]],
+  ])("%s: the rules read last are back", async (_label, names) => {
+    vi.mocked(loadBranchRules).mockResolvedValue({
+      ...EMPTY_BRANCH_RULES,
+      promotionBranches: ["live"],
+    });
+    const refuse: (() => void)[] = [];
+    vi.mocked(saveBranchRules).mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          refuse.push(() => reject(new Error("Disk full")));
+        }),
+    );
+    const user = userEvent.setup();
+    for (const [i, name] of names.entries()) {
+      const page = mount();
+      await waitFor(() => expect(promotions()).toHaveLength(i + 1));
+      await promote(user, name);
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(refuse).toHaveLength(i + 1));
+      page.unmount();
+    }
+    expect(inForce().promotions).toEqual(["live", ...names]);
+
+    vi.mocked(loadBranchRules).mockRejectedValue(new Error("Locked"));
+    for (const one of refuse) await act(async () => one());
+    await idle();
+    expect(inForce().promotions).toEqual(["live"]);
+  });
+});
+
+it("a refused personal save falls back to the rules of one that landed before it", async () => {
+  const answers: { land: () => void; refuse: () => void }[] = [];
+  vi.mocked(saveBranchRules).mockImplementation(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        answers.push({
+          land: resolve,
+          refuse: () => reject(new Error("Disk full")),
+        });
+      }),
+  );
+  const user = userEvent.setup();
+  for (const [i, name] of ["staging", "qa"].entries()) {
+    const page = mount();
+    await screen.findByText("Promotion branches");
+    await waitFor(() =>
+      expect(screen.queryAllByPlaceholderText("staging")).toHaveLength(i),
+    );
+    await promote(user, name);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(answers).toHaveLength(i + 1));
+    page.unmount();
+  }
+
+  vi.mocked(loadBranchRules).mockRejectedValue(new Error("Locked"));
+  await act(async () => answers[0].land());
+  await act(async () => answers[1].refuse());
+  await waitFor(() =>
+    expect(client.isMutating() + client.isFetching()).toBe(0),
+  );
+  expect(
+    effectiveBranchRulesNow(client, REPO).config.promotionBranches,
+  ).toEqual(["staging"]);
+});
+
+/** The Shared tab's first read, in the two states that seed no draft. */
+const UNSEEDED: [string, () => void, () => Promise<unknown>][] = [
+  [
+    "still waits for its rules",
+    () =>
+      vi
+        .mocked(readRepoBranchRules)
+        .mockImplementation(() => new Promise(nothing)),
+    () => waitFor(() => expect(screen.queryByText("After merging")).toBeNull()),
+  ],
+  [
+    "can't read its rules",
+    () => {
+      disk = MARKERS;
+    },
+    () => screen.findByText("Couldn't load branch rules."),
+  ],
+];
+
+it.each(UNSEEDED)(
+  "a personal save leaves the dialog open on a Shared tab that %s",
+  async (_label, arrange, shows) => {
+    arrange();
+    let land: () => void = nothing;
+    vi.mocked(saveBranchRules).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    mount();
+    await screen.findByText(/^No protected branches/);
+    await promote(user, "staging");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveBranchRules).toHaveBeenCalledTimes(1));
+    await showShared(user);
+    await shows();
+    await act(async () => land());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(saveButton()).toBeInTheDocument();
+  },
+);
+
+describe.each(UNSEEDED)(
+  "a personal save answered after a visit to a Shared tab that %s",
+  (_label, arrange, shows) => {
+    let answer: { land: () => void; refuse: () => void };
+    async function saveAndReturn() {
+      arrange();
+      vi.mocked(saveBranchRules).mockImplementation(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            answer = {
+              land: resolve,
+              refuse: () => reject(new Error("Disk full")),
+            };
+          }),
+      );
+      const user = userEvent.setup();
+      mount();
+      await screen.findByText(/^No protected branches/);
+      await promote(user, "staging");
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(saveBranchRules).toHaveBeenCalledTimes(1));
+      await showShared(user);
+      await shows();
+      await user.click(screen.getByRole("button", { name: "Personal" }));
+      await waitFor(() => expect(promotions()).toEqual(["staging"]));
+    }
+
+    it("closes the dialog when it lands", async () => {
+      await saveAndReturn();
+      await act(async () => answer.land());
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(toast.success).toHaveBeenCalledTimes(1);
+    });
+
+    it("says that the changes are still here when it is refused", async () => {
+      await saveAndReturn();
+      await act(async () => answer.refuse());
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "Couldn't save branch rules: Disk full",
+          expect.objectContaining({
+            description: "Your changes are still here. Save again to retry.",
+          }),
+        ),
+      );
+      expect(promotions()).toEqual(["staging"]);
+    });
+  },
+);
+
 it("a save that lands after a repository switch leaves the dialog open", async () => {
   const land: (() => void)[] = [];
   vi.mocked(writeRepoBranchRules).mockImplementation(
@@ -555,6 +821,42 @@ describe("an import from GitHub", () => {
     for (const shown of [toast.success, toast.info, toast.error])
       expect(shown).not.toHaveBeenCalled();
   });
+
+  it.each(UNSEEDED)(
+    "still adds its rules after a visit to a Shared tab that %s",
+    async (_label, arrange, shows) => {
+      arrange();
+      const user = userEvent.setup();
+      await startImport(user);
+      await showShared(user);
+      await shows();
+      await user.click(screen.getByRole("button", { name: "Personal" }));
+      await screen.findByText(/^No protected branches/);
+      await act(async () => answer.resolve([FROM_GITHUB]));
+      await waitFor(() => expect(patterns()).toEqual(["live"]));
+      expect(toast.success).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(UNSEEDED)(
+    "adds nothing after a switch to a Shared tab that %s",
+    async (_label, arrange, shows) => {
+      arrange();
+      const user = userEvent.setup();
+      await startImport(user);
+      await showShared(user);
+      await shows();
+      await act(async () => answer.resolve([FROM_GITHUB]));
+      await settle();
+      for (const shown of [toast.success, toast.info, toast.error])
+        expect(shown).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: "Personal" }));
+      await screen.findByText(/^No protected branches/);
+      expect(
+        screen.getByRole("button", { name: "Import from GitHub" }),
+      ).toBeEnabled();
+    },
+  );
 });
 
 describe("a shared file that can't be read as rules", () => {
@@ -573,6 +875,111 @@ describe("a shared file that can't be read as rules", () => {
     await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
     await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
     expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+  });
+
+  it("stands in for rules read before too, through every re-read", async () => {
+    await client.prefetchQuery(sharedBranchRulesOptions(REPO));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    disk = MARKERS;
+    mount();
+    await showShared(user);
+    await screen.findByText("Couldn't load branch rules.");
+    const retry = screen.getByRole("button", { name: "Retry" });
+    const expectStandIn = () => {
+      // The same node: the form never came back in between.
+      expect(screen.getByRole("button", { name: "Retry" })).toBe(retry);
+      expect(screen.queryByText("Protected branches")).toBeNull();
+      expect(held()).toBe(true);
+      expect(saveButton()).toHaveAccessibleDescription(
+        "Couldn't load branch rules",
+      );
+      expect(
+        effectiveBranchRulesNow(client, REPO).config.protections,
+      ).toMatchObject([{ pattern: "main" }]);
+    };
+    expectStandIn();
+
+    let answer: () => void = nothing;
+    vi.mocked(readRepoBranchRules).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(disk);
+        }),
+    );
+    const reads = () => vi.mocked(readRepoBranchRules).mock.calls.length;
+    for (const again of [
+      () => act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100)),
+      () => user.click(retry),
+    ]) {
+      const before = reads();
+      await again();
+      await waitFor(() => expect(reads()).toBe(before + 1));
+      expectStandIn();
+      await act(async () => {
+        answer();
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expectStandIn();
+    }
+
+    expect(retry).toHaveFocus();
+    disk = REPAIRED;
+    await user.click(retry);
+    await act(async () => answer());
+    await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
+    expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+    // Retry left with its focus, which the dialog's body took over.
+    expect(document.activeElement).toHaveAttribute("tabindex", "-1");
+    expect(document.activeElement).toContainElement(
+      screen.getByText("Protected branches"),
+    );
+  });
+
+  it("leaves an edited draft on screen", async () => {
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    await promote(user, "staging");
+    disk = MARKERS;
+    for (let i = 0; i < 2; i += 1) {
+      await reread();
+      await settle();
+      expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+      expect(promotions()).toEqual(["staging"]);
+      expect(held()).toBe(false);
+    }
+  });
+
+  it("leaves the Personal tab's form on screen", async () => {
+    await client.prefetchQuery(sharedBranchRulesOptions(REPO));
+    disk = MARKERS;
+    mount();
+    await screen.findByText(/^No protected branches/);
+    await reread();
+    await settle();
+    expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+    expect(screen.getByText("After merging")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["naming.pattern", '{"naming":{"pattern":5}}'],
+    ["naming.hint", '{"naming":{"enabled":true,"pattern":"a/*","hint":5}}'],
+    ["a protection's pattern", '{"protections":[{"pattern":["main"]}]}'],
+    ["protections", '{"protections":{"pattern":"main"}}'],
+    ["a protection", '{"protections":[null]}'],
+  ])("stands in for the form over a wrong type in %s", async (_label, raw) => {
+    disk = raw;
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await screen.findByText("Couldn't load branch rules.");
+    expect(screen.queryByText("Protected branches")).toBeNull();
+    // What enforces the rules reads them too.
+    const { config } = effectiveBranchRulesNow(client, REPO);
+    expect(namingRequirement(config)).toBeNull();
+    expect(isDeletionBlocked(config, "main")).toBe(false);
   });
 
   it("leaves the rules read before in force", async () => {

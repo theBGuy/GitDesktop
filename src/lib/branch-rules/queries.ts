@@ -48,29 +48,58 @@ export function useBranchRules(repo: string) {
 // merged copy, and the rollback runs only while that copy is still cached, so a
 // newer save or a landed refetch keeps what replaced it.
 
+interface RulesPatch {
+  key: readonly unknown[];
+  /** The rules a rollback restores. One object for all saves of a key that overlap:
+   *  a waiting save's cached rules are another save's patch, which may be refused. */
+  baseline: { rules: BranchRulesConfig | undefined };
+  optimistic: BranchRulesConfig | undefined;
+}
+
+/** The baseline of the saves of `key` still in flight, else a new one. Rules that
+ *  none of their patches put in the cache were read since, so they move it. */
+function sharedBaseline(
+  queryClient: QueryClient,
+  key: readonly unknown[],
+): RulesPatch["baseline"] {
+  const rules = queryClient.getQueryData<BranchRulesConfig>(key);
+  const patches = queryClient
+    .getMutationCache()
+    .findAll({ mutationKey: saveKey(key), status: "pending" })
+    .map((save) => save.state.context as RulesPatch | undefined)
+    .filter((patch) => patch !== undefined);
+  const baseline = patches[0]?.baseline;
+  if (!baseline) return { rules };
+  if (!patches.some((patch) => patch.optimistic === rules))
+    baseline.rules = rules;
+  return baseline;
+}
+
 /** Patches `key` to `config`, returning what a failed save's rollback needs. */
 async function patchRules(
   queryClient: QueryClient,
   key: readonly unknown[],
   config: BranchRulesConfig,
-) {
+): Promise<RulesPatch> {
   await queryClient.cancelQueries({ queryKey: key });
-  const snapshot = queryClient.getQueryData<BranchRulesConfig>(key);
+  const baseline = sharedBaseline(queryClient, key);
   queryClient.setQueryData<BranchRulesConfig>(key, config);
   return {
     key,
-    snapshot,
+    baseline,
     optimistic: queryClient.getQueryData<BranchRulesConfig>(key),
   };
 }
 
-/** Restores the snapshot unless something newer replaced the patch. */
-function rollBackRules(
-  queryClient: QueryClient,
-  ctx: Awaited<ReturnType<typeof patchRules>> | undefined,
-) {
+/** Restores the baseline unless something newer replaced the patch. */
+function rollBackRules(queryClient: QueryClient, ctx: RulesPatch | undefined) {
   if (ctx && queryClient.getQueryData(ctx.key) === ctx.optimistic)
-    queryClient.setQueryData(ctx.key, ctx.snapshot);
+    queryClient.setQueryData(ctx.key, ctx.baseline.rules);
+}
+
+/** A landed save's rules are what a later one that is refused falls back to. */
+function landRules(ctx: RulesPatch, config: BranchRulesConfig) {
+  ctx.baseline.rules = config;
 }
 
 /** A save's mutation key: its cache key under "save", so a settle can count the
@@ -104,6 +133,7 @@ export function useSaveBranchRules(repo: string) {
     // Local write — see branchRulesOptions: "online" mode would park it offline.
     networkMode: "always",
     onMutate: (config) => patchRules(queryClient, branchRulesKey(repo), config),
+    onSuccess: (_d, config, ctx) => landRules(ctx, config),
     onError: (_e, _config, ctx) => rollBackRules(queryClient, ctx),
     // Every checkout's key, not just this one's: the rules are stored by repo
     // identity, so a save here changes what each worktree of the repo reads, and
@@ -168,6 +198,7 @@ export function useSaveSharedBranchRules(repo: string) {
     // the repo the write fired on whatever render it settles through.
     onMutate: ({ config }) =>
       patchRules(queryClient, sharedBranchRulesKey(repo), config),
+    onSuccess: (_d, { config }, ctx) => landRules(ctx, config),
     onError: (_e, _save, ctx) => rollBackRules(queryClient, ctx),
     // This checkout's key only, unlike the personal save: the file lives in each
     // working tree, so no other checkout's read changed.
