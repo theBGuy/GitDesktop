@@ -222,11 +222,16 @@ export function repoOpRunningNow(
 }
 
 export function useOpAbort(repo: string) {
-  return useRepoMutation(repo, (op: RepoOp) => api.gitOpAbort(repo, op), {
-    identity: [...repoOpKey(repo), "abort"],
-    // Local git write — never park it offline.
-    networkMode: "always",
-  });
+  return useRepoMutation(
+    repo,
+    (args: { op: RepoOp; shown: string[] | null }) =>
+      api.gitOpAbort(repo, args.op, args.shown),
+    {
+      identity: [...repoOpKey(repo), "abort"],
+      // Local git write — never park it offline.
+      networkMode: "always",
+    },
+  );
 }
 
 export function useOpContinue(repo: string) {

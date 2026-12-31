@@ -1227,7 +1227,7 @@ function pinHosts(src) {
   }
   assert.match(
     src.banner,
-    /async function doAbort\(target: RepoOp\) \{[^}]*retireWalk\(repoPath\);/,
+    /async function doAbort\(target: RepoOp(?:, [^)]*)?\) \{(?:(?!await)[^}])*retireWalk\(repoPath\);/,
   );
   assert.match(
     src.remote,

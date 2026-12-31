@@ -24,7 +24,7 @@ export type RepoOp = "merge" | "rebase" | "cherry-pick" | "revert";
 
 /** What an Abort would take besides the conflict resolutions: the files whose other
  *  edits go, from the repository's top and sorted, `null` where Git can't say. `keep`
- *  is how to keep them first; `nothing` when no named file is on disk any more. */
+ *  is how to keep them first; `nothing` when none of those edits is on disk. */
 export interface OpAbortLosses {
   paths: string[] | null;
   keep: "unstage" | "copy" | "nothing";

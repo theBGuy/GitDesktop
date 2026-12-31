@@ -188,7 +188,8 @@ export function abortLossesCopy(
   const { paths, keep } = losses;
   if (paths === null)
     return {
-      // A rebase's abort resets every file, the others only what is staged.
+      // A rebase's abort resets every file. The others take what is staged, and the
+      // ignored files that stand where they put one back.
       lead:
         op === "rebase"
           ? "Couldn't check for other changes. If you changed other files since the rebase stopped, those changes will be lost too."

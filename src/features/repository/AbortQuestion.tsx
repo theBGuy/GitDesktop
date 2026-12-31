@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, type RefObject, useEffect, useState } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
@@ -64,6 +65,7 @@ export function AbortQuestion({
   isOpen,
   children,
   running,
+  busyReason,
   keepGoingRef,
   onKeepGoing,
   onAbort,
@@ -75,10 +77,14 @@ export function AbortQuestion({
   /** The dialog's header. */
   children: ReactNode;
   running: RunningRepoOp | null;
+  /** Why Abort is held while `running`. */
+  busyReason: string;
   /** The dialog's initial focus. */
   keepGoingRef: RefObject<HTMLButtonElement | null>;
   onKeepGoing: () => void;
-  onAbort: () => void;
+  /** Gets the names as drawn, null where the question says that it couldn't check. The
+   *  cache can already hold an answer that no render has shown. */
+  onAbort: (shown: string[] | null) => void;
 }) {
   const busy = running !== null;
   const read = useOpAbortLosses(repoPath, op, isOpen && !busy);
@@ -116,8 +122,13 @@ export function AbortQuestion({
           variant="destructive"
           wrapperClassName="max-sm:flex-col"
           disabled={busy || !answered}
-          reason={busy ? null : CHECKING}
-          onClick={onAbort}
+          reason={busy ? busyReason : CHECKING}
+          // New names can free the button under the press that brought them: neither its
+          // second click nor its held Enter has read them.
+          onKeyDown={ignoreHeldEnter}
+          onClick={(e) => {
+            if (e.detail < 2) onAbort(losses.paths);
+          }}
         >
           {running === "abort" && <Spinner data-icon="inline-start" />}
           Abort {op}

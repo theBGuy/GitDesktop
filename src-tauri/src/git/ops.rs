@@ -1546,31 +1546,53 @@ pub(super) fn validate_op(op: &str) -> AppResult<()> {
 }
 
 /// Abandons an in-progress merge/rebase/cherry-pick/revert, restoring the
-/// pre-operation state.
+/// pre-operation state. `shown` are the files that the question named, `None` where it said
+/// that it couldn't check. When something else would be lost as well, nothing is aborted and
+/// the losses are the answer.
 #[tauri::command]
 pub async fn git_op_abort(
     state: State<'_, AppState>,
     repo_path: String,
     op: String,
-) -> AppResult<()> {
-    op_abort(&state, &repo_path, &op).await
+    shown: Option<Vec<String>>,
+) -> AppResult<Option<crate::git::abort_losses::OpAbortLosses>> {
+    op_abort_as_shown(&state, &repo_path, &op, shown.as_deref()).await
+}
+
+/// [`git_op_abort`] without a question in front of it.
+#[cfg(test)]
+pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
+    op_abort_as_shown(state, repo_path, op, None).await?;
+    Ok(())
 }
 
 /// Testable core of [`git_op_abort`] — takes a plain `&AppState` so real-repo tokio
 /// tests can drive it.
-pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
+pub(super) async fn op_abort_as_shown(
+    state: &AppState,
+    repo_path: &str,
+    op: &str,
+    shown: Option<&[String]>,
+) -> AppResult<Option<crate::git::abort_losses::OpAbortLosses>> {
     validate_op(op)?;
     {
         let domain = state.working_tree_lock(repo_path).await;
         let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label(op)).await?;
         refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
+        if let Some(shown) = shown {
+            let beyond = crate::git::abort_losses::losses_beyond(repo_path, op, shown).await?;
+            if beyond.is_some() {
+                return Ok(beyond);
+            }
+        }
         let mut lead = None;
         let out = if op == "rebase" {
             run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
         } else {
             let (mut out, mut set_aside) = abort_once(repo_path, op).await?;
             let may_retry = matches!(set_aside, SetAside::Nothing | SetAside::Stands);
-            if may_retry && blames_index_lock(&out.stderr) {
+            // What a hook prints stands in the output of a run that worked, too.
+            if out.code != 0 && may_retry && blames_index_lock(&out.stderr) {
                 tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
                 (out, set_aside) = abort_once(repo_path, op).await?;
             }
@@ -1611,7 +1633,7 @@ pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> App
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 /// How git's refusal to reset a staged file ends, right behind the file's name.
@@ -1675,8 +1697,8 @@ async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, SetAside
     };
     match (run, &set_aside) {
         (Ok(out), _) => Ok((out, set_aside)),
-        // A killed run keeps its own error, unless the edits need a hand.
-        (Err(e), SetAside::Loose(_) | SetAside::Unknown) => {
+        // A killed run keeps its own error, unless the edits aren't where the user left them.
+        (Err(e), SetAside::Stashed | SetAside::Loose(_) | SetAside::Unknown) => {
             let lead = set_aside.sentence().unwrap_or_default();
             Err(AppError::Command(format!("{lead}{e}")))
         }
@@ -27841,7 +27863,7 @@ mod tests {
             &["continue_timeout"],
         ),
         (
-            "op_abort",
+            "op_abort_as_shown",
             "run_git_raw_index_retry",
             None,
             &["op_abort_timeout(op)"],
@@ -28434,7 +28456,7 @@ mod tests {
                 "ops.rs",
                 "op_abort_timeout(op)).await",
                 "DEFAULT_TIMEOUT).await",
-                "op_abort: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT], expected \
+                "op_abort_as_shown: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT], expected \
                  [op_abort_timeout(op)]",
             ),
             (
@@ -28753,9 +28775,9 @@ mod tests {
     /// commit-making argv is an array or `vec!` whose first word after the global options is
     /// `commit`, `cherry-pick` or `revert`, plain or owned (`.to_string()`, `.to_owned()`,
     /// `.into()`). Out of its sight: a verb taken from a variable (`op_continue`'s `other`,
-    /// which its row and the `op_continue_timeout` test cover, and the `op` of `op_abort` and
-    /// `abort_once`), argv built word by word, a listed argv handed to one more runner its fn
-    /// has no row for, and files outside these five.
+    /// which its row and the `op_continue_timeout` test cover, and the `op` of
+    /// `op_abort_as_shown` and `abort_once`), argv built word by word, a listed argv handed to
+    /// one more runner its fn has no row for, and files outside these five.
     fn commit_budget_violations(file: &str, text: &str) -> Vec<String> {
         use crate::source_scan::{Kind, Node, Scan};
         const VERBS: [&str; 3] = ["commit", "cherry-pick", "revert"];
@@ -42822,6 +42844,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn op_abort_that_worked_runs_once_whatever_its_hooks_say() {
+        for (op, args) in STOPS {
+            let (dir, repo) = stopped_beside_two_hunks("abort-loud-hook", args).await;
+            let told = dir.path().join(".git/told");
+            crate::test_exec::write_executable(
+                &dir.path().join(".git/hooks/post-index-change"),
+                &format!(
+                    "#!/bin/sh\necho 'waiting for .git/index.lock' >&2\n: > \"{}\"\n",
+                    sh_path(&told.to_string_lossy())
+                ),
+            );
+            let (answer, aborts) = counted_abort(&repo, op, |_, _| {}).await;
+            assert!(answer.is_ok(), "{op}: {answer:?}");
+            assert!(told.exists(), "{op}: the hook runs");
+            assert_eq!(aborts, 1, "{op}");
+            assert!(!op_state(&repo).await.unwrap().mid_op());
+        }
+    }
+
     const IN_STASHES: &str = "The changes Git set aside before the merge are in Stashes now.\n";
     const CANT_PUT_BACK: &str = "The changes Git set aside before the merge couldn't be put back. \
          Once the merge is over, get them back with: ";
@@ -42994,8 +43036,8 @@ mod tests {
         assert_autostash_is_listed(&repo, &id).await;
     }
 
-    /// The run ends as a timeout, with `MERGE_AUTOSTASH` taken. Only edits that need a hand
-    /// change what it says.
+    /// The run ends as a timeout, with `MERGE_AUTOSTASH` taken. Only edits that are somewhere
+    /// else now change what it says.
     #[tokio::test]
     async fn op_abort_that_timed_out_says_where_the_autostash_is_only_when_it_must() {
         let timed_out = "git operation timed out after 30s";
@@ -43026,12 +43068,13 @@ mod tests {
             let _ = std::fs::remove_file(git_dir.join("MERGE_AUTOSTASH.lock"));
             let kept = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
             assert_eq!(kept.is_some(), is_put_back);
-            if is_stashed {
-                assert!(matches!(error, AppError::Timeout(30)), "{error:?}");
-            } else {
-                let lead = format!("{CANT_PUT_BACK}git stash apply {id}\n");
-                assert_eq!(error.to_string(), lead + timed_out);
-            }
+            let lead = match (is_put_back, is_stashed) {
+                (true, _) => String::new(),
+                (false, true) => IN_STASHES.to_string(),
+                (false, false) => format!("{CANT_PUT_BACK}git stash apply {id}\n"),
+            };
+            assert_eq!(matches!(error, AppError::Timeout(30)), is_put_back);
+            assert_eq!(error.to_string(), lead + timed_out);
             if is_stashed && !is_put_back {
                 assert_autostash_is_listed(&repo, &id).await;
             }
@@ -43110,7 +43153,9 @@ mod tests {
             let abort = GIT_RUN_EXPIRY.scope(expiry, op_abort(&state, &repo, "merge"));
             let answer = tokio::time::timeout(TEST_GIT_HANG_GUARD, abort).await;
             let answer = answer.expect("the hook starts");
-            assert!(matches!(answer, Err(AppError::Timeout(_))), "{answer:?}");
+            let error = answer.unwrap_err();
+            assert_eq!(matches!(error, AppError::Timeout(_)), is_merging);
+            assert_eq!(error.to_string().starts_with(IN_STASHES), !is_merging);
             assert!(started.exists(), "the abort timed out ahead of its hook");
             drop(hold);
             std::fs::remove_file(&hook).unwrap();

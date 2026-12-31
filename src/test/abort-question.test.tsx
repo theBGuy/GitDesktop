@@ -1,7 +1,14 @@
 // The banner's Abort asks first and names the other edits that would go. The read behind
 // the names holds the button until it answers, and each opening reads afresh.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef } from "react";
 import { toast } from "sonner";
@@ -47,12 +54,13 @@ const staged = (...paths: string[]): OpAbortLosses => ({
 });
 
 beforeEach(() => {
-  vi.mocked(gitOpAbort).mockReset().mockResolvedValue(undefined);
+  vi.mocked(gitOpAbort).mockReset().mockResolvedValue(null);
   vi.mocked(gitOpAbortLosses).mockReset().mockResolvedValue(NONE);
   vi.mocked(gitStashCount).mockResolvedValue(0);
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ repoPath: REPO });
-  vi.spyOn(toast, "success").mockReturnValue("");
+  vi.spyOn(toast, "success").mockReset().mockReturnValue("");
+  vi.spyOn(toast, "error").mockReset().mockReturnValue("");
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -124,8 +132,9 @@ async function asked(op: RepoOp, losses: OpAbortLosses, editPaused = false) {
   return { ...banner, dialog };
 }
 
+/** While it runs, its spinner stands in the name ahead of the words. */
 const confirmButton = (op: RepoOp) =>
-  screen.getByRole("button", { name: `Abort ${op}` });
+  screen.getByRole("button", { name: new RegExp(`Abort ${op}$`) });
 const expectHeld = () => {
   expect(confirmButton("merge")).toHaveAttribute("aria-disabled", "true");
   expect(confirmButton("merge")).toHaveAccessibleDescription(CHECKING);
@@ -253,7 +262,10 @@ describe("the wait", () => {
     expect(rows()).toEqual(["a.ts", "b.ts"]);
     expect(keepGoing()).toHaveFocus();
     await user.click(confirmButton("merge"));
-    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "merge");
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "merge", [
+      "a.ts",
+      "b.ts",
+    ]);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
@@ -317,14 +329,196 @@ describe("the wait", () => {
     await waitFor(() => expect(rows()).toEqual(["a.ts", "b.ts"]));
   });
 
-  it("does nothing with an answer that lands after the dialog closed", async () => {
+  it("doesn't change the question with an answer that lands as the dialog fades", async () => {
     const read = heldRead();
-    const { open, user } = await renderBanner("merge");
-    await open();
-    await user.click(keepGoing());
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const { open } = await renderBanner("merge");
+    const dialog = await open();
+    // Base UI keeps the popup until its animations are over.
+    let fade!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      fade = resolve;
+    });
+    const animations = vi
+      .spyOn(Element.prototype, "getAnimations")
+      .mockReturnValue([{ finished } as unknown as Animation]);
+    act(() => keepGoing().click());
     await read.land(staged("a.ts"));
-    expect(screen.queryByText("a.ts")).toBeNull();
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).not.toHaveTextContent("a.ts");
+    animations.mockRestore();
+    await act(async () => fade());
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
     expect(gitOpAbort).not.toHaveBeenCalled();
+  });
+});
+
+describe("an edit made after the question was read", () => {
+  /** An Abort that runs until the test settles it. */
+  function heldAbort() {
+    let settle!: (unseen: OpAbortLosses | null) => void;
+    vi.mocked(gitOpAbort).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settle = resolve;
+        }),
+    );
+    return (unseen: OpAbortLosses | null) => {
+      // Ahead of any later read, so what is drawn is the answer itself.
+      vi.mocked(gitOpAbortLosses).mockReturnValue(new Promise(() => undefined));
+      return act(async () => settle(unseen));
+    };
+  }
+  const press = () => act(async () => confirmButton("merge").click());
+  const gone = () =>
+    waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  it("shows the new names in place of an abort, and the next press takes them", async () => {
+    const { user } = await asked("merge", staged("a.ts"));
+    const settle = heldAbort();
+    await user.click(confirmButton("merge"));
+    expect(vi.mocked(gitOpAbort).mock.lastCall).toEqual([
+      REPO,
+      "merge",
+      ["a.ts"],
+    ]);
+    await settle(staged("a.ts", "new.ts"));
+    await waitFor(() => expect(rows()).toEqual(["a.ts", "new.ts"]));
+    expect(lead()).toContain("these 2 files");
+    await expectFree();
+    expect(confirmButton("merge")).toHaveFocus();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    await press();
+    expect(vi.mocked(gitOpAbort).mock.lastCall).toEqual([
+      REPO,
+      "merge",
+      ["a.ts", "new.ts"],
+    ]);
+    await gone();
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith("Aborted the merge");
+  });
+
+  it("takes no rest of the press that brought the names for a yes", async () => {
+    await asked("merge", NONE);
+    const settle = heldAbort();
+    await press();
+    await settle(staged("new.ts"));
+    await waitFor(() => expect(rows()).toEqual(["new.ts"]));
+    await expectFree();
+    await act(async () => {
+      fireEvent.click(confirmButton("merge"), { detail: 2 });
+    });
+    const held = { key: "Enter", repeat: true };
+    // A browser clicks a button at every Enter that nobody prevents.
+    expect(fireEvent.keyDown(confirmButton("merge"), held)).toBe(false);
+    expect(fireEvent.keyDown(confirmButton("merge"), { key: "Enter" })).toBe(
+      true,
+    );
+    expect(gitOpAbort).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends no names where Git couldn't tell, and asks again once it can't", async () => {
+    const unknown: OpAbortLosses = { paths: null, keep: "nothing" };
+    await asked("merge", staged("a.ts"));
+    const settle = heldAbort();
+    await press();
+    await settle(unknown);
+    await waitFor(() =>
+      expect(lead()).toContain("Couldn't check for other changes."),
+    );
+    await expectFree();
+    await press();
+    expect(vi.mocked(gitOpAbort).mock.lastCall).toEqual([REPO, "merge", null]);
+    await gone();
+  });
+
+  it("sends no names once a refresh failed and took them off the screen", async () => {
+    const { client } = await asked("merge", staged("a.ts"));
+    const read = heldRead();
+    act(() => {
+      void client.invalidateQueries({
+        queryKey: repoKeys.opAbortLosses(REPO, "merge"),
+      });
+    });
+    await waitFor(() => expect(gitOpAbortLosses).toHaveBeenCalledTimes(2));
+    await read.fail();
+    await waitFor(() => expect(lead()).toContain("Couldn't check"));
+    await press();
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "merge", null);
+    await gone();
+  });
+
+  it("sends the names on screen ahead of an answer that nobody was shown", async () => {
+    const { client } = await asked("merge", staged("a.ts"));
+    await act(async () => {
+      client.setQueryData(
+        repoKeys.opAbortLosses(REPO, "merge"),
+        staged("a.ts", "new.ts"),
+      );
+      expect(rows()).toEqual(["a.ts"]);
+      confirmButton("merge").click();
+    });
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "merge", ["a.ts"]);
+  });
+
+  it("keeps the new names over a read from before the press", async () => {
+    const { client } = await asked("merge", staged("a.ts"));
+    const read = heldRead();
+    act(() => {
+      void client.invalidateQueries({
+        queryKey: repoKeys.opAbortLosses(REPO, "merge"),
+      });
+    });
+    await waitFor(() => expect(gitOpAbortLosses).toHaveBeenCalledTimes(2));
+    const settle = heldAbort();
+    await press();
+    // Off by now, the read isn't started again by the refresh that ends the run.
+    await waitFor(() =>
+      expect(confirmButton("merge")).toHaveAttribute("aria-disabled", "true"),
+    );
+    await settle(staged("a.ts", "new.ts"));
+    await waitFor(() => expect(rows()).toEqual(["a.ts", "new.ts"]));
+    await read.land(staged("a.ts"));
+    // Outlasts the task in which the query tells the question.
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(rows()).toEqual(["a.ts", "new.ts"]);
+  });
+
+  it("comes back over new names after the user closed it, and stays closed after an abort", async () => {
+    const { user, open } = await asked("merge", NONE);
+    const settle = heldAbort();
+    await user.click(confirmButton("merge"));
+    await waitFor(() =>
+      expect(confirmButton("merge")).toHaveAccessibleDescription(
+        "An operation is in progress",
+      ),
+    );
+    // A browser takes the focus off a button that is natively disabled.
+    expect(confirmButton("merge")).toBeEnabled();
+    expect(confirmButton("merge")).toHaveAttribute("aria-disabled", "true");
+    expect(confirmButton("merge")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    await gone();
+    await settle(staged("new.ts"));
+    await screen.findByRole("dialog");
+    expect(rows()).toEqual(["new.ts"]);
+    expect(toast.success).not.toHaveBeenCalled();
+
+    await user.click(keepGoing());
+    await gone();
+    vi.mocked(gitOpAbortLosses).mockResolvedValue(NONE);
+    await open();
+    await expectFree();
+    const settleAgain = heldAbort();
+    await press();
+    await user.keyboard("{Escape}");
+    await gone();
+    await settleAgain(null);
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith("Aborted the merge");
+    // Outlasts the frames a dialog takes to open.
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

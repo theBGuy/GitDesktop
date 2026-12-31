@@ -23,8 +23,14 @@ export const gitOplogDismiss = (repoPath: string, id: string) =>
 export const gitOpState = (repoPath: string) =>
   invoke<RepoOpState>("git_op_state", { repoPath });
 
-export const gitOpAbort = (repoPath: string, op: RepoOp) =>
-  invoke<void>("git_op_abort", { repoPath, op });
+/** `shown` are the files that the question had named at the press, `null` where it said
+ *  that it couldn't check. Answers `null` once it aborted. Where something else would be
+ *  lost too, nothing is aborted and the answer is what would go now. */
+export const gitOpAbort = (
+  repoPath: string,
+  op: RepoOp,
+  shown: string[] | null,
+) => invoke<OpAbortLosses | null>("git_op_abort", { repoPath, op, shown });
 
 /** Reads only: no lock, and the index stays as it is. */
 export const gitOpAbortLosses = (repoPath: string, op: RepoOp) =>

@@ -15,7 +15,7 @@ use crate::git::commit::{marker_oid, ref_oid};
 use crate::git::history::validate_hash;
 use crate::git::ops::{absolute_git_dir_strict, changed_on_disk, validate_op};
 use crate::git::pathspec;
-use crate::git::runner::{run_git, worktree_toplevel, DEFAULT_TIMEOUT};
+use crate::git::runner::{run_git, run_git_raw, worktree_toplevel, DEFAULT_TIMEOUT};
 
 /// How long the whole read may take, since the user waits for it in front of the question.
 const READ_BUDGET: Duration = Duration::from_secs(10);
@@ -60,6 +60,19 @@ async fn op_abort_losses(repo: &str, op: &str, budget: Duration) -> AppResult<Op
     Ok(read.ok().and_then(Result::ok).unwrap_or(UNKNOWN))
 }
 
+/// What aborting `op` would take beyond the files that the question `shown` to the user named.
+/// `None` where that is nothing; an answer that is unknown now is something new.
+pub(super) async fn losses_beyond(
+    repo: &str,
+    op: &str,
+    shown: &[String],
+) -> AppResult<Option<OpAbortLosses>> {
+    let losses = op_abort_losses(repo, op, READ_BUDGET).await?;
+    let shown: HashSet<&String> = shown.iter().collect();
+    let is_known = |paths: &Vec<String>| paths.iter().all(|path| shown.contains(path));
+    Ok((!losses.paths.as_ref().is_some_and(is_known)).then_some(losses))
+}
+
 /// One path of a tree that the index differs from.
 struct Change {
     /// `A` where only the index has the path, `D` where only the tree has it, `U` for a conflict.
@@ -79,9 +92,15 @@ struct Dirty {
 #[derive(PartialEq)]
 enum OnDisk {
     Missing,
-    /// Missing as well, since a file has the name of this folder above it.
-    Under(String),
+    /// Not in the working tree, since the file or link `place` has the name of a folder above it.
+    Under {
+        place: String,
+        /// Git looks through a link, finds nothing there, and puts the path back without a word.
+        is_open: bool,
+    },
     Folder,
+    /// A folder with a `.git` of its own.
+    Repository,
     File,
 }
 
@@ -92,10 +111,13 @@ struct InTheWay {
     ignored: BTreeSet<String>,
     /// Git writes over every untracked file there.
     any: BTreeSet<String>,
+    /// Those of the places that are a [`OnDisk::Repository`].
+    repositories: BTreeSet<String>,
 }
 
 /// Known limit: git leaves an old `AUTO_MERGE` behind after some clean picks. A merge with a
-/// strategy that writes none is then compared with that one, and names too many files.
+/// strategy that writes none is then compared with that one: it names files that lose nothing,
+/// and leaves out an edit that the old tree holds too.
 async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
     let is_rebase = op == "rebase";
     let (top, git_dir, head, auto_merge) = tokio::try_join!(
@@ -117,9 +139,16 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
         None if is_rebase && stopped_cleanly(&git_dir)? => &head,
         None => return Ok(UNKNOWN),
     };
-    let (since_stop, moved, conflicts, mut dirty) = tokio::try_join!(
+    let (since_stop, moved, staged, conflicts, mut dirty) = tokio::try_join!(
         index_against(&top, stopped_at),
         index_against(&top, &target),
+        async {
+            // Where `HEAD` is neither of the two, they don't say what is staged.
+            match *stopped_at == head || target == head {
+                true => Ok(None),
+                false => index_against(&top, &head).await.map(Some),
+            }
+        },
         conflicts(&top, auto_merge.is_some()),
         async {
             match is_rebase {
@@ -128,6 +157,16 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
             }
         },
     )?;
+    // An edit that the index holds, whatever is on disk. Unstaging a change of the operation
+    // leaves what `HEAD` has, and nobody's edit.
+    let is_staged_edit = |path: &String| {
+        !conflicts.contains(path)
+            && since_stop.contains_key(path)
+            && moved.contains_key(path)
+            && staged
+                .as_ref()
+                .is_none_or(|staged| staged.contains_key(path))
+    };
     let looked_at = moved.keys().chain(dirty.keys()).cloned().collect();
     let on_disk = look_on_disk(&top, looked_at).await?;
 
@@ -139,9 +178,10 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
         let status = change.map_or(b' ', |c| c.status);
         let is_conflict = conflicts.contains(path);
         let is_untracked = status == b'D' && !dirty.contains_key(path);
+        let is_missing = there.is_missing();
         let place = match there {
-            OnDisk::Folder => Some(path),
-            OnDisk::Under(file) => Some(file),
+            OnDisk::Folder | OnDisk::Repository => Some(path),
+            OnDisk::Under { place, .. } => Some(place),
             OnDisk::File if is_untracked && !is_conflict => Some(path),
             _ => None,
         };
@@ -150,8 +190,11 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
             let is_above = place != path;
             let takes_all = match status {
                 b'U' => is_above,
-                _ => is_rebase && !is_untracked,
+                _ => !is_untracked && (is_rebase || (is_above && is_missing)),
             };
+            if *there == OnDisk::Repository {
+                in_the_way.repositories.insert(place.clone());
+            }
             if takes_all {
                 in_the_way.any.insert(place.clone());
             } else if is_untracked || status == b'U' {
@@ -164,13 +207,17 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
         if is_rebase
             || since_stop.contains_key(path)
             // Deleted from disk alone, a file that the operation changed comes back.
-            || (*there == OnDisk::Missing && !b" AD".contains(&status))
+            || (is_missing && !b" AD".contains(&status))
         {
             asked.push(path.clone());
         }
     }
+    // Neither a copy of the file on disk nor unstaging it keeps these.
+    let mut only_staged = BTreeSet::new();
     if is_rebase {
+        only_staged.extend(asked.iter().filter(|path| is_staged_edit(path)).cloned());
         named.extend(edited_on_disk(&top, asked, [&since_stop, &moved], &dirty, &on_disk).await);
+        only_staged.retain(|path| !named.contains(path));
     } else if !asked.is_empty() {
         dirty = dirty_files(&top, &asked).await?;
         named.extend(asked.into_iter().filter(|path| match dirty.get(path) {
@@ -179,20 +226,30 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
             // Git refuses over any other file that is staged and edited again.
             Some(file) => {
                 file.is_deleted
-                    && on_disk.get(path) == Some(&OnDisk::Missing)
-                    && moved.get(path).is_some_and(|c| c.status != b'A')
+                    && on_disk.get(path).is_some_and(OnDisk::is_missing)
+                    && (is_staged_edit(path) || moved.get(path).is_some_and(|c| c.status != b'A'))
             }
         }));
+        let is_deleted = |path: &&String| dirty.get(*path).is_some_and(|file| file.is_deleted);
+        let is_only_staged = |path: &&String| is_deleted(path) && is_staged_edit(path);
+        only_staged.extend(named.iter().filter(is_only_staged).cloned());
     }
-    let overwritten = overwritten_files(&top, &in_the_way, [&since_stop, &moved]).await?;
-    // Unstaging would drop an edit that only the index holds.
-    let is_only_staged = |path: &String| {
-        dirty.get(path).is_some_and(|file| file.is_deleted) && since_stop.contains_key(path)
+    let written_over = untracked_in(&top, &in_the_way).await?;
+    // The user stopped tracking these, and the abort tracks them again.
+    let untracked = written_over.iter().filter(|path| is_staged_edit(path));
+    only_staged.extend(untracked.cloned());
+    let overwritten = changed_files(&top, written_over, [&since_stop, &moved]).await;
+    // Unstaged, a file in a folder where the abort puts a file back makes git refuse. One that
+    // has a folder's name itself doesn't: unstaging it gives the index that folder back.
+    let is_in_the_way = |path: &String| {
+        let places = [&in_the_way.ignored, &in_the_way.any];
+        folder_of(path).is_some_and(|folder| places.iter().any(|at| is_at_or_under(folder, at)))
     };
     let can_unstage = !named.is_empty()
         && !is_rebase
         && overwritten.is_empty()
-        && !named.iter().any(is_only_staged)
+        && only_staged.is_empty()
+        && !named.iter().any(is_in_the_way)
         && (target == head || same_in_both(&top, &target, &head, &named).await?);
     let is_there = |path: &String| on_disk.get(path) == Some(&OnDisk::File);
     let keep = match !overwritten.is_empty() || named.iter().any(is_there) {
@@ -200,11 +257,20 @@ async fn losses(repo: &str, op: &str) -> AppResult<OpAbortLosses> {
         true => KeepBy::Copy,
         false => KeepBy::Nothing,
     };
+    // Not ahead of the advice, which a copy on disk without the edit would change.
+    named.extend(only_staged);
     named.extend(overwritten);
     Ok(OpAbortLosses {
         paths: Some(named.into_iter().collect()),
         keep,
     })
+}
+
+impl OnDisk {
+    /// Whether git finds nothing at the path.
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing | Self::Under { is_open: true, .. })
+    }
 }
 
 fn unreadable(what: &str) -> AppError {
@@ -260,6 +326,10 @@ fn utf8(field: &[u8]) -> AppResult<&str> {
 
 fn folder_of(path: &str) -> Option<&str> {
     path.rsplit_once('/').map(|(folder, _)| folder)
+}
+
+fn is_at_or_under(path: &str, places: &BTreeSet<String>) -> bool {
+    std::iter::successors(Some(path), |path| folder_of(path)).any(|path| places.contains(path))
 }
 
 fn records(out: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -393,12 +463,22 @@ async fn look_on_disk(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<
     let look = move || {
         let mut folders = HashMap::new();
         let kinds = paths.into_iter().map(|path| {
-            let there = match metadata(&top, &path)? {
-                Some(found) if found.is_dir() => OnDisk::Folder,
-                Some(_) => OnDisk::File,
-                None => {
-                    file_above(&top, &path, &mut folders)?.map_or(OnDisk::Missing, OnDisk::Under)
+            // Ahead of the path itself, which the system would look for through a link.
+            let there = match file_above(&top, &path, &mut folders)? {
+                Some(place) => {
+                    let leads_to = std::fs::metadata(Path::new(&top).join(&place));
+                    let is_file = leads_to.is_ok_and(|found| !found.is_dir());
+                    let is_open = !is_file && metadata(&top, &path)?.is_none();
+                    OnDisk::Under { place, is_open }
                 }
+                None => match metadata(&top, &path)? {
+                    None => OnDisk::Missing,
+                    Some(found) if !found.is_dir() => OnDisk::File,
+                    Some(_) => match metadata(&top, &format!("{path}/.git"))? {
+                        None => OnDisk::Folder,
+                        Some(_) => OnDisk::Repository,
+                    },
+                },
             };
             Ok((path, there))
         });
@@ -417,8 +497,8 @@ fn metadata(top: &str, path: &str) -> AppResult<Option<std::fs::Metadata>> {
     }
 }
 
-/// The nearest thing above the missing `path`, where that is no folder. `folders` keeps the
-/// answer for each folder already looked at.
+/// The topmost thing above `path` that is no folder to git. `folders` keeps the answer for each
+/// folder already looked at.
 fn file_above(
     top: &str,
     path: &str,
@@ -430,13 +510,23 @@ fn file_above(
     if let Some(known) = folders.get(folder) {
         return Ok(known.clone());
     }
-    let above = match metadata(top, folder)? {
-        Some(found) if found.is_dir() => None,
-        Some(_) => Some(folder.to_string()),
-        None => file_above(top, folder, folders)?,
+    let above = match file_above(top, folder, folders)? {
+        Some(place) => Some(place),
+        None => metadata(top, folder)?
+            .filter(|found| !is_folder_to_git(top, folder, found))
+            .map(|_| folder.to_string()),
     };
     folders.insert(folder.to_string(), above.clone());
     Ok(above)
+}
+
+/// Git for Windows works through a junction as through a folder, and std calls it a link.
+fn is_folder_to_git(_top: &str, _folder: &str, found: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    if found.is_symlink() {
+        return crate::git::junctions::is_junction(&Path::new(_top).join(_folder));
+    }
+    found.is_dir()
 }
 
 /// The files of `paths` whose bytes git would check out for none of their blobs in `trees`.
@@ -490,18 +580,23 @@ async fn edited_on_disk(
     unlike_any(top, paths, blobs).await
 }
 
-/// The untracked files that an abort writes over without a word. One that holds what either
-/// of `trees` does loses nothing.
-async fn overwritten_files(
-    top: &str,
-    in_the_way: &InTheWay,
-    trees: [&BTreeMap<String, Change>; 2],
-) -> AppResult<Vec<String>> {
+/// The untracked files that an abort writes over without a word.
+async fn untracked_in(top: &str, in_the_way: &InTheWay) -> AppResult<BTreeSet<String>> {
+    let repositories = &in_the_way.repositories;
     let (mut files, any) = tokio::try_join!(
-        untracked_files(top, &in_the_way.ignored, true),
-        untracked_files(top, &in_the_way.any, false),
+        untracked_files(top, &in_the_way.ignored, repositories, true),
+        untracked_files(top, &in_the_way.any, repositories, false),
     )?;
     files.extend(any);
+    Ok(files)
+}
+
+/// Those of the untracked `files` that hold what neither of `trees` does.
+async fn changed_files(
+    top: &str,
+    files: BTreeSet<String>,
+    trees: [&BTreeMap<String, Change>; 2],
+) -> Vec<String> {
     let files: Vec<String> = files.into_iter().collect();
     let blobs = trees.map(|tree| {
         let blob = |path: &String| {
@@ -510,7 +605,7 @@ async fn overwritten_files(
         };
         files.iter().filter_map(blob).collect()
     });
-    Ok(unlike_any(top, files, blobs).await)
+    unlike_any(top, files, blobs).await
 }
 
 /// The untracked files at or under `places`, or of those the ones that git ignores. A
@@ -518,6 +613,7 @@ async fn overwritten_files(
 async fn untracked_files(
     top: &str,
     places: &BTreeSet<String>,
+    repositories: &BTreeSet<String>,
     only_ignored: bool,
 ) -> AppResult<BTreeSet<String>> {
     if places.is_empty() {
@@ -535,13 +631,30 @@ async fn untracked_files(
     for file in records(&out.stdout) {
         let file = utf8(file)?;
         // Asked about everything, git prints files elsewhere too.
-        if std::iter::successors(Some(file), |path| folder_of(path))
-            .any(|path| places.contains(path))
-        {
+        if is_at_or_under(file, places) {
             found.insert(file.to_string());
         }
     }
+    // Git doesn't print a repository that has the name of a file in the index.
+    for repository in places.intersection(repositories) {
+        let repository = format!("{repository}/");
+        if !only_ignored || is_ignored(top, &repository).await? {
+            found.insert(repository);
+        }
+    }
     Ok(found)
+}
+
+/// Whether git ignores `path`, tracked or not.
+async fn is_ignored(top: &str, path: &str) -> AppResult<bool> {
+    // `top` is the one magic word that this command takes, and it keeps a leading colon a name.
+    let spec = format!(":(top){path}");
+    let args = ["check-ignore", "--no-index", "-q", "--", &spec];
+    match run_git_raw(Some(top), &args, DEFAULT_TIMEOUT).await?.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(unreadable("git check-ignore")),
+    }
 }
 
 /// Whether every one of `paths` is the same in both commits.
@@ -571,7 +684,7 @@ async fn same_in_both(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::ops::op_abort;
+    use crate::git::ops::{op_abort, op_abort_as_shown};
     use crate::git::runner::{
         run_git_raw, run_git_raw_env, run_git_raw_input, TEST_GIT_HANG_GUARD,
     };
@@ -1203,6 +1316,268 @@ mod tests {
         let deleted = named(&["swept", "deleted"], KeepBy::Unstage);
         assert_eq!(ask(&repo, "merge").await, deleted);
         assert_unstaging_keeps(&repo, "merge").await;
+    }
+
+    /// The new file is in the index alone, and the staged edit was undone on disk.
+    #[tokio::test]
+    async fn names_an_edit_that_only_the_index_holds() {
+        for (stop, file) in [
+            (MERGE, "new.txt"),
+            (PICK, "new.txt"),
+            (REVERT, "new.txt"),
+            (REBASE, "new.txt"),
+            (REBASE, "two"),
+        ] {
+            for (others, keep) in [(&[][..], KeepBy::Nothing), (&["again"], KeepBy::Copy)] {
+                let (_dir, repo) = stopped(stop).await;
+                let before = files(&repo).remove(file);
+                for file in others.iter().chain(&[file]) {
+                    write(&repo, file, "mine\n");
+                    git(&repo, &["add", file]).await;
+                }
+                match before {
+                    Some(text) => write(&repo, file, text),
+                    None => remove(&repo, file),
+                }
+                let expected = named(&[others, &[file]].concat(), keep);
+                assert_eq!(ask(&repo, stop.op).await, expected, "{stop:?}: {file}");
+                op_abort(&AppState::default(), &repo, stop.op)
+                    .await
+                    .unwrap();
+                let left = git(&repo, &["status", "--porcelain"]).await;
+                assert_eq!(left, "", "{stop:?}: {file}");
+            }
+        }
+    }
+
+    /// The operation staged its change, and what `HEAD` has is nobody's edit.
+    #[tokio::test]
+    async fn leaves_out_a_change_of_the_operation_that_was_unstaged() {
+        for (stop, file) in [(REBASE, "both"), (PICKS, "both")] {
+            let (_dir, repo) = stopped(stop).await;
+            unstage(&repo, &[file.to_string()]).await;
+            let status = git(&repo, &["status", "--porcelain", "--", file]).await;
+            assert_eq!(status, format!(" M {file}\n"));
+            let nothing = named(&[], KeepBy::Nothing);
+            assert_eq!(ask(&repo, stop.op).await, nothing, "{stop:?}");
+        }
+    }
+
+    /// The abort tracks the file again, over the one on disk where git ignores that.
+    #[tokio::test]
+    async fn names_a_file_that_the_user_stopped_tracking() {
+        for stop in [MERGE, REBASE] {
+            let (_dir, repo) = stopped(stop).await;
+            git(&repo, &["rm", "-q", "--cached", "two"]).await;
+            assert_eq!(ask(&repo, stop.op).await, named(&[], KeepBy::Nothing));
+            let state = AppState::default();
+            assert!(op_abort(&state, &repo, stop.op).await.is_err());
+            ignore(&repo, "two");
+            assert_eq!(ask(&repo, stop.op).await, named(&["two"], KeepBy::Nothing));
+            write(&repo, "two", "mine\n");
+            assert_eq!(ask(&repo, stop.op).await, named(&["two"], KeepBy::Copy));
+            op_abort(&state, &repo, stop.op).await.unwrap();
+            assert_eq!(files(&repo)["two"], lines(&[]).as_bytes());
+        }
+    }
+
+    /// A repository with one commit at `place`.
+    async fn repository_at(repo: &str, place: &str) {
+        clear(repo, place);
+        write(repo, &format!("{place}/mine.txt"), "mine\n");
+        let inside = format!("{repo}/{place}");
+        git(&inside, &["init", "-q", "-b", "main"]).await;
+        git(&inside, &["config", "user.email", "t@t"]).await;
+        git(&inside, &["config", "user.name", "t"]).await;
+        commit(&inside, "mine").await;
+    }
+
+    /// It goes with its commits, and git lists it only where the index has no such file.
+    #[tokio::test]
+    async fn names_a_repository_that_stands_where_a_file_was() {
+        let (dir, repo) = stopped(REBASE).await;
+        repository_at(&repo, "two").await;
+        assert_eq!(
+            ask(&repo, "rebase").await,
+            named(&["two", "two/"], KeepBy::Copy)
+        );
+        op_abort(&AppState::default(), &repo, "rebase")
+            .await
+            .unwrap();
+        assert!(dir.path().join("two").is_file());
+
+        for stop in [MERGE, REBASE] {
+            let (dir, repo) = stopped(stop).await;
+            repository_at(&repo, "x").await;
+            assert_refused_and_unnamed(&repo, stop.op, "x/mine.txt").await;
+            ignore(&repo, "x");
+            assert_eq!(ask(&repo, stop.op).await, named(&["x/"], KeepBy::Copy));
+            op_abort(&AppState::default(), &repo, stop.op)
+                .await
+                .unwrap();
+            assert!(dir.path().join("x").is_file(), "{stop:?}");
+        }
+    }
+
+    /// Unstaged, it is in the way of the file that the abort puts back, and git refuses.
+    #[tokio::test]
+    async fn never_advises_to_unstage_a_file_where_another_one_comes_back() {
+        for stop in [MERGE, PICK] {
+            let (_dir, repo) = stopped(stop).await;
+            let file = "gone/new.txt";
+            write(&repo, file, "mine\n");
+            git(&repo, &["add", file]).await;
+            let expected = named(&[file], KeepBy::Copy);
+            assert_eq!(ask(&repo, stop.op).await, expected, "{stop:?}");
+            unstage(&repo, &[file.to_string()]).await;
+            assert_refused_and_unnamed(&repo, stop.op, file).await;
+
+            // Unstaging this one brings `dir/a` back to the index, as `HEAD` has it.
+            let (_dir, repo) = stopped(stop).await;
+            write(&repo, "dir", "mine\n");
+            git(&repo, &["add", "dir"]).await;
+            assert_unstaging_keeps(&repo, stop.op).await;
+        }
+    }
+
+    /// Git never looks through a link above a file that it writes: it takes the link away.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn names_a_link_above_a_file_that_comes_back() {
+        let link = |repo: &str, place: &str, inside: &[&str]| {
+            let target = tempfile::tempdir().unwrap();
+            let held = target.path().to_string_lossy().into_owned();
+            inside
+                .iter()
+                .for_each(|file| write(&held, file, "theirs\n"));
+            clear(repo, place);
+            std::os::unix::fs::symlink(target.path(), Path::new(repo).join(place)).unwrap();
+            target
+        };
+        for (stop, folder) in [(MERGE, "dir"), (REBASE, "cuts")] {
+            let (dir, repo) = stopped(stop).await;
+            let target = link(&repo, folder, &["a"]);
+            ignore(&repo, folder);
+            assert_eq!(ask(&repo, stop.op).await, named(&[folder], KeepBy::Copy));
+            op_abort(&AppState::default(), &repo, stop.op)
+                .await
+                .unwrap();
+            assert!(!dir.path().join(folder).is_symlink());
+            let theirs = std::fs::read(target.path().join("a")).unwrap();
+            assert_eq!(theirs, b"theirs\n");
+        }
+
+        // Nothing stands behind this one, so no abort refuses over it.
+        for (stop, file) in [
+            (MERGE, "sub/three"),
+            (MERGE, "nest/swept"),
+            (REBASE, "sub/three"),
+        ] {
+            let (dir, repo) = stopped(stop).await;
+            write(&repo, file, "mine\n");
+            git(&repo, &["add", file]).await;
+            let folder = folder_of(file).unwrap();
+            let _target = link(&repo, folder, &[]);
+            let expected = named(&[folder, file], KeepBy::Copy);
+            assert_eq!(ask(&repo, stop.op).await, expected, "{stop:?}");
+            op_abort(&AppState::default(), &repo, stop.op)
+                .await
+                .unwrap();
+            assert!(!dir.path().join(folder).is_symlink());
+        }
+
+        // Over a file behind the link, a merge refuses and a rebase does not.
+        let (_dir, repo) = stopped(MERGE).await;
+        let _target = link(&repo, "nest", &["swept"]);
+        assert_eq!(ask(&repo, "merge").await, named(&[], KeepBy::Nothing));
+        assert!(op_abort(&AppState::default(), &repo, "merge")
+            .await
+            .is_err());
+
+        // Two folders down, the link is found as well.
+        let (_dir, repo) = stopped(REBASE).await;
+        write(&repo, "deep/down/new.txt", "mine\n");
+        git(&repo, &["add", "deep"]).await;
+        let target = link(&repo, "deep", &["down/new.txt"]);
+        let expected = named(&["deep/down/new.txt"], KeepBy::Nothing);
+        assert_eq!(ask(&repo, "rebase").await, expected);
+        op_abort(&AppState::default(), &repo, "rebase")
+            .await
+            .unwrap();
+        assert!(target.path().join("down/new.txt").exists());
+    }
+
+    /// Git works through a junction, and what else is behind it stays.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn names_nothing_behind_a_junction() {
+        for (stop, folder, expected) in [
+            (MERGE, "dir", &[][..]),
+            (REBASE, "cuts", &[]),
+            (REBASE, "nest", &["nest/swept"]),
+        ] {
+            let (dir, repo) = stopped(stop).await;
+            let target = tempfile::tempdir().unwrap();
+            let held = target.path().to_string_lossy().into_owned();
+            for file in ["theirs.txt", "deeper/theirs.log"] {
+                write(&held, file, "theirs\n");
+            }
+            let behind = files(&held);
+            clear(&repo, folder);
+            crate::test_junction::make_junction(&dir.path().join(folder), target.path());
+            ignore(&repo, folder);
+            let expected = named(expected, KeepBy::Nothing);
+            assert_eq!(ask(&repo, stop.op).await, expected, "{stop:?}");
+            git(&repo, &[stop.op, "--abort"]).await;
+            let after = files(&held);
+            assert!(behind
+                .iter()
+                .all(|(file, text)| after.get(file) == Some(text)));
+        }
+    }
+
+    /// The question answered with what stood in it when the user pressed the button.
+    #[tokio::test]
+    async fn aborts_only_over_edits_that_the_question_named() {
+        for stop in [MERGE, REBASE] {
+            let (dir, repo) = stopped(stop).await;
+            let index = || std::fs::read(dir.path().join(".git/index")).unwrap();
+            let state = AppState::default();
+            for file in ["two", "again"] {
+                write(&repo, file, "mine\n");
+                git(&repo, &["add", file]).await;
+            }
+            let before = (files(&repo), index());
+            let press = async |shown: &[&str]| {
+                let shown: Vec<String> = shown.iter().map(|path| path.to_string()).collect();
+                op_abort_as_shown(&state, &repo, stop.op, Some(&shown))
+                    .await
+                    .unwrap()
+            };
+            let losses = ask(&repo, stop.op).await;
+            for shown in [&[][..], &["two"]] {
+                assert_eq!(press(shown).await.as_ref(), Some(&losses), "{stop:?}");
+                assert!((files(&repo), index()) == before, "{stop:?}");
+                assert!(crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+            }
+            // The same names, then more than there are now.
+            for shown in [&["again", "two"][..], &["again", "gone", "two"]] {
+                assert_eq!(press(shown).await, None, "{stop:?}");
+                assert!(!crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+                run_git_raw(Some(&repo), stop.args, TEST_GIT_HANG_GUARD)
+                    .await
+                    .unwrap();
+                write(&repo, "two", "mine\n");
+                git(&repo, &["add", "two"]).await;
+            }
+            std::fs::remove_file(dir.path().join(".git/AUTO_MERGE")).unwrap();
+            assert_eq!(press(&["two"]).await, Some(UNKNOWN), "{stop:?}");
+            assert!(crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+            // The user agreed to not knowing.
+            let abort = op_abort_as_shown(&state, &repo, stop.op, None).await;
+            assert_eq!(abort.unwrap(), None);
+            assert!(!crate::git::ops::op_state(&repo).await.unwrap().mid_op());
+        }
     }
 
     /// Git refuses over a new file that it doesn't ignore.
