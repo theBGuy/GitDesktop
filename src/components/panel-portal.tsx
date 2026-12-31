@@ -52,7 +52,8 @@ export function isUserDismissal(reason: string): boolean {
   return USER_DISMISSAL_REASONS.includes(reason);
 }
 
-/** Publishes the surrounding panel's visibility to the popups inside it. */
+/** Publishes the surrounding panel's visibility to the popups inside it. A panel inside
+ *  a concealed one is concealed too, whatever its own `active` says. */
 export function PanelActivityBoundary({
   active,
   children,
@@ -60,7 +61,12 @@ export function PanelActivityBoundary({
   active: boolean;
   children: ReactNode;
 }): ReactNode {
-  return <PanelActivityContext value={active}>{children}</PanelActivityContext>;
+  const outerActive = usePanelActive();
+  return (
+    <PanelActivityContext value={outerActive && active}>
+      {children}
+    </PanelActivityContext>
+  );
 }
 
 /**

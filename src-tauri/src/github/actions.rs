@@ -2095,6 +2095,7 @@ pub async fn gh_workflow_run(
     Ok(())
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

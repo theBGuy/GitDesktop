@@ -1,10 +1,11 @@
 // App's settings palette actions: `cycle-theme` toasts only a theme it
 // actually wrote, and `toggle-sidebar-tab-position` flips the saved position. Also
 // that the app itself starts the agent sessions' watch, when it lets an OS
-// notification click open something, and the commit options' re-read when the
-// window regains focus.
+// notification click open something, the commit options' re-read when the
+// window regains focus, and that the guide keeps the repository screen under it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
@@ -141,8 +142,11 @@ vi.mock("@/features/repo-tabs/RepoTabStrip", () => ({ RepoTabStrip: stub }));
 vi.mock("@/features/repository/OpenRepoLensKeeper", () => ({
   OpenRepoLensKeeper: stub,
 }));
+vi.mock("@/features/repository/RepositoryWatchers", () => ({
+  RepositoryWatchers: stub,
+}));
 vi.mock("@/features/repository/RepositoryView", () => ({
-  RepositoryView: stub,
+  RepositoryView: () => <textarea aria-label="Comment" />,
 }));
 vi.mock("@/features/settings/SettingsScreen", () => ({
   SettingsScreen: stub,
@@ -217,6 +221,19 @@ async function mountLoaded() {
 it("starts the watch of the agent sessions, with no tab open", async () => {
   await mountLoaded();
   await waitFor(() => expect(watchSessions).toHaveBeenCalledOnce());
+});
+
+it("F1 in a comment opens the guide and keeps what was typed for the way back", async () => {
+  await mountLoaded();
+  act(() => useUiStore.setState({ view: "repo", repoPath: "/r" }));
+  const user = userEvent.setup();
+  await user.type(screen.getByLabelText("Comment"), "half a thought");
+  await user.keyboard("{F1}");
+  expect(useUiStore.getState().view).toBe("help");
+  expect(screen.getByLabelText("Comment")).not.toBeVisible();
+  act(() => useUiStore.getState().closeHelp());
+  await waitFor(() => expect(screen.getByLabelText("Comment")).toBeVisible());
+  expect(screen.getByLabelText("Comment")).toHaveValue("half a thought");
 });
 
 describe("OS notification clicks", () => {

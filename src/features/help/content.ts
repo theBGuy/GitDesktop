@@ -1032,12 +1032,15 @@ the last list up, with a line above it saying it couldn't refresh.
   changes list's own {{secondaryclick}} menu (over the header or the empty space below
   the files), in the branch ⋮ menu beside **Stash all changes…**, and in the command
   palette ({{kbd:command-palette}}). Tracked files go back to the last commit, and untracked
-  files move to the **recycle bin**, so they stay recoverable. It runs as one operation
-  on the snapshot it took when you confirmed, so nothing staged or written midway is
-  swept away without a recycle-bin copy. Two things get no copy: a new file with a
-  Windows-reserved device name (below), and a repository that replaced a tracked file,
-  which Git deletes outright, commits included — the confirm says so whenever one is
-  present. On a large working tree that can take a while,
+  files move to the **recycle bin**, so they stay recoverable. While a merge, rebase,
+  cherry-pick or revert is in progress, both menus hold it and the command palette answers
+  with the reason: finish or abort that operation first, for example with **Abort** in the
+  banner over the changes list. A stopped \`git am\` holds it too, and ends only in a
+  terminal. A discard runs as one operation on the snapshot it took when you confirmed, so
+  nothing staged or written midway is swept away without a recycle-bin copy. Two things
+  get no copy: a new file with a Windows-reserved device name (below), and a repository
+  that replaced a tracked file, which Git deletes outright, commits included — the confirm
+  says so whenever one is present. On a large working tree that can take a while,
   and another GitDesktop action started meanwhile waits for it: if the discard is still
   going after ten seconds, that action stops with *A discard is still running — try
   again when it finishes.* rather than landing partway through. On Windows, a junction (a
@@ -1357,20 +1360,20 @@ diff beside it. When the diff (a Markdown **Preview**, or comments drawn on a co
 lines) or the comments listed under a commit's diff have text to search, press
 {{kbd:focus-filter}} in that **Preview** or in the listed comments, or a second time in
 the box or the file filter, to open find. In either place, the shortcut works in a text
-box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To
-look past those commits, choose **Search all history for "…"** below the list: it
-searches the message of every commit on the branch, and a query of 4 to 64 hex
-characters also finds the commit with that SHA, so a hash pasted from a terminal, a CI
-log or a review comment lands on its commit even when it isn't loaded yet. A short hash
-that fits several commits lists them, up to the 20 newest; a longer hash narrows the
-list. A match that isn't on this branch shows as a line with its short SHA and an
-**Open commit** button; past three such matches, a last line counts the rest. When
-nothing matches, the list says what it checked. If the message search fails and the SHA
-lookup has nothing to show, the list says the search couldn't run, with a **Retry**.
-Otherwise, when either one fails before it finds anything, a line names the part that
-failed, with a **Retry**, and whatever the other one found stays on screen. A refresh
-that fails over results already on screen keeps them under a line saying so, or under
-the failed part's line when one shows. **Back to recent history** returns to the
+box only if it is a function key or uses {{key:mod}} or {{key:alt}}, and isn't reserved
+for editing text. To look past those commits, choose **Search all history for "…"**
+below the list: it searches the message of every commit on the branch, and a query of 4
+to 64 hex characters also finds the commit with that SHA, so a hash pasted from a
+terminal, a CI log or a review comment lands on its commit even when it isn't loaded
+yet. A short hash that fits several commits lists them, up to the 20 newest; a longer
+hash narrows the list. A match that isn't on this branch shows as a line with its short
+SHA and an **Open commit** button; past three such matches, a last line counts the
+rest. When nothing matches, the list says what it checked. If the message search fails
+and the SHA lookup has nothing to show, the list says the search couldn't run, with a
+**Retry**. Otherwise, when either one fails before it finds anything, a line names the
+part that failed, with a **Retry**, and whatever the other one found stays on screen. A
+refresh that fails over results already on screen keeps them under a line saying so, or
+under the failed part's line when one shows. **Back to recent history** returns to the
 loaded list.
 
 ## Commit actions
@@ -2457,7 +2460,9 @@ During a **merge**, **rebase**, **cherry-pick**, or **revert**, a slim banner ap
 remain (a rebase paused for an edit or a break, or stopped after an exec step or for
 another reason, says so instead), with **Abort** and a finish control named for the
 operation (**Finish merge**, **Continue rebase**, **Continue cherry-pick**,
-**Continue revert**). Conflicts from reapplying your stashed changes get the same banner
+**Continue revert**). If Git can't abort a merge, cherry-pick or revert because of a
+staged file, the message names it. Where it says so, unstage it and abort again: the file
+on disk stays as it is. Conflicts from reapplying your stashed changes get the same banner
 without **Abort** or a finish control, since nothing is left in progress: resolve the
 files, and after a **Stash and reapply** the banner then usually offers to drop or keep
 the backup stash. Select a conflicted file (the \`!\` badge) to open the **conflict
@@ -2792,7 +2797,9 @@ close that posts your draft, the pull request isn't closed and the draft is kept
 a lock caused it, closing again closes it without the comment. **Request changes**
 on a read-only conversation goes ahead without your draft and keeps it. A reaction
 GitHub refuses says the pull request may be archived, or that you may not have
-permission to react.
+permission to react. If a conversation's reactions can't be loaded, a line beside the
+description's reaction button says so and offers **Retry**, and the reaction buttons
+stay off until the reactions have loaded.
 
 ### Checks and logs
 
@@ -3998,7 +4005,8 @@ reopen all land there. A cross-reference, link, or duplicate row pointing inside
 repository jumps to the pull request or issue it names. One pointing at another GitHub
 repository, and every one under the **Upstream** lens, opens on GitHub in your browser.
 **GitLab** issues get the same feed for labels, state changes, milestones, assignment,
-locks, duplicates, and same-project mentions.
+locks, duplicates, and same-project mentions. If the issue's reactions can't be loaded,
+a line beside the description's reaction button says so and offers **Retry**.
 
 ### Related issues and pull requests
 
@@ -4801,7 +4809,9 @@ repo.)
   one-line strip and completes **@** mentions and **#** references the same way it does
   on the Pull Requests tab.
 - In a Q&A discussion, **mark a reply as the answer**.
-- Add **reactions** and upvotes. The upvote chip stays keyboard-reachable while a vote is
+- Add **reactions**. If they can't be loaded, a line beside the discussion's own reaction
+  button says so and offers **Retry**.
+- **Upvote** it or its comments. The upvote chip stays keyboard-reachable while a vote is
   being recorded, or while the discussion you picked is still loading, and says what it's
   waiting on.
 
@@ -5484,6 +5494,8 @@ that helps. An agent there runs one turn at a time:
   to pick it yourself.
 - It can't read a message while it works, so what you send waits for the next turn.
 - After going back or forking it starts from a summary of the conversation.
+- Settings, skills and commands it leaves for itself outside the session's folder are
+  gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
 
 GitDesktop keeps your repository's Git hooks from running on what an agent in a
 container wrote, because the agent can edit hook files:
@@ -5515,8 +5527,8 @@ A CLI that is too old for a live session, or doesn't start one, can also run one
 a time on this computer, with much the same limits. Codex stays in its sandbox there:
 the one permission on offer is **Accept edits**, but it can't ask. It changes files that
 can start programs, such as hooks in \`.husky\`, without asking, and its commands are told
-to stay offline. On Windows some may go online anyway. The page says so, and updating the
-CLI gives you the rest.
+to stay offline. On Windows, some programs, such as Node, can still connect. The page says
+so, and updating the CLI gives you the rest.
 
 ## What it may do without asking
 
@@ -6430,8 +6442,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   selects the current match in the text box, ready to type over (a **Preview** has
   nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
   bar and leaves you where you are. Wherever {{kbd:focus-filter}} opens find,
-  the shortcut works in a text box only if it uses {{key:mod}} or {{key:alt}}
-  and isn't reserved for editing text. To open find, press the shortcut in
+  the shortcut works in a text box only if it is a function key or uses {{key:mod}} or
+  {{key:alt}}, and isn't reserved for editing text. To open find, press the shortcut in
   the pane you're reading, including its comment box (a diff counts only while it shows
   a Markdown **Preview**), or a second time in the list or file filter or this guide's
   search field. In **Explore**, {{kbd:focus-filter}} opens find from anywhere. In this
@@ -6461,8 +6473,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
   does its usual job, focusing the list or file filter where the screen has
   one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
-  last search, at its first or last match when there is one; neither key does anything
-  while you're typing in a text box. **Match case** finds only text with the same
+  last search, at its first or last match when there is one, but not from a text box.
+  Bound to an action, each runs it instead. **Match case** finds only text with the same
   capitals. **Match whole word** skips a match where a letter, digit or underscore at
   its start or end runs on into another one, so \`foo\` finds \`foo-bar\` but not
   \`food\` or \`foo_bar\`. Your search and both toggles are remembered until the app
@@ -6531,11 +6543,12 @@ combination, and if it clashes with another action the app moves it for you. You
 shortcut also outranks another action's built-in default on the same keys: that action
 shows as unbound for as long as yours holds them, even after a reset. A shortcut can
 be a single key: a bare character key stays quiet while you're typing or in a menu or
-picker, and fires everywhere else. {{key:space}} stays quiet as well on rows, cards
-and controls that use it themselves (a file in **Changes** stages, a board card peeks,
-a checkbox or switch toggles, a tab opens, a linked-issue chip flips its keyword),
-and when its shortcut has nothing to act on, {{key:space}} presses the focused
-button or scrolls as usual. The list there is filterable by action name, category,
+picker, and fires everywhere else. A function key works in a text box too, except
+{{key:shift+f10}}, which the box keeps for opening a menu. {{key:space}} stays quiet as
+well on rows, cards and controls that use it themselves (a file in **Changes** stages, a
+board card peeks, a checkbox or switch toggles, a tab opens, a linked-issue chip flips
+its keyword), and when its shortcut has nothing to act on, {{key:space}} presses the
+focused button or scrolls as usual. The list there is filterable by action name, category,
 or key — {{kbd:focus-filter}} jumps to the filter while the section is open. Many
 actions (creating issues/releases, repository settings, stash views{{ai}}, most agent
 commands{{/ai}}) are palette-only until you bind a key. Defaults match GitHub Desktop

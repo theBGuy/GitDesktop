@@ -694,6 +694,7 @@ async fn fast_forward_phase(phase: FastForwardPhase) {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

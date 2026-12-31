@@ -313,6 +313,7 @@ test("each rebase stop kind gets its own line", () => {
     "Rebase paused at a break — Continue when you're ready.",
   );
   assert.equal(opStoppedText("rebase", "other"), STOPPED);
+  assert.equal(opStoppedText("rebase", "am"), STOPPED);
   // The banner's edit-pause arm renders first; the Record entry only keeps the
   // lookup total.
   assert.equal(opStoppedText("rebase", "edit"), STOPPED);

@@ -204,8 +204,11 @@ fn capabilities_and_their_notes() {
             );
         }
         // Only Copilot lets a saved approval or a hook answer for the user.
+        let unasked =
+            "Copilot doesn't ask about what your saved approvals or this repository's hooks allow.";
         for permission in ["askAll", "editFreely"] {
             assert_eq!(noted.contains(&permission), copilot, "{permission}");
+            assert_eq!(texts(permission) == [unasked], copilot, "{permission}");
         }
         assert!(!noted.contains(&"full"));
         assert!(can.notes.iter().all(|note| !note.text.contains('{')));

@@ -7,6 +7,7 @@ mod rules;
 mod server;
 mod state;
 mod stream;
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 
@@ -106,12 +107,14 @@ fn capabilities(access: Access, git_bash: bool) -> Capabilities {
     };
     if edits {
         let commands = if cfg!(windows) && !git_bash {
-            "opencode runs commands in PowerShell here, and some of them can read or write files without asking. Install Git for Windows to have more of them ask."
+            "some PowerShell commands that read or write files. With Git for Windows installed, it asks about more of those."
         } else {
             // Measured on 2.6.6: `cd . > file` runs unasked, in the folder and outside it.
-            "opencode can create or empty a file without asking, by adding a redirect to `cd`."
+            "a `cd` with a redirect, which can create or empty a file."
         };
-        let unasked = format!("opencode plugins or settings of yours or of this repository can let some actions run without asking. {commands}");
+        let unasked = format!(
+            "opencode doesn't ask about plugins or formatters, yours or this repository's, or about {commands}"
+        );
         note("askAll", &unasked);
         note("editFreely", &unasked);
     }

@@ -158,7 +158,13 @@ pub(super) fn unseen(kept: &places::Kept) -> Vec<CapabilityNote> {
 }
 
 /// `rewind` is false for a conversation in Codex's older history format.
-pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilities {
+/// `access` is the session's, which decides where its rules and hooks count.
+pub(super) fn live(
+    access: Access,
+    rewind: bool,
+    windows: bool,
+    bypasses: Bypasses,
+) -> Capabilities {
     let mut notes = vec![note("stopItem", CANT_STOP_ONE)];
     if !rewind {
         notes.push(note(
@@ -168,18 +174,21 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
     }
     if windows {
         // Measured: under the unelevated sandbox `node` got online with the network off.
-        for feature in ["editFreely", "auto", "askAll"] {
-            notes.push(note(
-                feature,
-                "On Windows, Codex can't keep every command offline, so some may go online without asking.",
-            ));
-        }
+        notes.push(note(
+            "offline",
+            "Commands are told to stay offline. On Windows, some programs, such as Node, can still connect.",
+        ));
         // Its sandbox writes an access entry on every file there before the command runs.
         notes.push(note(
             "firstCommand",
-            "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.",
+            "On Windows, the first command in a large folder can take a minute, while Codex sets up its sandbox.",
         ));
     }
+    // Such a change needs a new connection, and they end with the old one.
+    notes.push(note(
+        "background",
+        "If you lower the permission, go into or out of Auto, or leave Edit, commands Codex left running in the background stop when your next turn starts.",
+    ));
     // Measured under its read-only sandbox, which keeps writes in and nothing else.
     for feature in ["research", "plan"] {
         let text = "Codex can read files outside this repository.";
@@ -187,23 +196,26 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
     }
     // Rules can't be switched off, and hooks stay on where the session may edit. Never asks
     // promises nothing either could break.
-    for (feature, edits) in [
-        ("research", false),
-        ("plan", false),
-        ("askAll", true),
-        ("editFreely", true),
-        ("auto", true),
-    ] {
-        let what = match (bypasses.rules, bypasses.hooks && edits) {
-            (true, true) => "rules and hooks",
-            (true, false) => "rules",
-            (false, true) => "hooks",
-            (false, false) => continue,
+    let edits = access == Access::Edit;
+    let features: &[&str] = match access {
+        Access::Research => &["research"],
+        Access::Plan => &["plan"],
+        Access::Edit => &["askAll", "editFreely", "auto"],
+        Access::Unknown => &[],
+    };
+    let what = match (bypasses.rules, bypasses.hooks && edits) {
+        (true, true) => Some("rules or hooks"),
+        (true, false) => Some("rules"),
+        (false, true) => Some("hooks"),
+        (false, false) => None,
+    };
+    if let Some(what) = what {
+        // A session that only reads has nobody to ask.
+        let text = match edits {
+            true => format!("Codex doesn't ask about commands that its {what} allow, and those can run outside the sandbox."),
+            false => format!("Commands that Codex {what} allow can run outside the sandbox."),
         };
-        notes.push(note(
-            feature,
-            format!("Codex {what} can let a command run without asking and outside the sandbox."),
-        ));
+        notes.extend(features.iter().map(|feature| note(feature, text.as_str())));
     }
     Capabilities {
         live: true,
@@ -258,15 +270,17 @@ pub(super) fn short_path(launch: &Launch) -> Option<CapabilityNote> {
     })
 }
 
-/// `version` is what `codex --version` printed.
-pub(super) fn preview(version: Option<&str>) -> Capabilities {
+/// `version` is what `codex --version` printed. Nobody looked for rules or hooks yet.
+pub(super) fn preview(version: Option<&str>, access: Access) -> Capabilities {
     let version = version.and_then(|printed| {
         printed
             .split_whitespace()
             .rfind(|word| version_numbers(word).is_some())
     });
     match version {
-        Some(version) if is_live_version(version) => live(true, cfg!(windows), Bypasses::default()),
+        Some(version) if is_live_version(version) => {
+            live(access, true, cfg!(windows), Bypasses::default())
+        }
         _ => not_live(too_old(version)),
     }
 }

@@ -423,25 +423,31 @@ const CODEX_CANT_ASK =
   "Edits files and runs commands freely inside its sandbox.";
 /** One turn at a time the engine keeps none of those files read-only, in a worktree either. */
 const CODEX_UNGUARDED =
-  "It also changes files that can start programs, such as Git hooks in .husky, without asking.";
+  "Its edits can include files that start programs, such as Git hooks in .husky.";
 /** Codex's own sandbox keeps `.git`, `.codex` and `.agents` read-only here too (measured on
- *  0.177.4). The engine adds the other such files only in a session's own worktree. */
+ *  0.177.4). The engine adds the other such files only in a session's own worktree. A session
+ *  in a worktree never shows this line, so "here" can only be the checkout. */
 const CODEX_IN_CHECKOUT =
-  "In your current checkout, Codex also changes files that can start programs, such as Git hooks in .husky, without asking.";
+  "Codex's edits here can include files that start programs, such as Git hooks in .husky.";
+/** The same where no line before it names the place. */
+const CODEX_IN_CHECKOUT_ALONE =
+  "Codex's edits in your current checkout can include files that start programs, such as Git hooks in .husky.";
 
 /** Codex at a level where it changes files without asking. */
 const codexEditsFreely = (agent: Agent, permission: Permission): boolean =>
   agent === "codex" && (permission === "editFreely" || permission === "auto");
 
-/** What the agent changes without asking only because of where it works; empty = nothing. */
-export const checkoutLines = (
+const codexEditsCheckout = (
   agent: Agent,
   permission: Permission,
   workspace: WorkspaceMode,
-): string[] =>
-  workspace === "checkout" && codexEditsFreely(agent, permission)
-    ? [CODEX_IN_CHECKOUT]
-    : [];
+): boolean => workspace === "checkout" && codexEditsFreely(agent, permission);
+
+/** What the agent changes without asking only because of where it works, for a place that shows
+ *  it without the permission's own line; empty = nothing. */
+export const checkoutLines = (
+  ...where: Parameters<typeof codexEditsCheckout>
+): string[] => (codexEditsCheckout(...where) ? [CODEX_IN_CHECKOUT_ALONE] : []);
 
 /** What to know before the current checkout is picked; null when there is nothing. */
 export const checkoutWarning = (
@@ -449,7 +455,7 @@ export const checkoutWarning = (
   permission: Permission,
 ): string | null =>
   codexEditsFreely(agent, permission)
-    ? "Codex can change files that start programs there, such as Git hooks in .husky, without asking."
+    ? "Codex edits freely there, including files that start programs, such as Git hooks in .husky."
     : null;
 
 /** Nothing about a branch or the user's files stands beside it: it isn't held to them. In a
@@ -461,11 +467,16 @@ export const FULL_HELP: Record<Isolation, string> = {
   unknown: "It never asks.",
 };
 
-const READ_ONLY: Record<Exclude<Access, "edit">, string> = {
-  research: "Research reads your files and the web. It changes nothing.",
-  plan: "Plan reads your files. It changes nothing.",
+const READS: Record<Exclude<Access, "edit">, string> = {
+  research: "Research reads your files and the web.",
+  plan: "Plan reads your files.",
   unknown: "",
 };
+
+/** An opencode that can't ask runs one turn at a time: its settings and plugins can turn tools
+ *  back on there, so nothing is promised for it. */
+const mayChange = (agent: Agent, approvals: boolean): boolean =>
+  agent === "opencode" && !approvals;
 
 /** What decides, beside the permission, what runs without asking. */
 export interface PermissionPlace {
@@ -485,11 +496,11 @@ export function permissionHelp(
   const lines = HOW_IT_ASKS[permission];
   const cantAsk =
     agent === "codex" && permission === "editFreely" && !approvals;
-  const placed = checkoutLines(agent, permission, workspace);
-  return [
-    cantAsk ? CODEX_CANT_ASK : (lines[agent] ?? lines.others),
-    ...(cantAsk && placed.length === 0 ? [CODEX_UNGUARDED] : placed),
-  ].join(" ");
+  const said = [cantAsk ? CODEX_CANT_ASK : (lines[agent] ?? lines.others)];
+  if (codexEditsCheckout(agent, permission, workspace))
+    said.push(CODEX_IN_CHECKOUT);
+  else if (cantAsk) said.push(CODEX_UNGUARDED);
+  return said.join(" ");
 }
 
 /** A few sentences on what the picks above it mean. */
@@ -501,7 +512,12 @@ export function choicesHelp(
   agent: Agent = "unknown",
   approvals = true,
 ): string {
-  if (access !== "edit") return READ_ONLY[access];
+  if (access !== "edit") {
+    const reads = READS[access];
+    return reads && !mayChange(agent, approvals)
+      ? `${reads} It changes nothing.`
+      : reads;
+  }
   const how = permissionHelp(permission, {
     isolation,
     agent,

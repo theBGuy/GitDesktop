@@ -317,6 +317,7 @@ async fn look_up(repo: &str, filepath: &str) -> AppResult<(LinkFile, Option<Show
     Ok((answer, Some(item)))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

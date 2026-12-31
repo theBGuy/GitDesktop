@@ -2588,6 +2588,7 @@ fn today_civil_days() -> i64 {
     days_from_civil(now.year() as i64, now.month() as i64, now.day() as i64)
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

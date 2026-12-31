@@ -1097,6 +1097,7 @@ pub struct ProviderFeatures {
     pub implemented: Implemented,
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -629,6 +629,7 @@ fn parse_item_node(output: &str) -> AppResult<Option<ProjectItemNode>> {
     Ok(Some(ProjectItemNode { project_id, item }))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -767,6 +767,7 @@ fn names_a_file(path: &str, folders: &HashSet<&str>) -> bool {
             .is_some_and(|(first, _)| folders.contains(first))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

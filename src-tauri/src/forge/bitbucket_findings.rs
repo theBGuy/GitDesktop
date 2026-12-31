@@ -602,6 +602,7 @@ pub async fn commit_findings(repo_path: &str, limit: Option<u32>) -> AppResult<B
     findings_with(&mut get, &base, requested_ref, limit).await
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

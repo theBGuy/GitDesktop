@@ -793,6 +793,8 @@ export function SessionComposer({
             <>
               <LevelMenu
                 value={level}
+                agent={record.agent}
+                approvals={at.capabilities?.approvals}
                 held={movingHold}
                 editHeld={
                   record.workspace.mode === "none" &&

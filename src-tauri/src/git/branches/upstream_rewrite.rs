@@ -1167,6 +1167,7 @@ tokio::task_local! {
     static UPSTREAM_CHECK_HEAD_HOOK: crate::git::commit::PhaseHook;
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -713,6 +713,7 @@ pub async fn github_hosted_image_cancel(request_id: String) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

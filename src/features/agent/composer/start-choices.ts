@@ -324,9 +324,8 @@ function workspaceFor(
 
 /** What a note can be about that has a control of its own on this page, which shows it:
  *  beside the box, except `stopItem` (the conversation), `subagents` (the panel) and
- *  `firstCommand` (a new session's form). A
- *  control that takes another name adds it here, or its note shows twice. `mcp` isn't one:
- *  its control is there only for a repository with servers. */
+ *  `background` (the permission menu). A control that takes another name adds it here, or its
+ *  note shows twice. `mcp` isn't one: its control is there only for a repository with servers. */
 const CONTROL_FEATURES = [
   "attachments",
   "attachments.images",
@@ -337,7 +336,7 @@ const CONTROL_FEATURES = [
   "declineFeedback",
   "stopItem",
   "subagents",
-  "firstCommand",
+  "background",
 ] as const;
 /** An agent can say one sentence under several names. */
 export const eachOnce = (texts: string[]): string[] => [...new Set(texts)];
@@ -345,17 +344,30 @@ export const eachOnce = (texts: string[]): string[] => [...new Set(texts)];
 export type NoteFeature =
   (typeof CONTROL_FEATURES)[number] | "mcp" | Permission;
 
+/** Where notes are read: a permission at Edit (null while none fits), or a session that only
+ *  reads. */
+export type NotesAt = Permission | "reads" | null;
+
+/** What isn't so there. Codex has no sandbox at the loosest permission, and one that only reads
+ *  is set up at once. */
+function untrueAt(at: NotesAt): string[] {
+  if (at === "reads") return ["firstCommand"];
+  return at !== null && isLoosest(at) ? ["offline", "firstCommand"] : [];
+}
+
 /** The notes that no control and no permission on offer shows. An agent can write one
  *  under any name, and some say that commands run unasked, so none is left out.
  *  `showsTools` = the tools' control is on the page, with their note. A look at the models
  *  that still runs is no news: its answer is there within seconds. */
 export function otherNotes(
   capabilities: Capabilities | undefined,
+  at: NotesAt,
   showsTools = false,
 ): string[] {
   const { notes = [], permissions = [], autoPending } = capabilities ?? {};
   const shown: readonly string[] = [
     ...CONTROL_FEATURES,
+    ...untrueAt(at),
     ...permissions,
     ...(autoPending ? ["auto"] : []),
     ...(showsTools ? ["mcp"] : []),
@@ -367,21 +379,26 @@ export function otherNotes(
   );
 }
 
-/** Without what the agent says about Research and Plan, which a start at Edit isn't. */
+const NO_REASON_TO_ASK = ["research", "plan", "firstCommand"];
+
+/** Without what is no reason to ask before a start at Edit: what the agent says about Research
+ *  and Plan, and that its first command is slow. */
 export const aboutEditing = (capabilities: Capabilities): Capabilities => ({
   ...capabilities,
   notes: capabilities.notes.filter(
-    ({ feature }) => feature !== "research" && feature !== "plan",
+    ({ feature }) => !NO_REASON_TO_ASK.includes(feature),
   ),
 });
 
 /** What changes no answer the user gives while the agent edits: what it reports, what it can't
- *  go back to, its other levels. The agent's own notes beside the box say it. */
+ *  go back to, its other levels, how its sandbox works. The agent's own notes say it. */
 const NOT_ABOUT_ANSWERS: ReadonlySet<string> = new Set([
   ...CONTROL_FEATURES,
   ...PERMISSION_ORDER,
   "research",
   "plan",
+  "offline",
+  "firstCommand",
   "live",
   "questions",
   "tasks",
@@ -407,16 +424,6 @@ export const answerNotes = (
       .filter(({ feature }) => !NOT_ABOUT_ANSWERS.has(feature))
       .map(({ text }) => text),
   ]);
-
-/** What a new session's form says at Edit with this permission. Without a sandbox, the first
- *  command is as fast as any. */
-export const startNotes = (
-  capabilities: Capabilities | undefined,
-  permission: Permission,
-): string[] =>
-  isLoosest(permission)
-    ? notesFor(capabilities, permission)
-    : notesFor(capabilities, permission, "firstCommand");
 
 /** The sentences for something this agent can't do, under any of the names given. */
 export function notesFor(

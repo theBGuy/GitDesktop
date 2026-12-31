@@ -1011,6 +1011,7 @@ pub async fn gh_add_issue_to_projects(
     created_from_reply(&reply, "project item", |_| Ok(()))
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

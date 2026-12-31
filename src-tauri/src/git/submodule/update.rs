@@ -915,6 +915,7 @@ tokio::task_local! {
     pub(crate) static LOOK_HOOK: Box<dyn Fn(&str) + Send + Sync>;
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -268,6 +268,25 @@ describe("takesFromField", () => {
     ctrl(field("Outer field"), "g", "KeyG");
     expect(seen).toEqual([false, true]);
   });
+
+  it.each([
+    ["f8", { key: "F8", code: "F8" }, true],
+    ["shift+f10", { key: "F10", code: "F10", shiftKey: true }, false],
+  ])("a field gives up %s: %o", async (binding, init, taken) => {
+    const seen: boolean[] = [];
+    await mount(
+      { "generate-commit-message": binding },
+      <FieldDialog seen={seen} />,
+      binding,
+    );
+    const field = screen.getByRole("textbox", {
+      name: "Outer field",
+      hidden: true,
+    });
+    // fireEvent answers false when a handler prevented the default.
+    expect(fireEvent.keyDown(field, init)).toBe(!taken);
+    expect(seen).toEqual([taken]);
+  });
 });
 
 /** The Task dialog's shape: Generate runs while Describe is filled and no
@@ -302,6 +321,21 @@ describe("a script box under a generator", () => {
     // fireEvent answers false when a handler prevented the default.
     expect(fireEvent.keyDown(content(), { key: "g", code: "KeyG" })).toBe(true);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it("a function key generates from the box, ahead of the editor's own use", async () => {
+    const run = vi.fn();
+    await mount(
+      { "generate-commit-message": "f3" },
+      <Surface run={run} script />,
+      "f3",
+    );
+    expect(content()).toHaveAttribute("data-yields-chord", "f3");
+    Object.defineProperty(content(), "isContentEditable", { value: true });
+    // keyCode: CodeMirror looks its own F3 (find next) up by it.
+    fireEvent.keyDown(content(), { key: "F3", code: "F3", keyCode: 114 });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(searchOpen()).toBe(false);
   });
 
   it("an editing combo binding is never claimed from the box", async () => {

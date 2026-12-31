@@ -168,8 +168,9 @@ fn capabilities(
         permissions.push(Permission::Auto);
     }
     permissions.push(Permission::Full);
-    const OWN_RULES: &str =
-        "Your Claude settings, rules or hooks can let some actions run without asking.";
+    const OWN_RULES: &str = "Claude usually doesn't ask about what your own Claude setup or this repository's already allows.";
+    const OWN_RULES_READING: &str =
+        "Claude doesn't ask about what your own Claude setup already allows.";
     const HOOKS_UNKNOWN: &str =
         "Git couldn't say where this repository's hooks are, so Claude asks before every edit.";
     let notes = [
@@ -177,9 +178,13 @@ fn capabilities(
         (
             access == Access::Research && own_rules,
             "research",
-            OWN_RULES,
+            OWN_RULES_READING,
         ),
-        (access == Access::Plan && own_rules, "plan", OWN_RULES),
+        (
+            access == Access::Plan && own_rules,
+            "plan",
+            OWN_RULES_READING,
+        ),
         (edits && own_rules, "askAll", OWN_RULES),
         (edits && own_rules, "editFreely", OWN_RULES),
         (edits && own_rules && offers_auto, "auto", OWN_RULES),
@@ -379,7 +384,8 @@ fn not_begun(
 }
 
 /// Whether settings outside GitDesktop's hand can skip a question. In a container they are
-/// out of reach, so they count as doing it.
+/// out of reach, so they count as doing it. The repository's count only at Edit: everywhere
+/// else `launch_args` starts Claude with the user's alone.
 async fn has_own_rules(launch: &Launch, settings: &TurnSettings) -> bool {
     if launch.container.is_some() {
         return true;
@@ -392,10 +398,11 @@ async fn has_own_rules(launch: &Launch, settings: &TurnSettings) -> bool {
     let moved = moved.or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR"));
     let user = moved
         .filter(|folder| !folder.is_empty())
-        .map(PathBuf::from)
+        // Claude looks a relative one up from its own folder (measured on 2.1.354).
+        .map(|folder| settings.cwd.join(folder))
         .or_else(|| Some(dirs::home_dir()?.join(".claude")));
-    let cwd = settings.cwd.clone();
-    let search = move || own_rules::may_skip_asking(&cwd, user.as_deref());
+    let cwd = (settings.access == Access::Edit).then(|| settings.cwd.clone());
+    let search = move || own_rules::may_skip_asking(cwd.as_deref(), user.as_deref());
     tokio::task::spawn_blocking(search).await.unwrap_or(true)
 }
 

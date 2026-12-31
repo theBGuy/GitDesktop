@@ -845,6 +845,20 @@ describe("the focus-filter shortcut", () => {
     expect(document.activeElement).toBe(row("src/beta.ts"));
   });
 
+  it("R10g a function key answers from a text field in the row", async () => {
+    const user = userEvent.setup();
+    stored = {
+      ...DEFAULT_SETTINGS,
+      hotkeys: { "focus-filter": "f8" },
+    } as AppSettings;
+    renderRail({ files: THIRTEEN });
+    watchKeys();
+    await focusOn(screen.getByRole("textbox", { name: "Line comment" }));
+    await user.keyboard("{F8}");
+    expect(document.activeElement).toBe(field());
+    expect(lastPrevented("F8")).toBe(true);
+  });
+
   it("R10f answers a shared chord only when the filter is its first holder", async () => {
     const user = userEvent.setup();
     const CHORD = "{Control>}{Shift>}k{/Shift}{/Control}";

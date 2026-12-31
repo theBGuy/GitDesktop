@@ -368,7 +368,7 @@ mod tests {
             "callee respelled",
             clause,
         );
-        let swapped = crate::agent::tests::then_else_swapped(&scan, &open, AGY_ID_COND);
+        let swapped = crate::source_scan::then_else_swapped(&scan, &open, AGY_ID_COND);
         flips(
             &agy_detect_arm,
             &scan,

@@ -1310,6 +1310,7 @@ fn research_run(entry: &Value, mut record: SessionRecord) -> Option<Built> {
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

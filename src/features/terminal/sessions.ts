@@ -2,7 +2,11 @@ import type { FitAddon } from "@xterm/addon-fit";
 import type { ITerminalOptions, Terminal as XTerm } from "@xterm/xterm";
 import { toast } from "sonner";
 import { folderKey } from "@/lib/git/worktree-default-path";
-import { isWindows } from "@/lib/hotkeys/binding";
+import {
+  hasChordModifier,
+  isImeKeydown,
+  isWindows,
+} from "@/lib/hotkeys/binding";
 import {
   type PtyEvent,
   type PtyOpts,
@@ -374,6 +378,19 @@ function fitTo(s: Session, host: HTMLElement): boolean {
   return true;
 }
 
+/** Opens xterm in `host`, and marks F1 to F12 as taken when xterm lets one through:
+ *  after AltGr pressed alone, or an accent key still waiting for its letter, it drops
+ *  the next key, neither sending nor preventing it, and an app shortcut would run on a
+ *  key meant for the program. Shift+F10, which none runs on from here, keeps its menu. */
+function openIn(host: HTMLElement, term: XTerm): void {
+  term.open(host);
+  term.element?.addEventListener("keydown", (e) => {
+    if (isImeKeydown(e) || hasChordModifier(e)) return;
+    if (/^F(?:[1-9]|1[0-2])$/.test(e.key) && !(e.shiftKey && e.key === "F10"))
+      e.preventDefault();
+  });
+}
+
 /** Puts the session's one element into the attach's host. FitAddon sizes to
  *  the element's parent, so the host holds it directly; xterm's `open` runs
  *  once per instance (a second call never re-parents). */
@@ -381,7 +398,7 @@ function place(s: Session, a: Attach): void {
   const term = s.term;
   if (!term) return;
   const el = term.element;
-  if (!el) term.open(a.host);
+  if (!el) openIn(a.host, term);
   else if (el.parentElement !== a.host) a.host.appendChild(el);
   a.ro = new ResizeObserver(() => {
     if (term.element?.parentElement === a.host) fitTo(s, a.host);

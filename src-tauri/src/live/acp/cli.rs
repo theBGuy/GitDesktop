@@ -286,7 +286,7 @@ impl Cli {
             }
             // Full access asks nothing that either could answer. Antigravity asks all the same.
             for permission in ["askAll", "editFreely"] {
-                say(permission, "{CLI}'s saved approvals or this repository's hooks can let some actions run without asking.");
+                say(permission, "{CLI} doesn't ask about what your saved approvals or this repository's hooks allow.");
             }
             // Measured: one in a new `.mcp.json` starts in the same turn.
             say(

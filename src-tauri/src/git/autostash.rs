@@ -1790,6 +1790,7 @@ fn dropped_sha(text: &str) -> Option<String> {
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

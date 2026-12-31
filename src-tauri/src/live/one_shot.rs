@@ -30,6 +30,7 @@ use crate::agent::{
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::state::AppState;
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 
@@ -1176,8 +1177,7 @@ fn theirs(agent: Agent, container: bool) -> Option<&'static str> {
     }
 }
 
-/// What the user's or the repository's own files can let through and what a session can read, in
-/// the live drivers' words.
+/// What the user's or the repository's own files can let through and what a session can read.
 fn own_rules(
     agent: Agent,
     container: bool,
@@ -1193,11 +1193,11 @@ fn own_rules(
         Access::Unknown => return None,
     };
     let text = match (agent, access) {
-        (Agent::Codex, Access::Edit) => "Codex rules and hooks can let a command run without asking and outside the sandbox.",
-        (Agent::Codex, _) => "Codex rules can let a command run without asking and outside the sandbox. Codex can read files outside this repository.",
+        (Agent::Codex, Access::Edit) => "Commands that Codex rules or hooks allow can run outside the sandbox.",
+        (Agent::Codex, _) => "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
         // Never asks is all it has for edits.
-        (Agent::Opencode, Access::Research | Access::Plan) => "opencode plugins or settings of yours or of this repository can let some actions run without asking.",
+        (Agent::Opencode, Access::Research | Access::Plan) => "opencode's settings and plugins, yours or this repository's, can allow more than reading.",
         _ => return None,
     };
     Some((level, text))
@@ -1209,7 +1209,7 @@ fn how_it_runs(agent: Agent, container: bool, edits: bool, windows: bool) -> Str
     let name = name_of(agent);
     match (edits, agent, container) {
         (false, ..) => format!("{name} can't ask here, so a step this session doesn't allow is refused."),
-        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. To let a command go online, you need a live session, where Codex can ask you first.".into(),
+        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some programs, such as Node, can still connect. To let a command go online, you need a live session, where Codex can ask you first.".into(),
         (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. To let a command go online, you need a live session, where Codex can ask you first.".into(),
         (true, ..) => {
             format!("{name} can't ask here, so it runs every command and edit without asking.")
