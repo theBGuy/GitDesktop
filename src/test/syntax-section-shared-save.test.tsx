@@ -15,6 +15,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { diffLang } from "@/features/diff/diff-lang";
 import { SyntaxSection } from "@/features/settings/SyntaxSection";
 import { settingsFormOpts } from "@/features/settings/settings-form";
 import { useAppForm } from "@/lib/form";
@@ -479,6 +480,8 @@ describe("two changes to the repository's file at once", () => {
 
 const NOT_JSON =
   "GitDesktop didn't change .gitdesktop/syntax.json: it isn't valid JSON. Fix the file, then try again.";
+const NOT_VALID =
+  "GitDesktop didn't change .gitdesktop/syntax.json: a mapping or a language in it isn't valid. Fix the file, then try again.";
 const NO_SETTINGS =
   "GitDesktop didn't change .gitdesktop/syntax.json: it doesn't hold syntax settings. Fix the file, then try again.";
 
@@ -537,14 +540,11 @@ describe("a file with a wrong type in it", () => {
   });
 
   it.each([
-    ["a mapping", { syntaxMap: { nim: "python", nip: { id: "nip" } } }],
     ["a list of mappings", { syntaxMap: ["python"] }],
     ["text for the mappings", { syntaxMap: "nim" }],
     ["customLanguages", { customLanguages: { nip: NIP } }],
     ["text for customLanguages", { customLanguages: "nip" }],
-    ["a language", { customLanguages: [NIP, null] }],
     ["a language's id", nip({ id: 5 })],
-    ["a language's name", nip({ name: { en: "Nip" } })],
   ])("shows as empty and is never replaced: %s", async (_, config) => {
     for (const mark of ["", MARK]) {
       const text = mark + JSON.stringify(config);
@@ -553,7 +553,7 @@ describe("a file with a wrong type in it", () => {
       // What every diff reads.
       expect(mergeSyntax(loaded, EMPTY_SYNTAX)).toEqual(EMPTY_SYNTAX);
       await expect(saveSharedSyntax("/repo", (c) => c)).rejects.toThrow(
-        NO_SETTINGS,
+        NOT_VALID,
       );
       expect(writeRepoSyntax).not.toHaveBeenCalled();
       expect(disk["/repo"]).toBe(text);
@@ -562,6 +562,83 @@ describe("a file with a wrong type in it", () => {
     await act(() => new Promise((r) => setTimeout(r, 20)));
     expect(screen.getByText("No mappings yet. Add one below.")).toBeVisible();
   });
+
+  const right = { ...NIP, id: "right", name: "Right" };
+  const { name: _name, ...nameless } = NIP;
+  it.each<[string, object, SyntaxConfig]>([
+    [
+      "a mapping between two right ones",
+      { syntaxMap: { nim: "python", abc: 5, x: "go" } },
+      { syntaxMap: { nim: "python", x: "go" }, customLanguages: [] },
+    ],
+    [
+      "a language between two right ones",
+      { customLanguages: [NIP, null, right] },
+      { syntaxMap: {}, customLanguages: [NIP, right] },
+    ],
+    [
+      "a language's id beside a right one",
+      {
+        syntaxMap: { nim: "python" },
+        customLanguages: [{ ...NIP, id: 5 }, right],
+      },
+      { syntaxMap: { nim: "python" }, customLanguages: [right] },
+    ],
+    [
+      "a language's name beside a right one",
+      {
+        syntaxMap: { nip: "nip" },
+        customLanguages: [right, { ...NIP, name: { en: "Nip" } }],
+      },
+      {
+        syntaxMap: { nip: "nip" },
+        customLanguages: [right, nameless as typeof NIP],
+      },
+    ],
+    [
+      "the mappings beside a right language",
+      { syntaxMap: ["python"], customLanguages: [NIP] },
+      { syntaxMap: {}, customLanguages: [NIP] },
+    ],
+    [
+      "customLanguages beside a right mapping",
+      { syntaxMap: { nim: "python" }, customLanguages: "nip" },
+      { syntaxMap: { nim: "python" }, customLanguages: [] },
+    ],
+  ])(
+    "costs only that, and holds a save until repaired: %s",
+    async (_, config, kept) => {
+      const text = JSON.stringify(config);
+      disk["/repo"] = text;
+      // What every diff reads.
+      const inForce = mergeSyntax(
+        await loadSharedSyntax("/repo"),
+        EMPTY_SYNTAX,
+      );
+      expect(inForce).toEqual(kept);
+      for (const [ext, lang] of Object.entries(kept.syntaxMap))
+        expect(diffLang(`f.${ext}`, inForce.syntaxMap)).toBe(lang);
+
+      const user = await show("This repository");
+      await typeMapping(user);
+      await user.click(addButton());
+      // Lands a write if there is one.
+      await answer("land");
+      expect(vi.mocked(toastError).mock.calls).toEqual([
+        [new Error(NOT_VALID)],
+      ]);
+      expect(writeRepoSyntax).not.toHaveBeenCalled();
+      expect(disk["/repo"]).toBe(text);
+
+      disk["/repo"] = JSON.stringify(kept);
+      await user.click(addButton());
+      await answer("land");
+      expect(onDisk()).toEqual({
+        ...kept,
+        syntaxMap: { ...kept.syntaxMap, dbj: "javascript" },
+      });
+    },
+  );
 
   it.each([
     ["keywords", nip({ keywords: 5 })],

@@ -154,12 +154,21 @@ function withOwnIds(protections: BranchProtection[]): BranchProtection[] {
   });
 }
 
+const isText = (value: unknown) => typeof value === "string";
+const asText = (value: unknown) => (typeof value === "string" ? value : "");
+const isPlainObject = (value: unknown) =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** The rules in the file's text; no file and a blank one hold none. Any other text
- *  that isn't rules throws: read as "no rules", the next save would erase it. */
-function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
+ *  that isn't rules throws: read as "no rules", the next save would erase it.
+ *  `hasInvalid`: it holds a pattern or a protection that a save would erase. */
+function parseSharedBranchRules(raw: string | null): {
+  rules: BranchRulesConfig;
+  hasInvalid: boolean;
+} {
   // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
   const text = raw?.replace(/^\uFEFF/, "");
-  if (!text?.trim()) return EMPTY_BRANCH_RULES;
+  if (!text?.trim()) return { rules: EMPTY_BRANCH_RULES, hasInvalid: false };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -170,28 +179,35 @@ function parseSharedBranchRules(raw: string | null): BranchRulesConfig {
     );
   }
   try {
-    if (typeof parsed === "object" && parsed && !Array.isArray(parsed)) {
+    if (isPlainObject(parsed)) {
       const read = normalizeBranchRules(parsed);
-      const naming = { ...read.naming };
-      // A hint is only shown, and a pattern counts only with naming on: refusing the
-      // file for either would leave its protections out of force.
-      if (typeof naming.hint !== "string") naming.hint = "";
-      if (!naming.enabled && typeof naming.pattern !== "string")
-        naming.pattern = "";
+      const { naming, protections } = read;
+      const file = parsed as { protections?: unknown[] | null };
       const rules = {
         ...read,
-        naming,
-        protections: withOwnIds(read.protections),
-      };
-      // Every reader trims these, so one that isn't text would throw there.
-      const texts: unknown[] = [
-        naming.pattern,
-        ...rules.protections.map((p) => p.pattern),
-      ];
-      if (texts.every((text) => typeof text === "string"))
+        // Every reader trims these texts, so another type would throw there. Refusing
+        // the file for one would leave its other rules out of force.
+        naming: {
+          ...naming,
+          // On without a pattern, it would still win over the personal name rule.
+          enabled: isText(naming.pattern) && naming.enabled,
+          pattern: asText(naming.pattern),
+          hint: asText(naming.hint),
+        },
+        protections: withOwnIds(
+          protections.map((p) => ({ ...p, pattern: asText(p.pattern) })),
+        ),
         // The delete-after-merge start is personal only, so a hand-edited shared
         // value never reaches the Shared draft.
-        return { ...rules, deleteHeadAfterMerge: false };
+        deleteHeadAfterMerge: false,
+      };
+      return {
+        rules,
+        hasInvalid:
+          (naming.enabled && !isText(naming.pattern)) ||
+          !protections.every((p) => isText(p.pattern)) ||
+          !(file.protections ?? []).every(isPlainObject),
+      };
     }
   } catch {
     // Refused below, like any other shape.
@@ -216,11 +232,11 @@ export function comparableRules(config: BranchRulesConfig): string {
 }
 
 /** The repo's committed rules. Throws {@link SharedBranchRulesError} for a file that
- *  holds something else. */
+ *  holds something else; a pattern or a protection that isn't valid costs only itself. */
 export async function loadSharedBranchRules(
   repo: string,
 ): Promise<BranchRulesConfig> {
-  return parseSharedBranchRules(await readRepoBranchRules(repo));
+  return parseSharedBranchRules(await readRepoBranchRules(repo)).rules;
 }
 
 /** Replaces the committed file with `config`, but only while it still holds `shown`,
@@ -231,7 +247,15 @@ export async function saveSharedBranchRules(
   config: BranchRulesConfig,
   shown: BranchRulesConfig,
 ): Promise<void> {
-  const current = parseSharedBranchRules(await readRepoBranchRules(repo));
+  const { rules: current, hasInvalid } = parseSharedBranchRules(
+    await readRepoBranchRules(repo),
+  );
+  // The dialog shows an empty one, which would replace what somebody wrote.
+  if (hasInvalid)
+    throw new SharedBranchRulesError(
+      `a pattern or a protection in ${SHARED_FILE} isn't valid`,
+      FIX_FILE,
+    );
   if (comparableRules(current) !== comparableRules(shown))
     throw new SharedBranchRulesError(
       `${SHARED_FILE} doesn't match the rules you started from`,

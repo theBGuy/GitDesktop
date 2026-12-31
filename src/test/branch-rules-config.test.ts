@@ -117,6 +117,8 @@ describe("saveSharedBranchRules over the file as it is now", () => {
   const MARK = String.fromCharCode(0xfeff);
   const INVALID = ".gitdesktop/branch-rules.json isn't valid JSON";
   const NO_RULES = ".gitdesktop/branch-rules.json doesn't hold branch rules";
+  const NOT_VALID =
+    "a pattern or a protection in .gitdesktop/branch-rules.json isn't valid";
   const FIX =
     "GitDesktop left the file as it is. Fix it, then open Branch rules again.";
 
@@ -132,21 +134,6 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     ["a string", '"text"', NO_RULES],
     ["protections of another shape", '{"protections":{}}', NO_RULES],
     ["a null protection", '{"protections":[null]}', NO_RULES],
-    [
-      "a number for the pattern that new names must match",
-      '{"naming":{"enabled":true,"pattern":5}}',
-      NO_RULES,
-    ],
-    [
-      "null for the pattern that new names must match",
-      '{"naming":{"enabled":true,"pattern":null}}',
-      NO_RULES,
-    ],
-    [
-      "a list for a protection's pattern",
-      '{"protections":[{"pattern":"main"},{"pattern":["dev"]}]}',
-      NO_RULES,
-    ],
   ])("refuses %s, on a load and on a save", async (_label, raw, message) => {
     for (const text of [raw, MARK + raw]) {
       vi.mocked(readRepoBranchRules).mockResolvedValue(text);
@@ -162,6 +149,58 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     }
     expect(writeRepoBranchRules).not.toHaveBeenCalled();
   });
+
+  const release = { ...rule, id: "r", pattern: "release" };
+  const EMPTY_ROW = {
+    pattern: "",
+    blockDeletion: false,
+    blockForcePush: false,
+    requirePr: false,
+    allowedMergeMethods: ["merge", "squash", "rebase"],
+  };
+  it.each([
+    [
+      "a number for the pattern that new names must match",
+      { naming: { ...RULES.naming, pattern: 5 } },
+      { naming: { ...RULES.naming, enabled: false, pattern: "" } },
+    ],
+    [
+      "null for the pattern that new names must match",
+      { naming: { ...RULES.naming, pattern: null } },
+      { naming: { ...RULES.naming, enabled: false, pattern: "" } },
+    ],
+    [
+      "a list for a protection's pattern",
+      { protections: [rule, { ...rule, id: "b", pattern: ["dev"] }, release] },
+      { protections: [rule, { ...rule, id: "b", pattern: "" }, release] },
+    ],
+    ...["main", 5, true, []].map((entry): [string, object, object] => [
+      `${JSON.stringify(entry)} in place of a protection`,
+      { protections: [entry, release] },
+      { protections: [{ ...EMPTY_ROW, id: expect.any(String) }, release] },
+    ]),
+  ])(
+    "loads the rules beside %s, but refuses a save",
+    async (_label, change, healed) => {
+      const raw = JSON.stringify({ ...RULES, ...change });
+      for (const text of [raw, MARK + raw]) {
+        vi.mocked(readRepoBranchRules).mockResolvedValue(text);
+        const loaded = await loadSharedBranchRules("C:/repo");
+        expect(loaded).toEqual({ ...shown, ...healed });
+        // Shown as loaded, and as empty.
+        for (const before of [loaded, EMPTY_BRANCH_RULES]) {
+          const error = await saveSharedBranchRules(
+            "C:/repo",
+            NEXT,
+            before,
+          ).catch((e: unknown) => e);
+          expect(error).toBeInstanceOf(SharedBranchRulesError);
+          expect(error).toMatchObject({ message: NOT_VALID, nextStep: FIX });
+        }
+      }
+      expect(writeRepoBranchRules).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     [

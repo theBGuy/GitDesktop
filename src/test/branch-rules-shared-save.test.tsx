@@ -68,6 +68,11 @@ const NOT_JSON = {
   description:
     "GitDesktop left the file as it is. Fix it, then open Branch rules again.",
 };
+const NOT_VALID = {
+  title:
+    "Couldn't save shared branch rules: a pattern or a protection in .gitdesktop/branch-rules.json isn't valid",
+  description: NOT_JSON.description,
+};
 const MISMATCH = {
   title:
     "Couldn't save shared branch rules: .gitdesktop/branch-rules.json doesn't match the rules you started from",
@@ -848,6 +853,168 @@ describe.each(UNSEEDED)(
   },
 );
 
+/** The Personal tab's first read, in the two states that seed no draft. */
+const PERSONAL_UNSEEDED: [string, () => void][] = [
+  [
+    "still waits for its rules",
+    () =>
+      vi.mocked(loadBranchRules).mockImplementation(() => new Promise(nothing)),
+  ],
+  [
+    "can't read its rules",
+    () => vi.mocked(loadBranchRules).mockRejectedValue(new Error("Locked")),
+  ],
+];
+
+describe("a save that lands behind a tab without rules", () => {
+  /** The saves that still run, oldest first. */
+  let land: (() => void)[];
+  beforeEach(() => {
+    land = [];
+    vi.mocked(writeRepoBranchRules).mockImplementation(
+      (repo, contents) =>
+        new Promise<void>((resolve) => {
+          land.push(() => {
+            if (repo === OTHER) otherDisk = contents;
+            else disk = contents;
+            resolve();
+          });
+        }),
+    );
+    vi.mocked(saveBranchRules).mockImplementation(
+      (_repo, config) =>
+        new Promise<void>((resolve) => {
+          land.push(() => {
+            vi.mocked(loadBranchRules).mockResolvedValue(config);
+            resolve();
+          });
+        }),
+    );
+  });
+  const showPersonal = (user: User) =>
+    user.click(screen.getByRole("button", { name: "Personal" }));
+  /** Lands save number `nth`, with the re-read that follows it. */
+  async function landSave(nth: number) {
+    await waitFor(() => expect(land).toHaveLength(nth));
+    await act(async () => land[nth - 1]());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(nth));
+    await settle();
+  }
+  /** Starts the save of a promotion branch on the Shared tab. */
+  async function startShared(arrange: () => void = nothing) {
+    arrange();
+    const user = userEvent.setup();
+    const page = mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    await promote(user, "staging");
+    await save(user);
+    await waitFor(() => expect(land).toHaveLength(1));
+    return { user, page };
+  }
+
+  describe.each(PERSONAL_UNSEEDED)(
+    "a Personal tab that %s",
+    (_label, arrange) => {
+      it.each([
+        ["unchanged", ["staging"]],
+        ["changed", ["staging", "live"]],
+      ])(
+        "leaves the %s draft ready for the next save",
+        async (_state, kept) => {
+          const { user } = await startShared(arrange);
+          for (const name of kept.slice(1)) await promote(user, name);
+          await showPersonal(user);
+          expect(screen.queryByText("After merging")).toBeNull();
+          await landSave(1);
+          expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+          await showShared(user);
+          await waitFor(() => expect(promotions()).toEqual(kept));
+          await promote(user, "qa");
+          await save(user);
+          await landSave(2);
+          expect(screen.queryByRole("dialog")).toBeNull();
+          expect(onDisk().promotionBranches).toEqual([...kept, "qa"]);
+          expect(toast.error).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it.each([
+    ["nobody touched", ""],
+    ["got an edit that was undone", "x{Backspace}"],
+  ])("a draft that %s follows the file on return", async (_label, keys) => {
+    const { user } = await startShared(PERSONAL_UNSEEDED[0][1]);
+    if (keys) await user.type(screen.getByPlaceholderText("staging"), keys);
+    await showPersonal(user);
+    await landSave(1);
+    const { promotionBranches } = onDisk();
+    disk = JSON.stringify({ ...JSON.parse(REPAIRED), promotionBranches });
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
+    expect(promotions()).toEqual(["staging"]);
+    expect(held()).toBe(true);
+  });
+
+  it.each(UNSEEDED)(
+    "a personal draft follows its rules after a Shared tab that %s",
+    async (_label, arrange, shows) => {
+      arrange();
+      const user = userEvent.setup();
+      mount();
+      await screen.findByText(/^No protected branches/);
+      await promote(user, "staging");
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(land).toHaveLength(1));
+      await showShared(user);
+      await shows();
+      await landSave(1);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      await showPersonal(user);
+      await waitFor(() => expect(promotions()).toEqual(["staging"]));
+
+      vi.mocked(loadBranchRules).mockResolvedValue({
+        ...EMPTY_BRANCH_RULES,
+        promotionBranches: ["staging", "qa"],
+      });
+      await act(() =>
+        client.invalidateQueries({
+          queryKey: branchRulesOptions(REPO).queryKey,
+        }),
+      );
+      await waitFor(() => expect(promotions()).toEqual(["staging", "qa"]));
+    },
+  );
+
+  it("leaves another repository's draft on its own rules", async () => {
+    otherDisk = fileWith(protection("trunk", "t"));
+    const { user, page } = await startShared();
+    // The store still names the first repository, so only the session tells them apart.
+    page.rerender(<Harness repo={OTHER} />);
+    await waitFor(() => expect(patterns()).toEqual(["trunk"]));
+    await promote(user, "live");
+    await landSave(1);
+
+    await save(user);
+    await landSave(2);
+    expect(JSON.parse(otherDisk ?? "null")).toMatchObject({
+      protections: [{ pattern: "trunk" }],
+      promotionBranches: ["live"],
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("closes nothing once the app shows another repository", async () => {
+    await startShared();
+    // The store moves first; the dialog's own repository follows with the render.
+    act(() => useUiStore.setState({ repoPath: OTHER, repoName: "other" }));
+    await landSave(1);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+});
+
 it("a save that lands after a repository switch leaves the dialog open", async () => {
   const land: (() => void)[] = [];
   vi.mocked(writeRepoBranchRules).mockImplementation(
@@ -1133,8 +1300,6 @@ describe("a shared file that can't be read as rules", () => {
   });
 
   it.each([
-    ["naming.pattern", '{"naming":{"enabled":true,"pattern":5}}'],
-    ["a protection's pattern", '{"protections":[{"pattern":["main"]}]}'],
     ["protections", '{"protections":{"pattern":"main"}}'],
     ["a protection", '{"protections":[null]}'],
   ])("stands in for the form over a wrong type in %s", async (_label, raw) => {
@@ -1148,6 +1313,101 @@ describe("a shared file that can't be read as rules", () => {
     const { config } = effectiveBranchRulesNow(client, REPO);
     expect(namingRequirement(config)).toBeNull();
     expect(isDeletionBlocked(config, "main")).toBe(false);
+  });
+
+  const blocked = (pattern: unknown) => ({ pattern, blockDeletion: true });
+  it.each([
+    [
+      "a number for the name pattern",
+      {
+        naming: { enabled: true, pattern: 5 },
+        protections: [blocked("release")],
+      },
+      ["release"],
+    ],
+    [
+      "a list before a valid pattern",
+      { protections: [blocked(["main"]), blocked("release")] },
+      ["", "release"],
+    ],
+    [
+      "a number after a valid pattern",
+      { protections: [blocked("release"), blocked(5)] },
+      ["release", ""],
+    ],
+    [
+      "text in place of a protection",
+      { protections: ["main", blocked("release")] },
+      ["", "release"],
+    ],
+  ])("keeps the other rules in force over %s", async (_label, file, rows) => {
+    const raw = JSON.stringify(file);
+    disk = raw;
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(rows));
+    expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+    const { config } = effectiveBranchRulesNow(client, REPO);
+    expect(isDeletionBlocked(config, "release")).toBe(true);
+    expect(isDeletionBlocked(config, "main")).toBe(false);
+    expect(namingRequirement(config)).toBeNull();
+
+    await promote(user, "staging");
+    await save(user);
+    await expectRefused(1, NOT_VALID);
+    expect(disk).toBe(raw);
+
+    await close(user);
+    await reopen(user);
+    await waitFor(() => expect(patterns()).toEqual(rows));
+    // An untouched draft follows the repaired file, and saves again.
+    disk = REPAIRED;
+    await reread();
+    await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
+    await promote(user, "qa");
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onDisk().promotionBranches).toEqual(["qa"]);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the personal name rule in force over a broken shared pattern", async () => {
+    vi.mocked(loadBranchRules).mockResolvedValue({
+      ...EMPTY_BRANCH_RULES,
+      naming: { enabled: true, pattern: "feature/*", hint: "" },
+    });
+    const required = async (pattern: unknown) => {
+      disk = JSON.stringify({ naming: { enabled: true, pattern } });
+      await client.fetchQuery(branchRulesOptions(REPO));
+      await client.fetchQuery({
+        ...sharedBranchRulesOptions(REPO),
+        staleTime: 0,
+      });
+      return namingRequirement(effectiveBranchRulesNow(client, REPO).config);
+    };
+    expect(await required(5)).toBe('Branch names must match "feature/*"');
+    // An empty one is the file's own choice, and still wins.
+    expect(await required("")).toBeNull();
+  });
+
+  it.each([
+    [
+      "a number for the name pattern and the hint, with naming off",
+      {
+        naming: { enabled: false, pattern: 5, hint: 5 },
+        protections: [blocked("release")],
+      },
+    ],
+    [
+      "null for a protection's pattern",
+      { protections: [blocked(null), blocked("release")] },
+    ],
+  ])("blocks a deletion on a first read beside %s", async (_label, file) => {
+    disk = JSON.stringify(file);
+    await client.fetchQuery(sharedBranchRulesOptions(REPO));
+    const { config } = effectiveBranchRulesNow(client, REPO);
+    expect(isDeletionBlocked(config, "release")).toBe(true);
   });
 
   it("leaves the rules read before in force", async () => {

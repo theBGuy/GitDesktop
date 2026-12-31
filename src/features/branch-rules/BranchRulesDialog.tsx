@@ -117,7 +117,7 @@ export function BranchRulesDialog({
     setShown(active.data);
   }
   // Open-session token, one for each seeded draft. A tab without rules seeds none, so
-  // the draft outlives a visit there, and `draftAsked` compares the selection as well.
+  // the draft outlives a visit there; `draftAsked` tells "there" from "on screen".
   // Dropped only in `!open`, never by a cleanup, which an `<Activity>` hide runs.
   const session = useRef<object | null>(null);
   const sessionFor = useRef<string | null>(null);
@@ -137,13 +137,12 @@ export function BranchRulesDialog({
   const latestDraft = useLatestRef(draft);
 
   /** Called as a save or an import starts. What it returns says whether the draft that
-   *  asked is still there and on screen. */
+   *  asked is still there, and whether it is on screen too. */
   function draftAsked() {
     const asked = session.current;
-    return () =>
-      asked !== null &&
-      session.current === asked &&
-      selected.current === seedFor;
+    const stillThere = () => asked !== null && session.current === asked;
+    const stillShown = () => stillThere() && selected.current === seedFor;
+    return { stillThere, stillShown };
   }
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(active.data ?? null);
@@ -247,7 +246,7 @@ export function BranchRulesDialog({
   // for the user to review and save. Read-only against GitHub. An answer that
   // comes after the user left that draft is dropped, a failure included.
   async function importFromGitHub() {
-    const stillShown = draftAsked();
+    const { stillShown } = draftAsked();
     setImporting(true);
     try {
       const mapped = githubProtectionsToRules(
@@ -280,7 +279,7 @@ export function BranchRulesDialog({
     // went, and a save landing after a repo switch must not close the next
     // repo's dialog (RepositoryView is one instance across switches).
     const savedFor = repoPath;
-    const stillShown = draftAsked();
+    const { stillThere, stillShown } = draftAsked();
     const savedShared = scope === "shared";
     try {
       await (savedShared
@@ -304,11 +303,13 @@ export function BranchRulesDialog({
         ? "Saved to .gitdesktop/branch-rules.json — commit it to share with your team"
         : "Branch rules saved",
     );
-    if (useUiStore.getState().repoPath !== savedFor || !stillShown()) return;
-    // What changed while the save ran stays, as an edit of the rules it saved.
-    if (JSON.stringify(latestDraft.current) !== JSON.stringify(draft))
-      setShown(draft);
-    else onOpenChange(false);
+    if (useUiStore.getState().repoPath !== savedFor || !stillThere()) return;
+    const now = latestDraft.current;
+    const changed = JSON.stringify(now) !== JSON.stringify(draft);
+    if (!changed && stillShown()) onOpenChange(false);
+    // The draft stays, behind another tab too: what changed while the save ran is an
+    // edit of the rules it saved, and an unchanged draft follows the file again.
+    else setShown(changed ? draft : now);
   }
 
   const promotionBranches = draft.promotionBranches;

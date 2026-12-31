@@ -393,14 +393,23 @@ function draftAskedProblems(text) {
   const body = functionBody(masked, "draftAsked");
   const code = body ? masked.slice(body[0], body[1]) : "";
   if (
-    !/const asked = session\.current;\s*return \(\) =>\s*asked !== null &&\s*session\.current === asked &&/.test(
+    !/const asked = session\.current;\s*const stillThere = \(\) => asked !== null && session\.current === asked;/.test(
       code,
     )
   )
     problems.push("an answer isn't tied to the session that asked");
-  if (!/&&\s*selected\.current === seedFor;/.test(code))
+  if (
+    !/const stillShown = \(\) => stillThere\(\) && selected\.current === seedFor;\s*return \{ stillThere, stillShown \};/.test(
+      code,
+    )
+  )
     problems.push("an answer isn't tied to the selection that asked");
-  if ((masked.match(/const stillShown = draftAsked\(\);/g) ?? []).length !== 2)
+  if (
+    !/const \{ stillShown \} = draftAsked\(\);\s*setImporting\(true\);/.test(
+      masked,
+    ) ||
+    !/const \{ stillThere, stillShown \} = draftAsked\(\);/.test(masked)
+  )
     problems.push("a save or an import doesn't ask for its draft");
   if ((masked.match(/\bstillShown\(\)/g) ?? []).length !== 4)
     problems.push("an answer acts without asking for its draft");
@@ -408,8 +417,8 @@ function draftAskedProblems(text) {
 }
 
 /** Problems with BranchRules' reseed, `[]` when pinned: only it, during render, gives
- *  the draft and the shown rules the active scope's data, and never over an edit. The
- *  shown rules move once more, to a landed save's own when the draft changed under it. */
+ *  the draft and the shown rules the active scope's data, never over an edit. A landed
+ *  save alone moves the shown rules too, while its draft is there and doesn't close. */
 function reseedProblems(text) {
   const masked = maskNonCode(text, true);
   const component = functionBody(masked, "BranchRulesDialog");
@@ -425,8 +434,7 @@ function reseedProblems(text) {
     if (OPEN.has(masked[i])) depth++;
     else if (CLOSE.has(masked[i])) depth--;
   }
-  if (depth !== 0)
-    problems.push("the reseed no longer runs during render");
+  if (depth !== 0) problems.push("the reseed no longer runs during render");
   if (
     !/const \[seededFor, setSeededFor\] = useState<string \| null>\(null\);/.test(
       masked,
@@ -444,12 +452,12 @@ function reseedProblems(text) {
   if ((masked.match(/\bsetDraft\(active\.data\)/g) ?? []).length !== 1)
     problems.push("the draft takes the scope's data somewhere else too");
   if (
-    !/if \(useUiStore\.getState\(\)\.repoPath !== savedFor \|\| !stillShown\(\)\) return;\s*if \(JSON\.stringify\(latestDraft\.current\) !== JSON\.stringify\(draft\)\)\s*setShown\(draft\);\s*else onOpenChange\(false\);/.test(
+    !/if \(useUiStore\.getState\(\)\.repoPath !== savedFor \|\| !stillThere\(\)\) return;\s*const now = latestDraft\.current;\s*const changed = JSON\.stringify\(now\) !== JSON\.stringify\(draft\);\s*if \(!changed && stillShown\(\)\) onOpenChange\(false\);\s*else setShown\(changed \? draft : now\);/.test(
       masked,
     ) ||
     !/const latestDraft = useLatestRef\(draft\);/.test(masked)
   )
-    problems.push("a landed save drops what changed under it");
+    problems.push("a landed save lost its shape");
   if ((masked.match(/\bsetShown\(/g) ?? []).length !== 2)
     problems.push("the shown rules move without the draft");
   return problems;
@@ -700,12 +708,15 @@ test("both rules dialogs title their failed saves by what survived", () => {
       "description: open ? nextStep",
     ),
     // An answer tied to the session alone, to the selection alone, or to neither.
-    once("      session.current === asked &&\n", ""),
-    once(" &&\n      selected.current === seedFor;", ";"),
+    once(" && session.current === asked;", ";"),
+    once("stillThere() && selected.current === seedFor", "stillThere()"),
+    once(
+      "stillThere() && selected.current === seedFor",
+      "selected.current === seedFor",
+    ),
     once("useLatestRef(seedFor)", "useRef(seedFor)"),
     once("      if (!stillShown()) return;\n", ""),
     once("      if (stillShown()) toastError(e);", "      toastError(e);"),
-    once("!== savedFor || !stillShown()) return;", "!== savedFor) return;"),
     once("          ? e.nextStep\n", "          ? e.message\n"),
     once(
       '          : "Your changes are still here',
@@ -751,15 +762,22 @@ test("BranchRules reseeds a switch and an untouched draft during render", () => 
     // An edited draft following the data, or an untouched one left behind.
     once("(draft === shown && shown !== active.data)", "shown !== active.data"),
     once(" || (draft === shown && shown !== active.data)", ""),
-    // A landed save closing over an edit, never closing, comparing the draft it
-    // sent with itself, or leaving the edit on the rules from before it.
-    once(
-      "    if (JSON.stringify(latestDraft.current)",
-      "    if (false && JSON.stringify(latestDraft.current)",
-    ),
-    once("    else onOpenChange(false);\n", ""),
+    // A landed save acting on another repository or on a draft that is gone, or not
+    // at all while another tab is on screen.
+    once("!== savedFor || !stillThere()) return;", "!== savedFor) return;"),
+    once("useUiStore.getState().repoPath !== savedFor || !still", "!still"),
+    once("!== savedFor || !stillThere()", "!== savedFor || !stillShown()"),
+    // Closing over an edit or another tab, never closing, or comparing the draft it
+    // sent with itself.
+    once("if (!changed && stillShown())", "if (stillShown())"),
+    once("if (!changed && stillShown())", "if (!changed)"),
+    once("if (!changed && stillShown())", "if (false)"),
     once("useLatestRef(draft)", "useRef(draft)"),
-    once("      setShown(draft);\n", "      setShown(shown);\n"),
+    // Leaving the shown rules as they were, taking an edit for them, or taking one
+    // that was undone for an edit.
+    once("    else setShown(changed ? draft : now);\n", ""),
+    once("setShown(changed ? draft : now)", "setShown(now)"),
+    once("setShown(changed ? draft : now)", "setShown(draft)"),
     // The shown rules never taken, or following the query under an open draft.
     once("    setShown(active.data);\n", ""),
     once(
