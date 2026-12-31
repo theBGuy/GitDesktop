@@ -160,10 +160,16 @@ impl<H: Host> Actor<H> {
         let Some(running) = self.turn.as_ref().filter(|turn| turn.takes_events()) else {
             return Ok(());
         };
-        let (id, withheld) = (running.id.clone(), running.withheld);
-        let outlives = running.outlived_others;
-        let says_so = |turn: &Turn| turn.outlived_others;
-        if outlives && !self.turn_record(&id).is_some_and(says_so) {
+        let (withheld, outlives) = (running.withheld, running.outlived_others);
+        let Some(logged) = self.turn_record(&running.id) else {
+            return Ok(());
+        };
+        let is_first = outlives && !logged.outlived_others;
+        if !is_first && logged.withheld == withheld {
+            return Ok(());
+        }
+        let id = running.id.clone();
+        if is_first {
             self.record(SessionEvent::TurnPatched {
                 turn_id: id.clone(),
                 native_id: None,
@@ -702,6 +708,11 @@ pub(super) fn is_running(item: &Item) -> bool {
             ..
         }
     )
+}
+
+/// How a driver takes back words that it had already given.
+pub(super) fn is_taken_back(item: &Item) -> bool {
+    matches!(item, Item::Text { text, r#final: true, .. } if text.is_empty())
 }
 
 /// Nothing more is expected of it, so the log takes it now and not at the turn's end.

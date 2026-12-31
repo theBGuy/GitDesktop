@@ -1512,8 +1512,8 @@ struct Actor<H> {
     /// Steers a hook of the user's refused, as a connection that was given up still had to say.
     /// `give_back` marks them.
     refused: Vec<String>,
-    /// What `drop_events` found of the running turn's work. After a flagged message it says what
-    /// the agent would lose with that turn.
+    /// What `drop_events` found of the running turn: the words on the page that the agent took
+    /// back, and its work. After a flagged message that says what the agent would lose with it.
     did: Vec<DriverEvent>,
     /// What the user allowed for the whole session.
     allowed: Vec<Allowed>,
@@ -1880,7 +1880,8 @@ impl<H: Host> Actor<H> {
     }
 
     fn turn_record(&self, id: &str) -> Option<&Turn> {
-        self.session.turns.iter().find(|turn| turn.id == id)
+        // From the newest on: the running one is looked up with every event.
+        self.session.turns.iter().rfind(|turn| turn.id == id)
     }
 
     fn is_current(&self, turn_id: &str) -> bool {

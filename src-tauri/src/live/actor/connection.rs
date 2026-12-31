@@ -1,5 +1,6 @@
 //! The connection to the agent, and the calls on it: one at a time.
 
+use super::events::is_taken_back;
 use super::moves::is_nothing;
 use super::*;
 
@@ -288,7 +289,7 @@ impl<H: Host> Actor<H> {
 
     /// Gives up what the driver still has to say, but for the words that a hook of the user's or
     /// the agent's safety check refused: told again, they would be refused with every later
-    /// message.
+    /// message. Words on the page that the agent took back go from there too.
     pub(super) fn drop_events(&mut self) {
         let mut left = std::mem::take(&mut self.kept);
         if let Some(mut events) = self.events.take() {
@@ -327,7 +328,9 @@ impl<H: Host> Actor<H> {
                     self.did.push(event);
                 }
                 DriverEvent::Item { ref item } if is_running && !is_in_front => {
-                    if !is_nothing(item) && self.is_of_running(item) {
+                    let is_shown = item.id().is_some_and(|id| self.seen.contains_key(id));
+                    let counts = !is_nothing(item) || (is_shown && is_taken_back(item));
+                    if counts && self.is_of_running(item) {
                         self.did.push(event);
                     }
                 }

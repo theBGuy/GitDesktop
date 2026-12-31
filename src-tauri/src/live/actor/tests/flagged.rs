@@ -1244,6 +1244,87 @@ async fn work_that_nobody_had_heard_of_keeps_the_agents_memory() {
     }
 }
 
+/// Claude goes to another model and takes back what the page already shows, and the connection is
+/// given up before anybody hears of it.
+#[tokio::test]
+async fn words_taken_back_right_before_a_stop_are_gone() {
+    for (in_a_call, is_flagged) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("in a call: {in_a_call}, flagged: {is_flagged}");
+        let rig = Rig::that_goes_back().await;
+        let one = rig.started("one").await;
+        rig.emit(native("c1", false)).await;
+        rig.emit(text("old", "Yes", true)).await;
+        let native_id = "n1".to_string();
+        rig.emit(DriverEvent::NativeTurn { native_id }).await;
+        rig.finish(1).await;
+        if in_a_call {
+            rig.script.hold("startTurn");
+        }
+        rig.send_and_forget("two");
+        let two = rig.asked(2).await;
+        rig.emit(text("h", "Half a pineapple", true)).await;
+        rig.look().await;
+        if !in_a_call {
+            rig.handle.stop().await.unwrap();
+            rig.script.called("interrupt", 1).await;
+            rig.host.armed(Timer::StopGrace).await;
+            rig.look().await;
+        }
+        // The actor doesn't run between these lines.
+        for event in [
+            text("new", "A whole pineapple", true),
+            text("new", "", true),
+            text("old", "", true),
+            text("h", "", true),
+        ] {
+            rig.emit(event).await;
+        }
+        if is_flagged {
+            rig.emit(flagged_now()).await;
+        }
+        match in_a_call {
+            true => rig.handle.stop().await.unwrap(),
+            false => rig.host.fire(Timer::StopGrace).await,
+        }
+        assert_eq!(rig.page.ended(2).await, (Outcome::Stopped, None), "{case}");
+        rig.page.phase(Phase::Idle).await;
+        // They are no work that it would lose with the turn.
+        let expected = match is_flagged {
+            true => memory("c2", &one),
+            false => memory("c1", &two),
+        };
+        assert_eq!(rig.memory(), expected, "{case}");
+        let left = [vec!["Yes".to_string()], vec![String::new()]];
+        let page = Box::new(TestPage::new());
+        let shown = rig.handle.open(99, page).await.unwrap();
+        assert_eq!(said_in(&shown.turns), left, "{case}");
+
+        let rig = rig.over_again().await;
+        assert_eq!(said_in(&rig.logged().turns), left, "{case}");
+        let id = format!("codex-taken-back-{in_a_call}-{is_flagged}");
+        let codex = Script::register(&id);
+        rig.switch_to(&id).await;
+        rig.send_and_forget("three");
+        let Call::StartTurn { text, .. } = codex.called("startTurn", 1).await else {
+            unreachable!()
+        };
+        assert!(text.contains("### Turn 2\nUser: two\n"), "{case}: {text}");
+        is_silent(&text);
+    }
+}
+
+/// The texts of each turn.
+fn said_in(turns: &[Turn]) -> Vec<Vec<String>> {
+    let of_turn = |turn: &Turn| {
+        let said = turn.items.iter().filter_map(|item| match item {
+            Item::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        said.collect()
+    };
+    turns.iter().map(of_turn).collect()
+}
+
 /// A step of an earlier turn's in the background says nothing of this one, and is over by then.
 #[tokio::test]
 async fn an_earlier_turns_step_that_nobody_had_heard_of_stays_unheard() {

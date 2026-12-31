@@ -5900,6 +5900,10 @@ async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
         assert_eq!(again, once_more, "{kind} {model}");
         fake.settings.model = model.into();
         if once_more == Applied::InPart {
+            // Auto with a model that is listed without it is refused in other words.
+            if !model.is_empty() {
+                fake.settings = manual;
+            }
             fake.is_given_up().await;
         } else {
             fake.ask("Hello").await;
@@ -7502,6 +7506,79 @@ fn a_flagged_message_that_names_a_limit_is_no_limit() {
     }
 }
 
+/// A steer that waits behind our turn, which brought `file`. That turn is over, or a Stop took our
+/// message back while Claude worked on another one.
+fn with_a_steer_left(file: &Path, is_stopped: bool) -> (Played, Readable) {
+    let readable = Readable::default();
+    let setup = Setup {
+        readable: readable.clone(),
+        ..setup()
+    };
+    let mut played = Played::new(setup);
+    played.json(init());
+    played.act(&json!({ "do": "turn", "uuid": "u1" }));
+    played.act(&sends("s"));
+    played.mapper.allow_read("s", vec![file.to_path_buf()]);
+    if is_stopped {
+        interrupts(&mut played);
+        played.json(cancelled(&["u1"]));
+    } else {
+        played.json(answers(&["u1"]));
+    }
+    assert!(played.mapper.is_idle());
+    (played, readable)
+}
+
+/// What `events` say, without the notes.
+fn kinds_of(events: &[Value]) -> Vec<&str> {
+    let kinds = events.iter().map(|event| event["kind"].as_str().unwrap());
+    kinds.filter(|kind| *kind != "note").collect()
+}
+
+#[test]
+fn a_refusal_that_names_a_waiting_steer_begins_its_turn() {
+    let file = Path::new("C:/a.zip");
+    for is_cut_off in [false, true] {
+        let (mut played, readable) = with_a_steer_left(file, false);
+        let events = played.json(refuses(json!("s")));
+        assert_eq!(kinds_of(&events), ["turnStarted", "withheld"]);
+        assert_eq!(events[0]["steerIds"], json!(["s"]), "{events:?}");
+        assert!(readable.holds(file), "a second try would need it");
+        if is_cut_off {
+            played.mapper.cut_off();
+        } else {
+            let mut end = ends_declined(json!({}));
+            end["user_message_uuids"] = Value::Null;
+            assert_eq!(kinds_of(&played.json(end)), ["withheld", "turnDone"]);
+            assert_eq!(played.ends()[1].0, Outcome::Failed);
+            assert_eq!(check_turns(&played.log), Ok(2));
+        }
+        assert!(!readable.holds(file), "cut off: {is_cut_off}");
+    }
+}
+
+#[test]
+fn a_refusal_that_names_no_waiting_steer_begins_no_turn() {
+    let (file, none) = (Path::new("C:/a.zip"), [""; 0]);
+    for named in [Value::Null, json!("u1"), json!("other")] {
+        let (mut played, _) = with_a_steer_left(file, false);
+        let events = played.json(refuses(named.clone()));
+        assert_eq!(kinds_of(&events), none, "{named}");
+        assert!(played.mapper.is_idle(), "{named}");
+        // The steer still waits for its own.
+        let events = played.json(asking(&["s"]));
+        assert_eq!(events[0]["steerIds"], json!(["s"]), "{named}");
+    }
+
+    // Claude read it into the turn that the Stop ended.
+    let (mut played, _) = with_a_steer_left(file, true);
+    let events = played.json(refuses(json!("s")));
+    assert_eq!(kinds_of(&events), ["steerRead"]);
+    assert!(played.mapper.is_idle());
+    let last_words = ends_declined(json!({ "user_message_uuids": ["s"] }));
+    assert_eq!(kinds_of(&played.json(last_words)), none);
+}
+
 /// Which message the end of such a turn is known by.
 #[test]
 fn a_flagged_turn_ends_at_the_last_message_claude_showed() {
@@ -7975,22 +8052,29 @@ async fn a_model_without_auto_ends_the_level_until_another_is_picked() {
     let mut again = Fake::with_model("switches-refuses", UNLISTED, freely, version).await;
     again.ask("Hello").await;
 
-    // Its own list says so.
-    let mut fake = Fake::with_model("switches", "fable", auto, version).await;
-    fake.goes_to("claude-haiku-5-5", "haiku").await;
-    fake.settings.model = "haiku".into();
-    let same = fake.settings.clone();
-    for _ in 0..2 {
-        let refused = fake.change(&same).await.unwrap_err();
-        assert_eq!(refused.to_string(), LACKS_AUTO);
-        assert!(fake.claude.is_unsure_of_permission());
+    // Its own list says so, to a change and to a message alike, and neither reaches Claude.
+    for starts in [false, true] {
+        let mut fake = Fake::with_model("switches", "fable", auto, version).await;
+        fake.goes_to("claude-haiku-5-5", "haiku").await;
+        fake.settings.model = "haiku".into();
+        let same = fake.settings.clone();
+        for _ in 0..2 {
+            let refused = match starts {
+                true => fake.turn("Hello", None).await.err(),
+                false => fake.change(&same).await.err(),
+            };
+            let refused = refused.map(|error| error.to_string());
+            assert_eq!(refused.as_deref(), Some(LACKS_AUTO), "starts: {starts}");
+            assert!(fake.claude.is_unsure_of_permission());
+        }
+        fake.settings = fake.at(freely);
+        let stricter = fake.settings.clone();
+        assert_eq!(fake.change(&stricter).await.unwrap(), Applied::Now);
+        assert!(!fake.claude.is_unsure_of_permission());
+        let given = fake.ask("Again").await;
+        assert_eq!(changes_heard(&given), ["rules", "acceptEdits"]);
+        assert_eq!(texts(&given), ["Again"]);
     }
-    fake.settings = fake.at(freely);
-    let stricter = fake.settings.clone();
-    assert_eq!(fake.change(&stricter).await.unwrap(), Applied::Now);
-    assert!(!fake.claude.is_unsure_of_permission());
-    let heard = changes_heard(&fake.ask("Hello").await);
-    assert_eq!(heard, ["rules", "acceptEdits"]);
 }
 
 /// What fails after the switch, before Claude named its mode again, leaves that open.

@@ -719,6 +719,9 @@ impl Live {
         // Before anything is sent: a refused turn changes nothing.
         self.wire.mapper().check_idle()?;
         self.follow_switch();
+        if lacks_auto(&self.models, &settings) {
+            return Err(not_held(settings.permission));
+        }
         let steps = match self.is_known() {
             true => self.steps_to(&settings)?,
             false => None,

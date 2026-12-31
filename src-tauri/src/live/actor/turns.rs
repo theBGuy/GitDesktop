@@ -1,5 +1,6 @@
 //! A turn from its message to its checkpoint.
 
+use super::events::is_taken_back;
 use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
@@ -1065,14 +1066,16 @@ impl<H: Host> Actor<H> {
     /// Ends the running turn, exactly once: its items, `turnEnded`, then its checkpoint.
     pub(super) fn finish(&mut self, end: End) -> AppResult<()> {
         let did = std::mem::take(&mut self.did);
-        let running = self.turn.as_ref().and_then(|turn| turn.withheld);
-        for event in did
-            .into_iter()
-            .filter(|_| running == Some(Withheld::Flagged))
-        {
+        let withheld = self.turn.as_ref().and_then(|turn| turn.withheld);
+        let is_flagged = withheld == Some(Withheld::Flagged);
+        for event in did {
             match event {
-                DriverEvent::Item { item } => self.on_item(item)?,
-                DriverEvent::SteerRead { item_id } => self.read_in_turn(&[item_id])?,
+                DriverEvent::Item { item } if is_flagged || is_taken_back(&item) => {
+                    self.on_item(item)?;
+                }
+                DriverEvent::SteerRead { item_id } if is_flagged => {
+                    self.read_in_turn(&[item_id])?;
+                }
                 _ => {}
             }
         }

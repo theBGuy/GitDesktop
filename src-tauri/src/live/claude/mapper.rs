@@ -695,6 +695,12 @@ impl Mapper {
             // Only ever about the main thread.
             "model_refusal_no_fallback" => {
                 let refused = str_of(frame, "refused_user_message_uuid");
+                let mut held = self.steers.iter();
+                let is_held = held.any(|steer| Some(steer.uuid.as_str()) == refused);
+                // No request came ahead of it. While `silenced`, it is about a turn that is over.
+                if is_held && self.is_idle() && !self.silenced {
+                    self.start_clis(Some(refused.as_slice()), out);
+                }
                 // Claude has read what it refuses, also where no request named it.
                 self.read_steers(refused.as_slice(), out);
                 if let (Turn::Ours(uuid), Some(refused)) = (&self.turn, refused) {
@@ -901,10 +907,14 @@ impl Mapper {
         if self.turn != Turn::Idle {
             return;
         }
-        // A turn that answers messages of ours names them. One without names answers a
-        // finished background task, and leaves every steer where it is.
-        let (prompt, taken) = match answered_messages(frame) {
-            Some(uuids) => (None, self.take_steers(&uuids)),
+        self.start_clis(answered_messages(frame).as_deref(), out);
+    }
+
+    /// Begins a turn of the CLI's own. One that answers messages of ours names them. One without
+    /// names answers a finished background task, and leaves every steer where it is.
+    fn start_clis(&mut self, named: Option<&[&str]>, out: &mut Mapped) {
+        let (prompt, taken) = match named {
+            Some(uuids) => (None, self.take_steers(uuids)),
             None => (self.notice.take(), Vec::new()),
         };
         self.enter(Turn::Cli);
