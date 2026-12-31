@@ -223,8 +223,11 @@ pub struct Mapper {
     completed: u64,
     /// A hook of the user's own stopped what runs now.
     stopped_by_hook: bool,
-    /// Claude's safety check stopped what runs now, and nothing has answered it since.
+    /// Claude's safety check stopped what runs now, and nothing has answered it since: a new
+    /// attempt can break off as well.
     flagged: bool,
+    /// The same of the newest attempt alone, which decides how the turn ends.
+    is_refused: bool,
     /// The engine was told so of the running turn.
     told_flagged: bool,
     /// Whether what Claude works on answers our message, as its newest request says: a turn of the
@@ -294,6 +297,7 @@ impl Mapper {
             completed: 0,
             stopped_by_hook: false,
             flagged: false,
+            is_refused: false,
             told_flagged: false,
             answers_ours: None,
             read: Vec::new(),
@@ -570,7 +574,7 @@ impl Mapper {
             if kind == "result" {
                 self.silenced = false;
                 self.stopped_by_hook = false;
-                self.flagged = false;
+                (self.flagged, self.is_refused) = (false, false);
                 // Its cost is lost, and must not count for the next turn.
                 self.usage(&frame);
             }
@@ -639,12 +643,17 @@ impl Mapper {
                     self.ensure_started(frame, out);
                     // Claude goes on, so no hook holds this turn back, and it has what is named.
                     self.stopped_by_hook = false;
-                    self.unmark_flagged(out);
+                    self.tries_again();
                     let named = answered_messages(frame).unwrap_or_default();
                     if let Turn::Ours(uuid) = &self.turn {
                         // Named once, it is ours to the end: a later request can leave the names out.
                         let is_named = named.contains(&uuid.as_str());
-                        self.answers_ours = Some(is_named || self.answers_ours == Some(true));
+                        let is_ours = is_named || self.answers_ours == Some(true);
+                        let was_ours = self.answers_ours.replace(is_ours).unwrap_or(true);
+                        // Then what was flagged so far was another turn than ours.
+                        if was_ours != is_ours {
+                            self.unmark_flagged(out);
+                        }
                     }
                     self.read_steers(&named, out);
                 }
@@ -725,7 +734,7 @@ impl Mapper {
     /// Claude's safety check stopped what runs now. The engine hears it at once, or whatever ends
     /// this turn before its result would find no mark on it.
     fn mark_flagged(&mut self, out: &mut Mapped) {
-        self.flagged = true;
+        (self.flagged, self.is_refused) = (true, true);
         let is_anothers = matches!(self.turn, Turn::Ours(_)) && self.answers_ours == Some(false);
         let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
         if is_running && !is_anothers && !std::mem::replace(&mut self.told_flagged, true) {
@@ -734,9 +743,24 @@ impl Mapper {
         }
     }
 
-    /// Claude goes on after it.
+    /// A new attempt has begun. That is no answer yet, so the mark stays.
+    fn tries_again(&mut self) {
+        if std::mem::take(&mut self.is_refused) {
+            (self.synthetic, self.error_kind) = (None, None);
+        }
+    }
+
+    /// The first words or the first tool call of a message. An attempt can still break off behind its
+    /// thoughts, and a refusal by a model itself settles nothing: the CLI can try again after both.
+    fn answers(&mut self, is_refusal: bool, out: &mut Mapped) {
+        if !is_refusal {
+            self.unmark_flagged(out);
+        }
+    }
+
+    /// Claude has answered after it, or what was flagged is over and wasn't ours.
     fn unmark_flagged(&mut self, out: &mut Mapped) {
-        self.flagged = false;
+        (self.flagged, self.is_refused) = (false, false);
         if std::mem::take(&mut self.told_flagged) {
             out.events.push(DriverEvent::NotWithheld);
         }
@@ -770,6 +794,9 @@ impl Mapper {
         let uuids = frame.get("retracted_message_uuids");
         let uuids = uuids.and_then(Value::as_array).into_iter().flatten();
         for uuid in uuids.filter_map(Value::as_str) {
+            // The turn's end would be known by a message that no conversation has any more. An
+            // earlier one isn't its end.
+            self.last_message.take_if(|last| *last == uuid);
             for id in self.texts.remove(uuid).unwrap_or_default() {
                 out.events.push(DriverEvent::Item {
                     item: prose(true, id, String::new(), true),
@@ -853,6 +880,7 @@ impl Mapper {
         self.silenced = false;
         self.stopped_by_hook = false;
         self.flagged = false;
+        self.is_refused = false;
         self.told_flagged = false;
         self.answers_ours = None;
         self.read.clear();
@@ -961,7 +989,9 @@ impl Mapper {
             return;
         }
         // Taken ahead of the turn that can start here, which would forget it.
-        let flagged = std::mem::take(&mut self.flagged);
+        let is_refused = std::mem::take(&mut self.is_refused);
+        let is_answered = !is_error && !is_refused && turns != Some(0);
+        let flagged = std::mem::take(&mut self.flagged) && !is_answered;
         // The messages it is about, when a hook held them back. Its reason doesn't count: a Stop
         // can come right behind the hook's answer.
         let by_hook = by_hook && !flagged;
@@ -1008,6 +1038,9 @@ impl Mapper {
                 return;
             }
         }
+        if is_answered {
+            self.unmark_flagged(out);
+        }
         let usage = add_usage(self.carried.0.take(), usage);
         let cost = add_cost(self.carried.1, cost);
 
@@ -1025,9 +1058,9 @@ impl Mapper {
         if flagged {
             self.take_flagged_files_back(uuids.as_deref().unwrap_or_default());
         }
-        let (outcome, error) = if (aborted || flagged) && self.interrupted {
+        let (outcome, error) = if (aborted || is_refused) && self.interrupted {
             (Outcome::Stopped, None)
-        } else if aborted && !flagged {
+        } else if aborted && !is_refused {
             (Outcome::Interrupted, error())
         } else if self.error_kind.as_deref() == Some("authentication_failed") && is_error {
             let text = "Claude Code isn't signed in. Run `claude` in a terminal and sign in.";
@@ -1042,7 +1075,7 @@ impl Mapper {
             (Outcome::Done, None)
         };
         let limited = outcome == Outcome::Failed
-            && !flagged
+            && !is_refused
             && (self.error_kind.as_deref() == Some("rate_limit")
                 || frame.get("api_error_status").and_then(Value::as_u64) == Some(429)
                 || reason == Some("blocking_limit")
@@ -1287,7 +1320,7 @@ impl Mapper {
                     self.main_model = Some(model.to_string());
                 }
                 self.is_by(str_of(message, "model"), out);
-                self.unmark_flagged(out);
+                self.tries_again();
             }
             "content_block_start" => {
                 let block = &event["content_block"];
@@ -1400,10 +1433,6 @@ impl Mapper {
             return;
         }
         self.is_by(str_of(message, "model"), out);
-        // A refusal by a model itself settles nothing: the CLI can try again after it.
-        if !is_refusal {
-            self.unmark_flagged(out);
-        }
         let id = str_of(message, "id").unwrap_or_default();
         if self.blocks.0 != id {
             self.blocks = (id.to_string(), 0);
@@ -1415,6 +1444,7 @@ impl Mapper {
                 "text" => true,
                 "thinking" => false,
                 "tool_use" => {
+                    self.answers(is_refusal, out);
                     self.tool_use(block, None, out);
                     continue;
                 }
@@ -1428,6 +1458,9 @@ impl Mapper {
             let Some(words) = words.filter(|words| !words.is_empty()) else {
                 continue;
             };
+            if text {
+                self.answers(is_refusal, out);
+            }
             // Without partial messages no block is open, and counting them gives the index.
             let open = self.block.as_ref();
             let open = open.filter(|open| open.message == id && open.text == text);

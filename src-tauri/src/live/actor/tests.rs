@@ -217,12 +217,13 @@ impl Host for TestHost {
     fn digest(
         &self,
         record: &SessionRecord,
+        reader: Agent,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],
     ) -> Option<ContextBlock> {
         if self.world.lock().unwrap().real_history {
-            return crate::live::digest::build(record, turns, after, asks);
+            return crate::live::digest::build(record, reader, turns, after, asks);
         }
         let from = after.map_or(0, |id| turns.iter().position(|t| t.id == id).unwrap() + 1);
         let unseen = turns[from..].iter().filter(|t| !t.hidden);

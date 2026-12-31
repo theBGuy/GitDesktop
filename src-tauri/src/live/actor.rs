@@ -203,10 +203,11 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn turn_text(&self, prompt: &Prompt) -> String;
 
     /// The turns an agent hasn't seen, all of them without `after`; `None` = nothing to tell.
-    /// `asks` = the open requests of a turn that still runs.
+    /// `reader` = that agent. `asks` = the open requests of a turn that still runs.
     fn digest(
         &self,
         record: &SessionRecord,
+        reader: Agent,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],
@@ -1130,9 +1131,13 @@ enum Move {
     Back {
         to: Option<String>,
         restore_files: bool,
+        /// The turn whose `Forget` this one took the place of. If this one fails, that is owed again.
+        forgets: Option<String>,
     },
     /// Out of the agent's own memory goes a message that its safety check stopped. Nobody waits.
     Forget {
+        /// The turn of that message.
+        turn_id: String,
         agent: Agent,
         /// The turn whose end it goes back to. `None` = its conversation starts anew.
         to: Option<String>,
@@ -1287,8 +1292,9 @@ struct Running {
     limit: bool,
     quiet: bool,
     /// Work of an earlier turn ended while this one ran, and its agent may not know that yet.
+    /// `log_mark` puts it on the record, like the one after it.
     outlived_others: bool,
-    /// Its message is told to nobody, as far as that is known by now.
+    /// Its message is held back, as far as that is known by now.
     withheld: Option<Withheld>,
     /// Its driver is done with it.
     end: Option<End>,
@@ -1375,6 +1381,8 @@ impl std::ops::Deref for Known {
 /// is in the queue under `id`, unless its goal asked for it.
 struct Undecided {
     id: String,
+    /// The id it gets once its driver has taken it. A message that is read before that names it.
+    runs_as: String,
     prompt: Prompt,
     sent_at: Option<i64>,
     by_goal: bool,

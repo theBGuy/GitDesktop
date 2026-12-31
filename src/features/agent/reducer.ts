@@ -36,12 +36,13 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
     case "turnStarted":
       return { ...state, turns: upserted(state.turns, event.turn) };
     case "turnPatched": {
-      const { nativeId, before } = event;
-      if (nativeId === undefined && before === undefined) return state;
+      const { nativeId, before, outlivedOthers } = event;
+      if ((nativeId ?? before ?? outlivedOthers) === undefined) return state;
       return withTurn(state, event.turnId, (turn) => ({
         ...turn,
         nativeId: nativeId ?? turn.nativeId,
         before: before ?? turn.before,
+        outlivedOthers: outlivedOthers ?? turn.outlivedOthers,
       }));
     }
     case "itemUpserted":

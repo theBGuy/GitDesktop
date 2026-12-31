@@ -5108,6 +5108,16 @@ fn fake_cli() {
                     "declined and gone" | "declined unnamed and gone" | "declined in front" => {
                         std::process::exit(3)
                     }
+                    "declined, tried again and gone" => {
+                        say(requesting);
+                        streams().into_iter().for_each(say);
+                        std::process::exit(3)
+                    }
+                    "declined, taken up and gone" => {
+                        say(requesting);
+                        no_answers().into_iter().for_each(say);
+                        std::process::exit(3)
+                    }
                     "declined and waits" => continue,
                     "declined and tries again" => {
                         last_words = Some(requesting);
@@ -6969,6 +6979,61 @@ fn ends_declined(more: Value) -> Value {
     end
 }
 
+/// The beginning of an answer, and words of it that only streamed.
+fn begins() -> Value {
+    json!({ "type": "stream_event", "event": { "type": "message_start",
+        "message": { "id": "m", "model": "claude-fable-5-2" } } })
+}
+
+fn streams() -> [Value; 3] {
+    let event = |event: Value| json!({ "type": "stream_event", "event": event });
+    [
+        begins(),
+        event(json!({ "type": "content_block_start", "index": 0,
+            "content_block": { "type": "text", "text": "" } })),
+        event(json!({ "type": "content_block_delta", "index": 0,
+            "delta": { "type": "text_delta", "text": "Half a pine" } })),
+    ]
+}
+
+/// Whole messages that say who answers now, or what the model thinks, and nothing yet.
+fn no_answers() -> [Value; 2] {
+    let who = json!({ "type": "fallback", "from": { "model": "a" }, "to": { "model": "b" } });
+    let thought = json!({ "type": "thinking", "thinking": "A pineapple", "signature": "" });
+    [assistant("m", who), assistant("m", thought)]
+}
+
+/// The attempt can still break off behind it.
+#[test]
+fn only_words_or_a_tool_take_the_mark_back() {
+    let words = || assistant("m", json!({ "type": "text", "text": "Pineapple" }));
+    let runs = || assistant("m", bash("t", "ls"));
+    let again = |played: &Played| {
+        let events = played.events();
+        events.contains(&DriverEvent::NotWithheld)
+    };
+    for quiet in no_answers() {
+        for answers in [words(), runs()] {
+            let mut played = started();
+            let error = refused_by("<synthetic>", ERROR);
+            for frame in [asking(&["u1"]), no_fallback(), error, asking(&["u1"])] {
+                played.json(frame);
+            }
+            played.json(quiet.clone());
+            assert!(!again(&played), "{quiet}");
+            // One frame can hold both.
+            let mut both = quiet.clone();
+            let block = answers["message"]["content"][0].clone();
+            both["message"]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(block);
+            played.json(both);
+            assert!(again(&played), "{quiet}");
+        }
+    }
+}
+
 #[test]
 fn a_message_the_safety_check_stopped_is_marked() {
     let ends = || ends_declined(json!({}));
@@ -7075,8 +7140,6 @@ fn a_message_that_was_answered_after_all_is_not_marked() {
         frame["message"]["content"] = json!([]);
         frame
     };
-    let begins = json!({ "type": "stream_event", "event": { "type": "message_start",
-        "message": { "id": "m", "model": "claude-fable-5-2" } } });
     let words = || assistant("m", json!({ "type": "text", "text": "Pineapple" }));
     let of_subagent = |mut frame: Value| {
         frame["parent_tool_use_id"] = json!("t");
@@ -7094,7 +7157,7 @@ fn a_message_that_was_answered_after_all_is_not_marked() {
             vec![no_fallback(), error(), requesting()],
         ),
         ("an answer after it", vec![no_fallback(), error(), words()]),
-        ("one that begins", vec![no_fallback(), begins]),
+        ("one that begins", vec![no_fallback(), begins()]),
         (
             "a switch",
             vec![no_fallback(), goes_to(UNLISTED, json!({})), words()],
@@ -7166,12 +7229,31 @@ fn a_flagged_message_is_marked_as_soon_as_claude_says_so() {
         (no_fallback(), &["flagged"]),
         (error(), none),
         // The CLI tries again, and this one is flagged too.
-        (asking(&["u1"]), &["notWithheld"]),
-        (error(), &["flagged"]),
+        (asking(&["u1"]), none),
+        (error(), none),
         (ends_declined(json!({})), &["flagged", "turnDone"]),
     ] {
         assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
     }
+
+    // Only an answer takes it back, or a result that says that there was one.
+    let words = assistant("m", json!({ "type": "text", "text": "Pineapple" }));
+    for (frame, expected) in [
+        (words, &["notWithheld"][..]),
+        (answers(&["u1"]), &["notWithheld", "turnDone"]),
+    ] {
+        let mut played = started();
+        for frame in [asking(&["u1"]), error(), asking(&["u1"]), begins()] {
+            let is_flagged = marks(&mut played, frame.clone()) == ["flagged"];
+            assert_eq!(is_flagged, frame == error(), "{frame}");
+        }
+        assert_eq!(marks(&mut played, frame.clone()), expected, "{frame}");
+    }
+
+    // Nothing had said whose it was, and the next request leaves ours out.
+    let mut played = started();
+    assert_eq!(marks(&mut played, error()), ["flagged"]);
+    assert_eq!(marks(&mut played, requesting()), ["notWithheld"]);
 
     // A turn of the CLI's own in front of ours names nothing of ours, and ours is still to come.
     let mut played = started();
@@ -7226,6 +7308,129 @@ fn a_flagged_message_is_marked_as_soon_as_claude_says_so() {
     assert_eq!(marks(&mut played, no_fallback()), none);
 }
 
+/// A request and the beginning of a message are no answer. How the turn ends goes by this attempt.
+#[test]
+fn a_second_attempt_that_breaks_off_leaves_the_mark() {
+    let error = |kind: Option<&str>, reason: &str, text: &str| {
+        let mut frame = refused_by("<synthetic>", text);
+        frame["message"]["stop_reason"] = json!(reason);
+        frame["error"] = json!(kind);
+        frame
+    };
+    let fails = |text: &str, status: i64| {
+        ends_declined(json!({ "result": text, "api_error_status": status }))
+    };
+    let failed = |words: &str| (Outcome::Failed, Some(words.to_string()));
+    let overloaded = || {
+        (
+            error(None, "stop_sequence", "Overloaded"),
+            fails("Overloaded", 529),
+        )
+    };
+    let limit = "5-hour limit reached ∙ resets 3am";
+    let limited = (
+        error(Some("rate_limit"), "stop_sequence", limit),
+        fails(limit, 429),
+    );
+    let other = Some("invalid_request");
+    for (how, first, second, ends_as, is_limited) in [
+        ("the process ends", other, None, None, false),
+        ("a Stop", other, None, Some((Outcome::Stopped, None)), false),
+        (
+            "another error",
+            other,
+            Some(overloaded()),
+            Some(failed("Overloaded")),
+            false,
+        ),
+        ("a limit", other, Some(limited), Some(failed(limit)), true),
+        // The first one's limit says nothing of the second.
+        (
+            "an error behind a limit",
+            Some("rate_limit"),
+            Some(overloaded()),
+            Some(failed("Overloaded")),
+            false,
+        ),
+    ] {
+        for is_flagged in [true, false] {
+            let readable = Readable::default();
+            let setup = Setup {
+                readable: readable.clone(),
+                ..setup()
+            };
+            let mut played = Played::new(setup);
+            played.json(init());
+            played.act(&json!({ "do": "turn", "uuid": "u1" }));
+            let file = PathBuf::from("C:/a.zip");
+            played.mapper.allow_read("u1", vec![file.clone()]);
+            let reason = if is_flagged {
+                "refusal"
+            } else {
+                "stop_sequence"
+            };
+            for frame in [
+                asking(&["u1"]),
+                error(first, reason, ERROR),
+                asking(&["u1"]),
+            ] {
+                played.json(frame);
+            }
+            for frame in streams() {
+                played.json(frame);
+            }
+            assert!(readable.holds(&file), "{how}: it can still be answered");
+            match (&ends_as, &second) {
+                (_, Some((error, end))) => {
+                    played.json(error.clone());
+                    played.json(end.clone());
+                }
+                (Some(_), None) => {
+                    interrupts(&mut played);
+                    played.json(aborted(&["u1"]));
+                }
+                (None, None) => played.mapper.cut_off(),
+            }
+            let ends = played
+                .ends()
+                .into_iter()
+                .map(|(outcome, error, _)| (outcome, error));
+            let expected: Vec<_> = ends_as.clone().into_iter().collect();
+            assert_eq!(ends.collect::<Vec<_>>(), expected, "{how}");
+            let events = played.events();
+            let says_limit = |event: &DriverEvent| matches!(event, DriverEvent::Note { code, .. } if code == "limit");
+            if is_flagged {
+                assert_eq!(events.iter().any(says_limit), is_limited, "{how}");
+            }
+            assert_eq!(events.iter().any(self::is_flagged), is_flagged, "{how}");
+            assert!(!events.contains(&DriverEvent::NotWithheld), "{how}");
+            assert_eq!(readable.holds(&file), !is_flagged, "{how}");
+        }
+    }
+}
+
+/// The CLI's own turn was flagged, and tries again with our message in it. That one breaks off.
+#[test]
+fn what_was_flagged_before_our_message_was_read_isnt_ours() {
+    let error = refused_by("<synthetic>", ERROR);
+    let readable = Readable::default();
+    let setup = Setup {
+        readable: readable.clone(),
+        ..setup()
+    };
+    let mut played = Played::new(setup);
+    played.json(init());
+    played.act(&json!({ "do": "turn", "uuid": "u1" }));
+    let file = PathBuf::from("C:/a.zip");
+    played.mapper.allow_read("u1", vec![file.clone()]);
+    for frame in [requesting(), error, asking(&["u1"])] {
+        played.json(frame);
+    }
+    played.mapper.cut_off();
+    assert!(readable.holds(&file));
+    assert!(!played.events().iter().any(is_flagged));
+}
+
 #[test]
 fn a_flagged_message_that_names_a_limit_is_no_limit() {
     let text = "5-hour limit reached ∙ resets 3am";
@@ -7268,9 +7473,31 @@ fn a_flagged_turn_ends_at_the_last_message_claude_showed() {
     let told = [no_fallback(), error.clone()];
     assert_eq!(known_by(&told), id("refused-uuid"));
     let gone = [words.clone(), retracted.clone(), no_fallback()];
-    assert_eq!(known_by(&gone), id("m-uuid"), "Claude has it no more");
-    let told = [words, retracted, no_fallback(), error];
+    assert_eq!(known_by(&gone), None, "Claude has it no more");
+    let told = [words.clone(), retracted.clone(), no_fallback(), error];
     assert_eq!(known_by(&told), id("refused-uuid"));
+    // One that wasn't taken back is the end, and an earlier one never is.
+    let more = |id: &str| assistant(id, json!({ "type": "text", "text": "Pine" }));
+    let newer = [words.clone(), more("m2"), retracted.clone()];
+    assert_eq!(known_by(&newer), id("m2-uuid"));
+    assert_eq!(known_by(&[more("m0"), words, retracted]), None);
+}
+
+/// What the driver says of a turn in which a tool ran, and whose last message Claude took back.
+pub(in crate::live) fn a_tool_and_a_message_taken_back() -> Vec<DriverEvent> {
+    let mut played = started();
+    let from = played.events().len();
+    for frame in [
+        asking(&["u1"]),
+        assistant("m", bash("t", "ls")),
+        tool_result("t", json!("a"), Value::Null),
+        goes_to(UNLISTED, json!({ "retracted_message_uuids": ["m-uuid"] })),
+        no_fallback(),
+        ends_declined(json!({})),
+    ] {
+        played.json(frame);
+    }
+    played.events().split_off(from)
 }
 
 #[tokio::test]
@@ -7281,6 +7508,8 @@ async fn a_flagged_message_leaves_none_of_its_files_readable() {
         ("declined", true),
         ("declined and gone", false),
         ("declined unnamed and gone", false),
+        ("declined, tried again and gone", false),
+        ("declined, taken up and gone", false),
     ] {
         let id = format!("{how} {known}");
         let mut fake = Fake::on("cli", &id, &file).await;

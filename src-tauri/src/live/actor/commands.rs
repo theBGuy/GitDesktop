@@ -827,7 +827,7 @@ impl<H: Host> Actor<H> {
         self.lent = None;
         self.configures.clear();
         self.asides.clear();
-        self.give_up_forgetting();
+        _ = self.give_up_forgetting();
         self.jobs.clear();
         self.drop_work();
         if self.work.as_ref().is_none_or(|work| work.job != Job::Move) {

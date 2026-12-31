@@ -197,9 +197,10 @@ export type Outcome = Stored<
   "done" | "declined" | "failed" | "stopped" | "interrupted"
 >;
 
-/** Why no agent is told a turn's message: each is told only that it was held back and, unless a hook
- *  did that, whether files were changed before it. The page shows it all the same. "hook" = a hook
- *  of the user's own stopped it, "flagged" = Claude's safety check did. */
+/** Why a turn's message is held back from the agents that are told of the turn later. The page shows
+ *  it all the same. "hook" = a hook of the user's own stopped it, and no agent is told it.
+ *  "flagged" = Claude's safety check did: other agents are told it as any other turn, with a line
+ *  that says so, and Claude that line alone and whether files were changed before that. */
 export type Withheld = Stored<"hook" | "flagged">;
 
 export interface Turn {
@@ -222,6 +223,9 @@ export interface Turn {
   outcome?: Outcome;
   error?: string;
   withheld?: Withheld;
+  /** Work beside this turn ended during it, and only its agent's own memory has what that came to.
+   *  So the agent never goes back to before it by itself. */
+  outlivedOthers?: boolean;
   items: Item[];
   /** This turn only, like `costUsd`. */
   usage?: Usage;
@@ -361,13 +365,15 @@ export type Item =
       missingPaths: string[];
     }
   | { type: "report"; id: string; title: string; markdown: string }
-  /** `at` = when it was sent; an older log doesn't say. */
+  /** `at` = when it was sent; an older log doesn't say. `readIn` = the turn that read it, when that
+   *  isn't the one it stands in. */
   | {
       type: "steer";
       id: string;
       prompt: Prompt;
       state: SteerState;
       at?: number;
+      readIn?: string;
     }
   | {
       type: "subagent";
@@ -536,7 +542,13 @@ export type SessionEvent =
   | { kind: "nextTurnChanged"; nextTurn: string[] }
   | { kind: "turnStarted"; turn: Turn }
   /** An absent field is unchanged. */
-  | { kind: "turnPatched"; turnId: string; nativeId?: string; before?: string }
+  | {
+      kind: "turnPatched";
+      turnId: string;
+      nativeId?: string;
+      before?: string;
+      outlivedOthers?: boolean;
+    }
   /** Logged once the item settles, or when its turn ends. */
   | { kind: "itemUpserted"; turnId: string; item: Item }
   /** Page only. */

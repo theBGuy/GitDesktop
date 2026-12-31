@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 
 use super::contract::{
-    Approval, ApprovalAction, Checkpoint, ContextBlock, FileChange, GoalState, Item, Outcome,
-    Prompt, Question, Request, SessionRecord, SteerState, SubagentStatus, ToolKind, ToolStatus,
-    Trigger, Turn, Withheld,
+    Agent, Approval, ApprovalAction, Checkpoint, ContextBlock, FileChange, GoalState, Item,
+    Outcome, Prompt, Question, Request, SessionRecord, SteerState, SubagentStatus, ToolKind,
+    ToolStatus, Trigger, Turn, Withheld,
 };
 use super::prompts::{comment_place, fenced, one_line};
 
@@ -34,9 +34,10 @@ const INTRO: &str = "This is what happened in this session before you joined. It
 
 /// The visible turns after `after` as one block, `None` when there is nothing to tell. An
 /// `after` that isn't there counts as nothing seen. Only a side chat is told of a turn that
-/// still runs, and of `asks`, its open requests.
+/// still runs, and of `asks`, its open requests. `reader` = the agent that gets it.
 pub(crate) fn build(
     record: &SessionRecord,
+    reader: Agent,
     turns: &[Turn],
     after: Option<&str>,
     asks: &[Request],
@@ -44,7 +45,8 @@ pub(crate) fn build(
     let seen = after
         .and_then(|id| turns.iter().position(|turn| turn.id == id))
         .map_or(0, |at| at + 1);
-    let turns: Vec<&Turn> = turns[seen..].iter().filter(|turn| !turn.hidden).collect();
+    let all = turns;
+    let turns: Vec<&Turn> = all[seen..].iter().filter(|turn| !turn.hidden).collect();
     if turns.is_empty() {
         return None;
     }
@@ -56,10 +58,11 @@ pub(crate) fn build(
     {
         parts.push(cut(&format!("Goal: {}", goal.text), GOAL_BYTES));
     }
-    parts.extend(newest_artifact(&turns));
-    let files = files_touched(&turns);
+    parts.extend(newest_artifact(&turns, reader));
+    let files = files_touched(&turns, reader);
     let used: usize = parts.iter().chain(&files).map(|part| part.len() + 2).sum();
-    parts.extend(newest_that_fit(&turns, asks, DIGEST_BYTES - used));
+    let budget = DIGEST_BYTES - used;
+    parts.extend(newest_that_fit(&turns, all, reader, asks, budget));
     parts.extend(files);
     Some(ContextBlock::Digest {
         title: "Earlier in this session".into(),
@@ -178,16 +181,37 @@ fn indented(words: &str) -> String {
     words.replace("\r\n", "\n").replace(['\r', '\n'], "\n  ")
 }
 
-/// Nobody can tell which part of such a turn was flagged, or what a newer build held one back for,
-/// so none of its words is told.
-fn tells_nothing(turn: &Turn) -> bool {
-    matches!(turn.withheld, Some(Withheld::Flagged | Withheld::Unknown))
+/// Whether `reader` is told none of the turn's words. Claude's safety check would stop them again,
+/// and nobody can tell which part it was. What a newer build held one back for, nobody knows here.
+fn tells_nothing(turn: &Turn, reader: Agent) -> bool {
+    match turn.withheld {
+        Some(Withheld::Flagged) => reader == Agent::Claude,
+        Some(Withheld::Unknown) => true,
+        Some(Withheld::Hook) | None => false,
+    }
+}
+
+/// The same for a message sent into the turn that another one of `all` read: also one that isn't
+/// shown any more, or that `reader` knows already.
+fn leaves_out(steer: &Item, all: &[Turn], reader: Agent) -> bool {
+    match steer {
+        Item::Steer {
+            read_in: Some(read_in),
+            ..
+        } => all
+            .iter()
+            .any(|turn| turn.id == *read_in && tells_nothing(turn, reader)),
+        _ => false,
+    }
 }
 
 /// The newest plan or report. Its state says nothing here: going back can leave a replaced
 /// plan as the current one.
-fn newest_artifact(turns: &[&Turn]) -> Option<String> {
-    let told = turns.iter().rev().filter(|turn| !tells_nothing(turn));
+fn newest_artifact(turns: &[&Turn], reader: Agent) -> Option<String> {
+    let told = turns
+        .iter()
+        .rev()
+        .filter(|turn| !tells_nothing(turn, reader));
     let mut items = told.flat_map(|turn| turn.items.iter().rev());
     let (kind, title, markdown) = items.find_map(|item| match item {
         Item::Plan {
@@ -240,37 +264,39 @@ impl Part {
 }
 
 impl TurnText {
-    fn new(turn: &Turn, asks: &[Request]) -> Self {
+    fn new(turn: &Turn, all: &[Turn], reader: Agent, asks: &[Request]) -> Self {
+        let is_silent = tells_nothing(turn, reader);
         let mut before = Vec::new();
-        match (turn.withheld, turn.trigger) {
+        match turn.trigger {
             // Any part of the message can be what it was held back for, even an issue's title.
-            (Some(why), _) => before.push(Part::new(match why {
-                Withheld::Hook => {
-                    "(a hook of the user's blocked this message before it was answered)"
-                }
-                Withheld::Flagged => {
-                    "(Claude's safety check stopped this message, so it was not answered)"
-                }
-                Withheld::Unknown => "(this message was held back before it was answered)",
-            })),
+            _ if is_silent || turn.withheld == Some(Withheld::Hook) => {}
             // The prompt of such a turn is ours, not the user's.
-            (None, Trigger::Continue | Trigger::Goal) => {
+            Trigger::Continue | Trigger::Goal => {
                 before.push(Part::new("(GitDesktop asked it to go on)"));
             }
-            (None, Trigger::Asked) => {
+            Trigger::Asked => {
                 let request = indented(&turn.prompt.text);
                 before.push(Part::new(&format!("Another agent: {request}")));
             }
             _ => prompt_parts(&turn.prompt, &mut before),
         }
+        let why = turn.withheld.map(|why| match why {
+            Withheld::Hook => "(a hook of the user's blocked this message before it was answered)",
+            Withheld::Flagged => {
+                "(Claude's safety check stopped this message, so it was not answered)"
+            }
+            Withheld::Unknown => "(this message was held back before it was answered)",
+        });
+        before.extend(why.map(Part::new));
         let has_changes = matches!(
             turn.checkpoint,
             Some(Checkpoint::Commit { .. } | Checkpoint::Snapshot { .. })
         );
-        if tells_nothing(turn) && has_changes {
+        if is_silent && has_changes {
             before.push(Part::new("(Files were changed before that.)"));
         }
-        for item in turn.items.iter().filter(|_| !tells_nothing(turn)) {
+        let items = turn.items.iter();
+        for item in items.filter(|item| !is_silent && !leaves_out(item, all, reader)) {
             match item {
                 Item::Steer { prompt, state, .. } if *state != SteerState::Returned => {
                     prompt_parts(prompt, &mut before);
@@ -281,13 +307,13 @@ impl TurnText {
                 _ => {}
             }
         }
-        let words = agent_words(turn).filter(|_| !tells_nothing(turn));
+        let words = if is_silent { None } else { agent_words(turn) };
         Self {
             head: format!("### Turn {}", turn.index.saturating_add(1)),
             before,
             agent: words.map(|words| format!("Agent: {}", indented(&words))),
             now: match turn.outcome {
-                None if !tells_nothing(turn) => now_lines(turn, asks),
+                None if !is_silent => now_lines(turn, asks),
                 _ => String::new(),
             },
             outcome: match turn.outcome {
@@ -505,7 +531,7 @@ fn question_line(ask: &Question) -> String {
 }
 
 /// The final answer, or the name of the plan or report it became. A turn that still runs has
-/// none, so what the agent said last stands in for it.
+/// none, so what the agent said last stands in for it. A text that the agent took back is blank.
 fn agent_words(turn: &Turn) -> Option<String> {
     let artifact = turn.items.iter().rev().find_map(|item| match item {
         Item::Plan { title, .. } => Some(("(wrote a plan)", title)),
@@ -518,23 +544,29 @@ fn agent_words(turn: &Turn) -> Option<String> {
     let runs = turn.outcome.is_none();
     let texts = || {
         turn.items.iter().rev().filter_map(|item| match item {
-            Item::Text { text, r#final, .. } => Some((text, *r#final)),
+            Item::Text { text, r#final, .. } if !text.trim().is_empty() => Some((text, *r#final)),
             _ => None,
         })
     };
     let answer = texts().find(|(_, is_final)| *is_final);
-    let said = answer.or_else(|| texts().find(|(text, _)| runs && !text.trim().is_empty()));
+    let said = answer.or_else(|| texts().find(|_| runs));
     said.map(|(text, _)| text.clone())
 }
 
 /// The newest turns that fit whole in `budget`, oldest first, and a line for the rest. The
 /// newest one is always there, shortened when it has to be.
-fn newest_that_fit(turns: &[&Turn], asks: &[Request], budget: usize) -> Vec<String> {
+fn newest_that_fit(
+    turns: &[&Turn],
+    all: &[Turn],
+    reader: Agent,
+    asks: &[Request],
+    budget: usize,
+) -> Vec<String> {
     let budget = budget.saturating_sub(LEFT_OUT_BYTES);
     let mut shown: Vec<String> = Vec::new();
     let mut used = 0;
     for turn in turns.iter().rev() {
-        let text = TurnText::new(turn, asks);
+        let text = TurnText::new(turn, all, reader, asks);
         let whole = text.whole();
         if used + whole.len() + 2 <= budget {
             used += whole.len() + 2;
@@ -558,11 +590,14 @@ fn newest_that_fit(turns: &[&Turn], asks: &[Request], budget: usize) -> Vec<Stri
 // ----------------------------------------------------------------- files
 
 /// Each path once with its latest change, newest first.
-fn files_touched(turns: &[&Turn]) -> Option<String> {
+fn files_touched(turns: &[&Turn], reader: Agent) -> Option<String> {
     let mut seen = HashSet::new();
     let mut files: Vec<(&str, &str)> = Vec::new();
     // Its line says that it changed some.
-    let told = turns.iter().rev().filter(|turn| !tells_nothing(turn));
+    let told = turns
+        .iter()
+        .rev()
+        .filter(|turn| !tells_nothing(turn, reader));
     for item in told.flat_map(|turn| turn.items.iter().rev()) {
         let Item::Tool {
             tool,
@@ -673,7 +708,17 @@ mod tests {
     }
 
     fn body(turns: &[Turn], after: Option<&str>) -> Option<String> {
-        body_of(build(&record(Value::Null), turns, after, &[]))
+        body_of(build(
+            &record(Value::Null),
+            Agent::Claude,
+            turns,
+            after,
+            &[],
+        ))
+    }
+
+    fn told_to(reader: Agent, turns: &[Turn]) -> String {
+        body_of(build(&record(Value::Null), reader, turns, None, &[])).unwrap()
     }
 
     fn body_of(block: Option<ContextBlock>) -> Option<String> {
@@ -727,7 +772,7 @@ mod tests {
             turn(2, said("go"), "failed", json!([])),
         ];
         let goal = json!({ "text": "ship it", "state": "active" });
-        let digest = body_of(build(&record(goal), &turns, None, &[])).unwrap();
+        let digest = body_of(build(&record(goal), Agent::Claude, &turns, None, &[])).unwrap();
         let expected = format!(
             "{INTRO}\n\n\
              Goal: ship it\n\n\
@@ -742,7 +787,7 @@ mod tests {
         assert_eq!(digest, expected);
         for (state, shown) in [("met", false), ("stopped", false), ("active", true)] {
             let goal = json!({ "text": "ship it", "state": state });
-            let digest = body_of(build(&record(goal), &turns, None, &[])).unwrap();
+            let digest = body_of(build(&record(goal), Agent::Claude, &turns, None, &[])).unwrap();
             assert_eq!(digest.contains("Goal:"), shown, "{state}");
         }
     }
@@ -797,14 +842,17 @@ mod tests {
                         _ => "",
                     };
                     let expected = format!("{INTRO}\n\n### Turn 1\n{line}{steer}");
-                    assert_eq!(body(&turns, None).unwrap(), expected, "{outcome} {trigger}");
+                    for reader in [Agent::Claude, Agent::Codex, Agent::Opencode] {
+                        let told = told_to(reader, &turns);
+                        assert_eq!(told, expected, "{reader:?} {outcome} {trigger}");
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn nothing_of_a_flagged_message_is_told() {
+    fn claude_is_told_nothing_of_a_flagged_message() {
         let flagged = "(Claude's safety check stopped this message, so it was not answered)";
         let another = "(this message was held back before it was answered)";
         let changed = "\n(Files were changed before that.)";
@@ -864,11 +912,9 @@ mod tests {
                 "blocking": true, "questions": [{ "id": "0", "text": "SECRET",
                 "options": [], "multi": false, "allowText": true }] });
             let asks = [serde_json::from_value(ask).unwrap()];
-            let told = build(&record(Value::Null), &[runs], None, &asks);
-            let Some(ContextBlock::Digest { body, .. }) = told else {
-                panic!("a history")
-            };
-            assert_eq!(body, format!("{INTRO}\n\n### Turn 2\n{line}"));
+            let told = build(&record(Value::Null), Agent::Claude, &[runs], None, &asks);
+            let expected = format!("{INTRO}\n\n### Turn 2\n{line}");
+            assert_eq!(body_of(told).unwrap(), expected);
         }
         // What the others wrote and changed is told as ever.
         let earlier = json!([
@@ -884,6 +930,154 @@ mod tests {
         let end = format!("{flagged}{changed}\n\nFiles touched:\n- a.ts (edited)");
         assert!(told.ends_with(&end), "{told}");
         assert!(!told.contains("SECRET"), "{told}");
+    }
+
+    /// Only Claude's own check would stop it again.
+    #[test]
+    fn another_agent_is_told_all_of_a_flagged_turn() {
+        let line = "(Claude's safety check stopped this message, so it was not answered)";
+        let prompt = json!({
+            "text": "Peel it", "attachments": [],
+            "comments": [{ "path": "a.ts", "side": "new", "line": 1, "excerpt": "", "text": "Why?" }],
+            "context": [{ "type": "issue", "title": "Peels", "body": "BODY", "ref": "#4" }],
+        });
+        let items = json!([
+            { "type": "steer", "id": "s", "state": "read", "prompt": said("and this") },
+            { "type": "answered", "id": "q", "requestId": "r", "summary": "Allowed `ls`" },
+            tool("edit", "done", "a.ts", json!([{ "path": "a.ts", "change": "edit" }])),
+            answer("I peeled half of it."),
+        ]);
+        let flagged = |trigger: &str, outcome: Option<&str>, items: &Value| -> Turn {
+            let flagged = turn(0, prompt.clone(), "failed", json!([]));
+            let mut flagged = serde_json::to_value(flagged).unwrap();
+            flagged["withheld"] = json!("flagged");
+            flagged["trigger"] = json!(trigger);
+            flagged["outcome"] = json!(outcome);
+            flagged["items"] = items.clone();
+            flagged["checkpoint"] = json!({ "type": "commit", "hash": "c" });
+            serde_json::from_value(flagged).unwrap()
+        };
+        let own = "User: Peel it\nUser, on `a.ts`, line 1: Why?\nIssue: Peels (#4)";
+        let after = "User: and this\nAnswered: Allowed `ls`\nAgent: I peeled half of it.\n\n\
+                     Files touched:\n- a.ts (edited)";
+        for (trigger, message) in [
+            ("user", own),
+            ("queue", own),
+            ("agent", own),
+            ("asked", "Another agent: Peel it"),
+            ("goal", "(GitDesktop asked it to go on)"),
+            ("continue", "(GitDesktop asked it to go on)"),
+        ] {
+            for outcome in [Some("failed"), Some("stopped"), None] {
+                let turns = [flagged(trigger, outcome, &items)];
+                let expected = format!("{INTRO}\n\n### Turn 1\n{message}\n{line}\n{after}");
+                for reader in [Agent::Codex, Agent::Opencode] {
+                    let told = told_to(reader, &turns);
+                    assert_eq!(told, expected, "{reader:?} {trigger} {outcome:?}");
+                }
+            }
+        }
+        // Its plan is the newest one, and what runs in it is named.
+        let items = json!([
+            plan("Peeling", "One. Two.", "ready"),
+            tool("run", "running", "ls", Value::Null),
+        ]);
+        let turns = [flagged("user", None, &items)];
+        let told = told_to(Agent::Codex, &turns);
+        let newest = "## The latest plan: Peeling\n```\nOne. Two.\n";
+        assert!(told.contains(newest), "{told}");
+        let end = format!("{line}\nAgent: (wrote a plan) Peeling\nRunning now: tool title (ls)");
+        assert!(told.ends_with(&end), "{told}");
+        assert!(!told_to(Agent::Claude, &turns).contains("Peel"));
+    }
+
+    #[test]
+    fn a_steer_goes_by_the_turn_that_read_it() {
+        let prompt = json!({
+            "text": "Peel it", "attachments": [],
+            "comments": [{ "path": "peel.ts", "side": "new", "line": 1, "excerpt": "", "text": "Why?" }],
+            "context": [{ "type": "issue", "title": "Peels", "body": "BODY", "ref": "#4" }],
+        });
+        let words = "\nUser: Peel it\nUser, on `peel.ts`, line 1: Why?\nIssue: Peels (#4)";
+        let (claude, codex) = (Agent::Claude, Agent::Codex);
+        for (reader, read_in, withheld, hidden, is_told) in [
+            (claude, None, Some("flagged"), false, true),
+            (claude, Some("t2"), None, false, true),
+            (claude, Some("t2"), Some("flagged"), false, false),
+            (claude, Some("t2"), Some("flagged"), true, false),
+            (claude, Some("t2"), Some("hook"), false, true),
+            (claude, Some("t2"), Some("newer"), false, false),
+            // No turn bears that name.
+            (claude, Some("t9"), Some("flagged"), false, true),
+            (codex, Some("t2"), Some("flagged"), false, true),
+            (codex, Some("t2"), Some("newer"), false, false),
+        ] {
+            let items = json!([
+                { "type": "steer", "id": "a", "state": "read", "prompt": said("and this") },
+                { "type": "steer", "id": "b", "state": "read", "prompt": prompt,
+                    "readIn": read_in },
+                answer("ok"),
+            ]);
+            let first = turn(0, said("go"), "done", items);
+            let second = turn(1, said("next"), "failed", json!([]));
+            let mut second = serde_json::to_value(second).unwrap();
+            second["id"] = json!("t2");
+            second["withheld"] = json!(withheld);
+            second["hidden"] = json!(hidden);
+            let second: Turn = serde_json::from_value(second).unwrap();
+            let words = if is_told { words } else { "" };
+            let expected =
+                format!("{INTRO}\n\n### Turn 1\nUser: go\nUser: and this{words}\nAgent: ok");
+            let told = told_to(reader, &[first, second]);
+            let first = told.split("\n\n### Turn 2").next().unwrap();
+            let case = format!("{reader:?} {read_in:?} {withheld:?} {hidden}");
+            assert_eq!(first, expected, "{case}");
+        }
+    }
+
+    /// The one who read it can also stand before the message's own turn is told, or be known already.
+    #[test]
+    fn a_steer_goes_by_a_turn_that_its_reader_has_seen() {
+        let steer = json!({ "type": "steer", "id": "b", "state": "read", "prompt": said("Peel it"),
+            "readIn": "t1" });
+        let mut turns = [
+            turn(0, said("go"), "failed", json!([])),
+            turn(1, said("next"), "done", json!([steer])),
+        ];
+        (turns[0].id, turns[1].id) = ("t1".into(), "t2".into());
+        assert!(body(&turns, Some("t1")).unwrap().contains("Peel it"));
+        turns[0].withheld = Some(Withheld::Flagged);
+        let told = body(&turns, Some("t1")).unwrap();
+        assert_eq!(told, format!("{INTRO}\n\n### Turn 2\nUser: next"));
+    }
+
+    #[test]
+    fn a_text_that_was_taken_back_is_no_answer() {
+        let gone = answer("");
+        let work = tool("run", "done", "ls", Value::Null);
+        for (items, expected) in [
+            (json!([answer("Half of it"), gone]), "\nAgent: Half of it"),
+            (json!([gone]), ""),
+            (json!([answer(" \n")]), ""),
+            (json!([work, gone]), ""),
+            (
+                json!([plan("Peeling", "One.", "ready"), gone]),
+                "\nAgent: (wrote a plan) Peeling",
+            ),
+        ] {
+            for outcome in [Some("done"), Some("failed"), None] {
+                let mut turn =
+                    serde_json::to_value(turn(0, said("go"), "done", items.clone())).unwrap();
+                turn["withheld"] = json!("flagged");
+                turn["outcome"] = json!(outcome);
+                let told = told_to(Agent::Codex, &[serde_json::from_value(turn).unwrap()]);
+                let line = "(Claude's safety check stopped this message, so it was not answered)";
+                let end = format!("### Turn 1\nUser: go\n{line}{expected}");
+                assert!(told.contains(&end), "{told}");
+                let has_words = told.contains("\nAgent:");
+                assert_eq!(has_words, !expected.is_empty(), "{told}");
+            }
+        }
     }
 
     #[test]
@@ -1139,7 +1333,7 @@ mod tests {
             turn(1, said(&long), "failed", json!(items)),
         ];
         let goal = json!({ "text": long, "state": "active" });
-        let digest = body_of(build(&record(goal), &turns, None, &[])).unwrap();
+        let digest = body_of(build(&record(goal), Agent::Claude, &turns, None, &[])).unwrap();
         assert_eq!(digest.matches("characters left out …]").count(), 3);
         assert!(digest.contains("(1 earlier turn left out)\n\n### Turn 2\nUser: é"));
         assert!(digest.contains("Agent: (wrote a plan) Big\n(this turn failed)"));
@@ -1148,8 +1342,8 @@ mod tests {
     #[test]
     fn the_budgets_hold_with_the_fence_and_the_indent_counted() {
         for answered in [
-            "\n".repeat(100_000),
-            "\r\n".repeat(20_000),
+            "a".to_owned() + &"\n".repeat(100_000),
+            "a".to_owned() + &"\r\n".repeat(20_000),
             "a\n".repeat(30_000),
         ] {
             let turns = [turn(0, said("go"), "stopped", json!([answer(&answered)]))];
@@ -1171,7 +1365,7 @@ mod tests {
                     "done",
                     json!([plan(title, &markdown, "ready")]),
                 )];
-                let newest = newest_artifact(&[&turns[0]]).unwrap();
+                let newest = newest_artifact(&[&turns[0]], Agent::Claude).unwrap();
                 assert!(newest.len() <= ARTIFACT_BYTES, "{} bytes", newest.len());
                 assert!(newest.len() > ARTIFACT_BYTES / 2, "{} bytes", newest.len());
                 let (_, quoted) = newest.split_once('\n').unwrap();
@@ -1326,6 +1520,7 @@ mod tests {
         let now = |turn: &Turn, asks: &[Request]| {
             let told = body_of(build(
                 &record(Value::Null),
+                Agent::Claude,
                 std::slice::from_ref(turn),
                 None,
                 asks,
@@ -1533,7 +1728,7 @@ mod tests {
                 turn(1, second, "done", json!(items)),
             ];
             let goal = json!({ "text": words(pick(9_000), code), "state": "active" });
-            let told = body_of(build(&record(goal), &turns, None, &[])).unwrap();
+            let told = body_of(build(&record(goal), Agent::Claude, &turns, None, &[])).unwrap();
             let lines = outside(&told);
             for line in &lines {
                 let passes = OURS.iter().any(|start| line.starts_with(start));

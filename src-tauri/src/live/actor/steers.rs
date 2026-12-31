@@ -61,6 +61,7 @@ impl<H: Host> Actor<H> {
             prompt,
             state: SteerState::Sent,
             at: Some(sent_at),
+            read_in: None,
         };
         let event = SessionEvent::ItemUpserted {
             turn_id: turn_id.clone(),
@@ -81,21 +82,31 @@ impl<H: Host> Actor<H> {
 
     /// With when it was sent; where the log doesn't say, as early as that can have been.
     pub(super) fn find_steer(&self, id: &str) -> Option<(String, Prompt, SteerState, Option<i64>)> {
+        let (turn, item) = self.steer_item(id)?;
+        let Item::Steer {
+            prompt, state, at, ..
+        } = item
+        else {
+            return None;
+        };
+        let at = at.or(turn.started_at);
+        Some((turn.id.clone(), prompt.clone(), *state, at))
+    }
+
+    fn steer_item(&self, id: &str) -> Option<(&Turn, &Item)> {
+        let is_it =
+            |item: &&Item| matches!(item, Item::Steer { id: of, .. } if native_id(of) == id);
         let mut turns = self.session.turns.iter().rev().filter(|turn| !turn.hidden);
-        turns.find_map(|turn| {
-            turn.items.iter().find_map(|item| match item {
-                Item::Steer {
-                    id: item_id,
-                    prompt,
-                    state,
-                    at,
-                } if native_id(item_id) == id => {
-                    let at = at.or(turn.started_at);
-                    Some((turn.id.clone(), prompt.clone(), *state, at))
-                }
-                _ => None,
-            })
-        })
+        turns.find_map(|turn| Some((turn, turn.items.iter().find(is_it)?)))
+    }
+
+    /// Whether nothing but a turn that never began is said to have read it.
+    fn has_no_reader(&self, id: &str) -> bool {
+        let reader = self.steer_item(id).and_then(|(_, item)| match item {
+            Item::Steer { read_in, .. } => read_in.as_ref(),
+            _ => None,
+        });
+        reader.is_some_and(|reader| self.turn_record(reader).is_none())
     }
 
     /// The ids of every steer no agent has read, in the order they were sent.
@@ -114,16 +125,17 @@ impl<H: Host> Actor<H> {
         unread.collect()
     }
 
-    fn set_steer(&mut self, id: &str, state: SteerState) -> AppResult<()> {
-        let Some((turn_id, prompt, _, at)) = self.find_steer(id) else {
+    /// Written also where it is the same: the page goes by the order of the lines. `reader` = the
+    /// turn that read it, in this same line, so that no crash can part the two.
+    fn set_steer(&mut self, id: &str, new: SteerState, reader: Option<&str>) -> AppResult<()> {
+        let Some((turn, steer)) = self.steer_item(id) else {
             return Ok(());
         };
-        let item = Item::Steer {
-            id: format!("{turn_id}/{id}"),
-            prompt,
-            state,
-            at,
-        };
+        let (turn_id, mut item) = (turn.id.clone(), steer.clone());
+        if let Item::Steer { state, read_in, .. } = &mut item {
+            *state = new;
+            *read_in = reader.filter(|id| *id != turn_id).map(str::to_string);
+        }
         self.record(SessionEvent::ItemUpserted { turn_id, item })
     }
 
@@ -180,7 +192,7 @@ impl<H: Host> Actor<H> {
             self.set_queue(queue, self.session.paused)?;
         }
         for (id, ..) in &unread {
-            self.set_steer(id, SteerState::Returned)?;
+            self.set_steer(id, SteerState::Returned, None)?;
             self.take_from_asks(id);
         }
         Ok(())
@@ -196,19 +208,31 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// The agent has these. One that had already gone back to the queue leaves it again, and one
-    /// that went back to the user is no longer theirs to send.
-    pub(super) fn read_steers(&mut self, ids: &[String]) -> AppResult<()> {
+    /// The agent has these, and read them in the turn `reader`. One that had already gone back to
+    /// the queue leaves it again, and one that went back to the user is no longer theirs to send.
+    pub(super) fn read_steers(&mut self, ids: &[String], reader: Option<&str>) -> AppResult<()> {
         for id in ids {
-            let Some((_, prompt, SteerState::Sent | SteerState::Returned, _)) = self.find_steer(id)
-            else {
+            let Some((_, prompt, state, _)) = self.find_steer(id) else {
                 continue;
             };
+            let is_unread = matches!(state, SteerState::Sent | SteerState::Returned);
+            if !is_unread && !self.has_no_reader(id) {
+                continue;
+            }
             self.held.retain(|held| held != id);
-            self.set_steer(id, SteerState::Read)?;
+            self.set_steer(id, SteerState::Read, reader)?;
             self.unqueue_steer(id, &prompt)?;
         }
         Ok(())
+    }
+
+    /// The same for what the agent read in the turn it works on. While nobody knows yet whether its
+    /// driver took ours, that is the one.
+    pub(super) fn read_in_turn(&mut self, ids: &[String]) -> AppResult<()> {
+        let undecided = self.undecided.as_ref().map(|one| &one.runs_as);
+        let reader = self.turn.as_ref().map(|turn| &turn.id).or(undecided);
+        let reader = reader.cloned();
+        self.read_steers(ids, reader.as_deref())
     }
 
     /// A hook of the user's refused it, so it is theirs again, whichever agent is picked. One that
@@ -222,7 +246,7 @@ impl<H: Host> Actor<H> {
             return Ok(());
         };
         if self.unqueue_steer(&id, &prompt)? || state == SteerState::Sent {
-            self.set_steer(&id, SteerState::Returned)?;
+            self.set_steer(&id, SteerState::Returned, None)?;
         }
         self.take_from_asks(&id);
         Ok(())
@@ -292,7 +316,7 @@ impl<H: Host> Actor<H> {
         // First, so that a crash in between leaves them in both places.
         self.copy_back(&prompt, sender.draft_id.as_deref());
         let returned = match state {
-            SteerState::Sent => self.set_steer(id, SteerState::Returned),
+            SteerState::Sent => self.set_steer(id, SteerState::Returned, None),
             _ => self.unqueue_steer(id, &prompt).map(drop),
         };
         if let Err(e) = returned {

@@ -33,7 +33,7 @@ impl<H: Host> Actor<H> {
                 self.gone.insert(request_id);
                 Ok(())
             }
-            DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id]),
+            DriverEvent::SteerRead { item_id } => self.read_in_turn(&[item_id]),
             DriverEvent::SteerRefused { item_id } => self.refuse_steer(item_id),
             DriverEvent::TurnStarted { prompt, steer_ids } => self.on_cli_turn(prompt, &steer_ids),
             DriverEvent::NativeTurn { native_id } => {
@@ -45,6 +45,7 @@ impl<H: Host> Actor<H> {
                     turn_id: turn.id.clone(),
                     native_id: Some(native_id),
                     before: None,
+                    outlived_others: None,
                 })
             }
             DriverEvent::Withheld { why } => self.withhold(Some(why)),
@@ -154,22 +155,29 @@ impl<H: Host> Actor<H> {
         self.log_mark()
     }
 
-    /// The log says so too, where a side chat reads it.
+    /// The log says so too, where a side chat reads it and a crash leaves it.
     pub(super) fn log_mark(&mut self) -> AppResult<()> {
-        let Some(turn) = self.turn.as_ref().filter(|turn| turn.takes_events()) else {
+        let Some(running) = self.turn.as_ref().filter(|turn| turn.takes_events()) else {
             return Ok(());
         };
-        let why = turn.withheld;
-        // That one's turn ends with the driver's next word.
-        let is_over = why == Some(Withheld::Hook);
-        let logged = self.turn_record(&turn.id);
-        let logged = logged.filter(|turn| turn.withheld != why && !is_over);
-        let Some(turn) = logged.cloned() else {
+        let (id, withheld) = (running.id.clone(), running.withheld);
+        let outlives = running.outlived_others;
+        let says_so = |turn: &Turn| turn.outlived_others;
+        if outlives && !self.turn_record(&id).is_some_and(says_so) {
+            self.record(SessionEvent::TurnPatched {
+                turn_id: id.clone(),
+                native_id: None,
+                before: None,
+                outlived_others: Some(true),
+            })?;
+        }
+        let logged = self.turn_record(&id);
+        let Some(logged) = logged.filter(|turn| turn.withheld != withheld) else {
             return Ok(());
         };
         let turn = Turn {
-            withheld: why,
-            ..turn
+            withheld,
+            ..logged.clone()
         };
         self.record(SessionEvent::TurnStarted { turn })
     }
@@ -510,7 +518,7 @@ impl<H: Host> Actor<H> {
         match &self.turn {
             // One turn at a time.
             Some(turn) if turn.heard || (turn.sent && turn.stopping) => {
-                return self.read_steers(steer_ids)
+                return self.read_in_turn(steer_ids)
             }
             Some(turn) if turn.stopping => return Ok(()),
             Some(turn) => {
@@ -519,17 +527,17 @@ impl<H: Host> Actor<H> {
             }
             None => {}
         }
-        self.read_steers(steer_ids)?;
+        let id = new_id();
+        self.read_steers(steer_ids, Some(&id))?;
         // The rest waits with the CLI for the end of this turn, which says so again.
         self.held.clear();
         let prompt = plain_prompt(&prompt.unwrap_or_default());
-        let mut turn = self.new_turn(new_id(), prompt.clone(), Trigger::Agent);
+        let mut turn = self.new_turn(id.clone(), prompt.clone(), Trigger::Agent);
         // The record and the driver may already have what waits for the next turn of ours.
         let has = self.cli_has.clone();
         let has = has.unwrap_or_else(|| Has::of(&self.session.record));
         has.write_to(&mut turn);
         self.others.begins();
-        let id = turn.id.clone();
         self.record(SessionEvent::TurnStarted { turn })?;
         let mut running = Running::new(id.clone(), prompt, has);
         (running.asked, running.sent, running.heard) = (true, true, true);

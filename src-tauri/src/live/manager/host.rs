@@ -84,11 +84,12 @@ impl Host for LiveHost {
     fn digest(
         &self,
         record: &SessionRecord,
+        reader: Agent,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],
     ) -> Option<ContextBlock> {
-        digest::build(record, turns, after, asks)
+        digest::build(record, reader, turns, after, asks)
     }
 
     async fn resolve_mcp(&self, record: &SessionRecord) -> AppResult<Vec<ResolvedMcp>> {

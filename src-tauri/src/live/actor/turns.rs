@@ -63,6 +63,7 @@ impl<H: Host> Actor<H> {
             outcome: None,
             error: None,
             withheld: None,
+            outlived_others: false,
             items: Vec::new(),
             usage: None,
             cost_usd: None,
@@ -530,6 +531,7 @@ impl<H: Host> Actor<H> {
             turn_id: turn_id.to_string(),
             native_id: None,
             before: Some(before.clone()),
+            outlived_others: None,
         })?;
         let workspace = &self.session.record.workspace;
         if workspace.mode != WorkspaceMode::Checkout || !workspace.base.is_empty() {
@@ -839,7 +841,8 @@ impl<H: Host> Actor<H> {
                 ..record.clone()
             };
             let asks = &ready.parent_asks;
-            self.host.digest(&told_of, &earlier, told, asks)
+            // The record can name another one by now, picked for the next message.
+            self.host.digest(&told_of, self.agent, &earlier, told, asks)
         };
         let running = self.turn_record(&id);
         let current = running.map_or((record.access, record.research_style), |turn| {
@@ -913,6 +916,7 @@ impl<H: Host> Actor<H> {
         if turn.sent || turn.on_its_way {
             self.undecided = Some(Undecided {
                 id: turn.id.clone(),
+                runs_as: new_id(),
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
@@ -941,6 +945,7 @@ impl<H: Host> Actor<H> {
         };
         let Undecided {
             id,
+            runs_as: new,
             prompt,
             sent_at,
             by_goal,
@@ -952,7 +957,6 @@ impl<H: Host> Actor<H> {
         };
         // One id for both places, so that a crash between the two lines can't send it twice.
         // The user may have changed it in the queue meanwhile: that is another message then.
-        let new = new_id();
         let mut queue = self.session.queue.clone();
         let mut entries = queue.iter_mut();
         let entry = entries.find(|q| q.id == id && q.prompt == prompt);
@@ -1065,10 +1069,12 @@ impl<H: Host> Actor<H> {
         {
             match event {
                 DriverEvent::Item { item } => self.on_item(item)?,
-                DriverEvent::SteerRead { item_id } => self.read_steers(&[item_id])?,
+                DriverEvent::SteerRead { item_id } => self.read_in_turn(&[item_id])?,
                 _ => {}
             }
         }
+        // `drop_events` can have found a mark just before this.
+        self.log_mark()?;
         let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };
@@ -1084,7 +1090,7 @@ impl<H: Host> Actor<H> {
         let outcome = end.outcome;
         self.last_end = Some(outcome);
         // Before the connections below close, which ends what runs there.
-        let is_alone = !turn.outlived_others && !self.has_background();
+        let is_alone = !self.has_background();
 
         // First: they are no work of the CLI's that goes on after the turn.
         self.end_others()?;

@@ -6,7 +6,7 @@ fn read(id: &str) -> DriverEvent {
     DriverEvent::SteerRead { item_id: id.into() }
 }
 
-fn done_holding(ids: &[&str]) -> DriverEvent {
+pub(super) fn done_holding(ids: &[&str]) -> DriverEvent {
     DriverEvent::TurnDone {
         outcome: Outcome::Done,
         error: None,
@@ -17,7 +17,7 @@ fn done_holding(ids: &[&str]) -> DriverEvent {
     }
 }
 
-fn started_with(ids: &[&str]) -> DriverEvent {
+pub(super) fn started_with(ids: &[&str]) -> DriverEvent {
     DriverEvent::TurnStarted {
         prompt: None,
         steer_ids: ids.iter().map(|id| id.to_string()).collect(),
@@ -213,7 +213,7 @@ async fn a_steer_that_is_read_late_is_not_sent_twice() {
 
 impl Rig {
     /// Every line of the log.
-    fn lines(&self) -> Vec<Value> {
+    pub(super) fn lines(&self) -> Vec<Value> {
         let path = self.root.path().join("s1").join("log.jsonl");
         let log = std::fs::read_to_string(path).unwrap();
         let lines = log.lines().map(|line| serde_json::from_str(line).unwrap());
@@ -861,6 +861,7 @@ async fn an_unread_steer_outlives_its_process_and_ours() {
         prompt: plain_prompt("quick"),
         state: SteerState::Sent,
         at: Some(-7),
+        read_in: None,
     };
     let turn_id = turn.clone();
     log.append(&SessionEvent::ItemUpserted { turn_id, item })

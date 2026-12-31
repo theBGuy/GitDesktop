@@ -47,9 +47,10 @@ impl<H: Host> Actor<H> {
         if let Err(e) = self.stop_goal() {
             return Err(super::steers::tell(Some(answer), e));
         }
-        if only_forgets {
-            self.give_up_forgetting();
-        }
+        let forgets = match only_forgets {
+            true => self.give_up_forgetting(),
+            false => None,
+        };
         if !self.agents_past(kept).is_empty() {
             // Its memory is changed by a connection that does nothing else.
             self.close_connection();
@@ -58,7 +59,11 @@ impl<H: Host> Actor<H> {
             self.jobs.extend(self.leftover());
         }
         self.jobs.push_back(Job::Move);
-        let to = Move::Back { to, restore_files };
+        let to = Move::Back {
+            to,
+            restore_files,
+            forgets,
+        };
         self.moving = Some(Moving { to, answer });
         Ok(())
     }
@@ -145,7 +150,9 @@ impl<H: Host> Actor<H> {
                     Done::Moved(Moved::Editing(made.await))
                 }))
             }
-            Move::Back { to, restore_files } => {
+            Move::Back {
+                to, restore_files, ..
+            } => {
                 let alone = Arc::clone(&self.alone);
                 let kept = self.kept_turns(to.as_deref())?;
                 let last = self.session.turns.last();
@@ -185,7 +192,7 @@ impl<H: Host> Actor<H> {
                     Done::Moved(Moved::Back(Ok(left)))
                 }))
             }
-            Move::Forget { agent, to } => {
+            Move::Forget { agent, to, .. } => {
                 let starts_anew = to.is_none();
                 let turn = to.and_then(|id| self.turn_record(&id));
                 let turn = turn.map(|turn| (self.as_run(turn), turn.clone()));
@@ -226,7 +233,7 @@ impl<H: Host> Actor<H> {
         let at = turns.iter().position(|turn| turn.id == turn_id)?;
         let (earlier, turn) = (&turns[..at], &turns[at]);
         let conversation = self.session.record.conversations.get(&turn.agent)?;
-        if !is_forgettable(turn) || conversation.native_id.is_none() {
+        if !is_forgettable(turn, earlier) || conversation.native_id.is_none() {
             return None;
         }
         // The same as for a move of the user's: no process starts in a folder that goes away.
@@ -235,11 +242,12 @@ impl<H: Host> Actor<H> {
         let own = earlier.iter().rev().filter(|one| !one.hidden);
         let own = own.filter(|one| one.agent == turn.agent && was_asked(one));
         let mut between = own.take_while(|one| point.is_none_or(|point| point.id != one.id));
-        let loses_nothing = match point {
-            Some(_) => between.all(|turn| was_sent(turn) && did_nothing(turn)),
-            None => between.all(is_forgettable),
+        let is_free = match point {
+            Some(_) => between.all(|one| loses_nothing(one, earlier)),
+            None => between.all(|one| is_forgettable(one, earlier)),
         };
-        loses_nothing.then(|| Move::Forget {
+        is_free.then(|| Move::Forget {
+            turn_id: turn_id.to_string(),
             agent: turn.agent,
             to: point.map(|point| point.id.clone()),
         })
@@ -255,11 +263,14 @@ impl<H: Host> Actor<H> {
     }
 
     /// The agent's memory stays as it was: the one agent whose driver marks a turn as flagged moves
-    /// in a copy of it. For one that goes back in place, `remembers` would have to come first.
-    pub(super) fn give_up_forgetting(&mut self) {
-        let Some(Move::Forget { agent, .. }) = self.moving.as_ref().map(|moving| &moving.to) else {
-            return;
+    /// in a copy of it. For one that goes back in place, `remembers` would have to come first. Gives
+    /// the flagged turn.
+    pub(super) fn give_up_forgetting(&mut self) -> Option<String> {
+        let moving = self.moving.as_ref().map(|moving| &moving.to);
+        let Some(Move::Forget { turn_id, agent, .. }) = moving else {
+            return None;
         };
+        let turn_id = turn_id.clone();
         let conversation = self.session.record.conversations.get(agent);
         if self.work.as_ref().is_some_and(|work| work.job == Job::Move) {
             self.work = None;
@@ -270,6 +281,7 @@ impl<H: Host> Actor<H> {
         }
         self.jobs.retain(|job| *job != Job::Move);
         self.moving = None;
+        Some(turn_id)
     }
 
     pub(super) fn moved(&mut self, moved: Moved) -> AppResult<()> {
@@ -277,7 +289,18 @@ impl<H: Host> Actor<H> {
             return Ok(());
         };
         let logged = match (to, moved) {
-            (_, Moved::Editing(Err(e)) | Moved::Back(Err(e))) => return refuse(answer, e),
+            (to, Moved::Editing(Err(e)) | Moved::Back(Err(e))) => {
+                refuse(answer, e)?;
+                // Nothing changed, so the agent still has what its own move was to take away.
+                let forgets = match to {
+                    Move::Back { forgets, .. } if self.quitting.is_none() => forgets,
+                    _ => None,
+                };
+                if let Some(turn_id) = forgets {
+                    self.forget_flagged(&turn_id);
+                }
+                return Ok(());
+            }
             (
                 Move::Editing {
                     workspace: asked,
@@ -295,9 +318,12 @@ impl<H: Host> Actor<H> {
                 }
                 logged.and_then(|()| hook.map_or(Ok(()), |hook| self.note_hook(&hook)))
             }
-            (Move::Back { to, restore_files }, Moved::Back(Ok(left))) => {
-                self.went_back(to, restore_files, left)
-            }
+            (
+                Move::Back {
+                    to, restore_files, ..
+                },
+                Moved::Back(Ok(left)),
+            ) => self.went_back(to, restore_files, left),
             (Move::Forget { .. }, Moved::Back(Ok(left))) => self.remembers(left),
             _ => Ok(()),
         };
@@ -473,16 +499,25 @@ pub(super) fn still_running() -> AppError {
 }
 
 /// The last of `turns` whose end `agent` can go back to, or copy up to. Not one that is
-/// forgettable: its end may be in no conversation any more, and behind it the agent would have the
-/// flagged message again.
+/// forgettable: once the agent went back to before it, its end isn't in that conversation any more,
+/// and behind it the agent would have the flagged message again.
 pub(super) fn last_point(turns: &[Turn], agent: Agent) -> Option<&Turn> {
-    let mut turns = turns.iter().rev().filter(|turn| !turn.hidden);
-    turns.find(|turn| turn.agent == agent && turn.native_id.is_some() && !is_forgettable(turn))
+    let mut shown = turns.iter().rev().filter(|turn| !turn.hidden);
+    shown.find(|turn| {
+        let has_end = turn.agent == agent && turn.native_id.is_some();
+        has_end && !is_forgettable(turn, turns)
+    })
 }
 
 /// The agent's memory of the turn is its message, which was flagged, and nothing worth keeping.
-fn is_forgettable(turn: &Turn) -> bool {
-    turn.withheld == Some(Withheld::Flagged) && was_sent(turn) && did_nothing(turn)
+/// `turns` holds every one before it, as for the two below.
+fn is_forgettable(turn: &Turn, turns: &[Turn]) -> bool {
+    turn.withheld == Some(Withheld::Flagged) && loses_nothing(turn, turns)
+}
+
+/// The agent can go back past it.
+fn loses_nothing(turn: &Turn, turns: &[Turn]) -> bool {
+    was_sent(turn) && did_nothing(turn, turns) && !turn.outlived_others
 }
 
 /// The CLI didn't begin it by itself. What it was told then, such as what a task in the background
@@ -491,11 +526,17 @@ fn was_sent(turn: &Turn) -> bool {
     !matches!(turn.trigger, Trigger::Agent | Trigger::Unknown)
 }
 
-/// No tool with a row ran, no subagent, and no steer was read. A plan, a task list and an answer to
-/// a question come from a tool that has no row of its own. A lookup that has none either, such as
-/// `ToolSearch` or `TaskGet`, can have run: nothing worth keeping is lost with it.
-fn did_nothing(turn: &Turn) -> bool {
-    turn.items.iter().all(is_nothing)
+/// No tool with a row ran, no subagent, and no steer was read, its own or an earlier turn's. A
+/// plan, a task list and an answer to a question come from a tool that has no row of its own. A
+/// lookup that has none either, such as `ToolSearch` or `TaskGet`, can have run: nothing worth
+/// keeping is lost with it.
+fn did_nothing(turn: &Turn, turns: &[Turn]) -> bool {
+    let was_read_here = |item: &Item| match item {
+        Item::Steer { read_in, .. } => read_in.as_ref() == Some(&turn.id),
+        _ => false,
+    };
+    let mut earlier = turns.iter().flat_map(|turn| &turn.items);
+    turn.items.iter().all(is_nothing) && !earlier.any(was_read_here)
 }
 
 pub(super) fn is_nothing(item: &Item) -> bool {

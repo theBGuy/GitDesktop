@@ -816,6 +816,7 @@ fn new_turn(record: &SessionRecord, index: usize, text: &str) -> Turn {
         outcome: None,
         error: None,
         withheld: None,
+        outlived_others: false,
         items: Vec::new(),
         usage: None,
         cost_usd: None,

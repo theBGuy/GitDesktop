@@ -422,6 +422,7 @@ impl LoadedSession {
                 turn_id,
                 native_id,
                 before,
+                outlived_others,
             } => {
                 if let Some(turn) = self.turn(turn_id) {
                     if native_id.is_some() {
@@ -430,6 +431,7 @@ impl LoadedSession {
                     if before.is_some() {
                         turn.before = before.clone();
                     }
+                    turn.outlived_others = outlived_others.unwrap_or(turn.outlived_others);
                 }
             }
             SessionEvent::ItemUpserted { turn_id, item } => {
