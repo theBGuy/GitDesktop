@@ -858,9 +858,10 @@ async fn set_up_repo(
 ///
 /// It takes the text as given and an index of its own, so whatever another program has staged, or
 /// puts in a file's place, stays out of the commit and stays theirs. Git's own lock is held from
-/// ahead of the look for a commit until the new index is in place, so no other git can stage or
-/// commit in between, as during a `git commit -a`. The app killed meanwhile leaves the lock behind, as
-/// that does.
+/// ahead of the look for a commit until the new index is in place, so no other git can stage or start
+/// a commit meanwhile. A plain `git commit` that began before can still land after the look, since it
+/// lets go of the lock ahead of its hooks: ours then goes on top and records its files as deleted. The
+/// app killed meanwhile leaves the lock behind, as a killed `git commit -a` does.
 async fn first_commit(
     state: &AppState,
     root: &str,
@@ -894,7 +895,7 @@ async fn first_commit(
         head.exit_verdict()?;
         return Err(AppError::Command(
             "Another program already made a commit in this repository, so yours wasn't made. Your \
-             files are in Changes."
+             files are in the new folder."
                 .into(),
         ));
     }
@@ -935,7 +936,7 @@ impl IndexLock {
             if tries == LOCK_TRIES {
                 return Err(AppError::Command(format!(
                     "Another program is using Git in this repository, so the first commit wasn't \
-                     made. Your files are in Changes.\n{}: {error}",
+                     made. Your files are in the new folder.\n{}: {error}",
                     at.display()
                 )));
             }
@@ -948,8 +949,9 @@ impl IndexLock {
         Ok(Self { at, is_held: true })
     }
 
-    /// Puts the index at `from` in the place of the repository's. Its time comes along, since git
-    /// compares entries with it to tell which files it must read again.
+    /// Puts the index at `from`, which git wrote, in the place of the repository's. Its time comes
+    /// along, since git compares entries with it to tell which files it must read again, and its
+    /// permissions, since git follows `core.sharedRepository` in them.
     async fn put(self, from: PathBuf) -> AppResult<()> {
         let runtime = tokio::runtime::Handle::current();
         blocking(move || {
@@ -957,7 +959,11 @@ impl IndexLock {
             let mut source = std::fs::File::open(from)?;
             let mut file = std::fs::OpenOptions::new().write(true).open(&lock.at)?;
             std::io::copy(&mut source, &mut file)?;
-            file.set_modified(source.metadata()?.modified()?)?;
+            let from = source.metadata()?;
+            file.set_modified(from.modified()?)?;
+            // Some file systems refuse it, and the index matters more than its mode.
+            #[cfg(unix)]
+            let _ = file.set_permissions(from.permissions());
             drop(file);
             let index = lock.at.with_extension("");
             let rename = || std::future::ready(std::fs::rename(&lock.at, &index));
@@ -2179,7 +2185,7 @@ mod create_repo_tests {
             assert_eq!(
                 message,
                 "Another program already made a commit in this repository, so yours wasn't made. \
-                 Your files are in Changes."
+                 Your files are in the new folder."
             );
             assert_eq!(
                 fx.git(&["rev-parse", "HEAD"]).await,
@@ -2362,7 +2368,7 @@ mod create_repo_tests {
         assert_eq!(
             first,
             "Another program is using Git in this repository, so the first commit wasn't made. \
-             Your files are in Changes."
+             Your files are in the new folder."
         );
         let lock = index_lock(&fx.root);
         assert!(rest.contains(&*lock.to_string_lossy()), "{rest}");
@@ -2393,6 +2399,30 @@ mod create_repo_tests {
         let kept = std::fs::metadata(&index).unwrap().modified().unwrap();
         assert_eq!(kept, long_ago);
         assert!(!index_lock(&fx.root).exists());
+    }
+
+    /// Git gives the group its rights for this setting, whatever the umask leaves out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_index_is_shared_with_the_group_as_git_would_share_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut modes = Vec::new();
+        for has_index in [false, true] {
+            let mut fx = fx(SAM);
+            fx.config.push_str("[core]\n\tsharedRepository = group\n");
+            std::fs::write(&fx.global, &fx.config).unwrap();
+            let arrive = move |root: &Path| {
+                if has_index {
+                    stage(root, "theirs.txt");
+                }
+            };
+            let (made, _) = fx.create_before("symbolic-ref", arrive).await;
+            assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+            let index = std::fs::metadata(fx.root.join(".git").join("index")).unwrap();
+            let mode = index.permissions().mode() & 0o060;
+            modes.push((has_index, format!("{mode:03o}")));
+        }
+        assert_eq!(modes, [(false, "060".into()), (true, "060".into())]);
     }
 
     /// Git spells such a name in another way in a list.
