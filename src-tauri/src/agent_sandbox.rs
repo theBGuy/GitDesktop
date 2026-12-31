@@ -1418,8 +1418,9 @@ pub(crate) async fn copy_sign_in(home: &Path, agent: &str) -> std::io::Result<bo
 }
 
 /// An older copy in `home` stays as it is unless the new one is whole. A link to a regular file
-/// is followed and that file copied. Anything else but a regular file counts as none: a read of
-/// a pipe would wait for its writer.
+/// is followed and that file copied, and one whose target can't be reached is an error. Anything
+/// else that is there but no regular file counts as none: a read of a pipe would wait for its
+/// writer.
 async fn copy_sign_in_from(src: &Path, home: &Path) -> std::io::Result<bool> {
     let Some(name) = src.file_name() else {
         return Ok(false);
@@ -2334,8 +2335,8 @@ impl Workspace {
         Self { read_only, ..self }
     }
 
-    /// Mounts `folder` read-only at [`ATTACHMENTS`]; `None` = no mount. The engine makes a folder
-    /// that is missing, so pass only one that is there.
+    /// Mounts `folder` read-only at [`ATTACHMENTS`]; `None` = no mount. Docker makes a folder that
+    /// is missing, so pass only one that is there.
     pub(crate) fn with_attachments(self, folder: Option<&Path>) -> Self {
         Self {
             attachments: folder.map(|folder| folder.to_string_lossy().into_owned()),

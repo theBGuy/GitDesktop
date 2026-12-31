@@ -1,6 +1,6 @@
 //! What a CLI that runs one turn at a time gets of its conversation's attached files: a folder of
-//! its own with the files its turns were sent, and for each file of this turn an argument or a
-//! line in the prompt.
+//! its own with copies of those its turns were sent, as long as the conversation holds them, and
+//! for each file of this turn an argument or a line in the prompt.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,9 @@ const UNREAD: &str = "An attached file couldn't be read.";
 const CLAIMED: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf"];
 
 /// How many files of a turn go as arguments, of those that can. opencode refuses a run with more
-/// `--file` (measured on 2.6.7), and Windows starts none whose command line grows too long.
+/// `--file` (measured on 2.6.7), and Windows starts none whose command line grows too long. This
+/// limit covers these arguments alone: Copilot's prompt is one too, and holds a line for each other
+/// file.
 const ARGUMENTS: usize = 100;
 
 /// The id a file is kept under: `id`, then `-` and the name's ending in lower case, when that is
@@ -49,12 +51,13 @@ fn is_id(id: &str) -> bool {
     own.len() == 32 && own.bytes().all(hex) && ending.is_none_or(is_ending)
 }
 
-/// Whether `name` is one that `show` gives.
-fn is_ours(name: &str) -> bool {
-    match name.split_once('.') {
-        Some((id, ending)) => is_id(id) && is_ending(ending),
-        None => is_id(name),
-    }
+/// The id that a file with this `name` is kept under, when `show` gives such a name.
+fn id_in(name: &str) -> Option<&str> {
+    let (id, ending) = match name.split_once('.') {
+        Some((id, ending)) => (id, Some(ending)),
+        None => (name, None),
+    };
+    (is_id(id) && ending.is_none_or(is_ending)).then_some(id)
 }
 
 /// What a run gets of its conversation's files.
@@ -124,23 +127,31 @@ pub(crate) fn is_about_a_file(error: &AppError) -> bool {
     matches!(error, AppError::Command(why) if why == UNREAD || why.starts_with(NOT_COPIED))
 }
 
-/// Clears `folder` of what isn't ours, then puts `files` (paths in the session's own store) into
-/// it under the names `agent` opens them by. Files of earlier turns stay. It makes no folder for
-/// no files, removes none, and blocks.
-pub(crate) fn show(agent: AgentKind, folder: &Path, files: &[PathBuf]) -> AppResult<Attached> {
-    show_with(agent, folder, files, |from, to| {
-        std::fs::hard_link(from, to)
-    })
+/// Whether the system refused to start the CLI for the length of its command line. Files make it
+/// longer, and so does the prompt of an agent that takes it there, so a later message that brings
+/// the same files can fail the same way.
+pub(crate) fn is_too_long(error: &AppError) -> bool {
+    let AppError::Io(e) = error else {
+        return false;
+    };
+    match cfg!(windows) {
+        // By its number: a malformed path has the same kind.
+        true => e.raw_os_error() == Some(206),
+        false => e.kind() == std::io::ErrorKind::ArgumentListTooLong,
+    }
 }
 
-fn show_with(
+/// Clears `folder` of all but the files whose ids are in `held`, then copies `files` (paths in the
+/// session's own store) into it under the names `agent` opens them by. It makes no folder for no
+/// files, removes none, and blocks.
+pub(crate) fn show(
     agent: AgentKind,
     folder: &Path,
     files: &[PathBuf],
-    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    held: &[String],
 ) -> AppResult<Attached> {
     let refused = |why: &str, e: std::io::Error| AppError::Command(format!("{why} ({e})"));
-    let earlier = clear(folder).map_err(|e| refused(UNCLEARED, e))?;
+    let earlier = clear(folder, held).map_err(|e| refused(UNCLEARED, e))?;
     // Every file is read before the first one is put down.
     let named = files.iter().map(|file| name_for(agent, file));
     let named: Option<Vec<_>> = named.collect();
@@ -151,7 +162,7 @@ fn show_with(
     let mut placed = Vec::with_capacity(named.len());
     for (file, (name, kind)) in files.iter().zip(named) {
         let here = folder.join(&name);
-        put(file, &here, &link).map_err(|e| refused(NOT_COPIED, e))?;
+        put(file, &here).map_err(|e| refused(NOT_COPIED, e))?;
         placed.push(Placed {
             here,
             inside: format!("{ATTACHMENTS}/{name}"),
@@ -164,10 +175,10 @@ fn show_with(
     })
 }
 
-/// Removes what stands in `folder`'s place or in it and isn't a plain file with one of our names,
-/// and answers whether a file is left. An agent on this computer can write there, and Copilot
-/// loads agents and skills from a folder it is given.
-fn clear(folder: &Path) -> std::io::Result<bool> {
+/// Removes what stands in `folder`'s place or in it and isn't a plain file with one of our names
+/// and an id in `held`, and answers whether a file is left. An agent on this computer can write
+/// there, and Copilot loads agents and skills from a folder it is given.
+fn clear(folder: &Path, held: &[String]) -> std::io::Result<bool> {
     match folder.symlink_metadata() {
         Ok(there) if there.is_dir() => {}
         Ok(_) => return remove_entry(folder).map(|()| false),
@@ -182,8 +193,10 @@ fn clear(folder: &Path) -> std::io::Result<bool> {
     let mut left = false;
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        let ours = entry.file_name().to_str().is_some_and(is_ours);
-        if ours && entry.path().symlink_metadata()?.is_file() {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(id_in);
+        let is_held = id.is_some_and(|id| held.iter().any(|one| one == id));
+        if is_held && entry.path().symlink_metadata()?.is_file() {
             left = true;
         } else {
             remove_entry(&entry.path())?;
@@ -192,21 +205,15 @@ fn clear(folder: &Path) -> std::io::Result<bool> {
     Ok(left)
 }
 
-/// A link takes no room for a second file. A drive that has none gets a copy, which never writes
-/// into a file that is there: that can be a second name of the stored one.
-fn put(
-    from: &Path,
-    to: &Path,
-    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+/// Always a copy: an agent that may edit can write in its folder, and a second name of the stored
+/// file would let it change what the page shows and a fork copies. Nothing is ever written into a
+/// file that is there, which an agent can have made a second name of another one.
+fn put(from: &Path, to: &Path) -> std::io::Result<()> {
     match to.symlink_metadata() {
         Ok(there) if there.len() == from.metadata()?.len() => return Ok(()),
         Ok(_) => remove_entry(to)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
-    }
-    if link(from, to).is_ok() {
-        return Ok(());
     }
     let mut stored = std::fs::File::open(from)?;
     let mut copy = std::fs::File::create_new(to)?;
@@ -216,14 +223,6 @@ fn put(
         let _ = std::fs::remove_file(to);
     }
     copied.map(|_| ())
-}
-
-/// Removes from `folder` what `show` put there for `files`, by the same names, and nothing else.
-/// For a message that never got to the agent. Best effort, and it blocks.
-pub(crate) fn take_back(agent: AgentKind, folder: &Path, files: &[PathBuf]) {
-    for (name, _) in files.iter().filter_map(|file| name_for(agent, file)) {
-        let _ = remove_entry(&folder.join(name));
-    }
 }
 
 impl Placed {
@@ -361,8 +360,14 @@ mod tests {
             file
         }
 
+        /// The conversation holds every file of the store.
         fn show(&self, agent: AgentKind, files: &[PathBuf]) -> Attached {
-            show(agent, &self.folder(), files).unwrap()
+            let held = names_in(&self.0.path().join("store"));
+            self.show_of(agent, files, &held)
+        }
+
+        fn show_of(&self, agent: AgentKind, files: &[PathBuf], held: &[String]) -> Attached {
+            show(agent, &self.folder(), files, held).unwrap()
         }
 
         /// The name `agent` opens `bytes` by when they are kept under `ONE` and then `ending`.
@@ -374,14 +379,18 @@ mod tests {
         }
 
         fn listing(&self) -> Vec<String> {
-            let entries = std::fs::read_dir(self.folder()).unwrap();
-            let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
-            let mut names: Vec<String> = entries
-                .map(|entry| name(entry).into_string().unwrap())
-                .collect();
-            names.sort();
-            names
+            names_in(&self.folder())
         }
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
+        let mut names: Vec<String> = entries
+            .map(|entry| name(entry).into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -503,6 +512,7 @@ mod tests {
                 AgentKind::Codex,
                 &room.folder(),
                 &[good.clone(), bad.clone()],
+                &[],
             );
             assert!(refused.as_ref().is_err_and(is_about_a_file));
             let why = refused.map_err(|error| error.to_string());
@@ -534,14 +544,18 @@ mod tests {
                 std::os::unix::fs::symlink(outside.join("kept"), link).unwrap();
             }
         };
+        // Their ids are known, so only what they are can count against them.
+        let (one, three) = (format!("{ONE}-txt"), format!("{THREE}-txt"));
+        let held = [one, TWO.into(), THREE.into(), three];
         plant();
-        let shown = room.show(AgentKind::Copilot, &[]);
+        let shown = room.show_of(AgentKind::Copilot, &[], &held);
         assert_eq!(room.listing(), [format!("{ONE}-txt.txt")]);
         assert_eq!(shown.folder(), Some(folder.as_path()));
 
         std::fs::remove_file(folder.join(format!("{ONE}-txt.txt"))).unwrap();
         plant();
-        assert_eq!(room.show(AgentKind::Copilot, &[]).folder(), None);
+        let shown = room.show_of(AgentKind::Copilot, &[], &held);
+        assert_eq!(shown.folder(), None);
         assert_eq!(room.listing(), [""; 0], "the empty folder stays");
         let kept = || std::fs::read_to_string(outside.join("kept")).unwrap();
         assert_eq!(kept(), "kept");
@@ -564,22 +578,16 @@ mod tests {
         let mut alone = std::fs::OpenOptions::new();
         let held = alone.read(true).share_mode(0).open(&planted).unwrap();
         let sent = room.stored(ONE, b"sent");
-        let refused = show(AgentKind::Claude, &room.folder(), &[sent]);
-        assert_refused(refused, UNCLEARED);
+        let refused = show(AgentKind::Claude, &room.folder(), &[sent], &[]);
+        let error = refused.unwrap_err();
+        assert!(!is_about_a_file(&error));
+        // The sentence, and then what the system said.
+        let why = error.to_string();
+        let system = why.strip_prefix(UNCLEARED).expect(&why);
+        let system = system.strip_prefix(" (").and_then(|s| s.strip_suffix(')'));
+        assert!(!system.expect(&why).trim().is_empty(), "{why}");
         drop(held);
         assert_eq!(room.show(AgentKind::Claude, &[]).folder(), None);
-    }
-
-    /// The sentence, and then what the system said.
-    fn assert_refused(shown: AppResult<Attached>, sentence: &str) {
-        let error = shown.unwrap_err();
-        assert_eq!(is_about_a_file(&error), sentence == NOT_COPIED);
-        let why = error.to_string();
-        let system = why.strip_prefix(sentence).expect(&why);
-        let system = system
-            .strip_prefix(" (")
-            .and_then(|rest| rest.strip_suffix(')'));
-        assert!(!system.expect(&why).trim().is_empty(), "{why}");
     }
 
     /// An agent on this computer can make them.
@@ -619,28 +627,42 @@ mod tests {
         assert_eq!(shown.files(), want);
     }
 
+    /// An agent that may edit can write into its file, and at the same length it isn't copied
+    /// again.
     #[test]
-    fn a_drive_without_hard_links_gets_a_copy() {
+    fn what_an_agent_does_to_its_file_never_reaches_the_stored_one() {
         let room = Room::new();
         let file = room.stored(ONE, b"the bytes");
-        let none = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
-        let shown = show_with(AgentKind::Claude, &room.folder(), &[file], none).unwrap();
-        assert_eq!(std::fs::read(&shown.files()[0].here).unwrap(), b"the bytes");
+        let shown = room.show(AgentKind::Claude, std::slice::from_ref(&file));
+        let here = &shown.files()[0].here;
+        assert_eq!(std::fs::read(here).unwrap(), b"the bytes");
+        let mut own = std::fs::OpenOptions::new().write(true).open(here).unwrap();
+        std::io::Write::write_all(&mut own, b"changed").unwrap();
+        drop(own);
+        assert_eq!(std::fs::read(here).unwrap(), b"changedes");
+        assert_eq!(std::fs::read(file).unwrap(), b"the bytes");
     }
 
-    /// Something else can put it there first, and then both names are one file.
     #[test]
-    fn a_failed_link_never_costs_the_stored_file_its_bytes() {
-        let room = Room::new();
-        let file = room.stored(ONE, b"the bytes");
-        let late = |from: &Path, to: &Path| {
-            std::fs::hard_link(from, to).unwrap();
-            Err(std::io::ErrorKind::AlreadyExists.into())
-        };
-        let files = [file.clone()];
-        let shown = show_with(AgentKind::Claude, &room.folder(), &files, late);
-        assert_eq!(std::fs::read(&file).unwrap(), b"the bytes");
-        assert_refused(shown, NOT_COPIED);
+    fn a_file_whose_id_isnt_held_goes_under_each_of_its_names() {
+        for agent in EVERY_AGENT {
+            let room = Room::new();
+            let [goes, stays] = [ONE, TWO].map(|id| format!("{id}-ts"));
+            let files = [&goes, &stays].map(|id| room.stored(id, b"let a;"));
+            // The two give each file another name.
+            for first in [AgentKind::Claude, AgentKind::Opencode] {
+                room.show(first, &files);
+            }
+            assert_eq!(room.listing().len(), 4);
+            let held = std::slice::from_ref(&stays);
+            let shown = room.show_of(agent, &[], held);
+            let both = [stays.clone(), format!("{stays}.ts")];
+            assert_eq!(room.listing(), both, "{agent:?}");
+            assert_eq!(shown.folder(), Some(room.folder().as_path()));
+
+            assert_eq!(room.show_of(agent, &[], &[]), Attached::default());
+            assert_eq!(room.listing(), [""; 0], "{agent:?}");
+        }
     }
 
     #[test]
@@ -737,7 +759,7 @@ mod tests {
         let room = Room::new();
         let folder = room.0.path().join("Doe, Jo");
         let picture = room.stored(ONE, PNG);
-        let shown = show(AgentKind::Codex, &folder, &[picture]).unwrap();
+        let shown = show(AgentKind::Codex, &folder, &[picture], &[]).unwrap();
         let here = folder.join(format!("{ONE}.png"));
         let base = args(&["exec", "-"]);
         let argv = |container| shown.add_to(AgentKind::Codex, container, base.clone());
@@ -820,25 +842,6 @@ mod tests {
                 assert_eq!(later.add_to(agent, container, args(&["x"])), want);
                 assert_eq!(later.told(agent, container, "Look".into()), "Look");
             }
-        }
-    }
-
-    #[test]
-    fn a_message_that_was_held_back_takes_only_its_own_files_along() {
-        for agent in EVERY_AGENT {
-            let room = Room::new();
-            let earlier = room.stored(&format!("{TWO}-md"), b"earlier");
-            room.show(agent, &[earlier]);
-            let before = room.listing();
-            let blocked = [
-                room.stored(&format!("{ONE}-csv"), b"a,b"),
-                room.stored(THREE, PNG),
-            ];
-            room.show(agent, &blocked);
-            assert_eq!(room.listing().len(), 3);
-            take_back(agent, &room.folder(), &blocked);
-            assert_eq!(room.listing(), before, "{agent:?}");
-            assert!(blocked.iter().all(|file| file.exists()), "the store's stay");
         }
     }
 }

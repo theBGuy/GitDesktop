@@ -438,9 +438,9 @@ pub(super) fn server_config(ResolvedMcp(server): &ResolvedMcp) -> Value {
     }
 }
 
-const OTHER_KIND: &str = "opencode takes text files up to 256 KB and pictures up to 3.75 MB (PNG, JPEG, GIF or WebP). Remove the other attachment and send your message again.";
-const LARGE_IMAGE: &str = "An attached picture is too large: opencode takes pictures up to 3.75 MB (PNG, JPEG, GIF or WebP). Remove it and send your message again.";
-const LARGE_TEXT: &str = "An attached text file is too large: opencode takes text files up to 256 KB. Remove it and send your message again.";
+const OTHER_KIND: &str = "opencode takes text files up to 256 KB and pictures up to 3.75 MB (PNG, JPEG, GIF or WebP). Send your message again without the other attachment.";
+const LARGE_IMAGE: &str = "An attached picture is too large: opencode takes pictures up to 3.75 MB (PNG, JPEG, GIF or WebP). Send your message again without it.";
+const LARGE_TEXT: &str = "An attached text file is too large: opencode takes text files up to 256 KB. Send your message again without it.";
 /// The texts above and the page's own name these two.
 const IMAGE_BYTES: u64 = 3_932_160;
 const TEXT_BYTES: u64 = 256 * 1024;

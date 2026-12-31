@@ -909,8 +909,11 @@ impl State {
                 });
             }
         }
+        // One that opencode never read is no message of the conversation, and its files go along
+        // with the next one.
+        let unread = self.unread_prompt().is_some();
         let prompt = match &self.turn {
-            Turn::Ours { prompt, .. } => Some(prompt.clone()),
+            Turn::Ours { prompt, .. } if !unread => Some(prompt.clone()),
             _ => None,
         };
         if let Some(native_id) = self.last_message.take().or(prompt) {
@@ -940,7 +943,7 @@ impl State {
             // A model without a price reports 0, which is no price.
             cost_usd: (cost > 0.0).then_some(cost),
             held_steers: held_steers.iter().map(|(item, _)| item.clone()).collect(),
-            unread: false,
+            unread,
         });
         // Still on their way to a turn of their own.
         self.steers = held_steers.into_iter().map(|(_, steer)| steer).collect();

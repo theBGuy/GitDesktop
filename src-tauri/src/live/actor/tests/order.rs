@@ -1373,7 +1373,9 @@ impl Rig {
             let [why, _] = held_back(Outcome::Failed);
             rig.emit(why).await;
         }
-        rig.look().await;
+        if how != "a hook and a quit at once" {
+            rig.look().await;
+        }
         let how = how.split(" after ").next().unwrap();
         match how {
             "done" => rig.ends_by(turn_done(Outcome::Done)).await,
@@ -1404,7 +1406,7 @@ impl Rig {
                 assert_eq!(rig.logged().turns[1].outcome, Some(Outcome::Stopped));
                 return Self::over(rig.root, rig.script).await;
             }
-            "a hook and a quit" => {
+            "a hook and a quit" | "a hook and a quit at once" => {
                 rig.handle.shutdown().await;
                 assert_eq!(rig.logged().turns[1].outcome, Some(Outcome::Failed));
                 return Self::over(rig.root, rig.script).await;
@@ -1436,6 +1438,14 @@ impl Rig {
     fn logged_files(&self) -> Vec<usize> {
         let turns = self.logged().turns.into_iter().filter(|turn| !turn.hidden);
         turns.map(|turn| turn.prompt.attachments.len()).collect()
+    }
+}
+
+/// The ids of the files that its driver is told the conversation holds.
+async fn held(script: &Script, times: usize) -> Vec<String> {
+    match script.called("startTurn", times).await {
+        Call::StartTurn { held_files, .. } => held_files,
+        other => panic!("{other:?}"),
     }
 }
 
@@ -1564,7 +1574,7 @@ async fn what_the_agent_has_comes_again_neither_as_words_nor_as_a_file() {
 
 #[tokio::test]
 async fn what_a_hook_blocked_never_brings_its_file_however_its_turn_ends() {
-    for how in ["a hook", "a hook and a quit"] {
+    for how in ["a hook", "a hook and a quit", "a hook and a quit at once"] {
         // The words are the real history's to leave out.
         then(how, None, "[one] ").await;
     }
@@ -1858,6 +1868,82 @@ async fn files_of_a_message_the_user_went_back_past_stay_behind() {
     assert_eq!(rig.arrives_with("two", &[]).await, ("two".into(), vec![]));
 }
 
+/// Whoever got them, and whether they were answered or wait.
+#[tokio::test]
+async fn a_conversation_holds_the_files_of_all_its_messages() {
+    let rig = Rig::new(EDIT).await;
+    rig.arrives_with("one", &["f1"]).await;
+    assert_eq!(held(&rig.script, 1).await, ["f1"]);
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    rig.arrives_with("two", &["f2"]).await;
+    assert_eq!(held(&rig.script, 2).await, ["f1", "f2"]);
+    rig.ends_by(turn_done(Outcome::Stopped)).await;
+
+    let codex = Script::register("codex-holds");
+    rig.switch_to("codex-holds").await;
+    rig.send_with("three", &["f3"]).await;
+    assert_eq!(held(&codex, 1).await, ["f1", "f2", "f3"]);
+    codex.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(3).await;
+    rig.page.phase(Phase::Idle).await;
+
+    rig.handle.shutdown().await;
+    let rig = Rig::over(rig.root, rig.script).await;
+    rig.send_with("four", &[]).await;
+    assert_eq!(held(&codex, 2).await, ["f1", "f2", "f3"]);
+}
+
+#[tokio::test]
+async fn a_conversation_no_longer_holds_the_file_of_a_message_the_user_went_back_past() {
+    let rig = Rig::new(EDIT).await;
+    let one = rig.started("one").await;
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    rig.arrives_with("two", &["f1"]).await;
+    assert_eq!(held(&rig.script, 2).await, ["f1"]);
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    rig.handle.shutdown().await;
+    rig.write_as_another(SessionEvent::Rewound {
+        to_turn_id: Some(one),
+        restored_files: false,
+    })
+    .await;
+    let rig = Rig::over(rig.root, rig.script).await;
+    rig.arrives_with("three", &["f2"]).await;
+    assert_eq!(held(&rig.script, 3).await, ["f2"]);
+}
+
+#[tokio::test]
+async fn a_conversation_never_holds_the_file_of_a_message_that_a_hook_blocked() {
+    for how in ["a hook", "a hook and a quit", "a hook and a quit at once"] {
+        let rig = Rig::one_ends(how).await;
+        assert_eq!(held(&rig.script, 2).await, ["f1"], "{how}");
+        rig.arrives_with("again", &["f2"]).await;
+        assert_eq!(held(&rig.script, 3).await, ["f2"], "{how}");
+    }
+}
+
+/// The hook's word came, and the user pressed Stop before the CLI had ended.
+#[tokio::test]
+async fn a_stop_after_a_hooks_block_brings_back_neither_the_words_nor_the_file() {
+    let rig = Rig::after_one().await;
+    rig.tells_the_real_history();
+    rig.send_with("buy a pineapple", &["f1"]).await;
+    rig.asked(2).await;
+    let [why, _] = held_back(Outcome::Failed);
+    rig.emit(why).await;
+    rig.look().await;
+    rig.handle.stop().await.unwrap();
+    rig.script.called("interrupt", 1).await;
+    rig.emit(turn_done(Outcome::Stopped)).await;
+    assert_eq!(rig.page.ended(2).await, (Outcome::Stopped, None));
+    rig.page.phase(Phase::Idle).await;
+    let (text, files) = rig.arrives_with("three", &[]).await;
+    assert!(!text.contains("pineapple"), "{text}");
+    assert!(text.contains(HELD_BACK), "{text}");
+    assert_eq!(files, rig.all_stored(&[]));
+    assert_eq!(rig.file_notes(), vec![vec![]; 3]);
+}
+
 #[tokio::test]
 async fn a_blocked_messages_file_never_goes_along_and_older_ones_still_do() {
     let rig = Rig::new(EDIT).await;
@@ -1945,29 +2031,48 @@ async fn the_word_about_the_files_is_logged_before_their_turn_ends() {
 }
 
 #[tokio::test]
-async fn a_file_that_nobody_read_goes_to_each_agent_and_no_other_one_does() {
+async fn a_file_that_waits_goes_to_the_next_messages_agent_and_to_no_other_one() {
     let rig = Rig::new(EDIT).await;
-    rig.never_arrives("unread", "one", &["f1"]).await;
     let codex = Script::register("codex-files");
+    let codex_ends = async |outcome| {
+        let before = rig.page.count("turnEnded");
+        codex.emit(turn_done(outcome)).await;
+        rig.page.ended(before + 1).await;
+        rig.page.phase(Phase::Idle).await;
+    };
+    let to = async |agent: &str| rig.configure(json!({ "agent": agent })).await.unwrap();
+
+    rig.never_arrives("unread", "one", &["f1"]).await;
     rig.switch_to("codex-files").await;
     rig.send_with("two", &["f2"]).await;
-    let (_, files) = given(&codex, 1).await;
-    assert_eq!(files, rig.all_stored(&["f1", "f2"]));
-    let before = rig.page.count("turnEnded");
-    codex.emit(turn_done(Outcome::Done)).await;
-    rig.page.ended(before + 1).await;
-    rig.page.phase(Phase::Idle).await;
+    let two = given(&codex, 1).await.1;
+    codex_ends(Outcome::Done).await;
 
-    // Claude still hasn't seen the first one. The second one was read, and not by Claude.
-    rig.configure(json!({ "agent": "claude" })).await.unwrap();
-    let (_, files) = rig.arrives_with("three", &["f3"]).await;
-    assert_eq!(files, rig.all_stored(&["f1", "f3"]));
-    rig.ends_by(turn_done(Outcome::Done)).await;
-    let (_, files) = rig.arrives_with("four", &[]).await;
-    assert_eq!(files, rig.all_stored(&[]));
+    to("claude").await;
+    let three = rig.arrives_with("three", &["f3"]).await.1;
+    rig.ends_by(ended_unread()).await;
+    let four = rig.arrives_with("four", &[]).await.1;
     rig.ends_by(turn_done(Outcome::Done)).await;
 
-    rig.configure(json!({ "agent": "codex" })).await.unwrap();
-    rig.send_with("five", &[]).await;
-    assert_eq!(given(&codex, 2).await.1, rig.all_stored(&[]));
+    to("codex").await;
+    rig.send_with("five", &["f5"]).await;
+    let five = given(&codex, 2).await.1;
+    codex_ends(Outcome::Failed).await;
+
+    to("claude").await;
+    let six = rig.arrives_with("six", &[]).await.1;
+    let expected = [
+        ("nobody has read the first one", &["f1", "f2"][..]),
+        ("Codex has the first one", &["f3"]),
+        ("the third one waited", &["f3"]),
+        ("Claude has the third one", &["f5"]),
+        ("the fifth one stayed behind", &[]),
+    ];
+    let expected = expected.map(|(why, files)| (why, rig.all_stored(files)));
+    let whys = expected.clone().map(|(why, _)| why);
+    let got: Vec<_> = whys
+        .into_iter()
+        .zip([two, three, four, five, six])
+        .collect();
+    assert_eq!(got, expected);
 }

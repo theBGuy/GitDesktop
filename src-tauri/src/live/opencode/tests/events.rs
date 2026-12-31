@@ -238,7 +238,40 @@ fn a_wake_up_that_wins_the_race_ends_nothing_and_its_usage_is_kept() {
     assert_eq!(play(&mut state, &ends("interrupted")), [Todo::Recheck]);
     state.prompt_lost();
     work(&mut state);
-    assert_eq!(done(&out(&mut state))["outcome"], "failed");
+    let events = out(&mut state);
+    assert_eq!(done(&events)["outcome"], "failed");
+    assert_eq!(done(&events)["unread"], true);
+    assert!(!kinds(&events).contains(&"nativeTurn"));
+}
+
+/// Only what opencode has of the turn can name it: our prompt once it was read, or else a message
+/// of the turn that its server began.
+#[test]
+fn a_stopped_turn_says_whether_its_prompt_was_read() {
+    for (woke, read, native_id) in [
+        (false, false, None),
+        (true, false, Some("m1")),
+        (false, true, Some("p")),
+    ] {
+        let mut state = state(Level::AskAll);
+        state.begin("p");
+        if woke {
+            state.apply(&ends("started"));
+            let step = json!({ "assistantMessageID": "m1" });
+            state.apply(&ev("session.step.started", step));
+        }
+        if read {
+            state.apply(&ev("session.inbox.delivered", json!({ "inboxID": "p" })));
+        }
+        assert!(state.begin_stop());
+        state.finish_stop();
+        let events = out(&mut state);
+        let told = events.iter().find(|event| event["kind"] == "nativeTurn");
+        let told = told.map(|event| event["nativeId"].as_str().unwrap());
+        assert_eq!(told, native_id);
+        assert_eq!(state.seen(), native_id);
+        assert_eq!(done(&events)["unread"] == true, !read);
+    }
 }
 
 #[test]

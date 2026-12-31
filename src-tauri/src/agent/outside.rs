@@ -729,8 +729,8 @@ fn own_instructions(repo: &Path) -> Option<String> {
 
 /// The instructions Codex takes from a repository, for a start in `repo`: of each folder on its
 /// way, from the project's root down, `AGENTS.override.md`, else `AGENTS.md`, until the limit is
-/// passed. Other names a user has set in Codex aren't read, since GitDesktop doesn't parse
-/// Codex's settings.
+/// reached, our own heading included. Other names a user has set in Codex aren't read, since
+/// GitDesktop doesn't parse Codex's settings.
 fn codexs_instructions(repo: &Path) -> Option<String> {
     let repo = repo.canonicalize().ok()?;
     let way = codexs_way(&repo).unwrap_or_else(|_| vec![&repo]);

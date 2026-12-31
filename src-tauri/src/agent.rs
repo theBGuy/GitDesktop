@@ -7354,8 +7354,11 @@ pub(crate) struct RunLimits {
     /// Host Codex: its temporary folder. On Windows its sandbox first writes an access entry
     /// on every item below that folder, which takes minutes in a large one.
     pub(crate) codex_temp: Option<PathBuf>,
-    /// The files attached to this turn's message, by their paths in the session's own store.
+    /// The files that go with this turn's message, those of earlier unanswered ones first, by
+    /// their paths in the session's own store.
     pub(crate) attached: Vec<PathBuf>,
+    /// The ids of the files that the conversation holds: any other one leaves the agent's folder.
+    pub(crate) held_files: Vec<String>,
 }
 
 impl RunLimits {
@@ -7536,7 +7539,8 @@ pub(crate) async fn agent_session(
     // further down has already put its files there.
     let folder = crate::live::launch::attached_folder(&app, &session_id)?;
     let files = limits.attached.clone();
-    let show = move || crate::live::launch::attached::show(kind, &folder, &files);
+    let held = limits.held_files.clone();
+    let show = move || crate::live::launch::attached::show(kind, &folder, &files, &held);
     let attached = tauri::async_runtime::spawn_blocking(show)
         .await
         .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
@@ -23155,6 +23159,7 @@ mod session_core_tests {
             copilot_servers_off: Some(vec!["one".into(), "--allow-all".into()]),
             codex_temp: Some(PathBuf::from("temp-of-one")),
             attached: vec![PathBuf::from("a.png")],
+            held_files: vec!["a".into()],
         };
         assert_eq!(
             limits.apply(AgentKind::Copilot, false, args(&["-p", "hi"])),
@@ -23683,6 +23688,7 @@ mod session_core_tests {
         const FOLDER: &str =
             "let folder = crate::live::launch::attached_folder(&app, &session_id)?;";
         const FILES: &str = "let files = limits.attached.clone();";
+        const HELD: &str = "let held = limits.held_files.clone();";
         const PUT: &str = "let attached = tauri::async_runtime::spawn_blocking(show)
             .await
             .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;";
@@ -23699,7 +23705,7 @@ mod session_core_tests {
             let lets = |code: &str| scan.nodes().kind(Kind::Local).filter(|at| at.is(code));
             let shown = scan
                 .calls("show")
-                .filter(|show| show.args_are(&["kind", "&folder", "&files"]));
+                .filter(|show| show.args_are(&["kind", "&folder", "&files", "&held"]));
             let told = lets(TELL);
             let handed = |name: &str| {
                 let calls = scan.calls(name);
@@ -23714,7 +23720,10 @@ mod session_core_tests {
             let after = scan.calls(BRANCHES[2]);
             first_failing(&[
                 (
-                    shown.len() == 1 && [FOLDER, FILES, PUT].iter().all(|at| lets(at).len() == 1),
+                    shown.len() == 1
+                        && [FOLDER, FILES, HELD, PUT]
+                            .iter()
+                            .all(|at| lets(at).len() == 1),
                     SHOWN,
                 ),
                 (
@@ -23743,6 +23752,8 @@ mod session_core_tests {
         };
         let nothing = text.replacen("limits.attached.clone()", "Vec::new()", 1);
         flips(&check, &scan, &nothing, "no files", SHOWN);
+        let nothing = text.replacen("limits.held_files.clone()", "Vec::new()", 1);
+        flips(&check, &scan, &nothing, "none is held", SHOWN);
         let answer = "Error::other(e.to_string())))??;";
         assert_eq!(text.matches(answer).count(), 1);
         let dropped = answer.replace("??;", "?.unwrap_or_default();");

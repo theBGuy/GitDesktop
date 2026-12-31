@@ -142,10 +142,10 @@ outside the session's folder once they are allowed to run.
 
 **In a container.** With Docker or Podman, a session on any agent but Antigravity can
 edit inside a container that confines it and its commands. It needs a new worktree, not
-your current checkout. **Settings → AI** builds the image and sets the default. Research
-and Plan only read, so they run on this computer whatever the default is. The page says
-what is missing when a container can't start, with a way to **Set up in Settings…** where
-that helps. An agent there runs one turn at a time:
+your current checkout. **Settings → AI** builds the image and sets the default. A new
+session at Research or Plan only reads, so it runs on this computer whatever the default
+is. The page says what is missing when a container can't start, with a way to
+**Set up in Settings…** where that helps. An agent there runs one turn at a time:
 
 - It can't ask, so at Edit the one permission on offer is **Never asks**, and you have
   to pick it yourself.

@@ -62,16 +62,12 @@ type Runner =
     Arc<dyn Fn(Run, SharedSink) -> Pin<Box<dyn Future<Output = RunEnd> + Send>> + Send + Sync>;
 /// Ends the run of this id. It may come before the run registers.
 type Cancel = Arc<dyn Fn(&str) + Send + Sync>;
-/// Takes these files of a conversation out of its agent's folder again.
-type TakeBack = Arc<
-    dyn Fn(Agent, String, Vec<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
->;
 type Names = Pin<Box<dyn Future<Output = AppResult<Vec<String>>> + Send>>;
 /// Asks which MCP servers a host Copilot would start by itself, for these settings.
 type Servers = Arc<dyn Fn(TurnSettings) -> Names + Send + Sync>;
 
-fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel, TakeBack) {
-    let (cancelling, taking) = (app.clone(), app.clone());
+fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel) {
+    let cancelling = app.clone();
     let runner: Runner = Arc::new(move |run, sink| {
         let app = app.clone();
         Box::pin(async move {
@@ -110,16 +106,7 @@ fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel, TakeBack) {
     });
     let cancel: Cancel =
         Arc::new(move |run_id| cancelling.state::<AppState>().cancel_agent(run_id));
-    let take_back: TakeBack = Arc::new(move |agent, conversation_id, files| {
-        let folder = launch::attached_folder(&taking, &conversation_id);
-        Box::pin(async move {
-            if let (Ok(kind), Ok(folder)) = (launch::kind_of(agent), folder) {
-                let take = move || attached::take_back(kind, &folder, &files);
-                let _ = tauri::async_runtime::spawn_blocking(take).await;
-            }
-        })
-    });
-    (runner, cancel, take_back)
+    (runner, cancel)
 }
 
 fn servers_of(app: tauri::AppHandle) -> Servers {
@@ -135,7 +122,6 @@ pub struct OneShot(Box<Held>);
 struct Held {
     runner: Runner,
     cancel: Cancel,
-    take_back: TakeBack,
     sink: DriverSink,
     agent: Agent,
     container: bool,
@@ -216,7 +202,7 @@ impl OneShot {
     fn with(
         request: OpenRequest,
         sink: DriverSink,
-        (runner, cancel, take_back): (Runner, Cancel, TakeBack),
+        (runner, cancel): (Runner, Cancel),
         copilots_own: Option<Servers>,
     ) -> (Self, Capabilities) {
         let OpenRequest {
@@ -234,7 +220,6 @@ impl OneShot {
         let held = Held {
             runner,
             cancel,
-            take_back,
             sink,
             agent,
             container,
@@ -308,11 +293,7 @@ impl OneShot {
         self.0.settings = input.settings;
         let turn = Turn::new(&run);
         let (shared, sink) = (self.0.shared.clone(), self.0.sink.clone());
-        let calls = (
-            self.0.runner.clone(),
-            self.0.cancel.clone(),
-            self.0.take_back.clone(),
-        );
+        let calls = (self.0.runner.clone(), self.0.cancel.clone());
         self.0.task = Some(tokio::spawn(async move {
             let driving = drive(calls, shared.clone(), sink.clone(), run, turn, ahead);
             // A task of its own, so the turn gets its end even when this one panics.
@@ -383,6 +364,7 @@ impl OneShot {
             },
             limits: RunLimits {
                 attached: input.attachments.clone(),
+                held_files: input.held_files.clone(),
                 ..self.limits()
             },
         };
@@ -395,6 +377,7 @@ impl OneShot {
             copilot_servers_off: None,
             codex_temp: self.0.codex_temp.clone(),
             attached: Vec::new(),
+            held_files: Vec::new(),
         }
     }
 
@@ -540,7 +523,7 @@ struct Ahead {
 }
 
 async fn drive(
-    (runner, cancel, take_back): (Runner, Cancel, TakeBack),
+    (runner, cancel): (Runner, Cancel),
     shared: Arc<Shared>,
     sink: DriverSink,
     mut run: Run,
@@ -567,7 +550,6 @@ async fn drive(
     }
     let (events, mut queue) = mpsc::unbounded_channel();
     let run_id = run.run_id.clone();
-    let (conversation_id, files) = (run.conversation_id.clone(), run.limits.attached.clone());
     let mut running = runner(
         run,
         Arc::new(Queue {
@@ -593,11 +575,6 @@ async fn drive(
             shared.send(&sink, event).await;
         }
     }
-    // Ahead of the turn's end, or the next turn could start while they are still there.
-    if matches!(&end, Ok(Some(ReviewEvent::Done { text, .. })) if turn.is_blocked(text)) {
-        take_back(turn.agent, conversation_id, files).await;
-    }
-
     finish(end, turn, &shared, &sink).await;
 }
 
@@ -728,7 +705,15 @@ impl Turn {
             ReviewEvent::Status { .. } => Vec::new(),
             ReviewEvent::Done { .. } | ReviewEvent::Error { .. } => {
                 self.missing |= !self.spoke && self.is_missing(&event);
-                Vec::new()
+                match event {
+                    // At once: the process can take long to end, and a Stop or a quit until then
+                    // would bring the blocked message back with the next one.
+                    ReviewEvent::Done { text, .. } if self.is_blocked(&text) => {
+                        let why = Withheld::Hook;
+                        vec![DriverEvent::Withheld { why }]
+                    }
+                    _ => Vec::new(),
+                }
             }
             ReviewEvent::NativeSession { id } => {
                 native_id(id, &mut shared.state()).into_iter().collect()
@@ -869,11 +854,21 @@ impl Turn {
                 out.push(unread(turn_done(Outcome::Stopped, None, None), !self.heard));
                 out
             }
-            // The runner gives one only for what goes wrong ahead of the CLI. One about a file
-            // doesn't count as unread, or that file would come with every later message.
+            // The runner gives one only for what goes wrong ahead of the CLI. One that a file can
+            // be the cause of doesn't count as unread, or that file would come with every later
+            // message.
             Err(error) => {
-                let is_unread = !self.heard && !attached::is_about_a_file(&error);
-                let mut out = self.failed(&sentence(error), None);
+                let is_too_long = attached::is_too_long(&error);
+                let by_a_file = is_too_long || attached::is_about_a_file(&error);
+                let is_unread = !self.heard && !by_a_file;
+                let why = match is_too_long {
+                    true => format!(
+                        "{} couldn't be started because its message is too long. Send fewer files or a shorter message.",
+                        name_of(self.agent)
+                    ),
+                    false => sentence(error),
+                };
+                let mut out = self.failed(&why, None);
                 let end = out.pop().map(|end| unread(end, is_unread));
                 out.extend(end);
                 out

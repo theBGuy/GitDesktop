@@ -949,6 +949,7 @@ impl<H: Host> Actor<H> {
             turn_id: id.clone(),
             text,
             attachments,
+            held_files: held_files(&self.session.turns, &id),
             settings: ready.settings,
             instructions,
         };
@@ -1414,7 +1415,7 @@ pub(in crate::live) fn was_asked(turn: &Turn) -> bool {
         if detail == NEVER_ASKED)
 }
 
-/// Whether its files count. The CLI's own turn brings none.
+/// Whether the conversation holds its files. The CLI's own turn brings none.
 fn can_bring_files(turn: &Turn) -> bool {
     !turn.hidden && turn.withheld != Some(Withheld::Hook) && turn.trigger != Trigger::Agent
 }
@@ -1425,8 +1426,9 @@ fn has_note(turn: &Turn, wanted: &str) -> bool {
 }
 
 /// The files that go along with `turn_id`'s message, the oldest message's first: those of the
-/// messages with a `FILES_WAIT` note, whichever agent they were for, since the last turn of this
-/// turn's agent that has no such note.
+/// messages with a `FILES_WAIT` note since the last turn that has none. Which agents they were for
+/// plays no part: the page promises them to the next message, so its agent gets them, and an agent
+/// that the user switches to later gets none of them again.
 ///
 /// That turn ends the walk also when its agent has lost its whole memory (a new conversation, a
 /// moved folder). The words of every turn are told again then, and the files of those that were
@@ -1439,7 +1441,7 @@ fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
     let earlier = turns.iter().take_while(|t| t.id != turn_id);
     let earlier: Vec<&Turn> = earlier.filter(|t| can_bring_files(t)).collect();
     let mut walk = earlier.iter();
-    let last = walk.rposition(|t| t.agent == turn.agent && !has_note(t, FILES_WAIT));
+    let last = walk.rposition(|t| !has_note(t, FILES_WAIT));
     let since = earlier.iter().skip(last.map_or(0, |at| at + 1));
     let waiting = since.filter(|t| has_note(t, FILES_WAIT));
     let mut due: Vec<Attachment> = Vec::new();
@@ -1450,6 +1452,16 @@ fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
         }
     }
     due
+}
+
+/// The ids of the files that the conversation holds up to `turn_id`'s message, whichever agents
+/// they were for. Those of `files_due` are among them.
+fn held_files(turns: &[Turn], turn_id: &str) -> Vec<String> {
+    let last = turns.iter().position(|turn| turn.id == turn_id);
+    let turns = turns.iter().take(last.map_or(0, |at| at + 1));
+    let files = turns.filter(|turn| can_bring_files(turn));
+    let files = files.flat_map(|turn| &turn.prompt.attachments);
+    files.map(|file| file.id.clone()).collect()
 }
 
 /// The line about the files of `turn_id`'s message and those that were due with it. `None` when

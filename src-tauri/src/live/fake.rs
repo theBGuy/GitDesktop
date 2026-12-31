@@ -31,6 +31,7 @@ pub enum Call {
         turn_id: String,
         text: String,
         attachments: Vec<PathBuf>,
+        held_files: Vec<String>,
         instructions: Option<String>,
     },
     Steer {
@@ -296,6 +297,7 @@ impl Fake {
             turn_id: input.turn_id,
             text: input.text,
             attachments: input.attachments,
+            held_files: input.held_files,
             instructions: input.instructions,
         };
         self.0.run(call).await

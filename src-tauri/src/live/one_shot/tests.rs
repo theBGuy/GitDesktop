@@ -101,6 +101,7 @@ fn turn_of(text: &str, settings: TurnSettings) -> TurnInput {
         turn_id: "t".into(),
         text: text.into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings,
         instructions: None,
     }
@@ -143,19 +144,7 @@ impl Rig {
         });
         let cancel: Cancel = Arc::new(move |run_id| cancels.of(run_id).notify_one());
         let (sink, events) = DriverSink::channel();
-        // Told among the turn's own events, so their order shows.
-        let telling = sink.clone();
-        let take_back: TakeBack = Arc::new(move |agent, conversation_id, files| {
-            let telling = telling.clone();
-            Box::pin(async move {
-                if !files.is_empty() {
-                    let text = format!("{agent:?} {conversation_id} {files:?}");
-                    telling.send(note("taken", &text)).await;
-                }
-            })
-        });
-        let calls = (runner, cancel, take_back);
-        let (driver, capabilities) = OneShot::with(request, sink, calls, own);
+        let (driver, capabilities) = OneShot::with(request, sink, (runner, cancel), own);
         Self {
             driver: Some(driver),
             capabilities,
@@ -205,7 +194,7 @@ impl Rig {
         assert!(self.events.try_recv().is_err(), "one more event");
     }
 
-    /// Nothing more comes, now that every run has ended.
+    /// Nothing more has come. That nothing more will come it proves only once every run has ended.
     fn assert_quiet(&mut self) {
         if let Ok(event) = self.events.try_recv() {
             panic!("one more event: {event:?}");
@@ -678,7 +667,7 @@ fn refused_files(room: &std::path::Path) -> [AppError; 3] {
     let file = room.join("0123456789abcdef0123456789abcdef");
     std::fs::write(&file, "x").unwrap();
     let show = |folder: PathBuf, file: PathBuf| {
-        attached::show(crate::agent::AgentKind::Codex, &folder, &[file]).unwrap_err()
+        attached::show(crate::agent::AgentKind::Codex, &folder, &[file], &[]).unwrap_err()
     };
     let missing = room.join("fedcba9876543210fedcba9876543210");
     let unread = show(room.join("a"), missing);
@@ -710,6 +699,9 @@ async fn a_message_that_a_file_keeps_from_starting_doesnt_count_as_unread() {
     let room = tempfile::tempdir().unwrap();
     let [unread, uncopied, uncleared] = refused_files(room.path());
     let docker = "Docker is installed but its engine isn't running. Start it, then try again.";
+    let program = std::env::current_exe().unwrap();
+    let mut long = std::process::Command::new(program);
+    let too_long = long.arg("x".repeat(3_000_000)).spawn().unwrap_err();
     for (error, why) in [
         (unread, "Failed: An attached file couldn't be read."),
         (
@@ -719,6 +711,15 @@ async fn a_message_that_a_file_keeps_from_starting_doesnt_count_as_unread() {
         (
             uncleared,
             "Failed unread: GitDesktop couldn't clear the folder",
+        ),
+        (
+            AppError::Io(too_long),
+            "Failed: Codex couldn't be started because its message is too long. Send fewer files or a shorter message.",
+        ),
+        // On Windows it has the kind of the one above.
+        (
+            AppError::Io(std::io::Error::from_raw_os_error(123)),
+            "Failed unread: The agent couldn't be started: ",
         ),
         (
             AppError::Command(docker.into()),
@@ -1024,40 +1025,18 @@ async fn the_runner_gets_a_turns_files_here_and_in_a_container() {
         let mut rig = Rig::open(open, says(vec![done("x")]));
         let mut input = turn_of("look", plan());
         input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
+        input.held_files = vec!["earlier".into(), "a".into(), "b".into()];
         rig.driver().start_turn(input.clone()).await.unwrap();
         let lines = rig.rest().await;
         let run = rig.run(0);
         assert_eq!(run.limits.attached, input.attachments, "{container:?}");
+        assert_eq!(run.limits.held_files, input.held_files, "{container:?}");
         assert_eq!(run.prompt, "look");
         assert_eq!(run.container, container.is_some());
         let said = |line: &String| line.starts_with("note attachments");
         assert!(!lines.iter().any(said), "{lines:?}");
         rig.turn("again", plan()).await;
         assert!(rig.run(1).limits.attached.is_empty());
-    }
-}
-
-#[tokio::test]
-async fn a_blocked_message_takes_its_files_back_ahead_of_the_turns_end() {
-    let hook = "UserPromptSubmit operation blocked by hook:\nNot this one";
-    for (events, taken) in [
-        (vec![done(hook)], 1),
-        (vec![done("Fine.")], 0),
-        (vec![bad("It broke.")], 0),
-        (vec![delta("Well"), done(hook)], 0),
-    ] {
-        let mut rig = Rig::open(request(Agent::Claude, None, plan()), says(events));
-        let mut input = turn_of("look", plan());
-        input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
-        rig.driver().start_turn(input).await.unwrap();
-        let lines = rig.rest().await;
-        rig.assert_quiet();
-        let told = r#"note taken: Claude 0123456789abcdef0123456789abcdef ["a.png", "b.txt"]"#;
-        let count = lines.iter().filter(|line| *line == told).count();
-        assert_eq!(count, taken, "{lines:?}");
-        if taken == 1 {
-            assert_eq!(lines[0], told, "ahead of everything that ends the turn");
-        }
     }
 }
 
@@ -1256,9 +1235,10 @@ async fn a_message_a_hook_stopped_is_no_answer() {
     for text in [blocked, stopped] {
         // The conversation exists all the same.
         let lines = one_turn(Agent::Claude, None, vec![done(text)]).await;
-        assert!(lines[0].starts_with("native "), "{lines:?}");
+        assert_eq!(lines[0], "withheld Hook");
+        assert!(lines[1].starts_with("native "), "{lines:?}");
         let end = format!("Failed unread: {text}");
-        assert_eq!(lines[1..], ["withheld Hook".to_string(), end], "{text}");
+        assert_eq!(lines[2..], ["withheld Hook".to_string(), end], "{text}");
 
         // An answer that quotes it was streamed, or came after a step.
         let quoted = [delta(&text[..9]), tool("read", Some("a.txt"))];
@@ -1273,14 +1253,28 @@ async fn a_message_a_hook_stopped_is_no_answer() {
     }
 }
 
+/// Claude has said it, and its process still runs.
+#[tokio::test]
+async fn a_hooks_block_is_told_before_the_run_ends_and_holds_for_a_stop() {
+    let blocked = done("UserPromptSubmit operation blocked by hook: Not this one");
+    let mut rig = Rig::open(request(Agent::Claude, None, plan()), works(vec![blocked]));
+    let turn = turn_of("hi", plan());
+    rig.driver().start_turn(turn).await.unwrap();
+    assert_eq!(line(&rig.next().await), "withheld Hook");
+    rig.assert_quiet();
+    rig.driver().interrupt().await.unwrap();
+    assert_eq!(rig.rest().await, ["Stopped"]);
+}
+
 /// The runner reads such words as Claude's usage limit, and hands them on as an error.
 #[tokio::test]
 async fn a_hook_that_names_a_limit_is_no_limit() {
     let text = "Operation stopped by hook: Daily limit reached, resets tomorrow";
     let lines = one_turn(Agent::Claude, None, vec![bad(text)]).await;
-    assert!(lines[0].starts_with("native "), "{lines:?}");
+    assert_eq!(lines[0], "withheld Hook");
+    assert!(lines[1].starts_with("native "), "{lines:?}");
     let end = format!("Failed unread $0.5: {text}");
-    assert_eq!(lines[1..], ["withheld Hook".to_string(), end]);
+    assert_eq!(lines[2..], ["withheld Hook".to_string(), end]);
 
     // Claude had begun to answer, so it is no word of a hook's.
     let lines = one_turn(Agent::Claude, None, vec![delta("a"), bad(text)]).await;
@@ -2007,31 +2001,6 @@ fn every_part_of_a_run_reaches_its_own_place() {
          cli_conversation run_id resume read_only web isolation native_session_id mcp_servers \
          limits on_event"
     );
-}
-
-/// Only the app knows the folder, so what is taken back from where is read from the source.
-#[test]
-fn a_blocked_messages_files_leave_the_folder_of_their_conversation() {
-    use crate::source_scan::{first_failing, flips, open_text, Scan};
-    const FOLDER: &str = "the folder is the conversation's";
-    const TAKEN: &str = "these files are taken out of it, off the runtime";
-    let check = |scan: &Scan| {
-        let one = |call: &str, args: &[&str]| {
-            let calls = scan.calls(call);
-            calls.len() == 1 && calls.expect_one().args_are(args)
-        };
-        let folder = one("attached_folder", &["&taking", "&conversation_id"]);
-        let taken = one("take_back", &["kind", "&folder", "&files"]);
-        let off = one("spawn_blocking", &["take"]);
-        first_failing(&[(folder, FOLDER), (taken && off, TAKEN)])
-    };
-    let scan = Scan::of_fn("one_shot.rs", include_str!("../one_shot.rs"), "runner_of");
-    assert_eq!(check(&scan), Ok(()));
-    let open = open_text(&scan);
-    let other = open.replacen("&conversation_id)", "\"another\")", 1);
-    flips(&check, &scan, &other, "another folder", FOLDER);
-    let none = open.replacen("&folder, &files", "&folder, &[]", 1);
-    flips(&check, &scan, &none, "no files", TAKEN);
 }
 
 #[tokio::test]

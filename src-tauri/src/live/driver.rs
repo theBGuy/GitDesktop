@@ -109,6 +109,9 @@ pub struct TurnInput {
     pub turn_id: String,
     pub text: String,
     pub attachments: Vec<PathBuf>,
+    /// The ids of the files that this conversation holds: only these may be in the folder that an
+    /// agent gets which runs one turn at a time.
+    pub held_files: Vec<String>,
     pub settings: TurnSettings,
     pub instructions: Option<String>,
 }
@@ -180,7 +183,8 @@ pub enum DriverEvent {
         /// The turn's own message never reached the agent, as far as the driver can tell: the run
         /// failed before the CLI started, it was stopped before the CLI said anything, or it was
         /// cancelled or blocked before it was read. Its instructions go out again with the next
-        /// one, and so do its words unless `Withheld` came first.
+        /// one, and so do its words unless `Withheld` came first. A run that an attached file
+        /// kept from starting doesn't count, or that file would come with every later message.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
     },
