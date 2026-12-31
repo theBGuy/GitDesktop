@@ -22,6 +22,7 @@ import { TabPanel } from "@/features/repository/TabPanel";
 import {
   gitDropStashBySha,
   gitOpAbort,
+  gitOpAbortLosses,
   gitOpContinue,
   gitOpState,
   gitStashCount,
@@ -41,6 +42,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitDropStashBySha: vi.fn(),
   gitOpAbort: vi.fn(),
+  gitOpAbortLosses: vi.fn(),
   gitOpContinue: vi.fn(),
   gitOpState: vi.fn(),
   gitStashCount: vi.fn(),
@@ -86,6 +88,7 @@ beforeEach(() => {
   success = vi.spyOn(toast, "success");
   warning = vi.spyOn(toast, "warning");
   vi.mocked(gitStashCount).mockResolvedValue(0);
+  vi.mocked(gitOpAbortLosses).mockResolvedValue({ paths: [], keep: "nothing" });
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ repoPath: REPO });
 });

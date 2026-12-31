@@ -160,6 +160,31 @@ export function useOpState(repo: string) {
   return useQuery(opStateOptions(repo));
 }
 
+/** What an Abort of `op` would take, for the question in front of it. Never kept past
+ *  that question: the files change under it. */
+export function useOpAbortLosses(repo: string, op: RepoOp, enabled: boolean) {
+  return useQuery({
+    queryKey: repoKeys.opAbortLosses(repo, op),
+    queryFn: () => api.gitOpAbortLosses(repo, op),
+    enabled,
+    networkMode: "always",
+    staleTime: 0,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+/** Whether {@link useOpAbortLosses} has answered or failed, at a press whose handler can
+ *  come from an older render. */
+export function opAbortLossesReadNow(
+  queryClient: QueryClient,
+  repo: string,
+  op: RepoOp,
+): boolean {
+  const read = queryClient.getQueryState(repoKeys.opAbortLosses(repo, op));
+  return read !== undefined && read.dataUpdateCount + read.errorUpdateCount > 0;
+}
+
 const repoOpKey = (repo: string) => ["repo-op", repo] as const;
 
 const repoOpFilter = (repo: string) =>

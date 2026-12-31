@@ -3,6 +3,7 @@
  * skips a cherry-pick with nothing staged. Mark resolved and every generic stage
  * route (row button, menus, Stage all, palette) ask before they stage a conflicted
  * file that may still carry conflict markers, so no route poses a different question.
+ * Abort names the other edits that go with it.
  * Import-free: `scripts/conflict-confirms.test.mjs` loads it under Node's type
  * stripping. Prompts go through `useConfirm.getState().ask(...)`.
  */
@@ -160,4 +161,49 @@ export function skipPickPrompt(paths: string[]) {
     confirmVariant: "default" as const,
     cancelLabel: "Go back",
   };
+}
+
+type AbortKeep = "unstage" | "copy" | "nothing";
+
+/** How to keep the edits in one named file, and in several. */
+const ABORT_KEEP: Record<AbortKeep, { one: string; many: string } | null> = {
+  unstage: {
+    one: "To keep them, go back and unstage the file first.",
+    many: "To keep them, go back and unstage these files first.",
+  },
+  copy: {
+    one: "To keep them, go back and copy the file somewhere else first.",
+    many: "To keep them, go back and copy these files somewhere else first.",
+  },
+  nothing: null,
+};
+
+/** The files whose other edits an Abort of `op` would lose, as the question says it:
+ *  the sentence ahead of their names, and how to keep them. `paths` null = Git couldn't
+ *  say; null = there is nothing to add. */
+export function abortLossesCopy(
+  op: "merge" | "rebase" | "cherry-pick" | "revert",
+  losses: { paths: string[] | null; keep: AbortKeep },
+): { lead: string; keep: string | null } | null {
+  const { paths, keep } = losses;
+  if (paths === null)
+    return {
+      // A rebase's abort resets every file, the others only what is staged.
+      lead:
+        op === "rebase"
+          ? "Couldn't check for other changes. If you changed other files since the rebase stopped, those changes will be lost too."
+          : `Couldn't check for other changes. If you staged any since the ${op} stopped, they'll be lost too.`,
+      keep: null,
+    };
+  if (paths.length === 0) return null;
+  const advice = ABORT_KEEP[keep];
+  return paths.length === 1
+    ? {
+        lead: "Your other changes in this file will be lost too:",
+        keep: advice?.one ?? null,
+      }
+    : {
+        lead: `Your other changes in these ${paths.length} files will be lost too:`,
+        keep: advice?.many ?? null,
+      };
 }

@@ -2462,16 +2462,20 @@ another reason, says so instead), with **Abort** and a finish control named for 
 operation (**Finish merge**, **Continue rebase**, **Continue cherry-pick**,
 **Continue revert**). If Git can't abort a merge, cherry-pick or revert because of a
 staged file, the message names it. Where it says so, unstage it and abort again: the file
-on disk stays as it is. Conflicts from reapplying your stashed changes get the same banner
-without **Abort** or a finish control, since nothing is left in progress: resolve the
-files, and after a **Stash and reapply** the banner then usually offers to drop or keep
-the backup stash. Select a conflicted file (the \`!\` badge) to open the **conflict
-editor**: each conflict region shows **Current (ours)** over **Incoming (theirs)** with
-**Accept current**, **Accept incoming**, or **Both**, and the header adds whole-file
-**Accept all current** / **Accept all incoming** and **Open in editor**. Those whole-file
-accepts ask first, since taking a side replaces the file wholesale, conflict regions you
-already settled by hand included. A confirmation left open checks the file again before
-it overwrites it, so a file you resolved elsewhere meanwhile is left alone. A strip above
+on disk stays as it is. **Abort** asks first. Its question names the other files whose
+changes would be lost, such as those you staged since the operation stopped, and in a
+rebase also those you didn't stage. Where they are still on disk, it also says how to keep
+them. When GitDesktop can't tell which files would lose changes, the question says so.
+Conflicts from reapplying your stashed changes get the same banner without **Abort** or a
+finish control, since nothing is left in progress: resolve the files, and after a
+**Stash and reapply** the banner then usually offers to drop or keep the backup stash.
+Select a conflicted file (the \`!\` badge) to open the **conflict editor**: each conflict
+region shows **Current (ours)** over **Incoming (theirs)** with **Accept current**,
+**Accept incoming**, or **Both**, and the header adds whole-file **Accept all current** /
+**Accept all incoming** and **Open in editor**. Those whole-file accepts ask first, since
+taking a side replaces the file wholesale, conflict regions you already settled by hand
+included. A confirmation left open checks the file again before it overwrites it, so a
+file you resolved elsewhere meanwhile is left alone. A strip above
 the regions counts the conflicts left, and its **Previous** and **Next** buttons ({{kbd:previous-conflict}} / {{kbd:next-conflict}},
 also in the command palette as **Previous conflict** and **Next conflict**) take you from
 one region to the next, wrapping around at either end; each region's header names its

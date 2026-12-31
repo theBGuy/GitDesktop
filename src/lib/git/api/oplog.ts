@@ -1,5 +1,6 @@
 import { invoke } from "@/lib/tauri/invoke";
 import type {
+  OpAbortLosses,
   OpContinueOutcome,
   OpLogEntry,
   RepoOp,
@@ -24,6 +25,10 @@ export const gitOpState = (repoPath: string) =>
 
 export const gitOpAbort = (repoPath: string, op: RepoOp) =>
   invoke<void>("git_op_abort", { repoPath, op });
+
+/** Reads only: no lock, and the index stays as it is. */
+export const gitOpAbortLosses = (repoPath: string, op: RepoOp) =>
+  invoke<OpAbortLosses>("git_op_abort_losses", { repoPath, op });
 
 /** `skipPick` is the user's yes to skipping exactly that pick, an id an `askToSkip`
  *  answer named. */

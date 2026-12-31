@@ -1427,7 +1427,7 @@ async fn is_pick_of(repo_path: &str, oid: &str, of: &str) -> Option<bool> {
 /// is an error. Asked of git because a reftable repository keeps markers out of the git dir,
 /// and by full name because `rev-parse` also finds a tag or a branch called that. With the
 /// setting off git answers with the marker first, never "ambiguous" (measured, git 2.51.1).
-async fn marker_present(repo_path: &str, name: &str) -> AppResult<bool> {
+pub(super) async fn marker_present(repo_path: &str, name: &str) -> AppResult<bool> {
     let args = [
         "-c",
         "core.warnAmbiguousRefs=false",
