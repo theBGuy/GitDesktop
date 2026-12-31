@@ -811,7 +811,7 @@ async fn a_live_change_that_waits_stays_what_it_was() {
     assert_eq!((&*settings.model, &*settings.effort), ("m2", "low"));
 }
 
-fn with_draft(rig: &Rig) {
+pub(super) fn with_draft(rig: &Rig) {
     let drafts = rig.root.path().join("drafts");
     std::fs::create_dir_all(drafts.join("d1")).unwrap();
     std::fs::write(drafts.join("d1/f1"), "data").unwrap();

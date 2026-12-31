@@ -166,10 +166,18 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
-    /// The running turn's message is told to nobody. Comes right before its `TurnDone`.
+    /// The running turn's message is held back. `Hook` comes right before its `TurnDone`.
+    /// `Flagged` comes as soon as it is known, however the turn goes on from there, and once more
+    /// before that end.
     Withheld {
         why: Withheld,
     },
+    /// The agent goes on with the running turn's message after all, so an earlier `Flagged` no
+    /// longer holds.
+    NotWithheld,
+    /// A turn of the CLI's own is over that nobody was told of, since the running one was on its way
+    /// by then. What it was about is in the agent's memory alone.
+    EndedInFront,
     TurnDone {
         outcome: Outcome,
         error: Option<String>,
@@ -200,6 +208,11 @@ pub enum DriverEvent {
     Note {
         code: String,
         text: String,
+    },
+    /// The agent is on another model from here on, without anybody asking for it. `model` as the
+    /// session's record names one.
+    ModelSwitched {
+        model: String,
     },
     /// What the connection can do changed while it was open: all of it, not the difference.
     Capabilities {
@@ -312,6 +325,16 @@ impl Connection {
             #[cfg(test)]
             Self::Fake(driver) => driver.is_unsure_of_permission(),
             _ => false,
+        }
+    }
+
+    /// The model its process has, from a driver whose agent can go to another one by itself.
+    pub fn model(&self) -> Option<String> {
+        match self {
+            Self::Claude(driver) => driver.model(),
+            #[cfg(test)]
+            Self::Fake(driver) => driver.model(),
+            _ => None,
         }
     }
 
@@ -478,6 +501,8 @@ mod tests {
             json!({ "kind": "turnStarted", "prompt": null, "steerIds": ["s"] }),
             json!({ "kind": "nativeTurn", "nativeId": "n" }),
             json!({ "kind": "withheld", "why": "hook" }),
+            json!({ "kind": "notWithheld" }),
+            json!({ "kind": "endedInFront" }),
             json!({ "kind": "turnDone", "outcome": "failed", "error": "e",
                 "usage": { "input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4 },
                 "costUsd": 0.5, "heldSteers": ["s"], "unread": true }),
@@ -486,6 +511,7 @@ mod tests {
             json!({ "kind": "nativeId", "id": "n", "replaces": true }),
             json!({ "kind": "fresh", "reason": "r" }),
             json!({ "kind": "note", "code": "c", "text": "t" }),
+            json!({ "kind": "modelSwitched", "model": "opus" }),
             json!({ "kind": "capabilities", "capabilities": {
                 "live": true, "steer": true, "interrupt": "clean", "stopItem": false,
                 "approvals": true, "questions": "blocking", "declineFeedback": true,

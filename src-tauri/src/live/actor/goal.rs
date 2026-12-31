@@ -48,7 +48,7 @@ pub(super) fn subject_of(turns: &[Turn], id: &str) -> String {
 }
 
 /// The title of the newest plan, or the words that asked for it when it has none that says
-/// anything.
+/// anything. `None` where its turn was held back: an older plan is about other work.
 fn planned(turns: &[Turn]) -> Option<&str> {
     let shown = turns.iter().rev().filter(|turn| !turn.hidden);
     let mut plans = shown.flat_map(|turn| {
@@ -57,11 +57,15 @@ fn planned(turns: &[Turn]) -> Option<&str> {
             Item::Plan { title, .. } => Some(title.trim()),
             _ => None,
         });
-        titles.map(move |title| (title, &*turn.prompt.text))
+        titles.map(move |title| (title, turn))
     });
-    let (title, asked) = plans.next()?;
+    let (title, turn) = plans.next().filter(|(_, turn)| turn.withheld.is_none())?;
     let says_nothing = title.is_empty() || title.eq_ignore_ascii_case("plan");
-    Some(if says_nothing { asked } else { title })
+    Some(if says_nothing {
+        &turn.prompt.text
+    } else {
+        title
+    })
 }
 
 impl<H: Host> Actor<H> {

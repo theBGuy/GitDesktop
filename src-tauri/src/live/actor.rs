@@ -204,10 +204,11 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn turn_text(&self, prompt: &Prompt) -> String;
 
     /// The turns an agent hasn't seen, all of them without `after`; `None` = nothing to tell.
-    /// `asks` = the open requests of a turn that still runs.
+    /// `reader` = that agent. `asks` = the open requests of a turn that still runs.
     fn digest(
         &self,
         record: &SessionRecord,
+        reader: Agent,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],
@@ -818,6 +819,8 @@ pub(crate) fn spawn<H: Host>(
         agent: Agent::Unknown,
         applied: None,
         cli_has: None,
+        switched: None,
+        may_set_model: false,
         handed: None,
         changing: Vec::new(),
         marks: Marks::default(),
@@ -848,6 +851,7 @@ pub(crate) fn spawn<H: Host>(
         until_failure: HashSet::new(),
         held: Vec::new(),
         refused: Vec::new(),
+        did: Vec::new(),
         allowed: Vec::new(),
         allowed_paths: Vec::new(),
         others: Others::default(),
@@ -855,6 +859,7 @@ pub(crate) fn spawn<H: Host>(
         previewing: false,
         moving: None,
         forking: 0,
+        alone: Arc::default(),
         asides: Vec::new(),
         unlogged: HashSet::new(),
         in_log: HashSet::new(),
@@ -972,6 +977,8 @@ enum Ask {
     Adjust {
         /// Only what the user changed now and the driver can change live.
         change: Arc<SessionPatch>,
+        /// Nobody changed anything: the engine asks whether the agent still has this permission.
+        is_question: bool,
         /// Filled as the call starts, so that two changes in a row can't undo each other.
         settings: Option<TurnSettings>,
         live: Vec<String>,
@@ -1127,6 +1134,16 @@ enum Move {
     Back {
         to: Option<String>,
         restore_files: bool,
+        /// The turn whose `Forget` this one took the place of. If this one fails, that is owed again.
+        forgets: Option<String>,
+    },
+    /// Out of the agent's own memory goes a message that its safety check stopped. Nobody waits.
+    Forget {
+        /// The turn of that message.
+        turn_id: String,
+        agent: Agent,
+        /// The turn whose end it goes back to. `None` = its conversation starts anew.
+        to: Option<String>,
     },
 }
 
@@ -1134,7 +1151,8 @@ enum Move {
 enum Moved {
     /// With what there is to say of a new worktree's hook.
     Editing(AppResult<(Workspace, Capabilities, Option<String>)>),
-    /// Each agent whose memory went past the point, with what is left of it.
+    /// Each agent whose memory went past the point, with what is left of it. Not one whose
+    /// `Move::Forget` failed: its memory is as it was.
     Back(AppResult<Vec<(Agent, Option<Point>)>>),
 }
 
@@ -1276,7 +1294,10 @@ struct Running {
     declined: bool,
     limit: bool,
     quiet: bool,
-    /// Its message is told to nobody.
+    /// Work of an earlier turn ended while this one ran, and its agent may not know that yet.
+    /// `log_mark` puts it on the record, like the one after it.
+    outlived_others: bool,
+    /// Its message is held back, as far as that is known by now.
     withheld: Option<Withheld>,
     /// Its driver is done with it.
     end: Option<End>,
@@ -1305,6 +1326,7 @@ impl Running {
             declined: false,
             limit: false,
             quiet: false,
+            outlived_others: false,
             withheld: None,
             end: None,
         }
@@ -1348,6 +1370,15 @@ impl Known {
     fn is_surely(&self, settings: &TurnSettings) -> bool {
         !matches!(self.hold, Hold::Unsure { .. }) && self.settings == *settings
     }
+
+    fn is_at_auto(&self) -> bool {
+        (self.access, self.permission) == (Access::Edit, Permission::Auto)
+    }
+
+    /// Not after a stricter pick that nobody confirmed: asking for Auto could take it back.
+    fn asks_for_auto(&self) -> bool {
+        self.is_at_auto() && self.hold != Hold::Unsure { permission: true }
+    }
 }
 
 impl std::ops::Deref for Known {
@@ -1362,6 +1393,8 @@ impl std::ops::Deref for Known {
 /// is in the queue under `id`, unless its goal asked for it.
 struct Undecided {
     id: String,
+    /// The id it gets once its driver has taken it. A message that is read before that names it.
+    runs_as: String,
     prompt: Prompt,
     sent_at: Option<i64>,
     by_goal: bool,
@@ -1423,6 +1456,11 @@ struct Actor<H> {
     /// What a turn has that the CLI begins by itself. There from when a connection begins to open
     /// until it is closed.
     cli_has: Option<Has>,
+    /// The model the agent went to by itself since the last call to its driver began, or since the
+    /// connection did. The answer to that call can be from before it.
+    switched: Option<String>,
+    /// That call may tell the driver another model than the connection had.
+    may_set_model: bool,
     /// What the instructions are for that the agent goes by: those it was last handed with a start,
     /// and before the first one those of a new conversation or of what a resumed one has read
     /// (`goes_by`). `None` = no connection, or nobody knows, as after a message that brought some
@@ -1486,6 +1524,9 @@ struct Actor<H> {
     /// Steers a hook of the user's refused, as a connection that was given up still had to say.
     /// `give_back` marks them.
     refused: Vec<String>,
+    /// What `drop_events` found of the running turn: the words on the page that the agent took
+    /// back, and its work. After a flagged message that says what the agent would lose with it.
+    did: Vec<DriverEvent>,
     /// What the user allowed for the whole session.
     allowed: Vec<Allowed>,
     /// The paths on the cards the user allowed, each with the turn of its card.
@@ -1497,6 +1538,9 @@ struct Actor<H> {
     moving: Option<Moving>,
     /// Copies an agent makes of its closed conversation: no turn may open it meanwhile.
     forking: usize,
+    /// Held while a closed conversation is open for a copy or a `Move::Forget`: the end of one
+    /// deletes the files that the launch of the other reads.
+    alone: Arc<tokio::sync::Mutex<()>>,
     asides: Vec<Pending<Aside>>,
     /// Item ids of the running turn that changed since they were logged, and those logged at
     /// least once.
@@ -1617,11 +1661,13 @@ impl<H: Host> Actor<H> {
 
     /// Starts everything that can start now, and tells the pages where the session stands.
     fn settle(&mut self) -> AppResult<()> {
+        // `drop_events` can have found one.
+        self.log_mark()?;
         self.give_back_unsent()?;
         self.configure_next();
         self.save_background();
         self.start_work();
-        self.start_call();
+        self.start_call()?;
         if self.is_free() && self.quitting.is_none() {
             self.last_end = None;
             self.end_goal_if_over()?;
@@ -1846,7 +1892,8 @@ impl<H: Host> Actor<H> {
     }
 
     fn turn_record(&self, id: &str) -> Option<&Turn> {
-        self.session.turns.iter().find(|turn| turn.id == id)
+        // From the newest on: the running one is looked up with every event.
+        self.session.turns.iter().rfind(|turn| turn.id == id)
     }
 
     fn is_current(&self, turn_id: &str) -> bool {

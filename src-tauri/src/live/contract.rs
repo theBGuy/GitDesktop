@@ -658,13 +658,18 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Why no agent is told a turn's message: each is told only that it was held back. The page shows
-/// it all the same.
+/// Why a turn's message is held back from the agents that are told of the turn later: from which ones,
+/// and what they get in its place, each says below. The page shows it all the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Withheld {
-    /// A hook of the user's own stopped it.
+    /// A hook of the user's own stopped it, so its agent never read it. No agent is told it.
     Hook,
+    /// Claude's safety check stopped it. Claude did read it, and may have worked on it. Another
+    /// agent is told it as any other turn, with a line that says so. Claude, whose check would stop
+    /// it again, is told that line alone, and whether files were changed before that.
+    Flagged,
+    /// By a newer build. Every agent is told as little of the turn as Claude is of a flagged one.
     #[serde(other)]
     Unknown,
 }
@@ -698,6 +703,10 @@ pub struct Turn {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<Withheld>,
+    /// Work beside this turn ended during it, and only its agent's own memory has what that came to.
+    /// So the agent never goes back to before it by itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outlived_others: bool,
     #[serde(deserialize_with = "known_items")]
     pub items: Vec<Item>,
     /// This turn only, like `cost_usd`.
@@ -1035,6 +1044,10 @@ pub enum Item {
         /// When it was sent. A log from before this was kept has none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<i64>,
+        /// The turn that read it, when that isn't the one it stands in. Whoever is told nothing of
+        /// that turn isn't told this either. A name that no turn bears says nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_in: Option<String>,
     },
     Subagent {
         id: String,
@@ -1391,6 +1404,8 @@ pub enum SessionEvent {
         native_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outlived_others: Option<bool>,
     },
     /// Logged once the item settles, or when its turn ends.
     ItemUpserted {
@@ -2155,7 +2170,7 @@ mod tests {
             Done = "done", Declined = "declined", Failed = "failed", Stopped = "stopped",
             Interrupted = "interrupted",
         }
-        Withheld { Hook = "hook" }
+        Withheld { Hook = "hook", Flagged = "flagged" }
         LineSide { Old = "old", New = "new" }
         NoCheckpoint { NoChanges = "noChanges", Refused = "refused" }
         ToolKind {
@@ -2307,7 +2322,8 @@ mod tests {
                 "missingPaths": ["gone.rs"],
             }),
             json!({ "type": "report", "id": "i", "title": "t", "markdown": "m" }),
-            json!({ "type": "steer", "id": "i", "prompt": prompt(), "state": "returned", "at": 1 }),
+            json!({ "type": "steer", "id": "i", "prompt": prompt(), "state": "returned", "at": 1,
+                "readIn": "t" }),
             json!({
                 "type": "subagent", "id": "i", "name": "n", "status": "running", "summary": "s",
                 "sessionId": "x",
@@ -2370,7 +2386,7 @@ mod tests {
             "nativeId": "n", "prompt": prompt(), "agent": "codex", "model": "m",
             "effort": "high", "access": "research", "permission": "full",
             "researchStyle": "brainstorm", "outcome": "failed", "error": "e",
-            "withheld": "hook", "items": items(),
+            "withheld": "hook", "outlivedOthers": true, "items": items(),
             "usage": usage(), "costUsd": 0.5, "before": "b", "checkpoint": checkpoints()[0],
             "hidden": true,
         })
@@ -2403,7 +2419,10 @@ mod tests {
             }),
             json!({ "kind": "nextTurnChanged", "nextTurn": ["model"] }),
             json!({ "kind": "turnStarted", "turn": full_turn() }),
-            json!({ "kind": "turnPatched", "turnId": "t", "nativeId": "n", "before": "b" }),
+            json!({
+                "kind": "turnPatched", "turnId": "t", "nativeId": "n", "before": "b",
+                "outlivedOthers": true,
+            }),
             json!({ "kind": "itemUpserted", "turnId": "t", "item": items()[2] }),
             json!({
                 "kind": "itemDelta", "turnId": "t", "itemId": "i", "field": "output", "text": "x",

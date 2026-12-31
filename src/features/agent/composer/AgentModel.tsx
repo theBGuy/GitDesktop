@@ -18,6 +18,7 @@ import { AGENT_LABEL } from "@/features/agent/words/copy";
 import type { AgentKind } from "@/lib/ai/agent";
 import { useEffortControl } from "@/lib/ai/effort-levels";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { modelName } from "./model-name";
 import { PICK_CLASS } from "./PickMenu";
 
 interface EffortProps {
@@ -90,7 +91,12 @@ export function AgentModelPick({
   const [typed, setTyped] = useState<string | null>(null);
   const kind = agent as AgentKind;
   const shown = typed ?? model;
-  const name = [AGENT_LABEL[agent], shown.trim()].filter(Boolean).join(" ");
+  // Other agents' ids tell models apart by their spelling, so those stay.
+  const isNamed = typed === null && agent === "claude";
+  const id = shown.trim();
+  const name = [AGENT_LABEL[agent], isNamed ? modelName(id) : id]
+    .filter(Boolean)
+    .join(" ");
   return (
     <Popover
       onOpenChange={(open) => {

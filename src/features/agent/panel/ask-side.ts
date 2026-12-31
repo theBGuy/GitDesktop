@@ -106,14 +106,18 @@ export const answerOf = ({ items }: Pick<Turn, "items">): string => {
   return last?.type === "text" ? last.text.trim() : "";
 };
 
-/** `chat` = the conversation that the answer stands in. */
+/** `chat` = the conversation that the answer stands in. The title goes to an agent, so it quotes
+ *  nothing of a message that is held back from some. The answer itself does go along, to Claude too:
+ *  the user puts it there with "Add to chat". */
 function answerTitle(
-  { prompt, agent }: Pick<Turn, "prompt" | "agent">,
+  { prompt, agent, withheld }: Pick<Turn, "prompt" | "agent" | "withheld">,
   chat: SessionSummary | undefined,
 ): string {
   if (chat && askedBy(chat) !== null) return `${AGENT_LABEL[agent]}'s answer`;
   const [line] = prompt.text.trim().split("\n");
-  return line ? `Side chat: ${cutText(line.trim(), NAME_CHARS)}` : "Side chat";
+  return line && !withheld
+    ? `Side chat: ${cutText(line.trim(), NAME_CHARS)}`
+    : "Side chat";
 }
 
 /** Whether an answer from beside a session waits in the box of that session already. */

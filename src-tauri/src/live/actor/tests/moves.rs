@@ -4,14 +4,14 @@ use super::steers::{plan, question};
 use super::*;
 use crate::live::contract::GoalState;
 
-fn native(id: &str, replaces: bool) -> DriverEvent {
+pub(super) fn native(id: &str, replaces: bool) -> DriverEvent {
     let id = id.to_string();
     DriverEvent::NativeId { id, replaces }
 }
 
 impl Rig {
     /// One finished turn whose end the agent can go back to. Gives its id.
-    async fn turned(&self, text: &str) -> String {
+    pub(super) async fn turned(&self, text: &str) -> String {
         let at = self.page.count("turnEnded") + 1;
         let id = self.started(text).await;
         if at == 1 {
@@ -30,17 +30,17 @@ impl Rig {
         self.let_go().await;
     }
 
-    async fn rewound(&self, to: Option<&str>, restore_files: bool) -> AppResult<()> {
+    pub(super) async fn rewound(&self, to: Option<&str>, restore_files: bool) -> AppResult<()> {
         let rewound = self.handle.rewind(to.map(str::to_string), restore_files);
         let rewound = tokio::time::timeout(HANG_GUARD, rewound);
         rewound.await.expect("the rewind is answered")
     }
 
-    fn conversation(&self, agent: Agent) -> Conversation {
+    pub(super) fn conversation(&self, agent: Agent) -> Conversation {
         self.logged().record.conversations[&agent].clone()
     }
 
-    fn shown(&self) -> Vec<String> {
+    pub(super) fn shown(&self) -> Vec<String> {
         let turns = self.logged().turns.into_iter().filter(|turn| !turn.hidden);
         turns.map(|turn| turn.prompt.text).collect()
     }
@@ -60,7 +60,7 @@ impl Rig {
     }
 }
 
-fn code_of<T: std::fmt::Debug>(result: AppResult<T>) -> AgentSessionRefusal {
+pub(super) fn code_of<T: std::fmt::Debug>(result: AppResult<T>) -> AgentSessionRefusal {
     match result {
         Err(AppError::AgentSession { code, .. }) => code,
         other => panic!("{other:?}"),
@@ -542,7 +542,7 @@ async fn editing_in_the_checkout_takes_no_snapshot_for_the_plan() {
 
 // ------------------------------------------------------------- copies
 
-fn input(r#as: ForkKind, workspace: ForkWorkspace, access: Option<Access>) -> ForkInput {
+pub(super) fn input(r#as: ForkKind, workspace: ForkWorkspace, access: Option<Access>) -> ForkInput {
     ForkInput {
         id: "s1".into(),
         turn_id: None,
@@ -736,7 +736,7 @@ async fn a_side_chat_has_the_web_only_where_its_parent_does() {
 }
 
 /// Makes the side chat `forked` stands for, and an actor over it. Its parent's is over by then.
-async fn side_by_side(rig: Rig, forked: &Forked) -> Rig {
+pub(super) async fn side_by_side(rig: Rig, forked: &Forked) -> Rig {
     let side = input(ForkKind::Side, ForkWorkspace::Share, None);
     let record = forked.record(&side, "side".into(), 7, None).unwrap();
     assert_eq!(record.workspace.mode, WorkspaceMode::None);
@@ -986,7 +986,7 @@ async fn a_side_chat_is_told_what_its_parent_waits_for_and_why() {
     let parent = rig.root.path().join("s1");
     let told = |last: &str| {
         let (turns, asks, _) = crate::live::actor::fork::turns_until(&parent, last);
-        let digest = crate::live::digest::build(&forked.parent, &turns, None, &asks);
+        let digest = crate::live::digest::build(&forked.parent, Agent::Claude, &turns, None, &asks);
         match digest.unwrap() {
             ContextBlock::Digest { body, .. } => body,
             other => panic!("{other:?}"),

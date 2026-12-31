@@ -285,6 +285,7 @@
       ],
       "outcome": "stopped",
       "endedAt": 3500,
+      "withheld": "flagged",
       "checkpoint": {
         "type": "snapshot",
         "hash": "ccc333",
