@@ -25,12 +25,12 @@
  * responds `result: null`, and the main thread keeps its interim paint. The
  * whole handler is wrapped so no error escapes unhandled.
  *
- * This module imports ONLY from `@git-diff-view/core` (`DiffFile`), the
- * worker-safe shiki helpers, and the shared djb2/types module — never
- * `@git-diff-view/react` (React in the worker chunk) and no longer
+ * This module imports ONLY from `@git-diff-view/core` (`DiffFile`,
+ * `disableCache`), the worker-safe shiki helpers, and the shared djb2/types
+ * module — never `@git-diff-view/react` (React in the worker chunk) and no longer
  * `@git-diff-view/lowlight` (hljs isn't run here).
  */
-import { DiffFile } from "@git-diff-view/core";
+import { DiffFile, disableCache } from "@git-diff-view/core";
 import type { CustomLanguage } from "@/lib/settings/api";
 import type {
   HighlightAst,
@@ -45,6 +45,10 @@ import {
   isShikiLang,
   shikiDiffHighlighter,
 } from "./shiki-highlighter";
+
+// The library skips getAST for a text it has cached, and `handle` collects the
+// trees there: with the cache on, a repeated diff would answer with none.
+disableCache();
 
 /**
  * Load the Shiki grammar this file needs into the worker's own engine. The
@@ -76,7 +80,9 @@ async function ensureGrammar(req: HighlightWorkRequest): Promise<boolean> {
   return ensureBuiltinShikiLang(req.lang);
 }
 
-async function handle(req: HighlightWorkRequest): Promise<WorkerAsts | null> {
+export async function handle(
+  req: HighlightWorkRequest,
+): Promise<WorkerAsts | null> {
   const ready = await ensureGrammar(req);
   if (!ready) return null;
 
