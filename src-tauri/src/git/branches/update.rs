@@ -605,7 +605,7 @@ async fn update_in_holder(
     // branch is compared, so another repository is named as one whatever it has checked out.
     if !crate::git::pr_checkout::same_repository(repo_path, holder).await {
         let message = another_repository_message(holder, branch);
-        return Err(branch_held("moved", holder, branch, message));
+        return Err(branch_held("replaced", holder, branch, message));
     }
     let still = match now.as_deref() {
         Some(now) => {
@@ -4106,7 +4106,7 @@ mod tests {
         assert_eq!(tip(&repo_s, branch).await, ours, "this one's branch");
         let err = updated.expect_err("another repository is never updated");
         assert_eq!(
-            expect_branch_held(&err, "moved", &porcelain, branch),
+            expect_branch_held(&err, "replaced", &porcelain, branch),
             format!(
                 "Another repository seems to be at {porcelain} now, where Git still lists a \
                  worktree for {branch}, so nothing was updated there. {branch} is unchanged."

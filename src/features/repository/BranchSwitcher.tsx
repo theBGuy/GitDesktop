@@ -2581,9 +2581,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     toast.error(presentation.summary, {
       duration: 8000,
       // A session holder is a checkout the app keeps out of view (agent sessions,
-      // update husks), so only the user's own worktrees get the open remedy.
+      // update husks), so only the user's own worktrees get the open remedy, and
+      // not where another repository stands now: opening that folder is refused too.
       action:
-        e.reason === "session"
+        e.reason === "session" || e.reason === "replaced"
           ? undefined
           : {
               label: rowCheckoutCopy(holderEntry?.isMain).open,

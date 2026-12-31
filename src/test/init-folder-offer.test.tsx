@@ -14,7 +14,15 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { InitFolderDialog } from "@/features/repository/InitFolderDialog";
 import { offerToInit, useInitFolder } from "@/features/repository/init-folder";
 import {
@@ -965,7 +973,8 @@ describe("how making it can end otherwise", () => {
 
 describe("a folder that gets no offer", () => {
   const isCurrent = vi.fn(() => true);
-  const refusedAs = async (check: FolderCheck, path = FOLDER) => {
+  /** The refusal's toast: what it says, and its button. */
+  const refusal = async (check: FolderCheck, path = FOLDER) => {
     h.check.mockResolvedValueOnce(check);
     render(<InitFolderDialog />, { wrapper });
     await expect(offerToInit(path, isCurrent)).resolves.toBeNull();
@@ -974,7 +983,18 @@ describe("a folder that gets no offer", () => {
     expect(errors()).toHaveLength(1);
     const [title, options] = errors()[0] ?? [];
     expect(options?.duration).toBe(10_000);
-    return [title, options?.description];
+    return {
+      said: [title, options?.description],
+      action: options?.action as
+        | { label: string; onClick: () => void }
+        | undefined,
+    };
+  };
+  /** What a refusal without a button says. */
+  const refusedAs = async (check: FolderCheck, path = FOLDER) => {
+    const { said, action } = await refusal(check, path);
+    expect(action).toBeUndefined();
+    return said;
   };
   const TITLE = "café notes isn't a Git repository";
   const AT = "C:\\my files";
@@ -1003,27 +1023,6 @@ describe("a folder that gets no offer", () => {
       "drive",
       { kind: "drive" },
       "It's a whole drive. Choose a folder on it to make a repository.",
-    ],
-    [
-      "a lost worktree",
-      {
-        ...broken,
-        isFile: true,
-        missingTarget: "C:\\code\\shop\\.git\\worktrees\\x",
-        worktreeOf: "C:\\code\\shop",
-      },
-      `It's a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair "C:\\my files" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
-    ],
-    [
-      "a lost worktree whose folder's name a shell would run",
-      {
-        ...broken,
-        at: '/home/me/a$b`c"d',
-        isFile: true,
-        missingTarget: "/code/shop/.git/worktrees/x",
-        worktreeOf: "/code/shop",
-      },
-      `It's a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair "/home/me/a?b?c?d" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
     ],
     [
       "a worktree its repository dropped",
@@ -1067,17 +1066,6 @@ describe("a folder that gets no offer", () => {
       "Its .git folder is there, but Git can't read it. The repository may be damaged.",
     ],
     [
-      "above: a lost worktree",
-      {
-        ...broken,
-        above: true,
-        isFile: true,
-        missingTarget: "C:\\code\\shop\\.git\\worktrees\\x",
-        worktreeOf: "C:\\code\\shop",
-      },
-      `The folder above it, C:\\my files, is a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair "C:\\my files" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget that worktree.`,
-    ],
-    [
       "above: a lost target",
       { ...broken, above: true, isFile: true, missingTarget: "C:\\gone" },
       "The .git file of the folder above it, C:\\my files, points to C:\\gone, which isn't there.",
@@ -1094,6 +1082,50 @@ describe("a folder that gets no offer", () => {
     ],
   ])("%s", async (_name, check, description) => {
     expect(await refusedAs(check)).toEqual([TITLE, description]);
+  });
+
+  const lost = {
+    ...broken,
+    isFile: true,
+    missingTarget: "C:\\code\\shop\\.git\\worktrees\\x",
+    worktreeOf: "C:\\code\\shop",
+  } as const;
+
+  it.each<[string, FolderCheck, string]>([
+    [
+      "a lost worktree",
+      lost,
+      "It's a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, copy the repair command and run it in its new folder before you open its branch menu or Worktrees…, which can make Git forget this worktree.",
+    ],
+    [
+      "above: a lost worktree",
+      { ...lost, above: true },
+      "The folder above it, my files, is a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, copy the repair command and run it in its new folder before you open its branch menu or Worktrees…, which can make Git forget that worktree.",
+    ],
+  ])("%s, with a button for its command", async (_name, check, description) => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const { said, action } = await refusal(check);
+    expect(said).toEqual([TITLE, description]);
+    expect(action?.label).toBe("Copy command");
+    await act(async () => action?.onClick());
+    expect(writeText.mock.calls).toEqual([
+      ['git worktree repair "C:\\my files"'],
+    ]);
+    expect(successes()).toEqual([
+      ["Command copied. Run it in the repository's new folder."],
+    ]);
+  });
+
+  it.each([
+    ["characters a shell would run", '/home/me/a$b`c"d', "/home/me/a?b?c?d"],
+    ["a line break", "/home/me/a\nb", "/home/me/a?b"],
+  ])("a lost worktree with %s in its name", async (_name, at, shown) => {
+    expect(await refusedAs({ ...lost, at, worktreeOf: "/code/shop" })).toEqual([
+      TITLE,
+      `It's a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair "${shown}" in its new folder before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
+    ]);
   });
 
   it.each([

@@ -51,6 +51,7 @@ import {
   gitSetBranchKeepLocal,
   gitStashCount,
   gitStatus,
+  gitUpdateBranchFrom,
   readRepoBranchRules,
   validateRepo,
 } from "@/lib/git/api";
@@ -104,6 +105,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
   gitCreateBranch: vi.fn(),
+  // What a row's "Update from" sends.
+  gitUpdateBranchFrom: vi.fn(),
   // A pick of a branch another folder holds opens that folder.
   validateRepo: vi.fn(),
 }));
@@ -443,6 +446,46 @@ describe("a row's Open worktree", () => {
     );
     expect(opened).not.toHaveBeenCalled();
     expect(useUiStore.getState().repoPath).toBe(REPO);
+  });
+});
+
+describe("a row's Update from, refused where its worktree is", () => {
+  it.each([
+    ["replaced", undefined],
+    ["moved", "Open worktree"],
+  ] as const)("%s: the button is %s", async (reason, button) => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    reads.branches = [
+      trackedRow("main", { isCurrent: true }),
+      trackedRow("feat"),
+    ];
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      { ...FEAT, path: REPO, branch: "main", isMain: true },
+      FEAT,
+    ]);
+    const message = "Nothing was updated there. feat is unchanged.";
+    vi.mocked(gitUpdateBranchFrom).mockRejectedValue({
+      kind: "branchHeld",
+      message,
+      holder: FEAT.path,
+      branch: "feat",
+      reason,
+    });
+    const { user } = renderSwitcher();
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await user.pointer({
+      keys: "[MouseRight]",
+      target: await rowButton("feat"),
+    });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Update from main" }),
+    );
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(gitUpdateBranchFrom).toHaveBeenCalledWith(REPO, "feat", "main");
+    const [said, options] = error.mock.calls[0] as [string, ToastOptions];
+    expect(said).toBe(message);
+    expect(options.action?.label).toBe(button);
   });
 });
 

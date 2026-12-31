@@ -1,6 +1,7 @@
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { create } from "zustand";
+import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
 import {
   type FolderCheck,
@@ -18,6 +19,13 @@ import { toastComposedError, toastError } from "@/lib/toast";
 /** How long a check runs before a toast says so. */
 const SLOW_CHECK_MS = 500;
 const REFUSAL_TOAST_MS = 10_000;
+/** Puts a refusal's button under its text. `max-h-33` keeps the toast within
+ *  `TOAST_MAX_HEIGHT` (toast-clearance.ts): 34 px of padding and border, 132 of text, a
+ *  4 px gap and sonner's 24 px button. */
+const BUTTON_BELOW = {
+  toast: "flex-wrap gap-y-1!",
+  content: "max-h-33! grow basis-[calc(100%-2rem)]!",
+};
 
 /** The repository a folder turned out to be, or was made: `made` = by this offer. */
 export interface FolderAnswer {
@@ -80,25 +88,34 @@ type Refusal = Exclude<FolderCheck, { kind: "repository" }>;
  *  where each of these would end the quotes or start another command. It follows
  *  `in_command` in src-tauri/src/live/names.rs for those characters alone. */
 const inCommand = (path: string) =>
-  path.replace(/["$`\u201c\u201d\u201e]/g, "?");
+  path.replace(/["$`\u201c\u201d\u201e\p{Cc}]/gu, "?");
+
+/** The command that joins a worktree to its moved repository again, for the refusal's
+ *  text and its button; null when it isn't the remedy or can't name the folder whole. */
+function commandToCopy(check: Refusal): string | null {
+  if (check.kind !== "broken" || check.worktreeOf === null || check.ownerThere)
+    return null;
+  return inCommand(check.at) === check.at
+    ? `git worktree repair "${check.at}"`
+    : null;
+}
 
 /** Why Git refuses the `.git` it found: in the folder itself, or in one above it. */
-function describeBroken({
-  at,
-  above,
-  isFile,
-  missingTarget,
-  worktreeOf,
-  ownerThere,
-}: CheckOf<"broken">): string {
+function describeBroken(check: CheckOf<"broken">): string {
+  const { at, above, isFile, missingTarget, worktreeOf, ownerThere } = check;
   if (worktreeOf !== null && ownerThere)
     return above
       ? `The folder above it, ${at}, was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`
       : `It was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`;
-  if (worktreeOf !== null)
+  if (worktreeOf !== null) {
+    const fix =
+      commandToCopy(check) !== null
+        ? "copy the repair command and run it in its new folder"
+        : `run git worktree repair "${inCommand(at)}" in its new folder`;
     return above
-      ? `The folder above it, ${at}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair "${inCommand(at)}" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget that worktree.`
-      : `It's a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair "${inCommand(at)}" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`;
+      ? `The folder above it, ${folderName(at)}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, ${fix} before you open its branch menu or Worktrees…, which can make Git forget that worktree.`
+      : `It's a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, ${fix} before you open its branch menu or Worktrees…, which can make Git forget this worktree.`;
+  }
   if (missingTarget !== null)
     return above
       ? `The .git file of the folder above it, ${at}, points to ${missingTarget}, which isn't there.`
@@ -174,9 +191,21 @@ function refusalTitle(path: string, kind: Refusal["kind"]): string {
 function sayRefused(path: string, check: Refusal): void {
   // The lookup pairs a kind with its own check, which TypeScript can't follow here.
   const describe = REFUSALS[check.kind] as (c: Refusal) => string | undefined;
+  const command = commandToCopy(check);
   toast.error(refusalTitle(path, check.kind), {
     description: describe(check),
     duration: REFUSAL_TOAST_MS,
+    ...(command !== null && {
+      action: {
+        label: "Copy command",
+        onClick: () =>
+          void copyText(
+            command,
+            "Command copied. Run it in the repository's new folder.",
+          ),
+      },
+      classNames: BUTTON_BELOW,
+    }),
   });
 }
 
