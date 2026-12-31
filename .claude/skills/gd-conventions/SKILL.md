@@ -2967,6 +2967,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `scripts/app-store-lock.test.mjs`'s ADOPTED roster — a record that skips one
   strands across worktrees, races another writer (a second app instance, or
   the MCP server for a store it writes) or orphans on relocate.
+- **Settings files that people edit by hand** (`.gitdesktop/branch-rules.json`,
+  `.gitdesktop/syntax.json`) — when GitDesktop reads one, a broken value costs
+  only itself; everything else in the file stays in force. A strict check in
+  front of the read would switch off the whole file, a protection against
+  deletion included. When it saves, it refuses to write over a file that holds
+  a broken value, and says what to fix. A save of a whole draft also compares
+  the file with what the draft was started from, since a pull or a repair may
+  have changed it. Models: `parseSharedBranchRules` (`hasInvalid`) in
+  `src/lib/branch-rules/store.ts` and `parseSyntax` (`whole`) in
+  `src/lib/syntax/store.ts`. To prove a change to the reading, compare each
+  reader's answer with the last release's, one reader at a time.
 - **A local pull request's approval is for one commit** — it counts only while
   `approved` is exactly `true`, `approvedCommit` is a full object id, and the
   head branch is on that commit. `src/lib/pulls/approval.ts` and
