@@ -1000,7 +1000,7 @@ describe("a turn that starts while the user works here", () => {
     expect(ofTax.map(([, from, to]) => [from, to])).toEqual([[A, null]]);
   });
 
-  it("opens a file named like an object's own member, and calls nothing newer", async () => {
+  it("opens a file with a name from Object.prototype, and calls nothing newer", async () => {
     const NAME = "constructor";
     git.gitRangeFileDiff.mockImplementation(
       async (_dir: string, _from: string, _to: string | null, path: string) =>

@@ -1,7 +1,7 @@
 import hljs from "highlight.js/lib/common";
 import { useMemo } from "react";
 import { cn } from "@/lib/utils";
-import { DIFF_MAX_LINE_CHARS, longestLineLength } from "./cap-diff";
+import { DIFF_MAX_LINE_CHARS, hasLineLongerThan } from "./cap-diff";
 import "./code-highlight.css";
 import { diffLang } from "./diff-lang";
 
@@ -33,7 +33,7 @@ export function HighlightedCode({
   // compares the __html string first).
   const markup = useMemo(() => {
     if (plain || !lang || !hljs.getLanguage(lang)) return null;
-    if (longestLineLength(content) > DIFF_MAX_LINE_CHARS) return null;
+    if (hasLineLongerThan(content, DIFF_MAX_LINE_CHARS)) return null;
     const html = hljs.highlight(content, {
       language: lang,
       ignoreIllegals: true,

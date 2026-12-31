@@ -76,6 +76,21 @@ export function longestLineLength(text: string): number {
 }
 
 /**
+ * Whether a file's `text` has a line longer than `maxChars`. A CR right before
+ * an LF is part of the line break, not of the line; any other CR counts.
+ */
+export function hasLineLongerThan(text: string, maxChars: number): boolean {
+  let start = 0;
+  for (;;) {
+    const lf = text.indexOf("\n", start);
+    if (lf === -1) return text.length - start > maxChars;
+    const end = text.charCodeAt(lf - 1) === 13 /* \r */ ? lf - 1 : lf;
+    if (end - start > maxChars) return true;
+    start = lf + 1;
+  }
+}
+
+/**
  * Cut one line to at most `maxChars`. `hidden` counts the UTF-16 units left
  * out, 0 when nothing was cut. A cut that would split a surrogate pair moves
  * one unit earlier, so no lone half of an emoji is ever shown.

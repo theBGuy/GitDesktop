@@ -25,7 +25,7 @@ describe("useBranchPickerOptions", () => {
     expect(Object.keys(result.current.items)).toEqual(["feature"]);
   });
 
-  it("keeps the chip of a branch named like an object's own member", () => {
+  it("keeps the chip of a branch with a name from Object.prototype", () => {
     h.branches = [
       branch("main"),
       branch("constructor", true),

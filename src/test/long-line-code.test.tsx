@@ -107,6 +107,17 @@ describe("a long Markdown code block of short lines", () => {
     expect(colored(draw(fenced("ts", FULL)))).toEqual([true]);
   });
 
+  it("has colors only while it fits what is left of that share", () => {
+    standIn();
+    const container = draw(
+      fenced("ts", FULL).repeat(FITTING - 1) +
+        fenced("ts", rows(MARKDOWN_CODE_MAX_CHARS - 1)) +
+        fenced("ts", "ab") +
+        fenced("ts", "a"),
+    );
+    expect(colored(container)).toEqual([...times(FITTING, true), false, true]);
+  });
+
   it.each(["text", "txt", "plaintext"])(
     "has colors after a full share of %s blocks, which have none",
     (tag) => {
@@ -149,6 +160,14 @@ describe("a highlighted file", () => {
     expect(file).toHaveClass("gd-code");
     expect(file.querySelector(".hljs-keyword")).not.toBeNull();
     expect(file.textContent).toBe(AT);
+  });
+
+  it.each([
+    ["has colors", AT, true],
+    ["is plain", PAST, false],
+  ])("%s by the same limit with CRLF line ends", (_, text, colors) => {
+    const file = draw(text.replaceAll("\n", "\r\n"));
+    expect(file.classList.contains("gd-code")).toBe(colors);
   });
 
   it("is plain and whole when a line is past the limit", () => {

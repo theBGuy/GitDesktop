@@ -101,6 +101,7 @@ import {
   DIFF_MAX_LINE_CHARS,
   DIFF_MEGA_LINE_CHARS,
   HIGHLIGHT_MAX_LINES,
+  hasLineLongerThan,
   highlightCostLength,
   longestLineLength,
   realLineCount,
@@ -987,7 +988,7 @@ export function useFileContent(
   const fitsBudget = (s: string) =>
     s.length <= CONTENT_HIGHLIGHT_MAX_CHARS &&
     countLines(s) <= HIGHLIGHT_MAX_LINES &&
-    longestLineLength(s) <= DIFF_MAX_LINE_CHARS;
+    !hasLineLongerThan(s, DIFF_MAX_LINE_CHARS);
   // Each side's read-back text must reach the highest line the diff references
   // (see diffMaxLineNumbers) — a stale, shorter read would half-highlight.
   const { old: maxOldLine, new: maxNewLine } = diffMaxLineNumbers(diffText);

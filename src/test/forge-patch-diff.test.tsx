@@ -1879,6 +1879,30 @@ describe("a blank context line written without its space", () => {
       expect(drawn(pane.container, n)).not.toBeNull();
   });
 
+  it.each([
+    ["offers the rest of", DIFF_MAX_LINE_CHARS, true],
+    ["shows only the changed parts of", DIFF_MAX_LINE_CHARS + 1, false],
+  ])(
+    "%s a CRLF file whose longest line is %i long",
+    async (_, length, offers) => {
+      const land = deferredReads();
+      const pane = mountPane({ ...FORGE, data: { ...DIFF, text: CRLF_TEXT } });
+      const file = (fourth: string) =>
+        `line 1\r\n\r\nline 3\r\n${fourth}\r\nline 5\r\n${longLine(length)}\r\n`;
+      await act(async () => undefined);
+      await land(file("line 4"), file("line four"));
+      await landed(pane);
+      await waitFor(() => expect(pane.rows().length).toBeGreaterThan(0));
+      if (offers) {
+        await waitFor(() => expect(pane.expands().length).toBeGreaterThan(0));
+        return;
+      }
+      // Longer than an upgrade takes, so a build would show.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(pane.expands().length).toBe(0);
+    },
+  );
+
   it("renders a CRLF patch's rows in content mode too", async () => {
     const land = deferredReads();
     const pane = mountPane({ ...FORGE, data: { ...DIFF, text: CRLF_TEXT } });

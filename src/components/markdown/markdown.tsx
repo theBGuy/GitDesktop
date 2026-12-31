@@ -22,7 +22,7 @@ import {
 } from "@/components/image-lightbox";
 import {
   DIFF_MAX_LINE_CHARS,
-  longestLineLength,
+  hasLineLongerThan,
 } from "@/features/diff/cap-diff";
 import { diffLang } from "@/features/diff/diff-lang";
 import {
@@ -218,7 +218,7 @@ md.use({
       if (
         text.length > MARKDOWN_CODE_MAX_CHARS ||
         text.length > codeBudget ||
-        longestLineLength(text) > DIFF_MAX_LINE_CHARS
+        hasLineLongerThan(text, DIFF_MAX_LINE_CHARS)
       )
         return own(defaultRenderer.code(token));
       const language = resolveCodeLang(lang);

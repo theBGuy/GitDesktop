@@ -34,7 +34,7 @@ vi.mock("@/lib/settings/mcp-registry", async (importOriginal) => ({
   npmWeeklyDownloadsBatch: vi.fn(),
 }));
 
-// Names every JavaScript object already has, which a plain lookup finds.
+// Names on Object.prototype, which a plain lookup finds.
 
 const CODE = "let a = 1;";
 

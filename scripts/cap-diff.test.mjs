@@ -10,6 +10,7 @@ import {
   capDiffText,
   DIFF_LINE_CAP,
   HIGHLIGHT_MAX_LINES,
+  hasLineLongerThan,
   highlightCostLength,
   realLineCount,
   STAGING_DIFF_LINE_CAP,
@@ -241,4 +242,35 @@ test("shortenLongLines cuts each long line and keeps the line count", () => {
     text: "+ab\n",
     shortened: 0,
   });
+});
+
+test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {
+  const at = "a".repeat(4000);
+  const rows = [
+    ["", false],
+    ["\n", false],
+    ["\r\n", false],
+    [at, false],
+    [`${at}a`, true],
+    [`${at}\n`, false],
+    [`${at}a\n`, true],
+    [`${at}\r\n`, false],
+    [`${at}a\r\n`, true],
+    [`b\r\n${at}\r\nb`, false],
+    [`b\r\n${at}a\r\nb`, true],
+    // No final newline.
+    [`b\r\n${at}`, false],
+    [`b\r\n${at}a`, true],
+    // A lone CR counts: at the end, in the middle, and one more before a CRLF.
+    [`${at}\r`, true],
+    [`${at.slice(1)}\rb\n`, true],
+    [`${at}\r\r\n`, true],
+  ];
+  for (const [text, longer] of rows)
+    assert.equal(
+      hasLineLongerThan(text, 4000),
+      longer,
+      JSON.stringify(text).replace(at, "<4000>"),
+    );
+  assert.equal(hasLineLongerThan("\r\n", 0), false);
 });
