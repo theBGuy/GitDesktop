@@ -203,6 +203,7 @@ import {
   repoNameFromPath,
 } from "@/lib/stores/notifications";
 import {
+  discardsEndedIn,
   useStashReapplyMarker,
   withoutDropOffer,
 } from "@/lib/stores/stash-reapply-marker";
@@ -1991,6 +1992,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         .mutateAsync({ ...settings.data, reapplyStashOnSwitch: reapply })
         .catch(() => undefined);
     }
+    const endedBefore = discardsEndedIn(repoPath);
     try {
       const outcome = await switchAutostash.mutateAsync({
         name: target.name,
@@ -2013,6 +2015,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           operationLabel: "switch",
           detail: target.name,
           detailPreposition: "to",
+          endedBefore,
         },
       );
     } catch (e) {

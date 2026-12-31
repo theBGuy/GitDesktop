@@ -658,11 +658,13 @@ const networkShare = (path: string): string =>
   /^\/\/[^/]+\/[^/]+/.exec(normPath(path))?.[0] ?? "";
 
 /** The identity of the repository at `repoPath`; null when none can be read, as for a
- *  folder that is gone, or when it holds a line break: git before 2.31 prints
- *  `--path-format` back on a line of its own, so its answers never match. */
+ *  folder that is gone, or when git before 2.31 answers: it prints `--path-format` back
+ *  on a line of its own first, and such answers can't be compared. A line break alone
+ *  says nothing, since a folder's name can hold one. */
 async function knownIdentity(repoPath: string): Promise<string | null> {
   const identity = await repoIdentityUnmemoized(repoPath).catch(() => repoPath);
-  return identity.includes("\n") || normPath(identity) === normPath(repoPath)
+  return identity.startsWith("--path-format") ||
+    normPath(identity) === normPath(repoPath)
     ? null
     : identity;
 }

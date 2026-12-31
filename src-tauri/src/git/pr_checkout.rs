@@ -1812,7 +1812,7 @@ async fn hold_linked(
 }
 
 /// Whether `wt` still belongs to this repository. A failed read answers no.
-pub(crate) async fn same_repository(repo_path: &str, wt: &str) -> bool {
+async fn same_repository(repo_path: &str, wt: &str) -> bool {
     matches!(another_repository_at(repo_path, wt).await, Ok(None))
 }
 
@@ -1905,9 +1905,10 @@ fn is_one_folder(a: &Path, b: &Path) -> Option<bool> {
 }
 
 /// Whether two canonical paths can lead to one folder: not on two computers, nor on two drives
-/// of this one. None when a path tells neither. This computer is where a drive's path is, and a
+/// of one. None when a path tells neither. This computer is where a drive's path is, and a
 /// server that goes by one of its names, `own_name` among them. Any other server is known by its
-/// name in the path alone, so one reached by two names is taken for two.
+/// name in the path alone, so one reached by two names is taken for two. A share tells its drive
+/// only when it is that drive's administrative one, such as `D$`.
 #[cfg(windows)]
 fn can_be_one_folder(a: &Path, b: &Path, own_name: &str) -> Option<bool> {
     use std::path::{Component, Prefix};
@@ -1921,10 +1922,16 @@ fn can_be_one_folder(a: &Path, b: &Path, own_name: &str) -> Option<bool> {
             Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
                 Some((None, Some(drive.to_ascii_uppercase())))
             }
-            Prefix::VerbatimUNC(server, _) | Prefix::UNC(server, _) => {
+            Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
                 let server = server.to_str()?.to_lowercase();
                 let is_own = own_names.contains(&server.as_str());
-                Some(((!is_own).then_some(server), None))
+                let drive = match share.as_encoded_bytes() {
+                    [drive, b'$'] if drive.is_ascii_alphabetic() => {
+                        Some(drive.to_ascii_uppercase())
+                    }
+                    _ => None,
+                };
+                Some(((!is_own).then_some(server), drive))
             }
             _ => None,
         }
@@ -2635,6 +2642,13 @@ mod tests {
             (r"\\?\UNC\localhost\C$\repo", r"\\?\UNC\server\C$\repo", no),
             (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server2\C$\repo", no),
             (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server.lan\C$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\localhost\D$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\127.0.0.1\d$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\my-pc\D$\repo", no),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\SERVER\d$\repo", no),
+            (r"\\?\UNC\localhost\C$\repo", r"\\?\UNC\my-pc\D$\repo", no),
+            (r"C:\repo", r"\\localhost\c$\repo", yes),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server\share\repo", yes),
             (r"\\?\C:\repo", r"\\?\Volume{1}\repo", unknown),
             (r"\\?\UNC\localhost\C$\repo", r"\\?\Volume{1}\repo", unknown),
         ] {

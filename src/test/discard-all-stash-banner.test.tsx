@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -10,9 +11,12 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
-import { afterAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
 import { ChangesPanel } from "@/features/repository/ChangesPanel";
+import { STASH_DROP_MOVED } from "@/features/repository/stash-drop-copy";
+import { reportAutostashOutcome } from "@/features/repository/useStashReapplyRecovery";
 import {
   forgeStatus,
   getSecret,
@@ -20,6 +24,7 @@ import {
   gitBranches,
   gitDefaultBranch,
   gitDiscardAll,
+  gitDropStashBySha,
   gitKeepLocalHookStatus,
   gitOpState,
   gitRemoteBranches,
@@ -29,7 +34,7 @@ import {
   gitWorkingLineStats,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import { repoKeys } from "@/lib/git/queries";
+import { repoKeys, stashCountOptions } from "@/lib/git/queries";
 import type { FileEntry, RepoStatus } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
@@ -37,6 +42,7 @@ import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import {
+  discardsEndedIn,
   type StashReapplyMarker,
   useStashReapplyMarker,
 } from "@/lib/stores/stash-reapply-marker";
@@ -55,6 +61,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranches: vi.fn(),
   gitDefaultBranch: vi.fn(),
   gitDiscardAll: vi.fn(),
+  gitDropStashBySha: vi.fn(),
   gitKeepLocalHookStatus: vi.fn(),
   gitOpState: vi.fn(),
   gitRemoteBranches: vi.fn(),
@@ -89,6 +96,10 @@ let entries: FileEntry[];
 let marker: StashReapplyMarker;
 const success = vi.spyOn(toast, "success");
 const error = vi.spyOn(toast, "error");
+const info = vi.spyOn(toast, "info");
+/** What a subscriber of the store saw against its rules, over a whole test. */
+let broken: string[];
+let unwatch: () => void;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -165,7 +176,27 @@ beforeEach(() => {
     detailPreposition: "to",
     recordedAt: Date.now() - 1000,
   };
-  useStashReapplyMarker.setState({ marker });
+  useStashReapplyMarker.setState({
+    marker,
+    held: null,
+    discards: new Map(),
+    ended: new Map(),
+  });
+  broken = [];
+  unwatch = useStashReapplyMarker.subscribe(({ marker, held, discards }) => {
+    if (marker && held) broken.push("marker and held are both set");
+    if (marker && discards.has(marker.repoPath))
+      broken.push("an offer shows while a discard runs");
+    if (held && !discards.has(held.repoPath))
+      broken.push("an offer is held though no discard runs");
+  });
+});
+
+afterEach(() => {
+  // A red check below would keep the library's own cleanup from running.
+  cleanup();
+  unwatch();
+  expect(broken).toEqual([]);
 });
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
@@ -175,6 +206,18 @@ const settle = () =>
     await new Promise((r) => setTimeout(r, 20));
   });
 
+/** Follows the repository on screen, as the app does. */
+function Page() {
+  const repoPath = useUiStore((s) => s.repoPath) ?? REPO;
+  return (
+    <>
+      <BranchSwitcher repoPath={repoPath} />
+      <ChangesPanel repoPath={repoPath} active />
+      <ConfirmDialogHost />
+    </>
+  );
+}
+
 /** Mounts both hosts and waits until the banner names the conflict. */
 async function mount() {
   const client = new QueryClient({
@@ -182,8 +225,7 @@ async function mount() {
   });
   render(
     <QueryClientProvider client={client}>
-      <BranchSwitcher repoPath={REPO} />
-      <ChangesPanel repoPath={REPO} active />
+      <Page />
     </QueryClientProvider>,
   );
   expect(await screen.findByText(CONFLICTED)).toBeVisible();
@@ -229,6 +271,8 @@ const PLACES: [string, () => Promise<void>][] = [
   ],
 ];
 
+const [MENU, SHORTCUT, LIST] = PLACES;
+
 const confirm = async () =>
   fireEvent.click(await screen.findByRole("button", { name: "Discard all" }));
 
@@ -240,16 +284,19 @@ it.each(PLACES)("offers no drop after a discard from %s", async (_, ask) => {
     expect(success).toHaveBeenCalledWith("All changes discarded"),
   );
   await clean();
-  expectNoOffer();
+  expectRetired();
   expect(gitDiscardAll).toHaveBeenCalledTimes(1);
 });
 
-/** The conflict is marked resolved, and the status says so. */
+/** The conflict is marked resolved: the status and the stash count are read again. */
 async function resolve({ client, clean }: Awaited<ReturnType<typeof mount>>) {
   entries = [];
-  await act(() =>
-    client.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
-  );
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: repoKeys.status(REPO) });
+    await client.invalidateQueries({
+      queryKey: stashCountOptions(REPO).queryKey,
+    });
+  });
   await clean();
 }
 
@@ -304,38 +351,42 @@ it.each(
     await waitFor(() => expect(error).toHaveBeenCalled());
     await settle();
     await resolve(page);
-    expectNoOffer();
+    expectRetired();
     expect(success).not.toHaveBeenCalled();
   },
 );
 
 /** Confirms a discard from `ask`'s place that runs until the test settles it. */
-async function discarding(ask: () => Promise<void>) {
+async function startDiscard(ask: () => Promise<void>) {
   const run: { done?: () => void; fail?: (failure: unknown) => void } = {};
-  vi.mocked(gitDiscardAll).mockImplementation(
+  vi.mocked(gitDiscardAll).mockImplementationOnce(
     () =>
       new Promise<void>((done, fail) => {
         Object.assign(run, { done, fail });
       }),
   );
-  const page = await mount();
   await ask();
   await confirm();
-  await waitFor(() => expect(gitDiscardAll).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(run.done).toBeDefined());
   await settle();
   expect(useStashReapplyMarker.getState().marker).toBeNull();
   return {
-    page,
     done: async () => {
       act(() => run.done?.());
       await settle();
     },
     fail: async (failure: unknown) => {
+      error.mockClear();
       act(() => run.fail?.(failure));
       await waitFor(() => expect(error).toHaveBeenCalled());
       await settle();
     },
   };
+}
+
+async function discarding(ask: () => Promise<void>) {
+  const page = await mount();
+  return { page, ...(await startDiscard(ask)) };
 }
 
 function expectNoOffer() {
@@ -345,6 +396,60 @@ function expectNoOffer() {
   expect(useStashReapplyMarker.getState().marker).toBeNull();
 }
 
+/** Nothing shows, and nothing is kept that could show later. */
+function expectRetired() {
+  expectNoOffer();
+  expect(useStashReapplyMarker.getState().held).toBeNull();
+}
+
+function expectOffer(offered: StashReapplyMarker) {
+  expect(
+    screen.getByRole("button", { name: "Drop backup stash…" }),
+  ).toBeVisible();
+  expect(useStashReapplyMarker.getState().marker).toEqual(offered);
+}
+
+/** A reapply that conflicts now, recorded as the app does. */
+async function recordNewer() {
+  const newer = {
+    ...marker,
+    stashSha: "c".repeat(40),
+    recordedAt: Date.now(),
+  };
+  act(() =>
+    useStashReapplyMarker.getState().record(newer, discardsEndedIn(REPO)),
+  );
+  // Only reads later than the record count for it.
+  await settle();
+  return newer;
+}
+
+/** A pull that put the changes back with conflicts says so. `endedBefore` is from its start. */
+async function reportPull(endedBefore: number) {
+  const stashSha = "d".repeat(40);
+  act(() =>
+    reportAutostashOutcome(
+      {
+        kind: "reapplyConflicted",
+        stderr: "CONFLICT (content): Merge conflict in a.ts",
+        conflicted: true,
+        stashSha,
+        holdsStaged: false,
+        unidentified: false,
+      },
+      { operation: "Pull", reapplied: "Pulled.", plain: "Pulled." },
+      { repoPath: REPO, operationLabel: "pull", endedBefore },
+    ),
+  );
+  await settle();
+  return stashSha;
+}
+
+const goTo = async (repoPath: string) => {
+  act(() => useUiStore.setState({ repoPath }));
+  await settle();
+};
+
 it.each(PLACES)(
   "offers no drop while a discard from %s runs, nor after it",
   async (_, ask) => {
@@ -353,7 +458,7 @@ it.each(PLACES)(
     expectNoOffer();
     await done();
     expect(success).toHaveBeenCalledWith("All changes discarded");
-    expectNoOffer();
+    expectRetired();
   },
 );
 
@@ -364,10 +469,7 @@ it.each(PLACES)(
     await resolve(page);
     expectNoOffer();
     await fail(refusal("busy"));
-    expect(
-      screen.getByRole("button", { name: "Drop backup stash…" }),
-    ).toBeVisible();
-    expect(useStashReapplyMarker.getState().marker).toEqual(marker);
+    expectOffer(marker);
   },
 );
 
@@ -375,37 +477,266 @@ it.each(PLACES)(
   "brings no offer back to another repository after a discard from %s",
   async (_, ask) => {
     const { fail } = await discarding(ask);
-    act(() => useUiStore.setState({ repoPath: "C:/repos/other" }));
+    await goTo("C:/repos/other");
     await fail(refusal("busy"));
-    expect(useStashReapplyMarker.getState().marker).toBeNull();
+    expectRetired();
+  },
+);
+
+const ENDS: [string, unknown][] = [
+  ["worked", undefined],
+  ["failed half way", HALF_WAY],
+];
+
+it.each(
+  failing([
+    ["worked", undefined],
+    ["was refused", refusal("busy")],
+  ]),
+)(
+  "brings no offer back to a repository left and opened again while a discard from $place ran that $name",
+  async ({ ask, failure }) => {
+    const { page, done, fail } = await discarding(ask);
+    await goTo("C:/repos/other");
+    await goTo(REPO);
+    await resolve(page);
+    expectRetired();
+    await (failure ? fail(failure) : done());
+    expectRetired();
   },
 );
 
 it.each(PLACES)(
-  "keeps a newer offer when a discard from %s is refused",
+  "holds an offer recorded back in the repository while its discard from %s still runs",
   async (_, ask) => {
-    const { fail } = await discarding(ask);
-    const newer = { ...marker, stashSha: "c".repeat(40) };
-    act(() => useStashReapplyMarker.getState().record(newer));
+    const { page, fail } = await discarding(ask);
+    await goTo("C:/repos/other");
+    await goTo(REPO);
+    const newer = await recordNewer();
+    await resolve(page);
+    expectNoOffer();
     await fail(refusal("busy"));
-    expect(useStashReapplyMarker.getState().marker).toEqual(newer);
+    expectOffer(newer);
   },
 );
 
-it.each(
-  PLACES.flatMap(([place, ask]) => [
-    { place, ask, end: "worked", failure: undefined },
-    { place, ask, end: "failed half way", failure: HALF_WAY },
-  ]),
-)(
-  "drops an offer recorded while a discard from $place ran that $end",
+it.each(failing(ENDS))(
+  "never shows an offer recorded while a discard from $place ran that $name",
   async ({ ask, failure }) => {
     const { page, done, fail } = await discarding(ask);
-    const { record } = useStashReapplyMarker.getState();
-    act(() => record({ ...marker, stashSha: "c".repeat(40) }));
-    await (failure ? fail(failure) : done());
-    expect(useStashReapplyMarker.getState().marker).toBeNull();
+    await recordNewer();
     await resolve(page);
+    expectNoOffer();
+    await (failure ? fail(failure) : done());
+    expectRetired();
+  },
+);
+
+it.each(failing(ENDS))(
+  "offers the drop of a later reapply once a discard from $place $name",
+  async ({ ask, failure }) => {
+    const { page, done, fail } = await discarding(ask);
+    await (failure ? fail(failure) : done());
+    const newer = await recordNewer();
+    await resolve(page);
+    expectOffer(newer);
+  },
+);
+
+it.each(failing(ENDS))(
+  "never shows the offer of a reapply that started before a discard from $place $name and reports after it",
+  async ({ ask, failure }) => {
+    const endedBefore = discardsEndedIn(REPO);
+    const { page, done, fail } = await discarding(ask);
+    await (failure ? fail(failure) : done());
+    await reportPull(endedBefore);
+    expectRetired();
+    await resolve(page);
+    expectRetired();
+  },
+);
+
+it.each(PLACES)(
+  "shows the offer of a reapply that started before a discard from %s was refused and reports after it",
+  async (_, ask) => {
+    const endedBefore = discardsEndedIn(REPO);
+    const { page, fail } = await discarding(ask);
+    await fail(refusal("busy"));
+    const stashSha = await reportPull(endedBefore);
+    await resolve(page);
+    expect(
+      screen.getByRole("button", { name: "Drop backup stash…" }),
+    ).toBeVisible();
+    expect(useStashReapplyMarker.getState().marker?.stashSha).toBe(stashSha);
+  },
+);
+
+it("retires an earlier offer when a reapply from before a discard reports", async () => {
+  const endedBefore = discardsEndedIn(REPO);
+  const { page, done } = await discarding(LIST[1]);
+  await done();
+  await recordNewer();
+  await reportPull(endedBefore);
+  await resolve(page);
+  expectRetired();
+});
+
+it("retires an offer held by a second discard when a reapply from before the first reports", async () => {
+  const endedBefore = discardsEndedIn(REPO);
+  const { page, done } = await discarding(LIST[1]);
+  await done();
+  await recordNewer();
+  const second = await startDiscard(MENU[1]);
+  await reportPull(endedBefore);
+  expectRetired();
+  await second.fail(refusal("busy"));
+  await resolve(page);
+  expectRetired();
+});
+
+it.each(PLACES)(
+  "shows an offer recorded while a discard from %s ran once that was refused",
+  async (_, ask) => {
+    const { page, fail } = await discarding(ask);
+    const newer = await recordNewer();
+    await resolve(page);
+    expectNoOffer();
+    await fail(refusal("busy"));
+    expectOffer(newer);
+  },
+);
+
+// The branch menu and the shortcut share one mutation, whose question can't confirm twice.
+const PAIRS = [
+  [MENU, LIST],
+  [SHORTCUT, LIST],
+  [LIST, MENU],
+  [LIST, SHORTCUT],
+].map(([[first, askFirst], [second, askSecond]]) => ({
+  first,
+  askFirst,
+  second,
+  askSecond,
+}));
+
+/** Cancel closes a running discard's question, and the other place asks its own. */
+async function twoDiscards(
+  askFirst: () => Promise<void>,
+  askSecond: () => Promise<void>,
+  firstWorks = false,
+) {
+  const { page, ...first } = await discarding(askFirst);
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Discard all" })).toBeNull(),
+  );
+  const second = await startDiscard(askSecond);
+  expect(gitDiscardAll).toHaveBeenCalledTimes(2);
+  await (firstWorks ? first.done() : first.fail(refusal("busy")));
+  await resolve(page);
+  expectNoOffer();
+  return second;
+}
+
+it.each(PAIRS)(
+  "offers no drop when a discard from $first is refused while one from $second runs and works",
+  async ({ askFirst, askSecond }) => {
+    const second = await twoDiscards(askFirst, askSecond);
+    await second.done();
+    expect(success).toHaveBeenCalledWith("All changes discarded");
+    expectRetired();
+  },
+);
+
+it.each(PAIRS)(
+  "offers the drop again once discards from $first and $second were both refused",
+  async ({ askFirst, askSecond }) => {
+    const second = await twoDiscards(askFirst, askSecond);
+    await second.fail(refusal("busy"));
+    expectOffer(marker);
+  },
+);
+
+it.each(PAIRS)(
+  "offers no drop once a discard from $first worked, though one from $second was then refused",
+  async ({ askFirst, askSecond }) => {
+    const second = await twoDiscards(askFirst, askSecond, true);
+    expect(success).toHaveBeenCalledWith("All changes discarded");
+    await second.fail(refusal("busy"));
+    expectRetired();
+  },
+);
+
+it.each(PLACES)(
+  "offers no drop of a backup buried by a stash made while a discard from %s ran",
+  async (_, ask) => {
+    const { page, fail } = await discarding(ask);
+    act(() => useStashReapplyMarker.getState().clearFor(REPO));
+    await fail(refusal("busy"));
+    await resolve(page);
+    expectRetired();
+  },
+);
+
+it.each(PLACES)(
+  "offers no drop of a backup dropped from the list while a discard from %s ran",
+  async (_, ask) => {
+    const { page, fail } = await discarding(ask);
+    const { clearStash } = useStashReapplyMarker.getState();
+    act(() => clearStash(REPO, marker.stashSha));
+    await fail(refusal("busy"));
+    await resolve(page);
+    expectRetired();
+  },
+);
+
+it("keeps the offer when another stash or another repository's was dropped", async () => {
+  const { page, fail } = await discarding(SHORTCUT[1]);
+  const { clearStash } = useStashReapplyMarker.getState();
+  const dropOthers = () =>
+    act(() => {
+      clearStash(REPO, "c".repeat(40));
+      clearStash("C:/repos/other", marker.stashSha);
+    });
+  dropOthers();
+  await fail(refusal("busy"));
+  dropOthers();
+  await resolve(page);
+  expectOffer(marker);
+  act(() => clearStash(REPO, marker.stashSha));
+  expectRetired();
+});
+
+it.each(PLACES)(
+  "drops nothing when the drop question is answered while a discard from %s runs",
+  async (_, ask) => {
+    const page = await mount();
+    // One file still differs, so there is something to discard.
+    entries = [{ path: "b.ts", staged: null, unstaged: "modified" }];
+    await act(() =>
+      page.client.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
+    );
+    await screen.findByRole("button", { name: "Drop backup stash…" });
+    await ask();
+    await screen.findByRole("button", { name: "Discard all" });
+    act(() => void dispatchAction("drop-backup-stash"));
+    await screen.findByRole("button", { name: "Drop stash" });
+    // Its question lies under the drop's, so it is out of the accessibility tree.
+    vi.mocked(gitDiscardAll).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Discard all", hidden: true }),
+    );
+    await waitFor(() => expect(gitDiscardAll).toHaveBeenCalledTimes(1));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Drop stash", hidden: true }),
+    );
+    await waitFor(() =>
+      expect(info).toHaveBeenCalledWith(STASH_DROP_MOVED, expect.anything()),
+    );
+    await settle();
+    expect(gitDropStashBySha).not.toHaveBeenCalled();
     expectNoOffer();
   },
 );

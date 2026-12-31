@@ -225,6 +225,27 @@ it.each([
   },
 );
 
+// Linux and macOS allow a line break in a folder's name.
+const BROKEN_ID = "/repos/my\nshop/.git";
+
+it.each([
+  ["our", "/repos/feat/.git", BROKEN_ID],
+  ["its", BROKEN_ID, "/repos/shop/.git"],
+])(
+  "refuses another repository when the name of %s folder has a line break",
+  async (_name, theirs, ours) => {
+    platform.windows = false;
+    identities(theirs, ours);
+    await expectRefused();
+  },
+);
+
+it("opens a worktree of a repository with a line break in its folder's name", async () => {
+  platform.windows = false;
+  identities(BROKEN_ID, BROKEN_ID);
+  await expectOpened();
+});
+
 it("doesn't open a place whose repository can't be read", async () => {
   const failure = new Error("git timed out");
   identities(failure, SHOP_ID);
