@@ -5,14 +5,22 @@ import {
   type HighlightWorkRequest,
 } from "@/features/diff/highlight-worker-shared";
 
-// The main thread finds a side's tree by the hash of its text, so a side left
-// out of an answer is drawn without colors.
-const hashes = async (req: HighlightWorkRequest) => {
+const textOf = (node: object): string => {
+  if ("value" in node) return String(node.value);
+  return "children" in node && Array.isArray(node.children)
+    ? node.children.map(textOf).join("")
+    : "";
+};
+
+// The main thread finds a side's tree by its text, so a side left out of an
+// answer is drawn without colors.
+const texts = async (req: HighlightWorkRequest) => {
   const sides = (await handle(req))?.sides ?? [];
-  for (const { ast } of sides) {
+  for (const { raw, ast } of sides) {
+    expect(textOf(ast)).toBe(raw);
     expect(JSON.stringify(ast)).toContain("--gd-syn-keyword");
   }
-  return sides.map((s) => s.rawHash);
+  return sides.map((s) => s.raw);
 };
 
 it.each([
@@ -32,16 +40,13 @@ it.each([
       tmGrammar: null,
     };
     for (let time = 0; time < 3; time++) {
-      expect(await hashes(req), `request ${time + 1}`).toEqual([
-        djb2(old),
-        djb2(now),
-      ]);
+      expect(await texts(req), `request ${time + 1}`).toEqual([old, now]);
     }
     // Only the new side is a text the worker hasn't seen.
     const edited = `${now}// more\n`;
-    expect(await hashes({ ...req, content: { old, new: edited } })).toEqual([
-      djb2(old),
-      djb2(edited),
+    expect(await texts({ ...req, content: { old, new: edited } })).toEqual([
+      old,
+      edited,
     ]);
   },
 );
@@ -55,15 +60,14 @@ const change = (old: string, now: string): HighlightWorkRequest => ({
   tmGrammar: null,
 });
 
-it("gives no answer when two different sides share a hash", async () => {
+it("gives each side its own tree when their texts share a hash", async () => {
   const old = "export const aB = 1;\n";
   const now = "export const ba = 1;\n";
   expect(djb2(old)).toBe(djb2(now));
-  expect(await handle(change(old, now))).toBeNull();
-  expect(await handle(change(old, now))).toBeNull();
+  expect(await texts(change(old, now))).toEqual([old, now]);
 });
 
 it("sends one tree for two identical sides", async () => {
   const text = "export const same = 1;\n";
-  expect(await hashes(change(text, text))).toEqual([djb2(text)]);
+  expect(await texts(change(text, text))).toEqual([text]);
 });
