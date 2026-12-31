@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { GUIDE_SECTIONS } from "@/features/help/content";
+import { GUIDE_SECTIONS, type GuideSection } from "@/features/help/content";
 import { GUIDE_GROUPS, guideNav } from "@/features/help/guide-groups";
 import { ORIGIN_PAGE, openingPage } from "@/features/help/guide-origin";
 import { type GuideOrigin, type RepoTab, useUiStore } from "@/lib/stores/ui";
@@ -11,6 +11,30 @@ const noAi = GUIDE_SECTIONS.filter((s) => !s.ai);
 beforeEach(() => useUiStore.setState(useUiStore.getInitialState(), true));
 afterEach(() => useUiStore.setState(useUiStore.getInitialState(), true));
 afterAll(() => expect(unmockedCommands).toEqual([]));
+
+describe("the page files", () => {
+  const files = import.meta.glob<Record<string, GuideSection>>(
+    "../features/help/pages/**/*.{ts,tsx}",
+    { eager: true },
+  );
+
+  // A page file the index leaves out would be missing from the guide in silence.
+  it("hold one page each, named after its id, and the index holds them all", () => {
+    expect(Object.keys(files).length).toBeGreaterThan(0);
+    const pages = Object.entries(files).flatMap(([path, module]) => {
+      const exported = Object.values(module);
+      const name = path.slice(path.lastIndexOf("/") + 1, -".ts".length);
+      expect(exported.map((s) => s.id)).toEqual([name]);
+      return exported;
+    });
+    expect(GUIDE_SECTIONS.map((s) => s.id).toSorted()).toEqual(
+      pages.map((s) => s.id).toSorted(),
+    );
+    expect(
+      GUIDE_SECTIONS.filter((s) => !pages.includes(s)).map((s) => s.id),
+    ).toEqual([]);
+  });
+});
 
 describe("the page list's groups", () => {
   it("list every page once, in reading order", () => {
