@@ -1,9 +1,5 @@
-/**
- * Map a file path to a highlight.js language name. Returning undefined means
- * "don't highlight" — the diff renders as plain text. We never let the
- * highlighter auto-detect a language: on unknown content it tries every
- * grammar, which is slow and frequently wrong.
- */
+/** Language names by file extension, for {@link diffLang}. It answers from the
+ *  path alone, never from the content, and undefined for a path it doesn't know. */
 const EXT_LANG: Record<string, string> = {
   ts: "typescript",
   // tsx/jsx → Shiki (highlight.js's typescript/javascript don't highlight JSX).

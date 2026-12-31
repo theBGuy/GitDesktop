@@ -982,9 +982,12 @@ export function useFileContent(
     oldRev === undefined || !(oldQ.isPending && oldQ.errorUpdateCount === 0);
   const newSettled =
     newRev === undefined || !(newQ.isPending && newQ.errorUpdateCount === 0);
+  // Both whole files are highlighted with no line cut, so a line past the cap
+  // counts anywhere in them, also where the diff's own text doesn't show it.
   const fitsBudget = (s: string) =>
     s.length <= CONTENT_HIGHLIGHT_MAX_CHARS &&
-    countLines(s) <= HIGHLIGHT_MAX_LINES;
+    countLines(s) <= HIGHLIGHT_MAX_LINES &&
+    longestLineLength(s) <= DIFF_MAX_LINE_CHARS;
   // Each side's read-back text must reach the highest line the diff references
   // (see diffMaxLineNumbers) — a stale, shorter read would half-highlight.
   const { old: maxOldLine, new: maxNewLine } = diffMaxLineNumbers(diffText);
@@ -1893,8 +1896,8 @@ function RenderedDiff({
         ? { text: deferredText, hidden: 0 }
         : capDiffText(deferredText, DIFF_LINE_CAP);
     // Hard-shorten over-long lines UNCONDITIONALLY on whatever renders: "Show
-    // full diff" reveals hidden lines but long lines stay shortened (safety
-    // invariant — no rendered diff may freeze). `longestLine` is measured on the
+    // full diff" reveals hidden lines but long lines stay shortened, since one
+    // minified line alone can freeze the view. `longestLine` is measured on the
     // FULL text, so ≤ cap there implies ≤ cap on any subset — skipping the
     // shorten pass is safe and avoids a re-scan.
     const short =

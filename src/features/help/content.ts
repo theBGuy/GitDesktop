@@ -1118,7 +1118,8 @@ the last list up, with a line above it saying it couldn't refresh.
   nothing checked out. A renamed file's old side is read at its old path, and a commit
   is compared with its first parent. The diff may show just its changes first, then
   fill in the surrounding lines in place, keeping the line at the top of the view where
-  it was. A very large file keeps the changes-only view.
+  it was. A very large file, or one with a line longer than 4,000 characters, keeps the
+  changes-only view.
 
 ### Preview Markdown
 
@@ -1543,8 +1544,9 @@ whether the commit is on the remote, it says so and offers **Retry**.
 - **File history** — see every commit that touched a specific file.
 - **Blame** — line-by-line, which commit last changed each line. Hover (or
   keyboard-focus) a line's commit in the gutter to preview it; click or press
-  Enter to jump straight to that commit in **History**. Blame cuts a line
-  longer than 4,000 characters and says at its end how many more aren't shown.
+  Enter to jump straight to that commit in **History**. A line longer than 1,000
+  characters has no colors. One longer than 4,000 is cut, and its end says how many
+  more characters aren't shown.
 
 {{Secondaryclick}} any file row to reach both: in the **Changes** list, in the file list
 of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one
@@ -2871,6 +2873,7 @@ Rendered Markdown follows GitHub's styling: a task list shows as checkboxes with
 bullets, and the two largest heading levels are underlined so a long description keeps
 its outline. Language-tagged fenced code blocks are syntax-highlighted in about
 190 languages, using the same colors as diffs and blame in both light and dark themes.
+Very long blocks stay plain, and so can later ones in a text with a great deal of code.
 
 A fenced code block tagged \`mermaid\` that describes a flowchart is drawn as a diagram in
 place of its source, in the colors of the theme you're using; colors the diagram gives
@@ -5323,7 +5326,8 @@ so, with a **Retry**.
 ## The detail pane
 
 Select a TODO to see a **syntax-highlighted excerpt** of the code around that line, along
-with **blame attribution** — who wrote that line, and how long ago.
+with **blame attribution** — who wrote that line, and how long ago. A line longer than
+4,000 characters is cut there, as in **Blame**.
 
 The excerpt and its attribution stay on screen if a background refresh fails, with a line
 saying it couldn't refresh and a **Retry**. A file Git doesn't track yet (or any file

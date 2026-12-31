@@ -1,14 +1,17 @@
 import hljs from "highlight.js/lib/common";
 import { useMemo } from "react";
 import { cn } from "@/lib/utils";
+import { DIFF_MAX_LINE_CHARS, longestLineLength } from "./cap-diff";
 import "./code-highlight.css";
 import { diffLang } from "./diff-lang";
 
 /**
  * A read-only, syntax-highlighted view of a whole file's text. Highlights the
  * full content in one pass (so multi-line strings/comments keep their context,
- * unlike per-line highlighting) via highlight.js. Falls back to plain,
- * still-readable text for languages highlight.js doesn't recognize.
+ * unlike per-line highlighting) via highlight.js. The whole text shows plain,
+ * never cut, for a language highlight.js doesn't recognize, for a caller's
+ * `plain`, and when a line is longer than `DIFF_MAX_LINE_CHARS`:
+ * highlight.js's time grows with the square of a word's length.
  */
 export function HighlightedCode({
   path,
@@ -30,6 +33,7 @@ export function HighlightedCode({
   // compares the __html string first).
   const markup = useMemo(() => {
     if (plain || !lang || !hljs.getLanguage(lang)) return null;
+    if (longestLineLength(content) > DIFF_MAX_LINE_CHARS) return null;
     const html = hljs.highlight(content, {
       language: lang,
       ignoreIllegals: true,

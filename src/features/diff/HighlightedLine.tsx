@@ -3,12 +3,14 @@ import { useMemo } from "react";
 import { cn } from "@/lib/utils";
 import { DIFF_MAX_LINE_CHARS, shortenLine } from "./cap-diff";
 import "./code-highlight.css";
+import { HIGHLIGHT_LINE_MAX_CHARS } from "./highlight-budget";
 
 /**
  * One code line, syntax-highlighted when highlight.js recognizes `language`,
- * otherwise plain text. The single-line sibling of `HighlightedCode`. A line
- * past `DIFF_MAX_LINE_CHARS` is cut before it is highlighted, since coloring
- * and laying out a minified line blocks the main thread for seconds.
+ * otherwise plain text. The single-line sibling of `HighlightedCode`. Coloring
+ * and laying out a minified line can block the main thread for seconds, so a
+ * line past `HIGHLIGHT_LINE_MAX_CHARS` is plain, and one past the higher
+ * `DIFF_MAX_LINE_CHARS` is also cut, with a note that says how much is missing.
  */
 export function HighlightedLine({
   content,
@@ -23,6 +25,7 @@ export function HighlightedLine({
   // A stable wrapper object is the ≤19.2 backstop: those react-doms re-apply
   // dangerouslySetInnerHTML on wrapper identity (19.3+ compares the string).
   const markup = useMemo(() => {
+    if (text.length > HIGHLIGHT_LINE_MAX_CHARS) return null;
     if (!language || !hljs.getLanguage(language)) return null;
     const html = hljs.highlight(text, {
       language,
@@ -37,12 +40,8 @@ export function HighlightedLine({
     // `wrap-anywhere` keeps it in view: a minified line has few spaces to wrap at.
     return (
       <span className={cn(base, "wrap-anywhere", className)}>
-        {markup === null ? (
-          text
-        ) : (
-          <span className="gd-code" dangerouslySetInnerHTML={markup} />
-        )}
-        <span className="text-muted-foreground select-none">
+        {text}
+        <span className="text-foreground/70 select-none">
           {`… ${hidden.toLocaleString()} more ${hidden === 1 ? "character" : "characters"} not shown`}
         </span>
       </span>

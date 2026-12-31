@@ -64,7 +64,8 @@ function splitList(s: string): string[] {
 /** Parse the common FUNDING.yml shapes: `key: value`, `key: [a, b]`, and block
  *  lists (`key:` then `  - item`). Robust enough for real funding files. */
 function parseFunding(text: string): Record<string, string[]> {
-  const out: Record<string, string[]> = {};
+  // No prototype: a key such as "constructor" must not find an inherited member.
+  const out: Record<string, string[]> = Object.create(null);
   let key: string | null = null;
   for (const raw of text.split(/\r?\n/)) {
     if (!raw.trim() || /^\s*#/.test(raw)) continue;

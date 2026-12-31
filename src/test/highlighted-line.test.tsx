@@ -3,8 +3,13 @@ import hljs from "highlight.js/lib/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DIFF_MAX_LINE_CHARS } from "@/features/diff/cap-diff";
 import { HighlightedLine } from "@/features/diff/HighlightedLine";
+import { HIGHLIGHT_LINE_MAX_CHARS } from "@/features/diff/highlight-budget";
 
 const EMOJI = String.fromCodePoint(0x1f600);
+const UNIT = "if(a<b&&c>2){d=1}";
+/** A line of exactly `length` characters, in many short tokens. */
+const code = (length: number) =>
+  UNIT.repeat(Math.ceil(length / UNIT.length)).slice(0, length);
 
 /** The one element the component draws, which is all a flex row may see. */
 function draw(content: string, language: string | null) {
@@ -30,8 +35,8 @@ afterEach(() => {
 });
 
 describe("HighlightedLine", () => {
-  it("draws a line at the cap whole, with no note", () => {
-    const content = `var ${"a".repeat(DIFF_MAX_LINE_CHARS - 4)}`;
+  it("colors a line at the color limit", () => {
+    const content = code(HIGHLIGHT_LINE_MAX_CHARS);
     const html = hljs.highlight(content, {
       language: "javascript",
       ignoreIllegals: true,
@@ -39,10 +44,20 @@ describe("HighlightedLine", () => {
     expect(draw(content, "javascript").outerHTML).toBe(
       `<span class="gd-code px-2 whitespace-pre-wrap extra">${html}</span>`,
     );
-    expect(draw(content, null).outerHTML).toBe(
-      `<span class="px-2 whitespace-pre-wrap extra">${content}</span>`,
-    );
   });
+
+  it.each([HIGHLIGHT_LINE_MAX_CHARS + 1, DIFF_MAX_LINE_CHARS])(
+    "draws a line of %i whole, as any line without colors",
+    (length) => {
+      const highlight = vi.spyOn(hljs, "highlight");
+      const line = draw(code(length), "javascript");
+      expect(highlight.mock.calls.length).toBe(0);
+      expect(line.className).toBe("px-2 whitespace-pre-wrap extra");
+      expect(line.children).toHaveLength(0);
+      expect(line.textContent).toBe(code(length));
+      expect(line.outerHTML).toBe(draw(code(length), null).outerHTML);
+    },
+  );
 
   it("keeps an empty line's height, highlighted or plain", () => {
     expect(draw("", "javascript").textContent).toBe(" ");
@@ -54,36 +69,31 @@ describe("HighlightedLine", () => {
     ["an unknown language", "no-such-language"],
     ["no language", null],
   ])("cuts one character past the cap, in %s", (_, language) => {
-    const line = draw(`${"a".repeat(DIFF_MAX_LINE_CHARS)}b`, language);
+    const highlight = vi.spyOn(hljs, "highlight");
+    const line = draw(code(DIFF_MAX_LINE_CHARS + 1), language);
+    expect(highlight.mock.calls.length).toBe(0);
     expect(line.className).toBe("px-2 whitespace-pre-wrap wrap-anywhere extra");
-    expect(codeOf(line)).toBe("a".repeat(DIFF_MAX_LINE_CHARS));
-    expect(noteOf(line).textContent).toBe("… 1 more character not shown");
-    expect(noteOf(line)).toHaveClass("select-none");
+    expect(line.children).toHaveLength(1);
+    expect(codeOf(line)).toBe(code(DIFF_MAX_LINE_CHARS));
+    expect(noteOf(line).textContent).toBe(
+      `… ${(1).toLocaleString()} more character not shown`,
+    );
+    expect(noteOf(line)).toHaveClass("text-foreground/70", "select-none");
   });
 
   it("groups a large count's digits", () => {
-    // No language: highlight.js's time grows with the square of a word's
-    // length, so a failing cut would hang this row instead of failing it.
-    const line = draw("a".repeat(2_000_000), null);
+    const line = draw(code(2_000_000), null);
     expect(noteOf(line).textContent).toBe(
       `… ${(1_996_000).toLocaleString()} more characters not shown`,
     );
   });
 
-  it("never hands highlight.js more than the cap", () => {
-    const highlight = vi.spyOn(hljs, "highlight");
-    draw("a".repeat(DIFF_MAX_LINE_CHARS * 5), "javascript");
-    expect(highlight).toHaveBeenCalled();
-    const longest = Math.max(
-      ...highlight.mock.calls.map(([code]) => code.length),
-    );
-    expect(longest).toBe(DIFF_MAX_LINE_CHARS);
-  });
-
   it("leaves out an emoji that straddles the cut", () => {
-    const kept = "a".repeat(DIFF_MAX_LINE_CHARS - 1);
+    const kept = code(DIFF_MAX_LINE_CHARS - 1);
     const line = draw(kept + EMOJI, "javascript");
     expect(codeOf(line)).toBe(kept);
-    expect(noteOf(line).textContent).toBe("… 2 more characters not shown");
+    expect(noteOf(line).textContent).toBe(
+      `… ${(2).toLocaleString()} more characters not shown`,
+    );
   });
 });

@@ -852,6 +852,23 @@ describe("RemotePrView edit follows the pull request", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   }
 
+  it("lists a base that has no local branch, whatever its name", async () => {
+    vi.mocked(forgePrView).mockImplementation(async () => ({
+      ...pr(),
+      baseRefName: "constructor",
+    }));
+    await openPrEdit();
+    await waitFor(() => expect(baseBox()).toHaveTextContent("constructor"));
+    await userEvent.click(baseBox());
+    const options = await screen.findAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual([
+      "constructor",
+      "main",
+      "next",
+      "old",
+    ]);
+  });
+
   it("follows the base into an untouched picker, and Save sends no base", async () => {
     const client = await openPrEdit();
     expect(baseBox()).toHaveTextContent("main");

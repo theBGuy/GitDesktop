@@ -19,6 +19,7 @@ import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { IMAGE_CAPTION_REASON } from "@/components/markdown/markdown-images";
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
+import { DIFF_MAX_LINE_CHARS } from "@/features/diff/cap-diff";
 import {
   contentSourceKey,
   FORGE_CONTENT_BUDGET_BYTES,
@@ -74,6 +75,9 @@ const OLD_SHA = "a".repeat(40);
 const NEW_SHA = "b".repeat(40);
 const lines = (n: number) =>
   Array.from({ length: n }, (_, i) => `line ${i + 1}\n`).join("");
+/** One line of exactly `length` characters, in short words. */
+const longLine = (length: number) =>
+  `${"ab ".repeat(Math.ceil(length / 3)).slice(0, length - 1)}c`;
 /** A 40-line file edited at line 2 and at line 32: two hunks over a gap. */
 const OLD = lines(40);
 const NEW = OLD.replace("line 2\n", "line two\n").replace(
@@ -302,6 +306,48 @@ describe("a forge-patch diff", () => {
     await waitFor(() => expect(pane.expands().length).toBeGreaterThan(0));
     expect(pane.rows().length).toBeGreaterThan(0);
   });
+
+  it.each([
+    ["a forge", FORGE],
+    ["a local", LOCAL],
+  ])(
+    "offers the rest of %s file while its longest unchanged line is at the cap",
+    async (_, props) => {
+      const land = deferredReads();
+      const pane = mountPane(props);
+      const long = longLine(DIFF_MAX_LINE_CHARS);
+      await act(async () => undefined);
+      await land(OLD.replace("line 20", long), NEW.replace("line 20", long));
+      await waitFor(() => expect(pane.expands().length).toBeGreaterThan(0));
+    },
+  );
+
+  it.each([
+    ["a forge", FORGE],
+    ["a local", LOCAL],
+  ])(
+    "shows only the changed parts of %s file with a longer unchanged line",
+    async (_, props) => {
+      const drawn = (pane: ReturnType<typeof mountPane>) =>
+        [...pane.rows()].map((row) => row.outerHTML);
+      // What the same diff draws with no file to read.
+      const bare = mountPane({ ...props, contentRevs: undefined });
+      await waitFor(() => expect(bare.rows().length).toBeGreaterThan(0));
+      const expected = drawn(bare);
+      bare.unmount();
+      const land = deferredReads();
+      const pane = mountPane(props);
+      const long = longLine(DIFF_MAX_LINE_CHARS + 1);
+      await act(async () => undefined);
+      await land(OLD.replace("line 20", long), NEW.replace("line 20", long));
+      await landed(pane);
+      await waitFor(() => expect(pane.rows().length).toBeGreaterThan(0));
+      // Longer than the matching case's upgrade takes, so a build would show.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+      expect(pane.expands().length).toBe(0);
+      expect(drawn(pane)).toEqual(expected);
+    },
+  );
 
   it("stays hunk-only when the reads are not the diff's files", async () => {
     const land = deferredReads();

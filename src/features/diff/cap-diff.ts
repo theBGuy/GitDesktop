@@ -49,7 +49,9 @@ export function realLineCount(text: string): number {
   return text.length > 0 && text.charCodeAt(text.length - 1) !== 10 ? n + 1 : n;
 }
 
-/** Per-line display cap: any rendered diff line longer than this is hard-shortened. */
+/** Per-line display cap: a longer line is cut in a diff, in Blame and in the code
+ *  TODO excerpt. Markdown code blocks and `HighlightedCode` keep it whole, without
+ *  colors, and a diff never lays a file holding one around its hunks. */
 export const DIFF_MAX_LINE_CHARS = 4_000;
 /** Longest-line threshold past which a diff is treated as generated/minified. */
 export const DIFF_MEGA_LINE_CHARS = 20_000;

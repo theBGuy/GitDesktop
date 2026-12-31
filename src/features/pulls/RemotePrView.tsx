@@ -2688,7 +2688,7 @@ export function RemotePrView({
     ]);
   const currentBase = details.data?.baseRefName ?? "";
   const baseItems =
-    currentBase && !(currentBase in branchItems)
+    currentBase && !Object.hasOwn(branchItems, currentBase)
       ? { [currentBase]: currentBase, ...branchItems }
       : branchItems;
   // Shared chip state machine — enabled only while the edit dialog is open. The
