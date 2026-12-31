@@ -28274,7 +28274,8 @@ mod tests {
     const QUIT: &str = "`--quit`, on `DEFAULT_TIMEOUT`, clears git's state and commits nothing";
     const HOOKLESS: &str = "GitDesktop's own commit of a session's turn, with every hook off";
     const ROLLBACK: &str = "reads and the first switch, then the funnel that undoes a pick";
-    const READS: &str = "the run on `DEFAULT_TIMEOUT` is a read or an `add`, no commit";
+    const READS: &str =
+        "the run on `DEFAULT_TIMEOUT` is a read, an `add` or an `update-index`, no commit";
 
     /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
     /// in its fn, so reads and merges that share the runner hold their places too.

@@ -5,15 +5,16 @@ use tauri::State;
 
 use crate::agent_sandbox::private_temp_dir;
 use crate::error::{AppError, AppResult};
-use crate::git::compare::INDEX_PINS;
+use crate::fsops::{is_held_open, while_held_open};
+use crate::git::compare::{PrivateIndex, INDEX_PINS};
 use crate::git::init_folder::{
     blocking, first_branch, gitignore_template, identity_git_dir, identity_refusal,
-    init_repository, write_new, Initialized,
+    init_repository, is_there, write_new, Initialized,
 };
 use crate::git::runner::{
-    acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_input, run_git_raw,
-    run_git_raw_env, run_git_raw_input_bytes, toplevel_from, GitOutput, DEFAULT_TIMEOUT,
-    INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, holder_label, run_git, run_git_input, run_git_raw, run_git_raw_env,
+    run_git_raw_input_env, toplevel_from, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY,
+    LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{CommitAuthor, GitInfo, RepoInfo};
 use crate::state::AppState;
@@ -778,8 +779,9 @@ fn occupied(root: &Path) -> AppError {
 
 /// Everything after `git init`: the author, the description, the chosen files and the first
 /// commit. A file that another program put there meanwhile is kept, and only those written here are
-/// committed: with none there is no commit. What another program or the user's template folder has
-/// staged stays as it is, an entry with the name of one of our files too.
+/// committed, with what the user's hooks change or add: with none there is no commit. What another
+/// program or the user's template folder has staged stays as it is, an entry with the name of one of
+/// our files too.
 async fn set_up_repo(
     state: &AppState,
     root: &Path,
@@ -851,11 +853,14 @@ async fn set_up_repo(
     first_commit(state, &root_str, &written).await
 }
 
-/// Commits `files`, names at the top of the new repository `root` with the text written there.
+/// Commits `files`, names at the top of the new repository `root` with the text written there, unless
+/// another program committed first.
 ///
-/// It takes the text as given and an index of its own, so whatever another program stages, or puts
-/// in a file's place, stays out of the commit and stays theirs. A stop between the commit and
-/// [`carry_over`] leaves the files staged as deleted.
+/// It takes the text as given and an index of its own, so whatever another program has staged, or
+/// puts in a file's place, stays out of the commit and stays theirs. Git's own lock is held from
+/// ahead of the look for a commit until the new index is in place, so no other git can stage or
+/// commit in between, as during a `git commit -a`. The app killed meanwhile leaves the lock behind, as
+/// that does.
 async fn first_commit(
     state: &AppState,
     root: &str,
@@ -882,52 +887,148 @@ async fn first_commit(
     let added = run_git_raw_env(Some(root), &add, &env, DEFAULT_TIMEOUT).await?;
     added.exit_verdict()?;
 
+    let lock = IndexLock::take(root).await?;
+    let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+    let head = run_git_raw(Some(root), &head, DEFAULT_TIMEOUT).await?;
+    if head.code != 1 {
+        head.exit_verdict()?;
+        return Err(AppError::Command(
+            "Another program already made a commit in this repository, so yours wasn't made. Your \
+             files are in Changes."
+                .into(),
+        ));
+    }
     // Without `INDEX_PINS`, which turn the user's hooks off. A hook sees our index and may add to it.
     let commit = ["commit", "-m", "Initial commit"];
     let committed = run_git_raw_env(Some(root), &commit, &env, WORKTREE_OP_TIMEOUT).await;
     let committed = committed.and_then(GitOutput::exit_verdict);
-    let carried = carry_over(root, &env).await;
-    committed.and(carried)
+    let placed = place_index(root, &index, lock).await;
+    committed.and(placed)
 }
 
-/// Puts the entries of the index that `env` names into the repository's own, but for those that an
-/// entry there is in the way of: git would replace that one without a word, as it still does one
-/// that comes between the look and the write.
-async fn carry_over(root: &str, env: &[(&str, &str)]) -> AppResult<()> {
-    let list = [&INDEX_PINS[..], &["ls-files", "-s", "-z"]].concat();
-    let ours = run_git_raw_env(Some(root), &list, env, DEFAULT_TIMEOUT).await?;
-    let ours = ours.exit_verdict()?.stdout;
-    let theirs = run_git(Some(root), &["ls-files", "-z"], DEFAULT_TIMEOUT).await?;
-    let theirs: Vec<&[u8]> = theirs.stdout.split(|b| *b == 0).collect();
-    // `<mode> <id> <stage>` TAB `<path>` NUL for each.
-    let free = ours.split_inclusive(|b| *b == 0).filter(|entry| {
-        let path = entry.splitn(2, |b| *b == b'\t').nth(1).unwrap_or_default();
-        let path = path.strip_suffix(b"\0").unwrap_or(path);
-        !theirs.iter().any(|there| is_in_the_way(there, path))
-    });
-    let free = free.collect::<Vec<_>>().concat();
+/// How often a lock that is there is tried, [`INDEX_LOCK_RETRY_DELAY`] apart.
+const LOCK_TRIES: usize = 5;
+
+/// `.git/index.lock`, made by us: git's own lock on the index. Dropped, it is removed, but for one
+/// that has become the index.
+struct IndexLock {
+    at: PathBuf,
+    is_held: bool,
+}
+
+impl IndexLock {
+    async fn take(root: &str) -> AppResult<Self> {
+        let at = Path::new(root).join(".git").join("index.lock");
+        let mut tries = 0;
+        loop {
+            let path = at.clone();
+            let error = match blocking(move || Ok(Self::create(path))).await? {
+                Ok(lock) => return Ok(lock),
+                Err(error) => error,
+            };
+            // Windows says "access denied" for one that is just being deleted.
+            let is_there = error.kind() == std::io::ErrorKind::AlreadyExists;
+            if !is_there && !is_held_open(&error) {
+                return Err(AppError::Io(error));
+            }
+            tries += 1;
+            if tries == LOCK_TRIES {
+                return Err(AppError::Command(format!(
+                    "Another program is using Git in this repository, so the first commit wasn't \
+                     made. Your files are in Changes.\n{}: {error}",
+                    at.display()
+                )));
+            }
+            tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
+        }
+    }
+
+    fn create(at: PathBuf) -> std::io::Result<Self> {
+        std::fs::File::create_new(&at)?;
+        Ok(Self { at, is_held: true })
+    }
+
+    /// Puts the index at `from` in the place of the repository's. Its time comes along, since git
+    /// compares entries with it to tell which files it must read again.
+    async fn put(self, from: PathBuf) -> AppResult<()> {
+        let runtime = tokio::runtime::Handle::current();
+        blocking(move || {
+            let mut lock = self;
+            let mut source = std::fs::File::open(from)?;
+            let mut file = std::fs::OpenOptions::new().write(true).open(&lock.at)?;
+            std::io::copy(&mut source, &mut file)?;
+            file.set_modified(source.metadata()?.modified()?)?;
+            drop(file);
+            let index = lock.at.with_extension("");
+            let rename = || std::future::ready(std::fs::rename(&lock.at, &index));
+            runtime.block_on(while_held_open(rename))?;
+            lock.is_held = false;
+            Ok(())
+        })
+        .await
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if self.is_held {
+            let _ = std::fs::remove_file(&self.at);
+        }
+    }
+}
+
+/// Makes the index at `ours` the repository's own, whose lock is `lock`. With one there it keeps
+/// that one, and adds the entries of ours that none in it is in the way of: git would replace such a
+/// one without a word.
+async fn place_index(root: &str, ours: &str, lock: IndexLock) -> AppResult<()> {
+    let real = Path::new(root).join(".git").join("index");
+    let at = real.clone();
+    if !blocking(move || Ok(is_there(&at)?)).await? {
+        return lock.put(ours.into()).await;
+    }
+    let merged = PrivateIndex::copy_existing(real).await?;
+    let ours = entries_of(root, ("GIT_INDEX_FILE", ours)).await?;
+    let theirs = entries_of(root, merged.env()).await?;
+    let is_free = |entry: &&str| {
+        let mut theirs = theirs.lines();
+        !theirs.any(|there| is_in_the_way(path_in(there), path_in(entry)))
+    };
+    let free: String = ours.split_inclusive('\n').filter(is_free).collect();
     if free.is_empty() {
         return Ok(());
     }
-    let put = async || {
-        let args = ["update-index", "-z", "--index-info"];
-        let out = run_git_raw_input_bytes(Some(root), &args, Some(&free), DEFAULT_TIMEOUT).await?;
-        out.exit_verdict()
-    };
-    let mut done = put().await;
-    if matches!(&done, Err(AppError::Git { stderr, .. }) if blames_index_lock(stderr)) {
-        tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
-        done = put().await;
-    }
-    done.map(|_| ())
+    let add = [&INDEX_PINS[..], &["update-index", "--index-info"]].concat();
+    let env = [merged.env()];
+    let added = run_git_raw_input_env(Some(root), &add, Some(&free), &env, DEFAULT_TIMEOUT).await?;
+    added.exit_verdict()?;
+    lock.put(merged.env().1.into()).await
+}
+
+/// The entries of the index that `index` names, `<mode> <id> <stage>` TAB `<path>` in a line for each.
+/// Git quotes a path that isn't plain ASCII, byte for byte, and `--index-info` reads that.
+async fn entries_of(root: &str, index: (&str, &str)) -> AppResult<String> {
+    let quoted = ["-c", "core.quotePath=true"];
+    let list = [&INDEX_PINS[..], &quoted, &["ls-files", "-s"]].concat();
+    let listed = run_git_raw_env(Some(root), &list, &[index], DEFAULT_TIMEOUT).await?;
+    Ok(listed.exit_verdict()?.stdout_lossy())
+}
+
+/// The path in an entry of [`entries_of`], without its quotes: only good for a comparison.
+fn path_in(entry: &str) -> &str {
+    let entry = entry.trim_end_matches('\n');
+    let path = entry.split_once('\t').map_or("", |(_, path)| path);
+    let unquoted = path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'));
+    unquoted.unwrap_or(path)
 }
 
 /// Whether an index can't hold an entry at `path` beside the one at `there`: they are one path, or
 /// one is a file where the other has a folder.
-fn is_in_the_way(there: &[u8], path: &[u8]) -> bool {
-    let is_below = |at: &[u8], folder: &[u8]| {
+fn is_in_the_way(there: &str, path: &str) -> bool {
+    let is_below = |at: &str, folder: &str| {
         let rest = at.strip_prefix(folder);
-        rest.is_some_and(|rest| rest.starts_with(b"/"))
+        rest.is_some_and(|rest| rest.starts_with('/'))
     };
     there == path || is_below(there, path) || is_below(path, there)
 }
@@ -1975,13 +2076,33 @@ mod create_repo_tests {
         }
     }
 
+    /// Runs git in `at` as another program does. Answers what it said, an error when it failed.
+    fn as_another(at: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<String, String> {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(at).test_git_env();
+        git.args([
+            "-c",
+            "user.name=Eve",
+            "-c",
+            "user.email=eve@example.invalid",
+        ]);
+        let out = git.args(args).envs(envs.iter().copied()).output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        match out.status.success() {
+            true => Ok(text(&out.stdout)),
+            false => Err(text(&out.stderr)),
+        }
+    }
+
     /// Stages a new file `name` in the repository `at`, as another program does.
     fn stage(at: &Path, name: &str) {
         std::fs::create_dir_all(at.join(name).parent().unwrap()).unwrap();
         std::fs::write(at.join(name), "theirs\n").unwrap();
-        let mut add = std::process::Command::new("git");
-        add.current_dir(at).args(["add", name]).test_git_env();
-        assert!(add.status().unwrap().success());
+        as_another(at, &["add", name], &[]).unwrap();
+    }
+
+    fn index_lock(root: &Path) -> PathBuf {
+        root.join(".git").join("index.lock")
     }
 
     fn commits(runs: &[Vec<String>]) -> Vec<&Vec<String>> {
@@ -2006,13 +2127,76 @@ mod create_repo_tests {
     const MOMENTS: [&str; 2] = ["README.md", "commit"];
 
     #[tokio::test]
-    async fn what_another_program_stages_right_before_the_commit_is_not_in_it() {
+    async fn another_program_can_neither_stage_nor_commit_right_before_the_commit() {
         let fx = fx(SAM);
-        let arrive = |root: &Path| stage(root, "theirs.txt");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let log = said.clone();
+        let arrive = move |root: &Path| {
+            std::fs::write(root.join("private.txt"), "theirs\n").unwrap();
+            for args in [
+                &["add", "private.txt"][..],
+                &["commit", "--allow-empty", "-m", "theirs"],
+            ] {
+                log.lock().unwrap().push(as_another(root, args, &[]));
+            }
+        };
         let (made, _) = fx.create_before("commit", arrive).await;
         assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
-        fx.assert_committed(&OURS, "staged by another").await;
-        assert_eq!(fx.status().await, "A  theirs.txt");
+        let said = std::mem::take(&mut *said.lock().unwrap());
+        assert_eq!(said.len(), 2);
+        for one in said.iter() {
+            let refused = one.as_ref().unwrap_err();
+            assert!(refused.contains("index.lock"), "{refused}");
+        }
+        fx.assert_committed(&OURS, "refused over the lock").await;
+        assert_eq!(
+            fx.git(&["log", "--format=%an %s"]).await,
+            "Sam Initial commit"
+        );
+        assert_eq!(fx.status().await, "?? private.txt");
+        assert!(!index_lock(&fx.root).exists());
+    }
+
+    /// After the init, and right before we take the lock.
+    #[tokio::test]
+    async fn a_commit_of_another_program_that_comes_first_is_left_alone() {
+        for moment in ["symbolic-ref", "update-index"] {
+            let fx = fx(SAM);
+            let tip = Arc::new(Mutex::new(String::new()));
+            let theirs = tip.clone();
+            let arrive = move |root: &Path| {
+                stage(root, "private.txt");
+                as_another(root, &["commit", "-m", "theirs"], &[]).unwrap();
+                *theirs.lock().unwrap() = as_another(root, &["rev-parse", "HEAD"], &[]).unwrap();
+            };
+            let (made, _) = fx.create_before(moment, arrive).await;
+            let Some(AppError::Command(message)) = &made.setup_error else {
+                panic!(
+                    "{moment}: expected our own error, got {:?}",
+                    made.setup_error
+                );
+            };
+            assert_eq!(
+                message,
+                "Another program already made a commit in this repository, so yours wasn't made. \
+                 Your files are in Changes."
+            );
+            assert_eq!(
+                fx.git(&["rev-parse", "HEAD"]).await,
+                *tip.lock().unwrap(),
+                "{moment}"
+            );
+            let committed = fx.git(&["ls-tree", "-r", "--name-only", "HEAD"]).await;
+            assert_eq!(committed, "private.txt", "{moment}");
+            assert_eq!(
+                fx.status().await,
+                "?? .gitignore\n?? LICENSE\n?? README.md",
+                "{moment}"
+            );
+            let kept = std::fs::read_to_string(fx.root.join("private.txt")).unwrap();
+            assert_eq!(kept, "theirs\n", "{moment}");
+            assert!(!index_lock(&fx.root).exists(), "{moment}");
+        }
     }
 
     /// The license's turn comes after the first of the moments.
@@ -2129,27 +2313,99 @@ mod create_repo_tests {
         fx.assert_no_commit().await;
         let status = fx.status().await;
         assert_eq!(status, "A  .gitignore\nA  LICENSE\nA  README.md");
+        assert!(!index_lock(&fx.root).exists());
+    }
+
+    /// As git does it: the lock holds the new index and gets the index's name.
+    #[tokio::test]
+    async fn what_the_holder_of_the_lock_stages_is_kept() {
+        let fx = fx(SAM);
+        let holder = Arc::new(Mutex::new(None));
+        let started = holder.clone();
+        let away = fx.parent.join("theirs.txt");
+        std::fs::write(&away, "theirs\n").unwrap();
+        let arrive = move |root: &Path| {
+            let mut started = started.lock().unwrap();
+            if started.is_some() {
+                return;
+            }
+            let lock = index_lock(root);
+            let away = away.to_str().unwrap();
+            let id = as_another(root, &["hash-object", "-w", away], &[]).unwrap();
+            let entry = format!("100644,{id},README.md");
+            let add = ["update-index", "--add", "--cacheinfo", &entry];
+            as_another(root, &add, &[("GIT_INDEX_FILE", &lock)]).unwrap();
+            *started = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::rename(&lock, lock.with_extension("")).unwrap();
+            }));
+        };
+        let (made, _) = fx.create_before("update-index", arrive).await;
+        holder.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+        fx.assert_committed(&OURS, "locked for a moment").await;
+        let staged = fx.git(&["cat-file", "blob", ":README.md"]).await;
+        assert_eq!(staged, "theirs");
+        assert_eq!(fx.status().await, "MM README.md");
+        assert!(!index_lock(&fx.root).exists());
     }
 
     #[tokio::test]
-    async fn an_index_that_is_locked_for_a_moment_gets_our_files() {
+    async fn a_lock_that_stays_is_left_alone_and_nothing_is_committed() {
         let fx = fx(SAM);
-        let tries = Arc::new(Mutex::new(0));
-        let tried = tries.clone();
-        let arrive = move |root: &Path| {
-            let lock = root.join(".git").join("index.lock");
-            let mut tries = tries.lock().unwrap();
-            match *tries {
-                0 => std::fs::write(lock, "").unwrap(),
-                _ => std::fs::remove_file(lock).unwrap(),
-            }
-            *tries += 1;
+        let arrive = |root: &Path| std::fs::write(index_lock(root), "theirs").unwrap();
+        let (made, _) = fx.create_before("update-index", arrive).await;
+        let Some(AppError::Command(message)) = &made.setup_error else {
+            panic!("expected our own error, got {:?}", made.setup_error);
         };
-        let (made, _) = fx.create_before("--index-info", arrive).await;
+        let (first, rest) = message.split_once('\n').unwrap();
+        assert_eq!(
+            first,
+            "Another program is using Git in this repository, so the first commit wasn't made. \
+             Your files are in Changes."
+        );
+        let lock = index_lock(&fx.root);
+        assert!(rest.contains(&*lock.to_string_lossy()), "{rest}");
+        assert_eq!(rest.lines().count(), 1, "{rest}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "theirs");
+        fx.assert_no_commit().await;
+        assert_eq!(fx.git(&["ls-files", "--cached"]).await, "");
+        for name in OURS {
+            assert!(fx.root.join(name).is_file(), "{name}");
+        }
+    }
+
+    /// Git takes entries whose files changed at that time or later for ones it must read again.
+    #[tokio::test]
+    async fn the_index_put_in_place_keeps_its_time() {
+        let fx = fx(SAM);
+        std::fs::create_dir_all(fx.root.join(".git")).unwrap();
+        let from = fx.parent.join("from");
+        std::fs::write(&from, "index").unwrap();
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let file = std::fs::OpenOptions::new().write(true).open(&from).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+        let lock = IndexLock::take(fx.root.to_str().unwrap()).await.unwrap();
+        lock.put(from).await.unwrap();
+        let index = fx.root.join(".git").join("index");
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), "index");
+        let kept = std::fs::metadata(&index).unwrap().modified().unwrap();
+        assert_eq!(kept, long_ago);
+        assert!(!index_lock(&fx.root).exists());
+    }
+
+    /// Git spells such a name in another way in a list.
+    #[tokio::test]
+    async fn a_file_with_an_odd_name_from_a_hook_is_staged_beside_what_is_there() {
+        let mut fx = fx(SAM);
+        fx.add_hook("echo made > 'ü x.txt'\ngit add 'ü x.txt'");
+        let arrive = |root: &Path| stage(root, "theirs.txt");
+        let (made, _) = fx.create_before("symbolic-ref", arrive).await;
         assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
-        assert_eq!(*tried.lock().unwrap(), 2);
-        fx.assert_committed(&OURS, "locked").await;
-        assert_eq!(fx.status().await, "");
+        let committed = fx.git(&["ls-tree", "--name-only", "-z", "HEAD"]).await;
+        assert!(committed.contains("ü x.txt"), "{committed}");
+        assert_eq!(fx.status().await, "A  theirs.txt");
     }
 
     /// Git copies the template's index as it is.
@@ -2183,6 +2439,7 @@ mod create_repo_tests {
             assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
             fx.assert_committed(&OURS, "ordinary").await;
             assert_eq!(fx.git(&["status", "--porcelain"]).await, "");
+            assert!(!index_lock(&fx.root).exists());
         }
     }
 
