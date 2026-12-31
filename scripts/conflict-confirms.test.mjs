@@ -255,11 +255,11 @@ test("Abort says that it couldn't check, by what each operation takes", () => {
   const unknown = { paths: null, keep: "nothing" };
   for (const op of ["merge", "cherry-pick", "revert"])
     assert.deepEqual(abortLossesCopy(op, unknown), {
-      lead: `Couldn't check for other changes. If you staged any since the ${op} stopped, they'll be lost too.`,
+      lead: "Couldn't check for other changes. Any that are staged will be lost too.",
       keep: null,
     });
   assert.deepEqual(abortLossesCopy("rebase", unknown), {
-    lead: "Couldn't check for other changes. If you changed other files since the rebase stopped, those changes will be lost too.",
+    lead: "Couldn't check for other changes. Any you have in other files will be lost too.",
     keep: null,
   });
 });

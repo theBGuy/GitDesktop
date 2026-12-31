@@ -190,11 +190,12 @@ export function abortLossesCopy(
   if (paths === null)
     return {
       // A rebase's abort resets every file. The others take what is staged, and the
-      // ignored files that stand where they put one back.
+      // ignored files that stand where they put one back. Neither sentence says "since the
+      // stop": a popped stash brings back older edits, and Git stages its new files by itself.
       lead:
         op === "rebase"
-          ? "Couldn't check for other changes. If you changed other files since the rebase stopped, those changes will be lost too."
-          : `Couldn't check for other changes. If you staged any since the ${op} stopped, they'll be lost too.`,
+          ? "Couldn't check for other changes. Any you have in other files will be lost too."
+          : "Couldn't check for other changes. Any that are staged will be lost too.",
       keep: null,
     };
   if (paths.length === 0) return null;

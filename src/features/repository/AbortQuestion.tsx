@@ -19,7 +19,9 @@ const CHECKING = "Checking for other changes…";
  *  the line would come and go within a few frames and move the dialog twice. */
 const CHECKING_AFTER_MS = 700;
 
-const MAX_ROWS = 500;
+/** The names drawn at first, and added at each scroll near the end. An abort can take
+ *  thousands of files, and drawing them all at once would hold up the dialog. */
+const ROWS_PER_STEP = 500;
 
 const UNKNOWN: OpAbortLosses = { paths: null, keep: "nothing" };
 
@@ -34,17 +36,24 @@ function CheckingLine() {
 }
 
 function LostFiles({ paths }: { paths: string[] }) {
-  const more = paths.length - MAX_ROWS;
+  const [drawn, setDrawn] = useState(ROWS_PER_STEP);
+  const more = paths.length - drawn;
   return (
     <div
       role="group"
       aria-label="Files that lose changes"
       // A tab stop, so keyboard users can scroll a box with no controls.
       tabIndex={0}
+      onScroll={(e) => {
+        const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+        // Within one more box height of the end.
+        if (more > 0 && scrollHeight - scrollTop <= 2 * clientHeight)
+          setDrawn(drawn + ROWS_PER_STEP);
+      }}
       className="relative mt-1.5 max-h-33 overflow-y-auto border px-2 py-1.5 font-mono text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
       <ul>
-        {paths.slice(0, MAX_ROWS).map((path) => (
+        {paths.slice(0, drawn).map((path) => (
           <li key={path}>
             <PathText path={path} />
           </li>
@@ -82,8 +91,9 @@ export function AbortQuestion({
   /** The dialog's initial focus. */
   keepGoingRef: RefObject<HTMLButtonElement | null>;
   onKeepGoing: () => void;
-  /** Gets the names as drawn, null where the question says that it couldn't check. The
-   *  cache can already hold an answer that no render has shown. */
+  /** Gets every name of the answer on screen, drawn yet or not, and null where the question
+   *  says that it couldn't check. The cache can already hold an answer that no render has
+   *  shown. */
   onAbort: (shown: string[] | null) => void;
 }) {
   const busy = running !== null;

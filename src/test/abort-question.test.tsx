@@ -148,6 +148,23 @@ const rows = () =>
   within(screen.getByRole("group", { name: LIST }))
     .getAllByRole("listitem")
     .map((row) => (row.querySelector(".sr-only") ?? row).textContent);
+/** `rows` for names without a folder, and without the role queries, which are slow over a
+ *  thousand rows. */
+const longRows = (box: HTMLElement) =>
+  [...box.querySelectorAll("li")].map((row) => row.textContent);
+/** Scrolls the box to `left` px above its end; jsdom has no sizes of its own. */
+function scrollTo(box: HTMLElement, left: number) {
+  const sizes = {
+    scrollHeight: 9000,
+    clientHeight: 100,
+    scrollTop: 8900 - left,
+  };
+  for (const [name, value] of Object.entries(sizes))
+    Object.defineProperty(box, name, { configurable: true, value });
+  fireEvent.scroll(box);
+}
+const manyPaths = (count: number, name = "f") =>
+  Array.from({ length: count }, (_, i) => `${name}${i}`);
 const lead = () => screen.getByRole("status").textContent;
 const keepGoing = () => screen.getByRole("button", { name: "Keep going" });
 
@@ -187,11 +204,40 @@ describe("the names", () => {
     );
   });
 
-  it("draws at most 500 names, then the count of the rest", async () => {
-    const paths = Array.from({ length: 502 }, (_, i) => `f${i}`);
+  it("draws 500 more names at each scroll near the end, until all are there", async () => {
+    const paths = manyPaths(1200);
     await asked("merge", staged(...paths));
-    expect(lead()).toContain("these 502 files");
-    expect(rows()).toEqual([...paths.slice(0, 500), "and 2 more"]);
+    const box = screen.getByRole("group", { name: LIST });
+    expect(lead()).toContain("these 1200 files");
+    const first = [...paths.slice(0, 500), "and 700 more"];
+    expect(longRows(box)).toEqual(first);
+    scrollTo(box, 101);
+    expect(longRows(box)).toEqual(first);
+    scrollTo(box, 100);
+    expect(longRows(box)).toEqual([...paths.slice(0, 1000), "and 200 more"]);
+    scrollTo(box, 0);
+    expect(longRows(box)).toEqual(paths);
+    scrollTo(box, 0);
+    expect(longRows(box)).toEqual(paths);
+  });
+
+  it.each([
+    [500, []],
+    [501, ["and 1 more"]],
+  ])("draws the first 500 of %i names", async (count, rest) => {
+    const paths = manyPaths(count);
+    await asked("merge", staged(...paths));
+    const box = screen.getByRole("group", { name: LIST });
+    expect(longRows(box)).toEqual([...paths.slice(0, 500), ...rest]);
+    scrollTo(box, 0);
+    expect(longRows(box)).toEqual(paths);
+  });
+
+  it("aborts with every name while only the first 500 are drawn", async () => {
+    const paths = manyPaths(1200);
+    await asked("merge", staged(...paths));
+    await act(async () => confirmButton("merge").click());
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "merge", paths);
   });
 
   it("gives no advice when nothing named is left on disk", async () => {
@@ -217,15 +263,15 @@ describe("the names", () => {
 });
 
 describe("an answer it can't have", () => {
-  const STAGED = (op: string) =>
-    `Couldn't check for other changes. If you staged any since the ${op} stopped, they'll be lost too.`;
+  const STAGED =
+    "Couldn't check for other changes. Any that are staged will be lost too.";
   const REBASE =
-    "Couldn't check for other changes. If you changed other files since the rebase stopped, those changes will be lost too.";
+    "Couldn't check for other changes. Any you have in other files will be lost too.";
 
   it.each<[RepoOp, string]>([
-    ["merge", STAGED("merge")],
-    ["cherry-pick", STAGED("cherry-pick")],
-    ["revert", STAGED("revert")],
+    ["merge", STAGED],
+    ["cherry-pick", STAGED],
+    ["revert", STAGED],
     ["rebase", REBASE],
   ])("says for a %s that Git couldn't tell", async (op, text) => {
     await asked(op, { paths: null, keep: "nothing" });
@@ -240,7 +286,7 @@ describe("an answer it can't have", () => {
     expectHeld();
     await read.fail();
     await expectFree();
-    expect(lead()).toBe(STAGED("merge"));
+    expect(lead()).toBe(STAGED);
     expect(gitOpAbortLosses).toHaveBeenCalledTimes(1);
   });
 });
@@ -398,6 +444,29 @@ describe("an edit made after the question was read", () => {
     ]);
     await gone();
     expect(toast.success).toHaveBeenCalledExactlyOnceWith("Aborted the merge");
+  });
+
+  it("keeps the list right when other names come in over a longer one", async () => {
+    await asked("merge", staged(...manyPaths(1200)));
+    const box = screen.getByRole("group", { name: LIST });
+    scrollTo(box, 0);
+    expect(longRows(box)).toHaveLength(1001);
+
+    const settleShort = heldAbort();
+    await press();
+    await settleShort(staged("a.ts", "b.ts"));
+    await waitFor(() => expect(longRows(box)).toEqual(["a.ts", "b.ts"]));
+    // With all of them drawn, a scroll adds nothing to what a longer list draws.
+    scrollTo(box, 0);
+    await expectFree();
+
+    const longer = manyPaths(1500, "g");
+    const settleLong = heldAbort();
+    await press();
+    await settleLong(staged(...longer));
+    await waitFor(() =>
+      expect(longRows(box)).toEqual([...longer.slice(0, 1000), "and 500 more"]),
+    );
   });
 
   it("announces other names that come in the same words", async () => {
