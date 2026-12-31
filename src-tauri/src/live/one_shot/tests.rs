@@ -1601,6 +1601,9 @@ fn no_note_says_that_a_session_only_reads() {
         for access in [Access::Research, Access::Plan, Access::Edit] {
             let notes = capabilities(agent, container, access, None).notes;
             for note in &notes {
+                // The page takes these for what a live Codex says about its own sandbox.
+                let lives = ["offline", "firstCommand", "background"];
+                assert!(!lives.contains(&note.feature.as_str()), "{agent:?}");
                 assert!(
                     !note.text.contains("only reads"),
                     "{agent:?}: {}",
@@ -1614,7 +1617,7 @@ fn no_note_says_that_a_session_only_reads() {
         let mut found = notes.into_iter().filter(|note| note.feature == feature);
         found.next().map(|note| note.text).unwrap_or_default()
     };
-    let rules = "Codex rules can let a command run without asking and outside the sandbox. Codex can read files outside this repository.";
+    let rules = "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.";
     let outside = "Antigravity can read files outside this repository.";
     assert_eq!(text(Agent::Antigravity, Access::Plan, "plan"), outside);
     assert_eq!(
@@ -1625,8 +1628,12 @@ fn no_note_says_that_a_session_only_reads() {
     assert_eq!(text(Agent::Codex, Access::Research, "research"), rules);
     assert_eq!(
         text(Agent::Codex, Access::Edit, "editFreely"),
-        "Codex rules and hooks can let a command run without asking and outside the sandbox."
+        "Commands that Codex rules or hooks allow can run outside the sandbox."
     );
+    let own =
+        "opencode's settings and plugins, yours or this repository's, can allow more than reading.";
+    assert_eq!(text(Agent::Opencode, Access::Plan, "plan"), own);
+    assert_eq!(text(Agent::Opencode, Access::Research, "research"), own);
     assert!(text(Agent::Codex, Access::Plan, "mcp").ends_with("Codex can't use them here."));
     let theirs = "The MCP servers in your own opencode settings run here too.";
     assert_eq!(text(Agent::Opencode, Access::Edit, "mcp"), theirs);
@@ -1638,7 +1645,7 @@ fn no_note_says_that_a_session_only_reads() {
 fn codex_offline_is_claimed_only_where_it_holds() {
     let on = |windows| how_it_runs(Agent::Codex, false, true, windows);
     assert!(on(false).contains("keeps commands offline"));
-    assert!(on(true).contains("some may go online anyway"));
+    assert_eq!(on(true), "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some programs, such as Node, can still connect. To let a command go online, you need a live session, where Codex can ask you first.");
     assert!(!on(true).contains("keeps commands offline"));
     // A live Codex can ask, so no level is needed to go online.
     for text in [on(false), on(true)] {

@@ -43,8 +43,8 @@ const MAX_PAGES: usize = 200;
 
 /// What a Codex of `version` could do, before one is running. `version` is what
 /// `codex --version` printed.
-pub fn preview(_agent: Agent, version: Option<&str>, _access: Access) -> Capabilities {
-    settings::preview(version)
+pub fn preview(_agent: Agent, version: Option<&str>, access: Access) -> Capabilities {
+    settings::preview(version, access)
 }
 
 /// `None` when this Codex can't run live: the caller opens the one-shot driver instead, and
@@ -149,8 +149,12 @@ impl Codex {
         };
         match live.start(&request, &sink).await {
             Ok(()) => {
-                let mut capabilities =
-                    settings::live(live.thread.paginated, cfg!(windows), live.bypasses);
+                let mut capabilities = settings::live(
+                    live.access,
+                    live.thread.paginated,
+                    cfg!(windows),
+                    live.bypasses,
+                );
                 let short_path = settings::short_path(&request.launch);
                 capabilities.notes.extend(short_path);
                 capabilities.notes.extend(settings::unseen(&settings.kept));

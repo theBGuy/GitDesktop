@@ -17,6 +17,7 @@ import {
   eachOnce,
   type Looser,
   looserText,
+  type NotesAt,
   notesFor,
   otherNotes,
   pickText,
@@ -47,11 +48,16 @@ function sharedNotes(capabilities: Capabilities | undefined): string[] {
 function useAbout(
   agent: Agent,
   capabilities: Capabilities | undefined,
+  at: NotesAt,
   showsTools: boolean,
   shared: string[],
 ): PickAbout | null {
   const read = useNotesRead(agent);
-  const others = otherNotes(capabilities, showsTools);
+  const others = eachOnce([
+    ...otherNotes(capabilities, at, showsTools),
+    // It is about changing the permission, which only a session at Edit has.
+    ...(at === "reads" ? [] : notesFor(capabilities, "background")),
+  ]);
   const texts = eachOnce([...others, ...shared]);
   if (texts.length === 0) return null;
   return {
@@ -96,7 +102,9 @@ export function PermissionPick({
   onPick: (permission: Permission) => void;
 }) {
   const shared = edits ? sharedNotes(capabilities) : [];
-  const about = useAbout(agent, capabilities, showsTools, shared);
+  // The permission stays picked while the session only reads, and says nothing about it then.
+  const at = edits ? value : "reads";
+  const about = useAbout(agent, capabilities, at, showsTools, shared);
   if (!edits)
     return about ? (
       <PickMenu

@@ -5525,8 +5525,8 @@ A CLI that is too old for a live session, or doesn't start one, can also run one
 a time on this computer, with much the same limits. Codex stays in its sandbox there:
 the one permission on offer is **Accept edits**, but it can't ask. It changes files that
 can start programs, such as hooks in \`.husky\`, without asking, and its commands are told
-to stay offline. On Windows some may go online anyway. The page says so, and updating the
-CLI gives you the rest.
+to stay offline. On Windows, some programs, such as Node, can still connect. The page says
+so, and updating the CLI gives you the rest.
 
 ## What it may do without asking
 
