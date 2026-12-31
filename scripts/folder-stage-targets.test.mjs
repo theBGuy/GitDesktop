@@ -4,7 +4,7 @@
 // Direct .ts imports use Node's type stripping; both modules stay import-free.
 // Negative controls run entirely in memory.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -546,7 +546,11 @@ test("wiring: registry carries both palette actions; the guide drops the old cla
     ),
     "both folder actions follow unstage-folder, unbound",
   );
-  const help = readSource("src/features/help/content.ts");
+  const pagesDir = "src/features/help/pages";
+  const help = readdirSync(new URL(`../${pagesDir}/`, import.meta.url))
+    .map((name) => readSource(`${pagesDir}/${name}`))
+    .join("\n");
+  assert.ok(help.includes('id: "changes"'), "the guide's pages were read");
   assert.ok(!help.includes("opens the whole-list menu"));
 });
 
