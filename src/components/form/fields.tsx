@@ -383,7 +383,10 @@ export function SelectControl({
                 >
                   {display}
                 </span>
-                {annotations?.[optionValue]}
+                {/* Own entries only: a branch can be named "__proto__". */}
+                {annotations && Object.hasOwn(annotations, optionValue)
+                  ? annotations[optionValue]
+                  : null}
               </SelectItem>
             ) : (
               <SelectItem

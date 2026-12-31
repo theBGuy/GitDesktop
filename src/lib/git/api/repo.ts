@@ -149,9 +149,12 @@ export const gitInitFolder = (options: InitFolderOptions) =>
   invoke<InitFolderOutcome>("git_init_folder", { options });
 
 /** `perFolder`: the Git config names an author for certain folders only, and a global name
- *  could win over it there. */
+ *  could win over it there.
+ *  `outranked`: Git can't use a name that comes before any the user could type here. */
 export type CommitIdentity =
-  { kind: "known" } | { kind: "unknown"; perFolder: boolean };
+  | { kind: "known" }
+  | { kind: "unknown"; perFolder: boolean }
+  | { kind: "outranked" };
 
 /** Without an `author`: whether Git has a name and email of its own for a commit there.
  *  With one: whether Git can use that name and email, whatever the folder or the config

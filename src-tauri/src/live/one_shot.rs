@@ -25,7 +25,7 @@ use super::launch;
 use super::redact::{redact, Part, Secrets};
 use crate::agent::{
     has_blank_line, EventSink, ReviewEvent, RunLimits, SharedSink, ERROR_TEXT_MAX_CHARS,
-    NOTICE_SESSION_REKEY, NOTICE_SESSION_RESET, NOTICE_SIGN_INS_COPIED,
+    NOTICE_CUSTOM_IMAGE_UNUSED, NOTICE_SESSION_REKEY, NOTICE_SESSION_RESET, NOTICE_SIGN_INS_COPIED,
 };
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::state::AppState;
@@ -167,6 +167,9 @@ struct State {
     native_id: Option<String>,
     /// The next id a run reports takes the place of one that is gone.
     replaces: bool,
+    /// The last note about a Dockerfile that can't be used. Every run sends it, and it shows once
+    /// per connection and reason.
+    unused_image: Option<String>,
 }
 
 enum Phase {
@@ -247,6 +250,7 @@ impl OneShot {
                     phase: Phase::Idle,
                     native_id: native_id.filter(|id| !id.trim().is_empty()),
                     replaces: false,
+                    unused_image: None,
                 }),
                 ordered: tokio::sync::Mutex::new(()),
                 closed: watch::Sender::new(false),
@@ -602,6 +606,11 @@ async fn finish(end: RunEnd, turn: Turn, shared: &Shared, sink: &DriverSink) {
     let _ordered = shared.ordered.lock().await;
     let lost = {
         let mut state = shared.state();
+        // The CLI starts after the image is chosen, so a run that heard from it got that far. One
+        // that ended before says nothing of the Dockerfile.
+        if turn.heard && !turn.image_unused {
+            state.unused_image = None;
+        }
         let stopped = matches!(state.phase, Phase::Running { stopped: true, .. });
         let lost = !stopped && turn.is_lost(&end);
         // Before the last event is out: the engine may start the next turn at once.
@@ -645,6 +654,8 @@ struct Turn {
     heard: bool,
     spoke: bool,
     missing: bool,
+    /// The run said that the repository's Dockerfile can't be used.
+    image_unused: bool,
     secrets: Secrets,
 }
 
@@ -668,6 +679,7 @@ impl Turn {
             heard: false,
             spoke: false,
             missing: false,
+            image_unused: false,
             secrets: Secrets::of(None, &run.mcp),
         }
     }
@@ -731,7 +743,17 @@ impl Turn {
             }
             ReviewEvent::Notice { code, .. } if code == NOTICE_SIGN_INS_COPIED => Vec::new(),
             ReviewEvent::Notice { text, .. } if text.trim().is_empty() => Vec::new(),
-            ReviewEvent::Notice { code, text } => vec![note(code, &self.said(&text))],
+            ReviewEvent::Notice { code, text } => {
+                let text = self.said(&text);
+                if code == NOTICE_CUSTOM_IMAGE_UNUSED {
+                    self.image_unused = true;
+                    let told = shared.state().unused_image.replace(text.clone());
+                    if told.as_ref() == Some(&text) {
+                        return Vec::new();
+                    }
+                }
+                vec![note(code, &text)]
+            }
         }
     }
 

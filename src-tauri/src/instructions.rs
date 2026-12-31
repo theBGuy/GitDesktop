@@ -5,6 +5,7 @@ use serde::Serialize;
 use tauri::Manager;
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::{refuse_linked_file, refuse_off_thread};
 
 /// Per-repo AI instructions, read from `<repo>/.gitdesktop/instructions.md`.
 #[tauri::command]
@@ -69,6 +70,7 @@ pub async fn append_repo_ai_ignore(repo_path: String, patterns: Vec<String>) -> 
         return Ok(0);
     }
 
+    refuse_off_thread(refuse_linked_file, &repo_path, ".gitdesktop/aiignore").await?;
     let dir = Path::new(&repo_path).join(".gitdesktop");
     let path = dir.join("aiignore");
     let (mut content, is_new) = match tokio::fs::read_to_string(&path).await {
@@ -145,6 +147,7 @@ pub async fn remove_repo_ai_ignore(repo_path: String, patterns: Vec<String>) -> 
         return Ok(0);
     }
 
+    refuse_off_thread(refuse_linked_file, &repo_path, ".gitdesktop/aiignore").await?;
     let path = Path::new(&repo_path).join(".gitdesktop").join("aiignore");
     let content = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
@@ -194,6 +197,8 @@ pub async fn read_repo_branch_rules(repo_path: String) -> AppResult<Option<Strin
 /// diff-friendly.
 #[tauri::command]
 pub async fn write_repo_branch_rules(repo_path: String, contents: String) -> AppResult<()> {
+    let rel = ".gitdesktop/branch-rules.json";
+    refuse_off_thread(refuse_linked_file, &repo_path, rel).await?;
     let dir = Path::new(&repo_path).join(".gitdesktop");
     tokio::fs::create_dir_all(&dir)
         .await
@@ -225,6 +230,8 @@ pub async fn read_repo_syntax(repo_path: String) -> AppResult<Option<String>> {
 /// (pretty-printed) JSON so the committed file stays diff-friendly.
 #[tauri::command]
 pub async fn write_repo_syntax(repo_path: String, contents: String) -> AppResult<()> {
+    let rel = ".gitdesktop/syntax.json";
+    refuse_off_thread(refuse_linked_file, &repo_path, rel).await?;
     let dir = Path::new(&repo_path).join(".gitdesktop");
     tokio::fs::create_dir_all(&dir)
         .await
@@ -862,5 +869,59 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "/notes\\\n");
+    }
+
+    #[tokio::test]
+    async fn a_change_lands_in_the_repository_or_is_refused() {
+        use crate::fsops::link_cases::{self, nothing_more, LinkedFile, Site};
+        link_cases::check(&[
+            Site {
+                name: "append_repo_ai_ignore",
+                file: ".gitdesktop/aiignore",
+                holds: "a\n",
+                prepare: nothing_more,
+                act: |repo| {
+                    Box::pin(async move {
+                        append_repo_ai_ignore(repo, vec!["b".into()])
+                            .await
+                            .map(drop)
+                    })
+                },
+                linked_file: LinkedFile::Refused,
+            },
+            Site {
+                name: "remove_repo_ai_ignore",
+                file: ".gitdesktop/aiignore",
+                holds: "a\nb\n",
+                prepare: nothing_more,
+                act: |repo| {
+                    Box::pin(async move {
+                        remove_repo_ai_ignore(repo, vec!["b".into()])
+                            .await
+                            .map(drop)
+                    })
+                },
+                linked_file: LinkedFile::Refused,
+            },
+            Site {
+                name: "write_repo_branch_rules",
+                file: ".gitdesktop/branch-rules.json",
+                holds: "{}",
+                prepare: nothing_more,
+                act: |repo| {
+                    Box::pin(async move { write_repo_branch_rules(repo, "[]".into()).await })
+                },
+                linked_file: LinkedFile::Refused,
+            },
+            Site {
+                name: "write_repo_syntax",
+                file: ".gitdesktop/syntax.json",
+                holds: "{}",
+                prepare: nothing_more,
+                act: |repo| Box::pin(async move { write_repo_syntax(repo, "[]".into()).await }),
+                linked_file: LinkedFile::Refused,
+            },
+        ])
+        .await;
     }
 }

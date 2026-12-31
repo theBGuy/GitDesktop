@@ -2113,6 +2113,9 @@ const NOTICE_NO_SIGN_INS: &str = "noSignIns";
 /// Code of the notice that a run starts without the repository's own instructions.
 const NOTICE_NO_INSTRUCTIONS: &str = "instructionsMissing";
 
+/// Code of the notice that the repository's agent Dockerfile is there and can't be used.
+pub(crate) const NOTICE_CUSTOM_IMAGE_UNUSED: &str = "customImageUnused";
+
 /// Code of the notice that a permission rule blocked an Antigravity step.
 pub(crate) const NOTICE_AGY_TOOL_BLOCKED: &str = "agyToolBlocked";
 /// Code of the notice that Antigravity skipped a step for a permission the run does not have.
@@ -2131,6 +2134,17 @@ const NO_SIGN_INS: &str = "This computer's opencode has no sign-ins to copy into
 const SIGN_INS_UNCHECKED: &str = "GitDesktop could not check this computer's opencode version, so this session has only the sign-ins from opencode 1.x's sign-in file, if there is one. Start a new session to try the copy again.";
 
 const SIGN_INS_HOST_REFUSED: &str = "GitDesktop can't run this computer's opencode version, so this session has only the sign-ins from opencode 1.x's sign-in file, if there is one. After you change opencode, start a new session to try the copy again.";
+
+/// Says why a container turn runs in the base image although its repository has an agent
+/// Dockerfile, as `resolve_session_image` gave it. Without a reason there is nothing to say.
+fn tell_unused_image(on_event: &dyn EventSink, reason: Option<String>) {
+    if let Some(reason) = reason {
+        on_event.send(ReviewEvent::Notice {
+            code: NOTICE_CUSTOM_IMAGE_UNUSED,
+            text: format!("This repository's agent Dockerfile can't be used, so the session runs in the base image. {reason}"),
+        });
+    }
+}
 
 /// How a container turn brings the host's sign-ins into its home.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8010,7 +8024,9 @@ pub(crate) async fn agent_session(
             tool_start_env(kind, !mcp_specs.is_empty())
         };
         // Use the repo's per-repo custom image when it's built, else the managed base.
-        let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
+        let (image, unusable) =
+            crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
+        tell_unused_image(&on_event, unusable);
         let args = crate::agent_sandbox::build_run_args(
             &runtime_name,
             agent_name,
@@ -8516,7 +8532,9 @@ async fn opencode2_container_session(
             };
         }
     }
-    let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
+    let (image, unusable) =
+        crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
+    tell_unused_image(&on_event, unusable);
     let skills = crate::agent_sandbox::global_skills_dir();
     let npm_cache = crate::agent_sandbox::npm_cache_dir(&app, &session_id).await;
     let name = crate::agent_sandbox::container_name(&session_id);
@@ -16170,6 +16188,57 @@ opencode/x-preview-f-free
                 "text": SIGN_INS_COPIED,
             })
         );
+    }
+
+    #[test]
+    fn a_dockerfile_that_cant_be_used_is_told_with_its_reason() {
+        let sink = CollectorSink {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        tell_unused_image(&sink, None);
+        tell_unused_image(&sink, Some("The reason.".into()));
+        assert_eq!(
+            serde_json::to_value(&*sink.events.lock().unwrap()).unwrap(),
+            serde_json::json!([{
+                "kind": "notice",
+                "code": "customImageUnused",
+                "text": "This repository's agent Dockerfile can't be used, so the session runs in the base image. The reason.",
+            }])
+        );
+    }
+
+    #[test]
+    fn every_container_turn_tells_of_an_unused_dockerfile_once_its_image_is_known() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const IMAGE: &str = "one image, with why the Dockerfile isn't used";
+        const ONCE: &str = "that is told once";
+        const NEXT: &str = "right after the image";
+        const RESOLVED: &str = "let (image, unusable) = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;";
+        const TOLD: &str = "tell_unused_image(&on_event, unusable);";
+        let check = |scan: &Scan| {
+            let lets = scan.nodes().kind(Kind::Local);
+            let image = lets.filter(|stmt| stmt.is(RESOLVED));
+            let calls = scan.reach("resolve_session_image");
+            let next = image.first().and_then(|stmt| stmt.next());
+            first_failing(&[
+                (image.len() == 1 && calls.len() == 1, IMAGE),
+                (scan.reach("tell_unused_image").len() == 1, ONCE),
+                (next.is_some_and(|stmt| stmt.is(TOLD)), NEXT),
+            ])
+        };
+        for turn in ["agent_session", "opencode2_container_session"] {
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), turn);
+            assert_eq!(check(&scan), Ok(()), "{turn}");
+            let text = open_text(&scan);
+            let dropped = text.replacen("(image, unusable)", "(image, _)", 1);
+            flips(&check, &scan, &dropped, "the reason dropped", IMAGE);
+            let quiet = text.replacen(TOLD, "", 1);
+            flips(&check, &scan, &quiet, "not told", ONCE);
+            let twice = text.replacen(TOLD, &format!("{TOLD} {TOLD}"), 1);
+            flips(&check, &scan, &twice, "told twice", ONCE);
+            let later = text.replacen(TOLD, &format!("let _ = &image; {TOLD}"), 1);
+            flips(&check, &scan, &later, "told later", NEXT);
+        }
     }
 
     #[test]

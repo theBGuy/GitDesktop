@@ -42,6 +42,8 @@ const {
   laneBlocks,
   markPrCreateArmed,
   markPrCreated,
+  prCreatePhase,
+  prCreateStartedAt,
   releasePrCreateGuard,
   settlePrCreate,
   settlePrCreateIfCurrent,
@@ -95,6 +97,44 @@ afterEach(() => {
   if (!deps) return;
   usePrCreateStore.setState({ byRepo: {} });
 });
+
+for (const head of ["constructor", "__proto__"]) {
+  test(`a branch named ${head} can claim beside another create`, (t) => {
+    if (!deps) return t.skip(NEEDS_DEPS);
+    assert.equal(startPrCreate(REPO, "feature-a", "main", display("A")), null);
+    assert.equal(startPrCreate(REPO, head, "main", display("B")), null);
+    assert.equal(entryFor(head).title, "B");
+    // Its own running create still refuses a second one.
+    assert.equal(
+      startPrCreate(REPO, head, "main", display("C")),
+      "A pull request for this branch is already being created.",
+    );
+    assert.equal(entryFor(head).title, "B");
+    assert.equal(entryFor("feature-a").title, "A");
+  });
+}
+
+for (const head of ["constructor", "__proto__"]) {
+  test(`a branch named ${head} without a create has no lane beside another's`, (t) => {
+    if (!deps) return t.skip(NEEDS_DEPS);
+    assert.equal(startPrCreate(REPO, "feature-a", "main", display("A")), null);
+    const before = usePrCreateStore.getState();
+    const { startedAt } = entryFor("feature-a");
+    for (const write of [
+      () => markPrCreated(REPO, head, { number: 7, url: "https://x/7" }),
+      () => releasePrCreateGuard(REPO, head, startedAt),
+      () => markPrCreateArmed(REPO, head, startedAt),
+      () => settlePrCreate(REPO, head, "release"),
+      () => settlePrCreateIfCurrent(REPO, head, startedAt),
+    ]) {
+      write();
+      // The same object, so zustand notified nobody.
+      assert.equal(usePrCreateStore.getState() === before, true, `${write}`);
+    }
+    assert.equal(prCreatePhase(REPO, head), null);
+    assert.equal(prCreateStartedAt(REPO, head), null);
+  });
+}
 
 test("the entry outlives its guard, and a fresh claim replaces it", async (t) => {
   if (!deps) return t.skip(NEEDS_DEPS);

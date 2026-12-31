@@ -56,9 +56,10 @@ Linux, macOS, and Windows.
   (agent sessions run on them); the filter is an invariant, not a bug.
 - Snowflake/u64 IDs cross the Tauri IPC boundary as strings (JS number
   precision loss above 2^53) — string-typed ID fields are intentional.
-- Help-guide content (`src/features/help/content.ts`) uses `{{kbd:action-id}}`
-  / `{{key:…}}` tokens, never literal key names — a literal "Ctrl+P" there
-  would be the bug, not the token.
+- Help-guide content (`src/features/help/pages/<page>.ts`) uses
+  `{{kbd:action-id}}` / `{{key:…}}` tokens (rules: the comment in
+  `src/features/help/content.ts`), never literal key names — a literal "Ctrl+P"
+  there would be the bug, not the token.
 - Code comments here are constraint-statements (roughly ≤3 lines: the decision
   plus why). Do not request narration comments, change-history notes, or
   PR/issue references in code.
@@ -77,8 +78,8 @@ Linux, macOS, and Windows.
   user-facing sentences.
 - **Docs-sync (same PR)**: a user-facing feature updates
   `site/src/data/capabilities.ts` and the in-app guide
-  (`src/features/help/content.ts`). The README is an overview: it changes only
-  for a headline capability (a one-line *Highlights* bullet) or a setup,
+  (`src/features/help/pages/<page>.ts`). The README is an overview: it changes
+  only for a headline capability (a one-line *Highlights* bullet) or a setup,
   requirements or AI-configuration change, so a feature that is not a headline
   capability needs no README bullet. When existing behavior changes, search
   README, `site/`, and the help content for the feature's old phrasing — stale

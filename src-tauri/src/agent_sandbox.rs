@@ -40,7 +40,7 @@ use tokio::sync::Notify;
 
 use crate::agent::{resolve_named, run_capture, run_capture_parts, DETECT_TIMEOUT};
 use crate::error::{AppError, AppResult};
-use crate::fsops::off_thread;
+use crate::fsops::{is_led_away, off_thread, refuse_linked_file, refuse_off_thread, LED_AWAY};
 
 /// The managed image: a small Node base with the user-selected agent CLIs, run
 /// as non-root `node` (the CLIs refuse full-bypass as root). One fixed tag,
@@ -863,22 +863,47 @@ async fn run_build(bin: &Path, build_args: &[String]) -> AppResult<()> {
 // possibly-untrusted repo, so it is ONLY ever user-initiated after review +
 // confirm — never automatic. The tag's existence doubles as the "built" record.
 
-/// The repo-relative custom Dockerfile path (`<repo>/.gitdesktop/agent.Dockerfile`).
-fn custom_dockerfile_path(worktree_path: &str) -> PathBuf {
-    Path::new(worktree_path)
-        .join(".gitdesktop")
-        .join("agent.Dockerfile")
+/// The custom Dockerfile's path in its repository.
+const CUSTOM_DOCKERFILE: &str = ".gitdesktop/agent.Dockerfile";
+/// The most of it that is read.
+const CUSTOM_DOCKERFILE_CAP: u64 = 1024 * 1024;
+
+/// Reads a repo/worktree's custom agent Dockerfile. `Ok(None)`: nothing has its name, so the
+/// repo uses the base image. `Err`: something has, and it can't be used. An agent can put
+/// anything there, so what it is and where it lies is asked before it is opened.
+fn read_custom_dockerfile(worktree_path: &str) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+    let nothing = |e: &Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let file = Path::new(worktree_path).join(CUSTOM_DOCKERFILE);
+    // A link of that name counts as something, whatever it leads to.
+    if file.symlink_metadata().is_err_and(|e| nothing(&e)) {
+        return Ok(None);
+    }
+    if is_led_away(worktree_path, Path::new(CUSTOM_DOCKERFILE))? {
+        return Err(Error::other(LED_AWAY));
+    }
+    let read = || -> std::io::Result<String> {
+        if !file.metadata()?.is_file() {
+            return Err(Error::other("it isn't a plain file"));
+        }
+        let bytes = crate::hooks::read_if_regular(&file, Some(CUSTOM_DOCKERFILE_CAP))?
+            .ok_or_else(|| Error::other("it's larger than 1 MB"))?;
+        String::from_utf8(bytes).map_err(|_| Error::other("it isn't UTF-8 text"))
+    };
+    match read() {
+        // It went in between.
+        Err(e) if nothing(&e) => Ok(None),
+        answer => answer.map(Some),
+    }
 }
 
-/// Reads a repo/worktree's custom agent Dockerfile. `Ok(None)` = no file (the common case →
-/// the repo uses the base image); `Err` = the file exists but couldn't be read (permissions,
-/// bad encoding) — surfaced rather than silently treated as "no custom image".
-fn read_custom_dockerfile(worktree_path: &str) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(custom_dockerfile_path(worktree_path)) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+/// [`read_custom_dockerfile`] on a blocking thread, its error as the sentence that is shown.
+async fn custom_dockerfile(worktree_path: &str) -> Result<Option<String>, String> {
+    let path = worktree_path.to_string();
+    tokio::task::spawn_blocking(move || read_custom_dockerfile(&path))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        .map_err(|e| format!("Couldn't read {CUSTOM_DOCKERFILE}: {e}."))
 }
 
 /// The first non-blank, non-comment line of a Dockerfile — its `FROM`.
@@ -941,7 +966,8 @@ fn validate_custom_dockerfile(dockerfile: &str) -> Result<(), String> {
     }
 }
 
-/// Bool form of [`validate_custom_dockerfile`] for callers that only branch on validity.
+/// Bool form of [`validate_custom_dockerfile`], for its test.
+#[cfg(test)]
 fn custom_dockerfile_valid(dockerfile: &str) -> bool {
     validate_custom_dockerfile(dockerfile).is_ok()
 }
@@ -987,28 +1013,37 @@ async fn image_exists(bin: &Path, tag: &str) -> bool {
 
 /// The image a container session / Test shell should run for `worktree_path`: the repo's
 /// per-repo derived image when it is valid AND built, else the managed base. Best-effort —
-/// any missing piece falls back to the base so a session always launches.
-pub(crate) async fn resolve_session_image(bin: &Path, worktree_path: &str) -> String {
-    if let Ok(Some(dockerfile)) = read_custom_dockerfile(worktree_path) {
-        if custom_dockerfile_valid(&dockerfile) {
-            if let Some(id) = base_image_id(bin).await {
-                let tag = derived_tag(&id, &dockerfile);
-                if image_exists(bin, &tag).await {
-                    return tag;
-                }
-            }
+/// any missing piece falls back to the base so a session always launches. With the base comes
+/// why the repo's Dockerfile can't be used, when it has one that can't.
+pub(crate) async fn resolve_session_image(
+    bin: &Path,
+    worktree_path: &str,
+) -> (String, Option<String>) {
+    let base = |unusable| (IMAGE.to_string(), unusable);
+    let dockerfile = match custom_dockerfile(worktree_path).await {
+        Ok(Some(contents)) => contents,
+        Ok(None) => return base(None),
+        Err(reason) => return base(Some(reason)),
+    };
+    if let Err(reason) = validate_custom_dockerfile(&dockerfile) {
+        return base(Some(reason));
+    }
+    if let Some(id) = base_image_id(bin).await {
+        let tag = derived_tag(&id, &dockerfile);
+        if image_exists(bin, &tag).await {
+            return (tag, None);
         }
     }
-    IMAGE.to_string()
+    base(None)
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomImageStatus {
-    /// "none" (no Dockerfile), "invalid" (bad `FROM`), "needsBuild", or "built".
+    /// "none" (no Dockerfile), "invalid" (one that can't be used), "needsBuild", or "built".
     pub state: &'static str,
-    /// The Dockerfile's contents, for the View Dockerfile affordance (present for every
-    /// state except "none").
+    /// The Dockerfile's contents, for the review in Settings (present for every state
+    /// except "none" and an "invalid" one that couldn't be read).
     pub dockerfile: Option<String>,
     /// A human explanation for the "invalid" state.
     pub error: Option<String>,
@@ -1019,7 +1054,7 @@ pub struct CustomImageStatus {
 /// repo ships no custom Dockerfile — it uses the base image.
 #[tauri::command]
 pub async fn agent_custom_image_status(worktree_path: String) -> AppResult<CustomImageStatus> {
-    let dockerfile = match read_custom_dockerfile(&worktree_path) {
+    let dockerfile = match custom_dockerfile(&worktree_path).await {
         Ok(Some(contents)) => contents,
         Ok(None) => {
             return Ok(CustomImageStatus {
@@ -1028,11 +1063,11 @@ pub async fn agent_custom_image_status(worktree_path: String) -> AppResult<Custo
                 error: None,
             });
         }
-        Err(e) => {
+        Err(reason) => {
             return Ok(CustomImageStatus {
                 state: "invalid",
                 dockerfile: None,
-                error: Some(format!("Couldn't read .gitdesktop/agent.Dockerfile: {e}")),
+                error: Some(reason),
             });
         }
     };
@@ -1071,7 +1106,8 @@ pub async fn agent_build_custom_image(
     expected_dockerfile: String,
     force: bool,
 ) -> AppResult<()> {
-    let Some(dockerfile) = read_custom_dockerfile(&worktree_path)? else {
+    let read = custom_dockerfile(&worktree_path).await;
+    let Some(dockerfile) = read.map_err(AppError::Command)? else {
         return Err(AppError::InvalidArgument(
             "this repository has no .gitdesktop/agent.Dockerfile".into(),
         ));
@@ -1119,7 +1155,7 @@ pub async fn agent_build_custom_image(
 
 /// Writes a starter `.gitdesktop/agent.Dockerfile` into the repo for the user to edit +
 /// commit (scaffold local, never auto-commit). Returns `false` without touching anything
-/// if one already exists. Creates `.gitdesktop/` as needed.
+/// if one already exists, reached through a link or not. Creates `.gitdesktop/` as needed.
 #[tauri::command]
 pub async fn agent_scaffold_custom_dockerfile(repo_path: String) -> AppResult<bool> {
     let dir = Path::new(&repo_path);
@@ -1128,10 +1164,11 @@ pub async fn agent_scaffold_custom_dockerfile(repo_path: String) -> AppResult<bo
             "not a directory: {repo_path}"
         )));
     }
-    let file = custom_dockerfile_path(&repo_path);
+    let file = dir.join(CUSTOM_DOCKERFILE);
     if tokio::fs::try_exists(&file).await.unwrap_or(false) {
         return Ok(false);
     }
+    refuse_off_thread(refuse_linked_file, &repo_path, CUSTOM_DOCKERFILE).await?;
     if let Some(parent) = file.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -2470,8 +2507,8 @@ pub(crate) async fn container_shell_command(
                 return Err(refusal);
             }
             let args = vec!["exec".into(), "-it".into(), name.clone(), "bash".into()];
-            let tip = "Tip: reconnected to the container that is still running - your server and ports are unchanged. Use Stop test container to shut it down.".to_string();
-            return Ok((bin_path.to_string_lossy().to_string(), args, tip));
+            let bin = bin_path.to_string_lossy().to_string();
+            return Ok((bin, args, RECONNECTED_TIP.to_string()));
         }
     }
 
@@ -2506,9 +2543,18 @@ pub(crate) async fn container_shell_command(
 
     // Use the repo's per-repo custom image when it's built, else the managed base — so the
     // Test shell matches the environment a container session for this repo runs in.
-    let image = resolve_session_image(&bin_path, worktree_path).await;
+    let (image, unusable) = resolve_session_image(&bin_path, worktree_path).await;
     let args = shell_run_args(&rt, &workspace, name, port_args, image);
-    let tip = if host_ports.is_empty() {
+    let tip = new_shell_tip(&host_ports, unusable.is_some());
+    Ok((bin, args, tip))
+}
+
+const RECONNECTED_TIP: &str = "Tip: reconnected to the container that is still running - your server and ports are unchanged. Use Stop test container to shut it down.";
+
+/// What a new test shell says first. A script echoes it as it is, so why the Dockerfile can't be
+/// used stays out: that text holds quotes and the system's own words.
+fn new_shell_tip(host_ports: &[u16], dockerfile_unusable: bool) -> String {
+    let mut tip = if host_ports.is_empty() {
         "Tip: no ports were published - re-open with a port to reach a dev server from your browser.".to_string()
     } else {
         let urls = host_ports
@@ -2520,7 +2566,10 @@ pub(crate) async fn container_shell_command(
             "Tip: bind your dev server to 0.0.0.0 - e.g. pnpm dev --host - then open {urls} in your browser."
         )
     };
-    Ok((bin, args, tip))
+    if dockerfile_unusable {
+        tip.push_str(" The agent Dockerfile of this repository cannot be used, so this shell runs in the base image.");
+    }
+    tip
 }
 
 /// The `-p` arguments for these specs, and the ports they take on this computer. An engine
@@ -2873,6 +2922,7 @@ pub(crate) fn build_run_args_full(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsops::link_cases::{self, link, slashed, Room};
     use std::cell::Cell;
 
     #[test]
@@ -7271,6 +7321,319 @@ mod tests {
         ));
     }
 
+    const USABLE: &str = "FROM gitdesktop-agent:latest\nRUN echo hi\n";
+    const NO_PLAIN_FILE: &str = "it isn't a plain file";
+
+    /// Makes the repository's `.gitdesktop` a link to a folder below the one that holds it.
+    fn linked_folder(room: &Room, target: &str) {
+        let target = room.base.join(target);
+        std::fs::create_dir_all(&target).unwrap();
+        link(&room.base.join("repo/.gitdesktop"), &target);
+    }
+
+    fn folder_linked_to_nothing(room: &Room) {
+        linked_folder(room, "gone");
+        std::fs::remove_dir(room.base.join("gone")).unwrap();
+    }
+
+    fn folder_linked_in_a_circle(room: &Room) {
+        folder_linked_to_nothing(room);
+        link(&room.base.join("gone"), &room.base.join("repo/.gitdesktop"));
+    }
+
+    fn put_dockerfile(room: &Room, folder: &str, text: impl AsRef<[u8]>) {
+        let file = room.base.join(folder).join("agent.Dockerfile");
+        link_cases::put(&file, "");
+        std::fs::write(file, text).unwrap();
+    }
+
+    /// The file itself as a link, which needs a right on Windows.
+    fn linked_file(room: &Room, target: &str) {
+        std::fs::create_dir(room.base.join("repo/.gitdesktop")).unwrap();
+        let file = room.base.join("repo").join(CUSTOM_DOCKERFILE);
+        link(&file, &room.base.join(target));
+    }
+
+    #[tokio::test]
+    async fn a_custom_dockerfile_is_used_or_every_reader_says_why_not() {
+        type Case = (
+            &'static str,
+            fn(&Room),
+            Result<Option<String>, &'static str>,
+        );
+        let usable = || Ok(Some(USABLE.to_string()));
+        let mut cases: Vec<Case> = vec![
+            ("nothing there", |_| {}, Ok(None)),
+            (
+                "a file in the folder's place",
+                |room| link_cases::put(&room.base.join("repo/.gitdesktop"), ""),
+                Ok(None),
+            ),
+            (
+                "plain",
+                |room| put_dockerfile(room, "repo/.gitdesktop", USABLE),
+                usable(),
+            ),
+            (
+                "the folder linked out",
+                |room| {
+                    linked_folder(room, "repo-other/place");
+                    put_dockerfile(room, "repo-other/place", USABLE);
+                },
+                Err(LED_AWAY),
+            ),
+            (
+                "the folder linked out, no Dockerfile there",
+                |room| linked_folder(room, "repo-other/place"),
+                Ok(None),
+            ),
+            (
+                "the folder linked into .git",
+                |room| {
+                    linked_folder(room, "repo/.git/place");
+                    put_dockerfile(room, "repo/.git/place", USABLE);
+                },
+                Err(LED_AWAY),
+            ),
+            (
+                "the folder linked to nothing",
+                folder_linked_to_nothing,
+                Ok(None),
+            ),
+            (
+                "the folder linked in a circle",
+                folder_linked_in_a_circle,
+                Err(LED_AWAY),
+            ),
+            (
+                "the folder linked inside the repository",
+                |room| {
+                    linked_folder(room, "repo/tools/place");
+                    put_dockerfile(room, "repo/tools/place", USABLE);
+                },
+                usable(),
+            ),
+            (
+                "1 MB",
+                |room| put_dockerfile(room, "repo/.gitdesktop", one_megabyte()),
+                Ok(Some(one_megabyte())),
+            ),
+            (
+                "a byte more than 1 MB",
+                |room| put_dockerfile(room, "repo/.gitdesktop", one_megabyte() + "#"),
+                Err("it's larger than 1 MB"),
+            ),
+            (
+                "a folder of that name",
+                |room| {
+                    std::fs::create_dir_all(room.base.join("repo").join(CUSTOM_DOCKERFILE)).unwrap()
+                },
+                Err(NO_PLAIN_FILE),
+            ),
+            (
+                "not UTF-8",
+                |room| put_dockerfile(room, "repo/.gitdesktop", b"FROM \xff\n"),
+                Err("it isn't UTF-8 text"),
+            ),
+        ];
+        if cfg!(unix) {
+            cases.extend::<[Case; 4]>([
+                (
+                    "the file linked out",
+                    |room| {
+                        put_dockerfile(room, "repo-other", USABLE);
+                        linked_file(room, "repo-other/agent.Dockerfile");
+                    },
+                    Err(LED_AWAY),
+                ),
+                (
+                    "the file linked to nothing",
+                    |room| linked_file(room, "repo/gone"),
+                    Err(LED_AWAY),
+                ),
+                (
+                    "the file linked to itself",
+                    |room| linked_file(room, "repo/.gitdesktop/agent.Dockerfile"),
+                    Err(LED_AWAY),
+                ),
+                (
+                    "the file linked inside the repository",
+                    |room| {
+                        put_dockerfile(room, "repo/tools", USABLE);
+                        linked_file(room, "repo/tools/agent.Dockerfile");
+                    },
+                    usable(),
+                ),
+            ]);
+        }
+        #[cfg(unix)]
+        cases.push((
+            "a pipe that nobody writes to",
+            |room| {
+                use std::os::unix::ffi::OsStrExt;
+                std::fs::create_dir(room.base.join("repo/.gitdesktop")).unwrap();
+                let pipe = room.base.join("repo").join(CUSTOM_DOCKERFILE);
+                let pipe = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `pipe` is a string that ends in a zero and outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+            },
+            Err(NO_PLAIN_FILE),
+        ));
+        let mut wrong = Vec::new();
+        for (case, make, expected) in cases {
+            let room = Room::empty();
+            make(&room);
+            let repo = slashed(&room.base.join("repo"));
+            let mut compare = |reader: &str, got: String, expected: String| {
+                if got != expected {
+                    let cut = |text: &str| text.chars().take(200).collect::<String>();
+                    let (got, expected) = (cut(&got), cut(&expected));
+                    wrong.push(format!("{case}, {reader}: got {got}, not {expected}"));
+                }
+            };
+            let sentence = expected
+                .as_ref()
+                .err()
+                .map(|reason| format!("Couldn't read .gitdesktop/agent.Dockerfile: {reason}."));
+            let read = read_custom_dockerfile(&repo).map_err(|e| e.to_string());
+            compare("the read", format!("{read:?}"), format!("{expected:?}"));
+            // No engine has this path, so a usable one counts as not built.
+            let image = resolve_session_image(&room.base.join("no engine"), &repo).await;
+            let of_session = (IMAGE.to_string(), sentence.clone());
+            compare("a session", format!("{image:?}"), format!("{of_session:?}"));
+            if matches!(expected, Ok(Some(_))) {
+                // From here Settings and the build ask the engines of this computer.
+                continue;
+            }
+            let status = agent_custom_image_status(repo.clone()).await.unwrap();
+            let state = if sentence.is_some() {
+                "invalid"
+            } else {
+                "none"
+            };
+            let of_settings = (state, None::<String>, sentence.clone());
+            let status = (status.state, status.dockerfile, status.error);
+            compare(
+                "Settings",
+                format!("{status:?}"),
+                format!("{of_settings:?}"),
+            );
+            let build = agent_build_custom_image(repo, USABLE.into(), false).await;
+            let of_build: AppResult<()> = Err(match sentence {
+                Some(sentence) => AppError::Command(sentence),
+                None => AppError::InvalidArgument(
+                    "this repository has no .gitdesktop/agent.Dockerfile".into(),
+                ),
+            });
+            compare("the build", format!("{build:?}"), format!("{of_build:?}"));
+        }
+        link_cases::assert_all_right(&wrong);
+    }
+
+    /// A usable Dockerfile of exactly 1 MB.
+    fn one_megabyte() -> String {
+        format!("{USABLE}{}", "#".repeat(1024 * 1024 - USABLE.len()))
+    }
+
+    #[tokio::test]
+    async fn a_session_and_settings_say_what_is_wrong_with_the_first_instruction() {
+        const BAD: &str = "FROM node:24-slim\n";
+        let room = Room::empty();
+        put_dockerfile(&room, "repo/.gitdesktop", BAD);
+        let repo = slashed(&room.base.join("repo"));
+        let reason = "The first instruction must be `FROM gitdesktop-agent:latest` so the image builds on the managed base.";
+        let image = resolve_session_image(&room.base.join("no engine"), &repo).await;
+        assert_eq!(image, (IMAGE.to_string(), Some(reason.to_string())));
+        let status = agent_custom_image_status(repo).await.unwrap();
+        assert_eq!(
+            (status.state, status.dockerfile, status.error),
+            ("invalid", Some(BAD.to_string()), Some(reason.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scaffolded_dockerfile_lands_in_the_repository_or_is_refused() {
+        type Case = (&'static str, fn(&Room));
+        // What is opened as the repository, and the folder the file lands in.
+        type Lands = (&'static str, fn(&Room), &'static str, &'static str);
+        let mut wrong = Vec::new();
+        let mut away: Vec<Case> = vec![
+            ("the folder linked out", |room| {
+                linked_folder(room, "repo-other/place")
+            }),
+            ("the folder linked into .git", |room| {
+                linked_folder(room, "repo/.git/place")
+            }),
+            ("the folder linked to nothing", folder_linked_to_nothing),
+            ("the folder linked in a circle", folder_linked_in_a_circle),
+        ];
+        if cfg!(unix) {
+            away.extend::<[Case; 3]>([
+                ("the file linked out", |room| {
+                    linked_file(room, "repo-other/agent.Dockerfile")
+                }),
+                ("the file linked into .git", |room| {
+                    linked_file(room, "repo/.git/agent.Dockerfile")
+                }),
+                ("the file linked to itself", |room| {
+                    linked_file(room, "repo/.gitdesktop/agent.Dockerfile")
+                }),
+            ]);
+        }
+        for (case, make) in away {
+            let room = Room::empty();
+            make(&room);
+            let repo = slashed(&room.base.join("repo"));
+            let answer = async { agent_scaffold_custom_dockerfile(repo).await.map(drop) };
+            wrong.extend(room.wrong_refusal(case, CUSTOM_DOCKERFILE, answer).await);
+        }
+        let lands: [Lands; 3] = [
+            ("no folder yet", |_| {}, "repo", "repo/.gitdesktop"),
+            (
+                "the folder linked inside the repository",
+                |room| linked_folder(room, "repo/tools/place"),
+                "repo",
+                "repo/tools/place",
+            ),
+            (
+                "a linked repository",
+                |room| link(&room.base.join("alias"), &room.base.join("repo")),
+                "alias",
+                "repo/.gitdesktop",
+            ),
+        ];
+        for (case, make, opened, folder) in lands {
+            let room = Room::empty();
+            make(&room);
+            let repo = slashed(&room.base.join(opened));
+            let file = room.base.join(folder).join("agent.Dockerfile");
+            let answer = agent_scaffold_custom_dockerfile(repo).await;
+            let written = std::fs::read_to_string(file).ok();
+            if !matches!(answer, Ok(true)) || written.as_deref() != Some(CUSTOM_DOCKERFILE_STARTER)
+            {
+                wrong.push(format!("{case}: answered {answer:?}, wrote {written:?}"));
+            }
+        }
+        link_cases::assert_all_right(&wrong);
+    }
+
+    /// One that is there is never replaced, wherever a link leads.
+    #[tokio::test]
+    async fn a_scaffold_leaves_a_dockerfile_that_is_there() {
+        for folder in ["repo/.gitdesktop", "repo/tools/place", "repo-other/place"] {
+            let room = Room::empty();
+            if folder != "repo/.gitdesktop" {
+                linked_folder(&room, folder);
+            }
+            put_dockerfile(&room, folder, USABLE);
+            let before = link_cases::snapshot(&room.base);
+            let repo = slashed(&room.base.join("repo"));
+            let answer = agent_scaffold_custom_dockerfile(repo).await;
+            assert!(matches!(answer, Ok(false)), "{folder}: {answer:?}");
+            assert_eq!(link_cases::snapshot(&room.base), before, "{folder}");
+        }
+    }
+
     #[test]
     fn derived_tag_is_deterministic_and_content_sensitive() {
         let df = "FROM gitdesktop-agent:latest\nRUN x\n";
@@ -7411,6 +7774,60 @@ mod tests {
             script.trim_end_matches("\r\n").rsplit("\r\n").next(),
             Some("(goto) 2>nul & del \"%~f0\" & exit")
         );
+    }
+
+    /// A tip goes into the launch scripts as it is.
+    #[test]
+    fn every_tip_of_a_test_shell_is_plain_text() {
+        const NO_PORTS: &str = "Tip: no ports were published - re-open with a port to reach a dev server from your browser.";
+        const PORTS: &str = "Tip: bind your dev server to 0.0.0.0 - e.g. pnpm dev --host - then open localhost:3000 / localhost:65535 in your browser.";
+        const UNUSED: &str = "The agent Dockerfile of this repository cannot be used, so this shell runs in the base image.";
+        let ports = [3000, 65535];
+        let tips = [
+            new_shell_tip(&[], false),
+            new_shell_tip(&ports, false),
+            new_shell_tip(&[], true),
+            new_shell_tip(&ports, true),
+        ];
+        let expected = [
+            NO_PORTS.to_string(),
+            PORTS.to_string(),
+            format!("{NO_PORTS} {UNUSED}"),
+            format!("{PORTS} {UNUSED}"),
+        ];
+        assert_eq!(tips, expected);
+        for tip in tips.iter().map(String::as_str).chain([RECONNECTED_TIP]) {
+            let odd = |c: char| !matches!(c, ' '..='~') || "'\"`%&<>|^!$\\".contains(c);
+            assert_eq!(tip.find(odd), None, "{tip}");
+        }
+    }
+
+    #[test]
+    fn a_new_test_shell_is_told_of_an_unusable_dockerfile() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        const IMAGE: &str = "one image, with why the Dockerfile isn't used";
+        const TOLD: &str = "the tip knows whether there is a reason";
+        const LEFT: &str = "a container that runs already has its own tip";
+        const RESOLVED: &str =
+            "let (image, unusable) = resolve_session_image(&bin_path, worktree_path).await;";
+        const KNOWS: &str = "new_shell_tip(&host_ports, unusable.is_some())";
+        let check = |scan: &Scan| {
+            let image = scan.stmts().filter(|stmt| stmt.is(RESOLVED));
+            let tips = scan.reach("new_shell_tip");
+            let told = tips.len() == 1 && tips.expect_one().is(KNOWS);
+            let own = scan.paths("RECONNECTED_TIP").len() == 1;
+            first_failing(&[(image.len() == 1, IMAGE), (told, TOLD), (own, LEFT)])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "container_shell_command");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let dropped = text.replacen("(image, unusable)", "(image, _)", 1);
+        flips(&check, &scan, &dropped, "the reason dropped", IMAGE);
+        let quiet = text.replacen("unusable.is_some()", "false", 1);
+        flips(&check, &scan, &quiet, "never told", TOLD);
+        let other = text.replacen("RECONNECTED_TIP.to_string()", "String::new()", 1);
+        flips(&check, &scan, &other, "another tip", LEFT);
     }
 
     #[test]

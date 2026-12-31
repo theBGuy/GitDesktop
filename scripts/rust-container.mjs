@@ -54,6 +54,7 @@ import {
   printable,
   RUST_MANIFEST,
   readSidecar,
+  renameOverAsync,
   sidecarPath,
 } from "./full-suite.mjs";
 
@@ -1546,6 +1547,9 @@ async function dockerLong(ctx, run, args, options = {}) {
     },
   });
   run.current = null;
+  // setChild's write blocks, so a stop can be queued right behind this child's
+  // exit; it is handled before the result is used.
+  await new Promise((done) => setImmediate(done));
   if (run.stopped) throw STOPPED;
   return result;
 }
@@ -1681,7 +1685,7 @@ function readJson(ctx, file) {
 // (ensurePrivateDir), so an entry another user planted there is refused, never
 // written through or removed; on win32 the dir inherits its ACL, which is never
 // read, and the exclusive create follows a dangling link.
-function writeJsonAtomic(ctx, file, value) {
+async function writeJsonAtomic(ctx, file, value) {
   const problem = ensurePrivateDir(dirname(file), {
     platform: ctx.platform,
     uid: ctx.uid,
@@ -1698,7 +1702,12 @@ function writeJsonAtomic(ctx, file, value) {
     } finally {
       ctx.fs.close(fd);
     }
-    ctx.fs.rename(temp, file);
+    // Not every reader holds this run's lock: `info` takes none, and a run on
+    // another port holds its own.
+    await renameOverAsync(temp, file, {
+      platform: ctx.platform,
+      rename: ctx.fs.rename,
+    });
   } catch (err) {
     if (created) {
       try {
@@ -1714,11 +1723,11 @@ function lastDailyCheck(ctx) {
   return typeof state?.utcDate === "string" ? state.utcDate : null;
 }
 
-function recordDailyCheck(ctx, today) {
+async function recordDailyCheck(ctx, today) {
   const file = dailyFile(ctx);
   if (file === null) return;
   try {
-    writeJsonAtomic(ctx, file, { utcDate: today });
+    await writeJsonAtomic(ctx, file, { utcDate: today });
   } catch (err) {
     say(ctx, `could not record the daily rust:1 check (${errorText(err)})`);
   }
@@ -1733,7 +1742,7 @@ async function ensureRust1(ctx, run) {
     if (pulled.code !== 0) {
       throw new Failure(`could not pull rust:1 (${failureReason(pulled)})`);
     }
-    recordDailyCheck(ctx, today);
+    await recordDailyCheck(ctx, today);
     rust = await inspectRust1(ctx);
     if (rust === null)
       throw new Failure("rust:1 is still not pulled after a pull");
@@ -1743,7 +1752,7 @@ async function ensureRust1(ctx, run) {
   const pulled = await dockerLong(ctx, run, ["pull", "rust:1"], {
     timeoutMs: ctx.longTimeoutMs,
   });
-  recordDailyCheck(ctx, today);
+  await recordDailyCheck(ctx, today);
   if (pulled.timedOut || pulled.code !== 0) {
     say(
       ctx,
@@ -2112,7 +2121,7 @@ async function sendSync(ctx, run, tree, plan, ports) {
   const file = cacheFile(ctx, run.names.src);
   try {
     if (file !== null)
-      writeJsonAtomic(ctx, file, {
+      await writeJsonAtomic(ctx, file, {
         version: CACHE_VERSION,
         syncId: next,
         digest,
@@ -2250,6 +2259,7 @@ async function testSteps(ctx, run, args, ports) {
   await reapOrphans(ctx, run.held, ports.container);
   if (run.stopped) throw STOPPED;
   const rust = await ensureRust1(ctx, run);
+  if (run.stopped) throw STOPPED;
   const version = await rustVersionOf(
     ctx,
     rust,

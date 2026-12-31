@@ -137,7 +137,7 @@ const EXEMPT: [(&str, &str, Calls, &str); 13] = [
     ),
     (
         "git/repo.rs",
-        "set_up_repo",
+        "first_commit",
         &[("commit", 1)],
         "The first commit of a new repository: no merge has stopped in it.",
     ),

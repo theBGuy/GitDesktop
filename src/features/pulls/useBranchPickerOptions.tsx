@@ -74,7 +74,8 @@ export function useBranchPickerOptions(
     );
     const names = list.map((b) => b.name);
     const items = Object.fromEntries(names.map((n) => [n, n]));
-    const annotations: Record<string, ReactNode> = {};
+    // No prototype, so a branch named "__proto__" gets an entry of its own.
+    const annotations: Record<string, ReactNode> = Object.create(null);
     const keptLocal = new Set<string>();
     for (const b of list) {
       if (b.keepLocal) keptLocal.add(b.name);

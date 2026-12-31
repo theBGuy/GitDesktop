@@ -131,7 +131,7 @@ export function builtinShikiLangs(): readonly string[] {
 
 /** Whether `id` is a built-in Shiki language (loaded or not). Synchronous. */
 export function isBuiltinShikiLang(id: string): boolean {
-  return id in BUILTIN_LANGS;
+  return Object.hasOwn(BUILTIN_LANGS, id);
 }
 
 // In-flight loads, so concurrent diffs of the same not-yet-loaded language
@@ -145,8 +145,8 @@ const loading = new Map<string, Promise<boolean>>();
  */
 export async function ensureBuiltinShikiLang(id: string): Promise<boolean> {
   if (loaded.has(id)) return true;
+  if (!isBuiltinShikiLang(id)) return false;
   const loader = BUILTIN_LANGS[id];
-  if (!loader) return false;
   const inflight = loading.get(id);
   if (inflight) return inflight;
   const load = (async () => {
