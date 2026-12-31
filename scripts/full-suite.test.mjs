@@ -2516,14 +2516,18 @@ test("B70 a rename win32 refuses once is tried again, and the record names the c
 
 test("B71 a rename win32 keeps refusing ends within its bound: one line, no temp file", async () => {
   const waits = [];
+  const refusals = [];
   assert.throws(
     () =>
       renameOver("from", "to", {
         platform: "win32",
-        rename: () => failWith("EPERM"),
+        rename: () => {
+          refusals.push(Object.assign(new Error("refused"), { code: "EPERM" }));
+          throw refusals.at(-1);
+        },
         wait: (ms) => waits.push(ms),
       }),
-    { code: "EPERM" },
+    (err) => err === refusals.at(-1) && refusals.length === waits.length + 1,
   );
   const bound = waits.reduce((sum, ms) => sum + ms, 0);
   // Quick to try again, long enough for the refusals measured beside
@@ -2598,26 +2602,37 @@ test("B72 no other platform and no other error is tried again", async () => {
   }
 });
 
-test("B73 a stop that arrives with a step's exit keeps the next step from starting", async () => {
-  const dir = caseDir("b73");
-  const ran = join(dir, "second-ran");
-  const code = await runUnderLock({
-    steps: [{ suite: "rust", file: NODE, args: ["-e", ""] }, markerStep(ran)],
-    suite: "all",
-    cwd: tmpdir(),
-    port: 0,
-    sidecarDir: dir,
-    // POSIX would forward the stop and end the second step whenever it began.
-    platform: "win32",
-    // The run's own listener hears it just after the exit was handled.
-    log: (line) => {
-      if (line.includes("rust exited 0")) {
-        setImmediate(() => process.emit("SIGTERM", "SIGTERM"));
-      }
-    },
-  });
-  assert.equal(code, 1);
-  assert.equal(existsSync(ran), false);
+test("B73 a stop that arrives just before a step keeps it from starting", async () => {
+  const step = (suite) => ({ suite, file: NODE, args: ["-e", ""] });
+  for (const [after, exited] of [
+    ["lock acquired", []],
+    ["rust exited 0", ["rust"]],
+  ]) {
+    const lines = [];
+    let stops = 0;
+    const code = await runUnderLock({
+      steps: [step("rust"), step("vitest")],
+      suite: "all",
+      cwd: tmpdir(),
+      port: 0,
+      sidecarDir: caseDir("b73"),
+      log: (line) => {
+        lines.push(line);
+        if (!line.includes(after)) return;
+        // The run's own listener, called directly: an emitted signal would
+        // also reach any listener the test runner has.
+        setImmediate(() => {
+          stops += 1;
+          process.listeners("SIGTERM").at(-1)("SIGTERM");
+        });
+      },
+    });
+    assert.equal(stops, 1, after);
+    assert.equal(code, 1, after);
+    // A step that starts always logs its exit.
+    const suites = lines.map((line) => /: (\w+) exited /.exec(line)?.[1]);
+    assert.deepEqual(suites.filter(Boolean), exited, after);
+  }
 });
 
 const OWN_UID = 4100;
