@@ -8,8 +8,8 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::fsops::{refuse_linked_file, refuse_off_thread};
 use crate::git::commit::{
-    left_moved_hint, marker_oid, or_landed, ref_is_absent, ref_oid, ExpectedLanding, ExpectedRef,
-    LandedAs,
+    left_moved_hint, marker_oid, marker_present, or_landed, ref_is_absent, ref_oid,
+    ExpectedLanding, ExpectedRef, LandedAs,
 };
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
@@ -200,7 +200,7 @@ pub(crate) async fn absolute_git_dir(repo: &str) -> Option<std::path::PathBuf> {
 
 /// [`absolute_git_dir`] for a caller that refuses when it can't answer: the runner's
 /// error as it came, and an empty answer (or the test fault) as `InvalidArgument`.
-async fn absolute_git_dir_strict(repo: &str) -> AppResult<std::path::PathBuf> {
+pub(super) async fn absolute_git_dir_strict(repo: &str) -> AppResult<std::path::PathBuf> {
     #[cfg(test)]
     let faulted = GIT_DIR_PROBE_FAULT.try_with(|_| ()).is_ok();
     #[cfg(not(test))]
@@ -827,7 +827,7 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
 /// `cat-file` prints is the blob's, not the filtered text's (measured, git 2.51.1), so a
 /// name that is no object marks where each text ends. Requests end in a newline, since `-z`
 /// needs git 2.38, so a name a line can't carry is never asked and counts as changed.
-async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> Vec<String> {
+pub(super) async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> Vec<String> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -1537,7 +1537,7 @@ pub(crate) async fn refuse_mid_op_for(repo: &str, action: &str) -> AppResult<()>
     Ok(())
 }
 
-fn validate_op(op: &str) -> AppResult<()> {
+pub(super) fn validate_op(op: &str) -> AppResult<()> {
     match op {
         "merge" | "rebase" | "cherry-pick" | "revert" => Ok(()),
         _ => Err(AppError::InvalidArgument(format!(
@@ -1547,40 +1547,65 @@ fn validate_op(op: &str) -> AppResult<()> {
 }
 
 /// Abandons an in-progress merge/rebase/cherry-pick/revert, restoring the
-/// pre-operation state.
+/// pre-operation state. `shown` are the files that the question named, `None` where it said
+/// that it couldn't check. When something else would be lost as well, nothing is aborted and
+/// the losses are the answer.
 #[tauri::command]
 pub async fn git_op_abort(
     state: State<'_, AppState>,
     repo_path: String,
     op: String,
-) -> AppResult<()> {
-    op_abort(&state, &repo_path, &op).await
+    shown: Option<Vec<String>>,
+) -> AppResult<Option<crate::git::abort_losses::OpAbortLosses>> {
+    op_abort_as_shown(&state, &repo_path, &op, shown.as_deref()).await
+}
+
+/// [`git_op_abort`] without a question in front of it.
+#[cfg(test)]
+pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
+    op_abort_as_shown(state, repo_path, op, None).await?;
+    Ok(())
 }
 
 /// Testable core of [`git_op_abort`] — takes a plain `&AppState` so real-repo tokio
 /// tests can drive it.
-pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
+pub(super) async fn op_abort_as_shown(
+    state: &AppState,
+    repo_path: &str,
+    op: &str,
+    shown: Option<&[String]>,
+) -> AppResult<Option<crate::git::abort_losses::OpAbortLosses>> {
     validate_op(op)?;
     {
         let domain = state.working_tree_lock(repo_path).await;
         let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label(op)).await?;
-        refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
-        let out = if op == "rebase" {
-            run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
-        } else {
-            let (mut out, may_retry) = abort_once(repo_path, op).await?;
-            if may_retry && blames_index_lock(&out.stderr) {
-                tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
-                (out, _) = abort_once(repo_path, op).await?;
+        let mut is_first = true;
+        let (out, set_aside) = loop {
+            // Ahead of each try: the program that held the index can have staged a file.
+            refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
+            if let Some(shown) = shown {
+                let beyond = crate::git::abort_losses::losses_beyond(repo_path, op, shown).await?;
+                if beyond.is_some() {
+                    return Ok(beyond);
+                }
             }
-            out
+            let (out, set_aside) = abort_once(repo_path, op).await?;
+            let may_retry = is_first && matches!(set_aside, SetAside::Nothing | SetAside::Stands);
+            // What a hook prints stands in the output of a run that worked, too.
+            if out.code == 0 || !may_retry || !blames_index_lock(&out.stderr) {
+                break (out, set_aside);
+            }
+            is_first = false;
+            tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
         };
         if out.code != 0 {
-            // The advice leads, since the frontend shows the first line.
-            let advice = staged_file_advice(repo_path, &out.stderr).await;
+            // These lead, since the frontend shows the first line.
+            let advice = staged_file_advice(repo_path, op, &out.stderr).await;
             return Err(AppError::Git {
                 code: out.code,
-                stderr: advice.unwrap_or_default() + &out.full_failure_text(),
+                stderr: set_aside.sentence().unwrap_or_default()
+                    + &advice.unwrap_or_default()
+                    + &out.full_failure_text(),
             });
         }
     }
@@ -1607,63 +1632,118 @@ pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> App
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 /// How git's refusal to reset a staged file ends, right behind the file's name.
 const NOT_UPTODATE: &str = "' not uptodate. Cannot merge.";
 
-/// One `<op> --abort`, and whether another may follow it: git refused, and the user's edits
-/// in a merge's autostash are safe. Git deletes `MERGE_AUTOSTASH` before it knows whether it
-/// can abort, so a second abort would succeed without them.
-async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, bool)> {
+/// What became of the edits in a merge's autostash when its abort failed.
+#[derive(Debug, PartialEq)]
+enum SetAside {
+    /// There was no autostash, or the abort succeeded.
+    Nothing,
+    /// `MERGE_AUTOSTASH` still holds them.
+    Stands,
+    /// Git put them back on disk before it failed.
+    Applied,
+    Stashed,
+    /// Only the commit with this id holds them.
+    Loose(String),
+    /// Git couldn't say whether there was an autostash.
+    Unknown,
+}
+
+impl SetAside {
+    /// The line the user needs, `None` where nothing is out of place.
+    fn sentence(&self) -> Option<String> {
+        let line = match self {
+            Self::Nothing | Self::Stands | Self::Applied => return None,
+            Self::Stashed => "The changes Git set aside before the merge are in Stashes now.",
+            Self::Loose(id) => &format!(
+                "The changes Git set aside before the merge couldn't be put back. Once the merge \
+                 is over, get them back with: git stash apply {id}"
+            ),
+            Self::Unknown => {
+                "Couldn't check whether Git had set changes aside before the merge. If earlier \
+                 changes of yours are missing, git fsck --lost-found lists the commit that holds \
+                 them."
+            }
+        };
+        Some(format!("{line}\n"))
+    }
+}
+
+/// One `<op> --abort`, and what became of a merge's autostash. Git deletes `MERGE_AUTOSTASH`
+/// before it knows whether it can abort, so a second abort would succeed without those edits:
+/// it may follow only where the ref stands or there was none.
+async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, SetAside)> {
     let autostash = match op {
         "merge" => marker_oid(repo_path, "MERGE_AUTOSTASH").await,
         _ => Ok(None),
     };
     let run = run_git_raw(Some(repo_path), &[op, "--abort"], op_abort_timeout(op)).await;
     if matches!(&run, Ok(out) if out.code == 0) {
-        return Ok((run?, false));
+        return Ok((run?, SetAside::Nothing));
     }
-    let is_safe = match autostash {
-        Ok(None) => true,
-        Ok(Some(id)) => keep_autostash(repo_path, &id, run.is_err()).await,
-        Err(_) => false,
+    let set_aside = match autostash {
+        Ok(None) => SetAside::Nothing,
+        Ok(Some(id)) => keep_autostash(repo_path, id, &run).await,
+        Err(_) => match marker_oid(repo_path, "MERGE_AUTOSTASH").await {
+            Ok(Some(_)) => SetAside::Stands,
+            _ => SetAside::Unknown,
+        },
     };
-    Ok((run?, is_safe))
+    match (run, &set_aside) {
+        (Ok(out), _) => Ok((out, set_aside)),
+        // A killed run keeps its own error, unless the edits aren't where the user left them.
+        (Err(e), SetAside::Stashed | SetAside::Loose(_) | SetAside::Unknown) => {
+            let lead = set_aside.sentence().unwrap_or_default();
+            Err(AppError::Command(format!("{lead}{e}")))
+        }
+        (Err(e), _) => Err(e),
+    }
 }
 
-/// Puts `MERGE_AUTOSTASH` back to `id` where a failed abort took it without applying it, and
-/// answers whether it stands. Git removes `MERGE_HEAD` before it applies the stash: without
-/// one it is applied, or for a run that `was_killed` maybe. The stash list gets it then, and
-/// where it can't be put back.
-async fn keep_autostash(repo_path: &str, id: &str, was_killed: bool) -> bool {
+/// Whether a run that didn't work wasn't ended by git itself: a signal leaves the code -1, and
+/// a crash on Windows one that is no exit code of git's.
+fn was_cut_short(run: &AppResult<GitOutput>) -> bool {
+    !matches!(run, Ok(out) if (1..=255).contains(&out.code))
+}
+
+/// Puts `MERGE_AUTOSTASH` back to `id` where a failed abort took it without applying it. Git
+/// removes `MERGE_HEAD` before it applies the stash: without one it is applied, or for a run
+/// that [`was_cut_short`] maybe. On any doubt the stash list gets it, since a ref put back over
+/// applied edits would apply them again.
+async fn keep_autostash(repo_path: &str, id: String, run: &AppResult<GitOutput>) -> SetAside {
     match marker_oid(repo_path, "MERGE_AUTOSTASH").await {
-        Ok(Some(_)) => return true,
-        Err(_) => return false,
-        Ok(None) => {}
+        Ok(Some(_)) => return SetAside::Stands,
+        Ok(None) => match marker_present(repo_path, "MERGE_HEAD").await {
+            Ok(true) => {
+                // The empty old value: only where no ref stands.
+                let put_back = ["update-ref", "--no-deref", "MERGE_AUTOSTASH", &id, ""];
+                let kept = run_git_raw(Some(repo_path), &put_back, DEFAULT_TIMEOUT).await;
+                if matches!(kept, Ok(out) if out.code == 0) {
+                    return SetAside::Stands;
+                }
+            }
+            Ok(false) if !was_cut_short(run) => return SetAside::Applied,
+            _ => {}
+        },
+        Err(_) => {}
     }
-    let is_merging = !ref_is_absent(repo_path, "MERGE_HEAD").await;
-    if is_merging {
-        // The empty old value: only where no ref stands.
-        let put_back = ["update-ref", "--no-deref", "MERGE_AUTOSTASH", id, ""];
-        let kept = run_git_raw(Some(repo_path), &put_back, DEFAULT_TIMEOUT).await;
-        if matches!(kept, Ok(out) if out.code == 0) {
-            return true;
-        }
+    let store = ["stash", "store", "-m", "autostash", "-q", &id];
+    match run_git_raw(Some(repo_path), &store, DEFAULT_TIMEOUT).await {
+        Ok(out) if out.code == 0 => SetAside::Stashed,
+        _ => SetAside::Loose(id),
     }
-    if is_merging || was_killed {
-        let store = ["stash", "store", "-m", "autostash", "-q", id];
-        let _ = run_git_raw(Some(repo_path), &store, DEFAULT_TIMEOUT).await;
-    }
-    false
 }
 
 /// What to do about an abort that git refused over a staged file. Git won't throw one away
 /// whose working copy or file time differs from the index, and unstaging keeps the file as it
 /// is. `None` for another refusal, for a file with nothing staged, and where unstaging isn't
 /// enough ([`series_left_alone`]).
-async fn staged_file_advice(repo_path: &str, stderr: &str) -> Option<String> {
+async fn staged_file_advice(repo_path: &str, op: &str, stderr: &str) -> Option<String> {
     let path = stderr.lines().find_map(|line| {
         let named = line.strip_prefix("error: Entry '")?;
         Some(named.rsplit_once(NOT_UPTODATE)?.0)
@@ -1679,8 +1759,9 @@ async fn staged_file_advice(repo_path: &str, stderr: &str) -> Option<String> {
         &spec,
     ];
     let staged = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
-    let helps =
-        matches!(staged, Ok(out) if out.code == 1) && series_left_alone(repo_path, &spec).await;
+    // A merge goes back to `HEAD`, whatever series a crash left beside it.
+    let helps = matches!(staged, Ok(out) if out.code == 1)
+        && (op == "merge" || series_left_alone(repo_path, &spec).await);
     helps.then(|| {
         format!(
             "Git can't abort while {path} is staged. Unstage it, then abort again. The file on \
@@ -1716,7 +1797,7 @@ async fn series_left_alone(repo_path: &str, spec: &str) -> bool {
     matches!(same, Ok(out) if out.code == 0)
 }
 
-/// `op_abort`'s budget. A rebase's abort restores the pre-rebase tree, which can be
+/// [`op_abort_as_shown`]'s budget. A rebase's abort restores the pre-rebase tree, which can be
 /// checkout-scale, so it runs on `WORKTREE_OP_TIMEOUT`; every other op's abort keeps
 /// `DEFAULT_TIMEOUT`.
 fn op_abort_timeout(op: &str) -> std::time::Duration {
@@ -1931,7 +2012,7 @@ pub(crate) async fn op_continue(
     // needs the marker check: `--continue` can stop AGAIN at the next commit it
     // replays, and closing then would report a pull the user is still resolving as
     // done. Each op closes only its own record, and the same stale-handle cost
-    // `op_abort` documents applies here: an op ended outside the app keeps its record
+    // `op_abort_as_shown` documents applies here: an op ended outside the app keeps its record
     // paused until the next `git_oplog_check` that finds none of its kind in progress
     // retires it, and until then an in-app continue of that kind would close it.
     match op {
@@ -26870,7 +26951,7 @@ mod tests {
         }
     }
 
-    /// `op_abort` floors only a rebase's abort at the working-tree budget.
+    /// `op_abort_as_shown` floors only a rebase's abort at the working-tree budget.
     #[test]
     fn op_abort_floors_only_a_rebase() {
         for (op, want) in [
@@ -27790,7 +27871,7 @@ mod tests {
 
     /// Clause (3)'s table. A closure's `timeout` is the
     /// budget `recover_empty_folds` hands it, its own `continue_timeout`.
-    const REBASE_RUNS: [RunRow; 10] = [
+    const REBASE_RUNS: [RunRow; 9] = [
         (
             "op_continue",
             "run_git_raw_index_retry",
@@ -27802,12 +27883,6 @@ mod tests {
             "recover_empty_folds",
             Some(4),
             &["continue_timeout"],
-        ),
-        (
-            "op_abort",
-            "run_git_raw_index_retry",
-            None,
-            &["op_abort_timeout(op)"],
         ),
         ("abort_once", "run_git_raw", None, &["op_abort_timeout(op)"]),
         (
@@ -28395,14 +28470,6 @@ mod tests {
             (
                 &ops,
                 "ops.rs",
-                "op_abort_timeout(op)).await",
-                "DEFAULT_TIMEOUT).await",
-                "op_abort: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT], expected \
-                 [op_abort_timeout(op)]",
-            ),
-            (
-                &ops,
-                "ops.rs",
                 "op_abort_timeout(op)).await;",
                 "DEFAULT_TIMEOUT).await;",
                 "abort_once: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected \
@@ -28717,9 +28784,9 @@ mod tests {
     /// commit-making argv is an array or `vec!` whose first word after the global options is
     /// `commit`, `cherry-pick` or `revert`, plain or owned (`.to_string()`, `.to_owned()`,
     /// `.into()`). Out of its sight: a verb taken from a variable (`op_continue`'s `other`,
-    /// which its row and the `op_continue_timeout` test cover, and the `op` of `op_abort` and
-    /// `abort_once`), argv built word by word, a listed argv handed to one more runner its fn
-    /// has no row for, and files outside these five.
+    /// which its row and the `op_continue_timeout` test cover, and the `op` of
+    /// `abort_once`), argv built word by word, a listed argv handed to
+    /// one more runner its fn has no row for, and files outside these five.
     fn commit_budget_violations(file: &str, text: &str) -> Vec<String> {
         use crate::source_scan::{Kind, Node, Scan};
         const VERBS: [&str; 3] = ["commit", "cherry-pick", "revert"];
@@ -43031,6 +43098,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn op_abort_that_worked_runs_once_whatever_its_hooks_say() {
+        for (op, args) in STOPS {
+            let (dir, repo) = stopped_beside_two_hunks("abort-loud-hook", args).await;
+            let told = dir.path().join(".git/told");
+            crate::test_exec::write_executable(
+                &dir.path().join(".git/hooks/post-index-change"),
+                &format!(
+                    "#!/bin/sh\necho 'waiting for .git/index.lock' >&2\n: > \"{}\"\n",
+                    sh_path(&told.to_string_lossy())
+                ),
+            );
+            let (answer, aborts) = counted_abort(&repo, op, |_, _| {}).await;
+            assert!(answer.is_ok(), "{op}: {answer:?}");
+            assert!(told.exists(), "{op}: the hook runs");
+            assert_eq!(aborts, 1, "{op}");
+            assert!(!op_state(&repo).await.unwrap().mid_op());
+        }
+    }
+
+    const IN_STASHES: &str = "The changes Git set aside before the merge are in Stashes now.\n";
+    const CANT_PUT_BACK: &str = "The changes Git set aside before the merge couldn't be put back. \
+         Once the merge is over, get them back with: ";
+    const CANT_CHECK: &str = "Couldn't check whether Git had set changes aside before the merge. \
+         If earlier changes of yours are missing, git fsck --lost-found lists the commit that \
+         holds them.\n";
+
+    /// Makes git's answer about its marker `name` a failure once the marker itself is gone.
+    fn break_marker(git_dir: &Path, name: &str) {
+        std::fs::write(git_dir.join("refs/heads").join(name), "garbage\n").unwrap();
+    }
+
+    #[tokio::test]
     async fn op_abort_tries_no_more_when_the_autostash_cant_be_put_back() {
         let (dir, repo) = stopped_beside_two_hunks("abort-put-back-fails", AUTOSTASHING).await;
         let autostash = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
@@ -43044,6 +43143,7 @@ mod tests {
         })
         .await;
         let said = refused_abort(answer);
+        assert!(said.starts_with(IN_STASHES), "{said}");
         assert!(said.contains("index.lock"), "{said}");
         assert_eq!(marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap(), None);
         assert_eq!(aborts, 1);
@@ -43051,6 +43151,243 @@ mod tests {
         assert_autostash_is_listed(&repo, &autostash.unwrap()).await;
         let edit = git(&repo, &["show", "stash@{0}:a.txt"]).await;
         assert_eq!(nlf(edit), "mine\n");
+    }
+
+    /// Neither the ref nor the stash list takes the edits back, so the message names them.
+    #[tokio::test]
+    async fn op_abort_tells_how_to_get_back_an_autostash_that_it_cant_put_anywhere() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-loose", AUTOSTASHING).await;
+        apply_first_hunk(&repo, "two.txt", "--cached").await;
+        let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+        let git_dir = dir.path().join(".git");
+        let locks = [
+            git_dir.join("MERGE_AUTOSTASH.lock"),
+            git_dir.join("refs/stash.lock"),
+        ];
+        let made = locks.clone();
+        let (answer, _) = counted_abort(&repo, "merge", move |args, _| {
+            if args[0] == "update-ref" {
+                made.iter()
+                    .for_each(|lock| std::fs::write(lock, "").unwrap());
+            }
+        })
+        .await;
+        let said = refused_abort(answer);
+        let command = format!("git stash apply {id}");
+        let lead = format!("{CANT_PUT_BACK}{command}\n{}", staged_refusal("two.txt"));
+        assert!(said.starts_with(&lead), "{said}");
+
+        locks
+            .iter()
+            .for_each(|lock| std::fs::remove_file(lock).unwrap());
+        unstage(&repo, "two.txt").await;
+        op_abort(&AppState::default(), &repo, "merge")
+            .await
+            .unwrap();
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v0\n");
+        let words: Vec<&str> = command.split(' ').skip(1).collect();
+        git(&repo, &words).await;
+        assert_eq!(tree_text(dir.path(), "a.txt"), "mine\n");
+    }
+
+    /// Runs the abort over a locked index with the first read of `MERGE_AUTOSTASH` failing.
+    /// The marker is whole again ahead of the abort, or where `is_standing` only after it.
+    async fn abort_past_an_unread_autostash(
+        dir: &Path,
+        repo: &str,
+        is_standing: bool,
+    ) -> (AppResult<()>, usize) {
+        use std::sync::atomic::Ordering;
+        let git_dir = dir.join(".git");
+        let marker = git_dir.join("MERGE_AUTOSTASH");
+        let id = std::fs::read(&marker).unwrap();
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        // On Windows the check for links in git's way reads the marker first.
+        let reads = std::sync::atomic::AtomicUsize::new(usize::from(cfg!(not(windows))));
+        counted_abort(repo, "merge", move |args, nth| {
+            let is_abort = args == ["merge", "--abort"];
+            let is_read = args.ends_with(&["--symbolic-full-name", "MERGE_AUTOSTASH"]);
+            if nth == 0 && is_read && reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::write(&marker, "garbage\n").unwrap();
+                break_marker(&git_dir, "MERGE_AUTOSTASH");
+            }
+            if nth == 1 && ((is_abort && !is_standing) || (is_read && is_standing)) {
+                std::fs::write(&marker, &id).unwrap();
+            }
+            if is_abort && nth == 2 {
+                std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn op_abort_says_when_it_couldnt_check_for_an_autostash() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-unread", AUTOSTASHING).await;
+        let (answer, aborts) = abort_past_an_unread_autostash(dir.path(), &repo, false).await;
+        let said = refused_abort(answer);
+        assert!(said.starts_with(CANT_CHECK), "{said}");
+        assert_eq!(aborts, 1, "the edits may be gone from the ref");
+
+        let git_dir = dir.path().join(".git");
+        std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+        std::fs::remove_file(git_dir.join("refs/heads/MERGE_AUTOSTASH")).unwrap();
+        op_abort(&AppState::default(), &repo, "merge")
+            .await
+            .unwrap();
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v0\n");
+        let found = git(&repo, &["fsck", "--lost-found"]).await;
+        let found = found
+            .lines()
+            .find_map(|l| l.strip_prefix("dangling commit "));
+        git(&repo, &["stash", "apply", found.unwrap()]).await;
+        assert_eq!(tree_text(dir.path(), "a.txt"), "mine\n");
+    }
+
+    #[tokio::test]
+    async fn op_abort_tries_again_over_an_autostash_that_a_second_read_finds() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-read-later", AUTOSTASHING).await;
+        let (answer, aborts) = abort_past_an_unread_autostash(dir.path(), &repo, true).await;
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(aborts, 2);
+        std::fs::remove_file(dir.path().join(".git/refs/heads/MERGE_AUTOSTASH")).unwrap();
+        assert_autostash_is_back(dir.path(), &repo).await;
+    }
+
+    /// With the ref put back over edits that git had applied, the next operation would apply
+    /// them again.
+    #[tokio::test]
+    async fn op_abort_stashes_the_autostash_when_it_cant_tell_whether_the_merge_is_over() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-unread-head", AUTOSTASHING).await;
+        let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::write(git_dir.join("HEAD.lock"), "").unwrap();
+        break_marker(&git_dir, "MERGE_HEAD");
+        let (answer, aborts) = counted_abort(&repo, "merge", |_, _| {}).await;
+        assert!(
+            matches!(&answer, Err(AppError::Git { stderr, .. })
+                if stderr.starts_with(IN_STASHES) && stderr.contains("HEAD.lock")),
+            "{answer:?}"
+        );
+        assert_eq!(aborts, 1);
+        assert_eq!(marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap(), None);
+        assert_autostash_is_listed(&repo, &id).await;
+        assert_eq!(tree_text(dir.path(), "a.txt"), "mine\n");
+    }
+
+    #[tokio::test]
+    async fn op_abort_stashes_the_autostash_when_it_cant_tell_whether_the_ref_stands() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-unread-ref", AUTOSTASHING).await;
+        let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        break_marker(&git_dir, "MERGE_AUTOSTASH");
+        let (answer, aborts) = counted_abort(&repo, "merge", |_, _| {}).await;
+        let said = refused_abort(answer);
+        assert!(said.starts_with(IN_STASHES), "{said}");
+        assert_eq!(aborts, 1);
+        assert_autostash_is_listed(&repo, &id).await;
+    }
+
+    fn ended(code: i32) -> AppResult<GitOutput> {
+        Ok(GitOutput {
+            stdout: Vec::new(),
+            stderr: String::new(),
+            code,
+        })
+    }
+
+    /// With both markers gone, only a run that ended by itself has surely applied the edits.
+    #[tokio::test]
+    async fn an_autostash_goes_to_stashes_after_an_abort_that_a_signal_ended() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-signal", AUTOSTASHING).await;
+        let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+        for marker in ["MERGE_HEAD", "MERGE_AUTOSTASH"] {
+            std::fs::remove_file(dir.path().join(".git").join(marker)).unwrap();
+        }
+        let kept = keep_autostash(&repo, id.clone(), &ended(128)).await;
+        assert_eq!(kept, SetAside::Applied);
+        assert_eq!(git(&repo, &["stash", "list"]).await, "");
+        let kept = keep_autostash(&repo, id.clone(), &ended(-1)).await;
+        assert_eq!(kept, SetAside::Stashed);
+        assert_autostash_is_listed(&repo, &id).await;
+    }
+
+    #[test]
+    fn only_an_exit_code_of_gits_own_says_that_it_ended_by_itself() {
+        assert!(was_cut_short(&Err(AppError::Timeout(30))));
+        // A signal, and an access violation on Windows.
+        for code in [-1, 0xC000_0005_u32 as i32, 256] {
+            assert!(was_cut_short(&ended(code)), "{code}");
+        }
+        for code in [1, 128, 255] {
+            assert!(!was_cut_short(&ended(code)), "{code}");
+        }
+    }
+
+    /// The run ends as a timeout, with `MERGE_AUTOSTASH` taken. Only edits that are somewhere
+    /// else now change what it says.
+    #[tokio::test]
+    async fn op_abort_that_timed_out_says_where_the_autostash_is_only_when_it_must() {
+        let timed_out = "git operation timed out after 30s";
+        for (is_put_back, is_stashed) in [(true, true), (false, true), (false, false)] {
+            let (dir, repo) = stopped_beside_two_hunks("abort-timed-out", AUTOSTASHING).await;
+            let id = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap().unwrap();
+            let git_dir = dir.path().join(".git");
+            let taken = git_dir.clone();
+            let expiry: crate::git::runner::RunExpiryHook = std::sync::Arc::new(move |args| {
+                (args == ["merge", "--abort"]).then(|| Box::pin(std::future::ready(())) as _)
+            });
+            let abort = counted_abort(&repo, "merge", move |args, _| {
+                if args != ["merge", "--abort"] {
+                    return;
+                }
+                std::fs::remove_file(taken.join("MERGE_AUTOSTASH")).unwrap();
+                for (is_free, lock) in [
+                    (is_put_back, "MERGE_AUTOSTASH.lock"),
+                    (is_stashed, "refs/stash.lock"),
+                ] {
+                    if !is_free {
+                        std::fs::write(taken.join(lock), "").unwrap();
+                    }
+                }
+            });
+            let (answer, _) = GIT_RUN_EXPIRY.scope(expiry, abort).await;
+            let error = answer.unwrap_err();
+            let _ = std::fs::remove_file(git_dir.join("MERGE_AUTOSTASH.lock"));
+            let kept = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+            assert_eq!(kept.is_some(), is_put_back);
+            let lead = match (is_put_back, is_stashed) {
+                (true, _) => String::new(),
+                (false, true) => IN_STASHES.to_string(),
+                (false, false) => format!("{CANT_PUT_BACK}git stash apply {id}\n"),
+            };
+            assert_eq!(matches!(error, AppError::Timeout(30)), is_put_back);
+            assert_eq!(error.to_string(), lead + timed_out);
+            if is_stashed && !is_put_back {
+                assert_autostash_is_listed(&repo, &id).await;
+            }
+        }
+    }
+
+    /// The leftover series began before `two.txt` was there; the merge goes back to `HEAD`.
+    #[tokio::test]
+    async fn op_abort_advises_over_a_staged_file_beside_a_leftover_sequencer() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-leftover", STOPS[0].1).await;
+        let sequencer = dir.path().join(".git/sequencer");
+        std::fs::create_dir(&sequencer).unwrap();
+        let began = rev(&repo, "main~1").await + "\n";
+        std::fs::write(sequencer.join("head"), &began).unwrap();
+        std::fs::write(sequencer.join("abort-safety"), &began).unwrap();
+        std::fs::write(sequencer.join("todo"), "").unwrap();
+        apply_first_hunk(&repo, "two.txt", "--cached").await;
+        let state = AppState::default();
+        let said = refused_abort(op_abort(&state, &repo, "merge").await);
+        assert!(said.starts_with(&staged_refusal("two.txt")), "{said}");
+        unstage(&repo, "two.txt").await;
+        op_abort(&state, &repo, "merge").await.unwrap();
+        assert!(!op_state(&repo).await.unwrap().merging);
+        assert_eq!(tree_text(dir.path(), "two.txt"), twenty_lines(&[3, 16]));
     }
 
     /// Git has reset the files and brought the autostash back when it finds that it can't move
@@ -43105,7 +43442,9 @@ mod tests {
             let abort = GIT_RUN_EXPIRY.scope(expiry, op_abort(&state, &repo, "merge"));
             let answer = tokio::time::timeout(TEST_GIT_HANG_GUARD, abort).await;
             let answer = answer.expect("the hook starts");
-            assert!(matches!(answer, Err(AppError::Timeout(_))), "{answer:?}");
+            let error = answer.unwrap_err();
+            assert_eq!(matches!(error, AppError::Timeout(_)), is_merging);
+            assert_eq!(error.to_string().starts_with(IN_STASHES), !is_merging);
             assert!(started.exists(), "the abort timed out ahead of its hook");
             drop(hold);
             std::fs::remove_file(&hook).unwrap();
@@ -43164,7 +43503,7 @@ mod tests {
             let noted = std::fs::read(&head).unwrap();
             std::fs::write(&head, "no commit\n").unwrap();
             let gits = "error: Entry 'two.txt' not uptodate. Cannot merge.\n";
-            assert_eq!(staged_file_advice(&repo, gits).await, None);
+            assert_eq!(staged_file_advice(&repo, op, gits).await, None);
             std::fs::write(&head, noted).unwrap();
             assert_abort_advice_keeps(dir.path(), &repo, op, "two.txt").await;
             let status = git(&repo, &["status", "--porcelain"]).await;
@@ -43184,13 +43523,17 @@ mod tests {
         let said =
             |path: &str| format!("error: Entry '{path}' not uptodate. Cannot merge.\nfatal: x");
         // A glob that names the staged file, and is none itself.
-        assert_eq!(staged_file_advice(&repo, &said("sub/[b].txt")).await, None);
-        assert_eq!(staged_file_advice(&repo, &said(odd)).await, None);
+        let advice = |from: String, path: &str| {
+            let said = said(path);
+            async move { staged_file_advice(&from, "merge", &said).await }
+        };
+        assert_eq!(advice(repo.clone(), "sub/[b].txt").await, None);
+        assert_eq!(advice(repo.clone(), odd).await, None);
         std::fs::write(dir.path().join(odd), "odd\n").unwrap();
         git(&repo, &["add", "-A"]).await;
         for from in [dir.path(), &sub] {
             for path in ["sub/b.txt", odd] {
-                let advice = staged_file_advice(from.to_str().unwrap(), &said(path)).await;
+                let advice = advice(from.to_string_lossy().into_owned(), path).await;
                 let lead = staged_refusal(path);
                 let lead = lead.split_inclusive('\n').next();
                 assert_eq!(advice.as_deref(), lead);

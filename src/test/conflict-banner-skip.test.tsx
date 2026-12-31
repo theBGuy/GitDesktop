@@ -22,12 +22,13 @@ import { TabPanel } from "@/features/repository/TabPanel";
 import {
   gitDropStashBySha,
   gitOpAbort,
+  gitOpAbortLosses,
   gitOpContinue,
   gitOpState,
   gitStashCount,
 } from "@/lib/git/api";
 import { opStateOptions } from "@/lib/git/queries";
-import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
+import type { OpAbortLosses, OpContinueOutcome, RepoOp } from "@/lib/git/types";
 import { HotkeyAction } from "@/lib/hotkeys/HotkeyAction";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
@@ -41,6 +42,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitDropStashBySha: vi.fn(),
   gitOpAbort: vi.fn(),
+  gitOpAbortLosses: vi.fn(),
   gitOpContinue: vi.fn(),
   gitOpState: vi.fn(),
   gitStashCount: vi.fn(),
@@ -86,6 +88,7 @@ beforeEach(() => {
   success = vi.spyOn(toast, "success");
   warning = vi.spyOn(toast, "warning");
   vi.mocked(gitStashCount).mockResolvedValue(0);
+  vi.mocked(gitOpAbortLosses).mockResolvedValue({ paths: [], keep: "nothing" });
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ repoPath: REPO });
 });
@@ -620,7 +623,7 @@ it("a failure in the repository left spares a claim whose own Continue has settl
 
 describe("an Abort still running when the user leaves", () => {
   async function leaveMidAbort() {
-    let settle!: () => void;
+    let settle!: (unseen: OpAbortLosses | null) => void;
     let fail!: (e: unknown) => void;
     vi.mocked(gitOpAbort).mockImplementationOnce(
       () =>
@@ -635,13 +638,14 @@ describe("an Abort still running when the user leaves", () => {
     await banner.user.click(
       screen.getByRole("button", { name: "Abort cherry-pick" }),
     );
-    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "cherry-pick");
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "cherry-pick", []);
     banner.show(REPO_B);
     await promptGone();
     await heldButtons(false);
     return {
       ...banner,
-      settle: () => act(async () => settle()),
+      settle: (unseen: OpAbortLosses | null = null) =>
+        act(async () => settle(unseen)),
       fail: (e: unknown) => act(async () => fail(e)),
     };
   }
@@ -672,7 +676,9 @@ describe("an Abort still running when the user leaves", () => {
       confirm.click();
       confirm.click();
     });
-    await waitFor(() => expect(confirm).toBeDisabled());
+    await waitFor(() =>
+      expect(confirm).toHaveAttribute("aria-disabled", "true"),
+    );
     expect(gitOpAbort).toHaveBeenCalledTimes(1);
   });
 
@@ -681,7 +687,7 @@ describe("an Abort still running when the user leaves", () => {
     show(REPO);
     await prompt();
     const confirm = screen.getByRole("button", { name: /Abort cherry-pick/ });
-    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveAttribute("aria-disabled", "true");
     expect(confirm.querySelector("svg")).not.toBeNull();
     await heldButtons(true);
     await settle();
@@ -689,6 +695,48 @@ describe("an Abort still running when the user leaves", () => {
     expect(success.mock.calls).toEqual([["Aborted the cherry-pick"]]);
     await heldButtons(false);
   });
+
+  const NEW_NAMES: OpAbortLosses = { paths: ["new.ts"], keep: "unstage" };
+  /** The state of the operation as the next read finds it. */
+  const reread = async (op: RepoOp | null) => {
+    opIs(op);
+    await act(() =>
+      bannerClient.invalidateQueries({
+        queryKey: opStateOptions(REPO).queryKey,
+      }),
+    );
+  };
+
+  it("asks again over new names on the way back, while the operation runs", async () => {
+    const { show, settle } = await leaveMidAbort();
+    await settle(NEW_NAMES);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    show(REPO);
+    expect(await prompt()).toHaveTextContent("new.ts");
+    expect(success).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["before the user is back", true],
+    ["while the answer is still out", false],
+  ])(
+    "keeps no question for the next operation when its own ended %s",
+    async (_, isEarly) => {
+      const { show, settle, user } = await leaveMidAbort();
+      if (isEarly) await settle(NEW_NAMES);
+      show(REPO);
+      await prompt();
+      if (!isEarly) await user.keyboard("{Escape}");
+      await reread(null);
+      await promptGone();
+      if (!isEarly) await settle(NEW_NAMES);
+      await reread("cherry-pick");
+      await waitFor(() => expect(abortButton()).toBeInTheDocument());
+      // Outlasts the frames a dialog takes to open.
+      await act(() => new Promise((r) => setTimeout(r, 100)));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
 
   it("names its repository when it fails", async () => {
     const error = { kind: "command", message: "boom" };

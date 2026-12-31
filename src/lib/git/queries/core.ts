@@ -9,7 +9,7 @@ import type { FindingsLimits } from "@/lib/stores/ui";
 import { COLD_START_NO_GIT } from "@/lib/test-mode";
 import * as api from "../api";
 import { repoIdentityQueryOptions } from "../repo-identity-query";
-import type { RemoteLens } from "../types";
+import type { RemoteLens, RepoOp } from "../types";
 import { projectItemsRepoKey } from "./board-writes";
 import {
   STAR_HISTORY_SEGMENTS,
@@ -76,6 +76,8 @@ export const repoKeys = {
   all: (repo: string) => ["repo", repo] as const,
   status: (repo: string) => ["repo", repo, "status"] as const,
   opState: (repo: string) => ["repo", repo, "op-state"] as const,
+  opAbortLosses: (repo: string, op: RepoOp) =>
+    ["repo", repo, "op-abort-losses", op] as const,
   branches: (repo: string) => ["repo", repo, "branches"] as const,
   diff: (repo: string, file: string, staged: boolean) =>
     ["repo", repo, "diff", file, staged] as const,
