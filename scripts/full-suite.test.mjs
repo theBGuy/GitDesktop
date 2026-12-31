@@ -53,6 +53,8 @@ import {
   probeResult,
   readSidecar,
   realGitBinDir,
+  renameOver,
+  renameOverAsync,
   runUnderLock,
   rustStepEnv,
   sidecarPath,
@@ -228,11 +230,13 @@ function caseDir(name) {
   return mkdtempSync(join(root, `${name}-`));
 }
 
+/** `what` may be a function, read only at the timeout. */
 async function waitFor(predicate, what, timeoutMs = BOUND_MS) {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() > deadline) {
-      throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+      const text = typeof what === "function" ? what() : what;
+      throw new Error(`timed out after ${timeoutMs} ms waiting for ${text}`);
     }
     await new Promise((done) => setTimeout(done, 10));
   }
@@ -559,12 +563,15 @@ test("B4 real processes: a killed holder's child blocks the next run on POSIX an
     sidecarDir: dir,
     pollMs: 20,
   });
-  await waitFor(() => acquiredPort(holder.err) !== null, "the holder's port");
+  await waitFor(
+    () => acquiredPort(holder.err) !== null,
+    () => `the holder's port; the holder printed: ${holder.err}`,
+  );
   const port = acquiredPort(holder.err);
   const file = sidecarPath(port, dir);
   await waitFor(
     () => Number.isInteger(readSidecar(file)?.childPid),
-    `the sleeper pid in ${file}`,
+    () => `the sleeper pid in ${file}; the holder printed: ${holder.err}`,
   );
   const sleeperPid = watchPid(await childPidFrom(file));
   const contender = startHarness({
@@ -2284,8 +2291,8 @@ test("B35 the default file checks refuse a directory named git.exe", {
   assert.equal("env" in seams.calls.runs[0].steps[0], false);
 });
 
-const refusalOf = (sidecarFile) =>
-  `full-suite: could not write sidecar ${sidecarFile} (EEXIST)`;
+const refusalOf = (sidecarFile, code = "EEXIST") =>
+  `full-suite: could not write sidecar ${sidecarFile} (${code})`;
 
 test("B38 an entry planted at the sidecar's temp path is neither written through nor removed", async () => {
   const dir = caseDir("b38");
@@ -2450,6 +2457,193 @@ test("B43 each default temp name is a fresh 16-hex suffix", async () => {
   assert.equal(names.length, 2);
   for (const name of names) assert.match(name, /^\.[0-9a-f]{16}\.tmp$/);
   assert.notEqual(names[0], names[1]);
+});
+
+const failWith = (code) => {
+  throw Object.assign(new Error(code), { code });
+};
+
+/**
+ * Runs `body` while a rename onto `target` fails with the code `refuse(from)`
+ * answers, or goes through when it answers none.
+ */
+async function withRenameRefused(target, refuse, body) {
+  const realRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    const code = to === target ? refuse(from) : null;
+    if (code) failWith(code);
+    return realRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await body();
+  } finally {
+    fs.renameSync = realRename;
+    syncBuiltinESMExports();
+  }
+}
+
+test("B70 a rename win32 refuses once is tried again, and the record names the child", async () => {
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const dir = caseDir("b70");
+    const sidecarFile = join(dir, "run.json");
+    const lines = [];
+    // Keyed on the temp, not on a count: a real refusal may add a try.
+    const refused = new Set();
+    const once = (from) => {
+      if (refused.has(from)) return null;
+      refused.add(from);
+      return code;
+    };
+    await withRenameRefused(sidecarFile, once, async () => {
+      const held = await acquireLock({
+        port: 0,
+        sidecarFile,
+        record: holderRecord(),
+        platform: "win32",
+        log: (line) => lines.push(line),
+      });
+      assert.equal(readSidecar(sidecarFile)?.childPid, null, code);
+      held.setChild(777);
+      assert.equal(readSidecar(sidecarFile)?.childPid, 777, code);
+      assert.deepEqual(readdirSync(dir), ["run.json"], code);
+      await held.release();
+    });
+    assert.equal(refused.size, 2, code);
+    assert.equal(lines.length, 1, lines.join("\n"));
+    assert.match(lines[0], /^full-suite: lock acquired for rust /);
+  }
+});
+
+test("B71 a rename win32 keeps refusing ends within its bound: one line, no temp file", async () => {
+  const waits = [];
+  const refusals = [];
+  assert.throws(
+    () =>
+      renameOver("from", "to", {
+        platform: "win32",
+        rename: () => {
+          refusals.push(Object.assign(new Error("refused"), { code: "EPERM" }));
+          throw refusals.at(-1);
+        },
+        wait: (ms) => waits.push(ms),
+      }),
+    (err) => err === refusals.at(-1) && refusals.length === waits.length + 1,
+  );
+  const awaited = [];
+  await assert.rejects(
+    renameOverAsync("from", "to", {
+      platform: "win32",
+      rename: () => failWith("EPERM"),
+      sleep: async (ms) => awaited.push(ms),
+    }),
+    { code: "EPERM" },
+  );
+  assert.deepEqual(awaited, waits);
+  const bound = waits.reduce((sum, ms) => sum + ms, 0);
+  // Quick to try again, longer than any refusal measured with one reader (see
+  // RENAME_WAITS_MS), and short enough to block a run's start unnoticed.
+  assert.ok(
+    waits[0] <= 20 && bound >= 500 && bound <= 1000,
+    `waits ${waits.join(", ")}`,
+  );
+
+  const dir = caseDir("b71");
+  const sidecarFile = join(dir, "run.json");
+  const lines = [];
+  const held = await acquireLock({
+    port: 0,
+    sidecarFile,
+    record: holderRecord(),
+    platform: "win32",
+    log: (line) => lines.push(line),
+  });
+  const before = readFileSync(sidecarFile, "utf8");
+  let tries = 0;
+  const always = () => {
+    tries += 1;
+    return "EPERM";
+  };
+  const started = performance.now();
+  await withRenameRefused(sidecarFile, always, async () => held.setChild(777));
+  const took = performance.now() - started;
+  assert.equal(tries, waits.length + 1);
+  // The waits are real. No upper limit on the clock: a busy machine
+  // stretches it, and the tries above already hold the bound.
+  assert.ok(took >= bound * 0.9, `${took} ms`);
+  assert.deepEqual(lines.slice(1), [refusalOf(sidecarFile, "EPERM")]);
+  assert.deepEqual(readdirSync(dir), ["run.json"]);
+  assert.equal(readFileSync(sidecarFile, "utf8"), before);
+  await held.release();
+});
+
+test("B72 no other platform and no other error is tried again", async () => {
+  for (const [platform, code] of [
+    ["linux", "EPERM"],
+    ["linux", "EBUSY"],
+    ["darwin", "EACCES"],
+    ["win32", "ENOENT"],
+    ["win32", "ENOSPC"],
+  ]) {
+    const label = `${platform} ${code}`;
+    const dir = caseDir("b72");
+    const sidecarFile = join(dir, "run.json");
+    const lines = [];
+    let tries = 0;
+    const always = () => {
+      tries += 1;
+      return code;
+    };
+    await withRenameRefused(sidecarFile, always, async () => {
+      const held = await acquireLock({
+        port: 0,
+        sidecarFile,
+        record: holderRecord(),
+        platform,
+        log: (line) => lines.push(line),
+      });
+      assert.equal(tries, 1, label);
+      held.setChild(777);
+      assert.equal(tries, 2, label);
+      await held.release();
+    });
+    const refusal = refusalOf(sidecarFile, code);
+    assert.equal(lines.filter((line) => line === refusal).length, 2, label);
+    assert.deepEqual(readdirSync(dir), [], label);
+  }
+});
+
+test("B73 a stop that arrives just before a step keeps it from starting", async () => {
+  const step = (suite) => ({ suite, file: NODE, args: ["-e", ""] });
+  for (const [after, exited] of [
+    ["lock acquired", []],
+    ["rust exited 0", ["rust"]],
+  ]) {
+    const lines = [];
+    let stops = 0;
+    const code = await runUnderLock({
+      steps: [step("rust"), step("vitest")],
+      suite: "all",
+      cwd: tmpdir(),
+      port: 0,
+      sidecarDir: caseDir("b73"),
+      log: (line) => {
+        lines.push(line);
+        if (!line.includes(after)) return;
+        // The run's own listener, called directly: an emitted signal would
+        // also reach any listener the test runner has.
+        setImmediate(() => {
+          stops += 1;
+          process.listeners("SIGTERM").at(-1)("SIGTERM");
+        });
+      },
+    });
+    assert.equal(stops, 1, after);
+    assert.equal(code, 1, after);
+    // A step that starts always logs its exit.
+    const suites = lines.map((line) => /: (\w+) exited /.exec(line)?.[1]);
+    assert.deepEqual(suites.filter(Boolean), exited, after);
+  }
 });
 
 const OWN_UID = 4100;
