@@ -1,5 +1,6 @@
 //! A turn from its message to its checkpoint.
 
+use super::events::is_taken_back;
 use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
@@ -63,6 +64,7 @@ impl<H: Host> Actor<H> {
             outcome: None,
             error: None,
             withheld: None,
+            outlived_others: false,
             items: Vec::new(),
             usage: None,
             cost_usd: None,
@@ -484,7 +486,10 @@ impl<H: Host> Actor<H> {
                 self.found(&turn_id, guarded);
                 self.took_before(&turn_id, before)?;
                 match (ready, &mut self.turn) {
-                    (Ok(ready), Some(turn)) => {
+                    (Ok(mut ready), Some(turn)) => {
+                        // The agent can have gone to another one since the job took its copy. A
+                        // model picked meanwhile isn't in `has`: it is for the next turn.
+                        ready.settings.model = turn.has.model().to_string();
                         let (keeps, cwd) = (ready.keeps_memory, ready.settings.cwd.clone());
                         turn.ready = Some(ready);
                         self.bring_memory(&turn_id, keeps, &cwd)?;
@@ -530,6 +535,7 @@ impl<H: Host> Actor<H> {
             turn_id: turn_id.to_string(),
             native_id: None,
             before: Some(before.clone()),
+            outlived_others: None,
         })?;
         let workspace = &self.session.record.workspace;
         if workspace.mode != WorkspaceMode::Checkout || !workspace.base.is_empty() {
@@ -739,6 +745,8 @@ impl<H: Host> Actor<H> {
             self.cli_has = Some(has);
         }
         self.events = Some(events);
+        self.switched = None;
+        self.did.clear();
         self.seen.clear();
         self.waited.clear();
         let settings = ready.settings.clone();
@@ -837,7 +845,8 @@ impl<H: Host> Actor<H> {
                 ..record.clone()
             };
             let asks = &ready.parent_asks;
-            self.host.digest(&told_of, &earlier, told, asks)
+            // The record can name another one by now, picked for the next message.
+            self.host.digest(&told_of, self.agent, &earlier, told, asks)
         };
         let running = self.turn_record(&id);
         let current = running.map_or((record.access, record.research_style), |turn| {
@@ -911,6 +920,7 @@ impl<H: Host> Actor<H> {
         if turn.sent || turn.on_its_way {
             self.undecided = Some(Undecided {
                 id: turn.id.clone(),
+                runs_as: new_id(),
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
@@ -939,6 +949,7 @@ impl<H: Host> Actor<H> {
         };
         let Undecided {
             id,
+            runs_as: new,
             prompt,
             sent_at,
             by_goal,
@@ -950,7 +961,6 @@ impl<H: Host> Actor<H> {
         };
         // One id for both places, so that a crash between the two lines can't send it twice.
         // The user may have changed it in the queue meanwhile: that is another message then.
-        let new = new_id();
         let mut queue = self.session.queue.clone();
         let mut entries = queue.iter_mut();
         let entry = entries.find(|q| q.id == id && q.prompt == prompt);
@@ -1055,6 +1065,22 @@ impl<H: Host> Actor<H> {
 
     /// Ends the running turn, exactly once: its items, `turnEnded`, then its checkpoint.
     pub(super) fn finish(&mut self, end: End) -> AppResult<()> {
+        let did = std::mem::take(&mut self.did);
+        let withheld = self.turn.as_ref().and_then(|turn| turn.withheld);
+        let is_flagged = withheld == Some(Withheld::Flagged);
+        for event in did {
+            match event {
+                DriverEvent::Item { item } if is_flagged || is_taken_back(&item) => {
+                    self.on_item(item)?;
+                }
+                DriverEvent::SteerRead { item_id } if is_flagged => {
+                    self.read_in_turn(&[item_id])?;
+                }
+                _ => {}
+            }
+        }
+        // `drop_events` can have found a mark just before this.
+        self.log_mark()?;
         let Some(mut turn) = self.turn.take() else {
             return Ok(());
         };
@@ -1069,6 +1095,8 @@ impl<H: Host> Actor<H> {
         end.withheld = turn.withheld;
         let outcome = end.outcome;
         self.last_end = Some(outcome);
+        // Before the connections below close, which ends what runs there.
+        let is_alone = !self.has_background();
 
         // First: they are no work of the CLI's that goes on after the turn.
         self.end_others()?;
@@ -1091,8 +1119,10 @@ impl<H: Host> Actor<H> {
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
         self.log_meter(&turn.id, end.cost_usd)?;
-        // However it was cut off, no agent got a message that was held back.
-        let unread = end.unread || turn.withheld.is_some();
+        // However it was cut off, no agent got a message that a hook held back, and Claude got one
+        // that its safety check stopped.
+        let unread = end.unread || turn.withheld == Some(Withheld::Hook);
+        turn.heard |= turn.withheld == Some(Withheld::Flagged);
         self.end_turn(&turn.id, end)?;
         if turn.withheld.is_some() {
             self.end_goal_with(&turn.id)?;
@@ -1144,9 +1174,12 @@ impl<H: Host> Actor<H> {
         }
         if self.has_checkpoints() {
             self.jobs.push_back(Job::Checkpoint {
-                turn_id: turn.id,
+                turn_id: turn.id.clone(),
                 leftover: false,
             });
+        }
+        if is_alone && turn.withheld == Some(Withheld::Flagged) {
+            self.forget_flagged(&turn.id);
         }
         let mut behind = self.behind.iter();
         if behind.any(|next| self.mustnt_follow(next)) {

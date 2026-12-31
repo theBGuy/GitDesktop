@@ -300,6 +300,7 @@ impl Host for TestHost {
     fn digest(
         &self,
         _: &SessionRecord,
+        _: Agent,
         _: &[Turn],
         _: Option<&str>,
         _: &[Request],

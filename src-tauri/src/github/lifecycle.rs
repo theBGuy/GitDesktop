@@ -5,8 +5,10 @@
 use serde_json::json;
 
 use crate::error::{AppError, AppResult};
-use crate::github::repo_meta::{invalidate_all_repo_meta_after, invalidate_repo_meta_after};
+use crate::forge::LandedWrite;
+use crate::github::repo_meta::transfer_destination;
 use crate::github::runner::{run_gh, run_gh_input, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 
 /// A GitHub user/org login: alphanumerics + single hyphens, ≤39 chars.
 fn validate_owner(login: &str) -> AppResult<()> {
@@ -44,25 +46,24 @@ fn validate_repo_name(name: &str) -> AppResult<()> {
 pub async fn gh_repo_set_archived(repo_path: String, archived: bool) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = json!({ "archived": archived });
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -75,25 +76,24 @@ pub async fn gh_repo_rename(repo_path: String, new_name: String) -> AppResult<()
     validate_repo_name(new_name)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = json!({ "name": new_name });
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -108,25 +108,24 @@ pub async fn gh_repo_set_visibility(repo_path: String, visibility: String) -> Ap
     }
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = json!({ "visibility": visibility });
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -148,33 +147,31 @@ pub async fn gh_repo_transfer(
     if let Some(name) = new_name {
         body["new_name"] = json!(name);
     }
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/transfer"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
-    )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    if let Some((_, current_name)) = slug.split_once('/') {
+    let destination = slug.split_once('/').and_then(|(_, current_name)| {
         let name = new_name.unwrap_or(current_name);
-        if let Some(destination) =
-            crate::github::repo_meta::transfer_destination(&format!("{new_owner}/{name}"))
-        {
-            invalidate_repo_meta_after(&destination, &result);
-        }
-    }
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
+        transfer_destination(&format!("{new_owner}/{name}"))
     });
-    result?;
+    gh_write(
+        Evict::Moved {
+            from: &slug,
+            to: destination.as_deref(),
+        },
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/transfer"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
+    )
+    .await?;
     Ok(())
 }
 
@@ -185,16 +182,15 @@ pub async fn gh_repo_transfer(
 /// would resolve to — and delete — the PARENT repo (see `gh_repo_set_archived`).
 pub async fn gh_repo_delete(repo_path: String) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let result = run_gh(
-        Some(&repo_path),
-        &["api", "--method", "DELETE", &format!("repos/{slug}")],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::AllRepos,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["api", "--method", "DELETE", &format!("repos/{slug}")],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_all_repo_meta_after(&result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }

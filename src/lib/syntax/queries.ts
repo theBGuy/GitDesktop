@@ -6,6 +6,7 @@ import {
   EMPTY_SYNTAX,
   loadSharedSyntax,
   mergeSyntax,
+  type SyntaxChange,
   type SyntaxConfig,
   saveSharedSyntax,
 } from "./store";
@@ -25,10 +26,17 @@ export function useSharedSyntax(repo: string | null) {
   });
 }
 
+/** Makes one change to the repo's shared config. The scope runs these writes one
+ *  after another, whichever instance of the hook started them. */
 export function useSaveSharedSyntax(repo: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (config: SyntaxConfig) => saveSharedSyntax(repo, config),
+    // Detaches a running write when the repository changes. Without it that write
+    // would take the new repository's scope, and another instance's write that
+    // waits for it would never run.
+    mutationKey: ["syntax-shared-save", repo],
+    scope: { id: `syntax-shared-save:${repo}` },
+    mutationFn: (change: SyntaxChange) => saveSharedSyntax(repo, change),
     // Local file write — never park it offline.
     networkMode: "always",
     onSettled: () =>

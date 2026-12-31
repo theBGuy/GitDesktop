@@ -44,12 +44,13 @@ export const prepareContainerSandbox = (
 /** The state of a repo's per-repo custom agent image, built from its
  *  `.gitdesktop/agent.Dockerfile` (layered on the managed base). */
 export interface CustomImageStatus {
-  /** "none" (no Dockerfile), "invalid" (bad FROM), "needsBuild", or "built". */
+  /** "none" (no Dockerfile), "invalid" (one that can't be used), "needsBuild",
+   *  or "built". */
   state: "none" | "invalid" | "needsBuild" | "built";
   /** The Dockerfile's contents, for the review affordance (present for every state
-   *  except "none"). */
+   *  except "none" and an "invalid" one that couldn't be read). */
   dockerfile: string | null;
-  /** Why the Dockerfile was rejected — only set for "invalid". */
+  /** Why the Dockerfile can't be used — only set for "invalid". */
   error: string | null;
 }
 

@@ -15,7 +15,7 @@ use super::super::contract::{Access, Permission};
 use super::super::driver::{DriverSink, Launch, TurnSettings};
 use super::mapper::Mapper;
 use super::process::Wire;
-use super::protocol::{auto_models, question_args, supports_live, version_of};
+use super::protocol::{auto_models, is_listed, question_args, supports_live, version_of};
 use super::{setup, INITIALIZE_LIMIT};
 
 #[cfg(test)]
@@ -38,6 +38,9 @@ enum Look {
 static LOOKS: Mutex<BTreeMap<Numbers, Look>> = Mutex::new(BTreeMap::new());
 /// The names that open connections gave, by version too. None is taken away while the app runs.
 static NAMED: Mutex<BTreeMap<Numbers, Vec<String>>> = Mutex::new(BTreeMap::new());
+/// The models that Claude said yes to at Auto, although its list doesn't name them. Each open
+/// asks again for its own model, so these only say what to offer.
+static CONFIRMED: Mutex<BTreeMap<Numbers, Vec<String>>> = Mutex::new(BTreeMap::new());
 /// Tells whoever waits that a look is over.
 static NEWS: Notify = Notify::const_new();
 
@@ -101,7 +104,11 @@ impl Auto {
     pub fn known_to(asker: Asker, version: &str) -> Self {
         let numbers = version_of(version);
         let look = numbers.and_then(|numbers| look_at(numbers, Instant::now()));
-        let named = numbers.map(named).unwrap_or_default();
+        let named = numbers.map(|numbers| {
+            let confirmed = names_in(&CONFIRMED, numbers);
+            joined(names_in(&NAMED, numbers), confirmed)
+        });
+        let named = named.unwrap_or_default();
         match (look, asker) {
             (Some(Look::Answered(models)), _) => Self::For(joined(models, named)),
             (_, Asker::Engine) => Self::Unasked,
@@ -129,14 +136,47 @@ pub fn add_auto(version: &str, models: &Value) {
     let (Some(numbers), Auto::For(models)) = (version_of(version), Auto::of(models)) else {
         return;
     };
-    let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-    let known = named.entry(numbers).or_default();
-    *known = joined(std::mem::take(known), models);
+    add_names(&NAMED, numbers, models);
 }
 
-fn named(numbers: Numbers) -> Vec<String> {
-    let named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-    named.get(&numbers).cloned().unwrap_or_default()
+/// Claude said yes to this name, which its list lacks: it knows no such model without Auto. A
+/// misspelt name gets that yes too.
+pub fn confirm_auto(version: &str, model: &str) {
+    if let Some(numbers) = version_of(version) {
+        add_names(&CONFIRMED, numbers, vec![model.to_string()]);
+    }
+}
+
+/// The `models` list of a connection, and the confirmed ones that it doesn't name.
+pub fn with_confirmed(version: &str, mut models: Value) -> Value {
+    let confirmed = version_of(version).map(|numbers| names_in(&CONFIRMED, numbers));
+    for model in confirmed.into_iter().flatten() {
+        list_with_auto(&mut models, &model);
+    }
+    models
+}
+
+/// Adds a model to such a list, unless it is there already. What isn't a list stays as it is.
+pub fn list_with_auto(models: &mut Value, model: &str) {
+    if is_listed(models, model) {
+        return;
+    }
+    if let Some(entries) = models.as_array_mut() {
+        entries.push(json!({ "value": model, "supportsAutoMode": true }));
+    }
+}
+
+type Names = Mutex<BTreeMap<Numbers, Vec<String>>>;
+
+fn add_names(all: &Names, numbers: Numbers, more: Vec<String>) {
+    let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = all.entry(numbers).or_default();
+    *known = joined(std::mem::take(known), more);
+}
+
+fn names_in(all: &Names, numbers: Numbers) -> Vec<String> {
+    let all = all.lock().unwrap_or_else(PoisonError::into_inner);
+    all.get(&numbers).cloned().unwrap_or_default()
 }
 
 /// New names go behind the known ones.

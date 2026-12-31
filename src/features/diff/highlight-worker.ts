@@ -27,12 +27,12 @@
  * responds `result: null`, and the main thread falls back by itself. The
  * whole handler is wrapped so no error escapes unhandled.
  *
- * This module imports ONLY from `@git-diff-view/core` (`DiffFile`), the
- * worker-safe shiki helpers, the shared djb2/types module and the pure token
- * writer — never `@git-diff-view/react` (React in the worker chunk) or
- * `@git-diff-view/lowlight` (hljs isn't run here).
+ * This module imports ONLY from `@git-diff-view/core` (`DiffFile`,
+ * `disableCache`), the worker-safe shiki helpers, the shared types module and
+ * the pure token writer — never `@git-diff-view/react` (React in the worker
+ * chunk) or `@git-diff-view/lowlight` (hljs isn't run here).
  */
-import { DiffFile } from "@git-diff-view/core";
+import { DiffFile, disableCache } from "@git-diff-view/core";
 import { createTokenWriter } from "@/features/files/line-runs";
 import type { CustomLanguage } from "@/lib/settings/api";
 import type {
@@ -45,7 +45,6 @@ import type {
   HighlightWorkResponse,
   WorkerAsts,
 } from "./highlight-worker-shared";
-import { djb2 } from "./highlight-worker-shared";
 import {
   ensureBuiltinShikiLang,
   ensureShikiGrammars,
@@ -55,6 +54,10 @@ import {
   shikiGrammar,
   shikiLineTokens,
 } from "./shiki-highlighter";
+
+// The library skips getAST for a text it has cached, and `handle` collects the
+// trees there: with the cache on, a repeated diff would answer with none.
+disableCache();
 
 /**
  * Load the Shiki grammar this file needs into the worker's own engine. The
@@ -115,21 +118,17 @@ export async function handle(
   // File.doSyntax (core composeSyntax) — no build*/getBundle needed.
   // The same hunk-scoped highlighter the sync path uses (no line cap, gap
   // isolation), so a deep hunk gets the same tokens on either path; the
-  // request's own char ceiling (WORKER_MAX_CHARS) is the work bound.
+  // request's own char ceiling (WORKER_MAX_CHARS) bounds the patch, not the
+  // padded texts the library builds from it.
   const inner = shikiDiffHighlighter();
   const sides: HighlightAst[] = [];
-  const seen = new Set<number>();
   const capturing = {
     ...inner,
     getAST: (raw: string, fileName?: string, lang?: string) => {
       const ast = inner.getAST(raw, fileName, lang);
-      const rawHash = djb2(raw);
-      // Dedupe by hash: an unchanged side (identical old/new content) tokenizes
-      // to the same AST, so store it once.
-      if (!seen.has(rawHash)) {
-        seen.add(rawHash);
-        sides.push({ rawHash, ast });
-      }
+      // An unchanged side (identical old/new content) tokenizes to the same AST,
+      // so store it once.
+      if (!sides.some((s) => s.raw === raw)) sides.push({ raw, ast });
       return ast;
     },
   };

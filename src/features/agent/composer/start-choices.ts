@@ -45,7 +45,8 @@ export function fittingFor(
 }
 
 /** What the agent can do with this model. A name counts as it is written, and blank is the
- *  agent's own choice. KEEP IN SYNC with `model_takes_auto` in `live/claude/protocol.rs`. */
+ *  agent's own choice. KEEP IN SYNC with `model_takes_auto` in `live/claude/protocol.rs`: both go
+ *  by the list alone. For a model it doesn't name, the engine takes Claude's own word as well. */
 export function forModel(
   capabilities: Capabilities,
   model: string,

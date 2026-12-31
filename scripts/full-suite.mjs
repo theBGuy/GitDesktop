@@ -722,6 +722,64 @@ export function bindPort(port) {
   });
 }
 
+const RENAME_REFUSED = new Set(["EPERM", "EACCES", "EBUSY"]);
+// 630 ms of waits. Measured refusals (Windows 10, node 24.18.1) lasted up to
+// 55 ms at full CPU load, and up to 213 ms with one reader and six spin loops
+// held to one processor (700 ms with six readers there).
+const RENAME_WAITS_MS = [10, 20, 40, 80, 160, 320];
+
+const waitSync = (ms) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+/**
+ * One try at renaming `from` over `to`: null once it is done, else the ms to
+ * wait before the next try. Win32 refuses while another process has `to` open,
+ * even only to read it, so there a refusal is tried again after each of
+ * RENAME_WAITS_MS and the last one is thrown. Every other error, and any error
+ * on another platform, is thrown at once.
+ */
+function tryRename(
+  from,
+  to,
+  tried,
+  { platform = process.platform, rename = renameSync },
+) {
+  try {
+    rename(from, to);
+    return null;
+  } catch (err) {
+    const refused = platform === "win32" && RENAME_REFUSED.has(err?.code);
+    if (!refused || tried === RENAME_WAITS_MS.length) throw err;
+    return RENAME_WAITS_MS[tried];
+  }
+}
+
+/**
+ * Renames `from` over `to` by tryRename's rule. It blocks instead of awaiting,
+ * so a release never overtakes a record write that is still being retried.
+ */
+export function renameOver(from, to, { wait = waitSync, ...options } = {}) {
+  for (let tried = 0; ; tried += 1) {
+    const ms = tryRename(from, to, tried, options);
+    if (ms === null) return;
+    wait(ms);
+  }
+}
+
+/** renameOver for async callers: a stop that arrives during a wait is handled. */
+export async function renameOverAsync(
+  from,
+  to,
+  { sleep = defaultSleep, ...options } = {},
+) {
+  for (let tried = 0; ; tried += 1) {
+    const ms = tryRename(from, to, tried, options);
+    if (ms === null) return;
+    await sleep(ms);
+  }
+}
+
 // Whole record to a temp file, then a rename over the sidecar, so a holder
 // killed mid-write never leaves a truncated record. Called only for a dir
 // acquireLock accepted (ensurePrivateDir: on POSIX a private dir this uid
@@ -734,7 +792,7 @@ export function bindPort(port) {
 // group or other write bit. The suffix is drawn inside the try, so a failed
 // draw is a failed write too: it costs the next run its child check, never
 // this run its suite.
-function writeSidecar(file, record, log, tempSuffix) {
+function writeSidecar(file, record, { log, tempSuffix, platform }) {
   let tmp = null;
   try {
     const name = `${file}.${tempSuffix()}.tmp`;
@@ -745,7 +803,7 @@ function writeSidecar(file, record, log, tempSuffix) {
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, file);
+    renameOver(tmp, file, { platform });
   } catch (err) {
     if (tmp !== null) {
       try {
@@ -892,7 +950,8 @@ export async function acquireLock({
     cwd: record.cwd,
     startedAt: new Date(now()).toISOString(),
   };
-  if (writable) writeSidecar(file, own, log, tempSuffix);
+  const writing = { log, tempSuffix, platform };
+  if (writable) writeSidecar(file, own, writing);
   const waited = Math.round((now() - waitStart) / 1000);
   log(
     `${PREFIX}lock acquired for ${own.suite} on port ${heldPort} after waiting ${waited}s`,
@@ -903,7 +962,7 @@ export async function acquireLock({
     degraded: false,
     setChild(pid) {
       if (released || !validPid(pid) || !writable) return;
-      writeSidecar(file, { ...own, childPid: pid }, log, tempSuffix);
+      writeSidecar(file, { ...own, childPid: pid }, writing);
     },
     // Sidecar first, then the port: a waiter that wins the bind must never
     // find this run's record naming a child that has already exited.
@@ -1003,6 +1062,9 @@ export async function runUnderLock({
   let ran = 0;
   try {
     for (const step of steps) {
+      // A blocking record write can hold back a signal until the step's exit
+      // arrives with it; both are handled before the next step may start.
+      await new Promise((done) => setImmediate(done));
       if (stopped) break;
       const started = now();
       const result = await new Promise((done) => {

@@ -1,14 +1,13 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import { withBlankContextSpaces } from "@/lib/git/diff-split";
-import {
-  djb2,
-  type FileTokens,
-  type FileWorkCancel,
-  type FileWorkRequest,
-  type FileWorkResponse,
-  type HighlightWorkRequest,
-  type HighlightWorkResponse,
-  type WorkerAsts,
+import type {
+  FileTokens,
+  FileWorkCancel,
+  FileWorkRequest,
+  FileWorkResponse,
+  HighlightWorkRequest,
+  HighlightWorkResponse,
+  WorkerAsts,
 } from "./highlight-worker-shared";
 
 export type { WorkerAsts } from "./highlight-worker-shared";
@@ -129,14 +128,14 @@ interface WorkerHighlightArgs {
 // interim paint.
 const WORKER_MAX_CHARS = 1_500_000;
 
-function signatureOf(args: WorkerHighlightArgs): string {
-  // Fold `content` into the signature too: the whole-file old/new text shapes
-  // the worker request (it's what gets tokenized), so a content change on the
-  // same path/length must re-request. Content is ≤100KB/side (the content-mode
-  // budget), so the extra hashing is negligible. Empty-string forms when null.
-  const old = args.content?.old ?? "";
-  const nw = args.content?.new ?? "";
-  return `${args.filePath}|${args.lang}|${args.text.length}|${djb2(args.text)}|${old.length}|${djb2(old)}|${nw.length}|${djb2(nw)}`;
+/** What an answer was made for. The texts themselves, never a hash of them: the
+ *  view draws the answer's own text, and two texts can share a hash. */
+interface WorkerInputs {
+  filePath: string;
+  lang: string;
+  text: string;
+  oldText: string;
+  newText: string;
 }
 
 /**
@@ -150,28 +149,39 @@ function signatureOf(args: WorkerHighlightArgs): string {
 export function useWorkerHighlight(
   args: WorkerHighlightArgs,
 ): WorkerAsts | null {
+  const { filePath, lang, text } = args;
   // The size ceiling is enforced here, once, folded into engagement.
-  const engaged =
-    args.enabled && !!args.lang && args.text.length <= WORKER_MAX_CHARS;
-  const signature = engaged ? signatureOf(args) : null;
+  const engaged = args.enabled && !!lang && text.length <= WORKER_MAX_CHARS;
+  // The whole files shape the request too (they're what gets tokenized). The
+  // renderer takes a null side as an empty one.
+  const oldText = args.content?.old ?? "";
+  const newText = args.content?.new ?? "";
 
-  const [result, setResult] = useState<{
-    signature: string;
-    asts: WorkerAsts;
-  } | null>(null);
+  const [result, setResult] = useState<
+    (WorkerInputs & { asts: WorkerAsts }) | null
+  >(null);
+  const asts =
+    engaged &&
+    result !== null &&
+    result.filePath === filePath &&
+    result.lang === lang &&
+    result.text === text &&
+    result.oldText === oldText &&
+    result.newText === newText
+      ? result.asts
+      : null;
 
-  // Post the request for `sig` off the render path. An effect event reads the
-  // LATEST `args`/`result` without making them reactive — the effect below
-  // re-fires only when the signature (which digests every request-shaping
-  // input: path / lang / text + content hashes) or engagement changes, never on
-  // unrelated arg identity churn. The app theme is deliberately absent — token
-  // colors are CSS variables, so a toggle must NOT re-request (that cost a full
-  // rebuild through an unhighlighted flash). Returns the request id for the
+  // Post the request for `inputs` off the render path. An effect event reads the
+  // LATEST `args`/`asts` without making them reactive — the effect below
+  // re-fires only when an input or engagement changes, never on unrelated arg
+  // identity churn. The app theme is deliberately absent — token colors are CSS
+  // variables, so a toggle must NOT re-request (that cost a full rebuild
+  // through an unhighlighted flash). Returns the request id for the
   // effect's cleanup to disarm, or null when nothing was posted (result
   // already in hand, or the worker is unavailable → interim paint).
-  const postRequest = useEffectEvent((sig: string): number | null => {
+  const postRequest = useEffectEvent((inputs: WorkerInputs): number | null => {
     // Already have this exact result — don't re-post.
-    if (result?.signature === sig) return null;
+    if (asts) return null;
 
     const w = getWorker();
     if (!w) return null; // unavailable → keeps interim paint
@@ -179,12 +189,11 @@ export function useWorkerHighlight(
     const id = mintRequestId();
     const req: HighlightWorkRequest = {
       id,
-      filePath: args.filePath,
-      // `engaged` (checked by the caller) already gated on lang being non-null.
-      lang: args.lang as string,
+      filePath: inputs.filePath,
+      lang: inputs.lang,
       // The renderer's own input (createDiffFile), so the worker parses what the
-      // view draws and its side hashes match; the signature keys on the raw text.
-      hunkText: withBlankContextSpaces(args.text),
+      // view draws and its side texts match; `inputs` keeps the text as it came.
+      hunkText: withBlankContextSpaces(inputs.text),
       content: args.content,
       tmGrammar: args.tmGrammar,
     };
@@ -193,22 +202,22 @@ export function useWorkerHighlight(
       // cleanup (onmessage and the crash-drain both go through the map), so
       // reaching here means this response is for the request we last sent. A
       // null result (tokenize failure) leaves the interim paint.
-      if (res.result) setResult({ signature: sig, asts: res.result });
+      if (res.result) setResult({ ...inputs, asts: res.result });
     });
     w.postMessage(req);
     return id;
   });
 
   useEffect(() => {
-    if (!engaged || signature === null) return;
-    const id = postRequest(signature);
+    if (!engaged) return;
+    const id = postRequest({ filePath, lang, text, oldText, newText });
     if (id === null) return;
     return () => {
       // Disarm the pending handler so a late reply for a superseded/unmounted
       // request is dropped by the onmessage map lookup (and the map doesn't leak).
       handlers.delete(id);
     };
-  }, [engaged, signature]);
+  }, [engaged, filePath, lang, text, oldText, newText]);
 
-  return result?.signature === signature ? result.asts : null;
+  return asts;
 }

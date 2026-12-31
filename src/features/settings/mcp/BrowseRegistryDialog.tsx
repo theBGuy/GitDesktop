@@ -406,9 +406,13 @@ export function BrowseRegistryDialog({
                 const stat = repo
                   ? statByRepo.get(repoKey(repo.owner, repo.name))
                   : undefined;
-                const installs = c.npmPackage
-                  ? npmInstalls?.[c.npmPackage]
-                  : undefined;
+                // Own entries only: a package can be named "constructor".
+                const installs =
+                  c.npmPackage &&
+                  npmInstalls &&
+                  Object.hasOwn(npmInstalls, c.npmPackage)
+                    ? npmInstalls[c.npmPackage]
+                    : undefined;
                 const deprecated = c.status !== "active";
                 const isOpen = expanded.has(c.registryName);
                 const entries = entriesFor(c.server);

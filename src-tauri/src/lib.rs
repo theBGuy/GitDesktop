@@ -445,6 +445,7 @@ pub fn run() {
             git::ops::git_rebase_onto,
             git::ops::git_op_state,
             git::ops::git_op_abort,
+            git::abort_losses::git_op_abort_losses,
             git::ops::git_op_continue,
             git::ops::git_merge_local_pr,
             git::ops::git_local_pr_head_tip,

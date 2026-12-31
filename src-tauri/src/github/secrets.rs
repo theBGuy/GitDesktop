@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::forge::session::{classify_gh_failure, GhFailure};
+use crate::forge::LandedWrite;
 use crate::github::runner::{run_gh, run_gh_input, run_gh_raw, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 
 #[derive(Serialize, Deserialize)]
@@ -181,11 +183,12 @@ pub async fn gh_secret_set(
         args.push("--env");
         args.push(env);
     }
-    run_gh_input(Some(&repo_path), &args, &value, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(Some(&repo_path), &args, &value, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -213,11 +216,12 @@ pub async fn gh_secret_delete(
         args.push("--env");
         args.push(env);
     }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -266,11 +270,12 @@ pub async fn gh_variable_set(
         args.push("--env");
         args.push(env);
     }
-    run_gh_input(Some(&repo_path), &args, &value, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(Some(&repo_path), &args, &value, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -287,11 +292,12 @@ pub async fn gh_variable_delete(
         args.push("--env");
         args.push(env);
     }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 

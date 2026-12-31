@@ -364,7 +364,7 @@ async fn run_gh_raw_resolved_with(
     gate: &'static Mutex<RateGate>,
     epoch: u64,
 ) -> AppResult<GhOutput> {
-    run_gh_gated(gh, gh_host, args, gate, epoch, || {
+    run_gh_gated(gh, gh_host, args, gate, epoch, None, || {
         spawn_gh_resolved(
             gh,
             repo_path.map(std::path::Path::new),
@@ -392,20 +392,27 @@ pub(crate) async fn run_gh_raw_in_dir(
     let gh_host = gh_host_for_repo(repo_path).await;
     let host = gh_host.as_deref();
     let epoch = gh_auth_epoch();
-    run_gh_gated(&gh, host, args, rate_gate(), epoch, || {
+    run_gh_gated(&gh, host, args, rate_gate(), epoch, Some(input), || {
         spawn_gh_resolved(&gh, Some(cwd), host, args, Some(input), timeout)
     })
     .await
 }
 
+/// Where every runner reaches gh: the write check, then the rate-limit hold, then `spawn`.
+/// `input` is the stdin text `spawn` sends, which can carry a GraphQL call's query.
 async fn run_gh_gated<F: std::future::Future<Output = AppResult<GhOutput>>>(
     gh: &std::path::Path,
     gh_host: Option<&str>,
     args: &[&str],
     gate: &'static Mutex<RateGate>,
     epoch: u64,
+    input: Option<&str>,
     spawn: impl FnOnce() -> F,
 ) -> AppResult<GhOutput> {
+    #[cfg(any(debug_assertions, test))]
+    crate::github::write::refuse_outside_entry(args, input)?;
+    #[cfg(not(any(debug_assertions, test)))]
+    let _ = input;
     let generation = gate.lock().unwrap_or_else(|p| p.into_inner()).generation;
     if let Some(held) = gate_before(gate, gh, gh_host, args, epoch) {
         return Ok(held);
@@ -615,7 +622,7 @@ pub async fn run_gh_input_raw(
     };
     let host = gh_host.as_deref();
     let epoch = gh_auth_epoch();
-    run_gh_gated(&gh, host, args, rate_gate(), epoch, || {
+    run_gh_gated(&gh, host, args, rate_gate(), epoch, Some(input), || {
         spawn_gh_resolved(
             &gh,
             repo_path.map(std::path::Path::new),
@@ -741,63 +748,90 @@ fn body_cache_put(
     cache.insert(key, entry);
 }
 
+/// One word of a `gh api` command line as gh's own flag parser reads it: a flag by its long
+/// name with its value, or an operand (no flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ApiWord<'a> {
+    pub(super) flag: Option<&'a str>,
+    /// "" where the flag has none, and for a short flag that takes none.
+    pub(super) value: &'a str,
+}
+
+/// The words after `api`. A short flag this crate has no use for is left out.
+pub(super) fn api_words<'a>(args: &[&'a str]) -> Vec<ApiWord<'a>> {
+    let mut words = Vec::new();
+    let mut only_operands = false;
+    let mut args = args.iter().skip(1).copied();
+    while let Some(arg) = args.next() {
+        if only_operands || arg == "-" || !arg.starts_with('-') {
+            words.push(ApiWord {
+                flag: None,
+                value: arg,
+            });
+        } else if arg == "--" {
+            only_operands = true;
+        } else if arg.starts_with("--") {
+            let (flag, value) = match arg.split_once('=') {
+                Some(split) => split,
+                None if api_value_flag(arg) => (arg, args.next().unwrap_or("")),
+                None => (arg, ""),
+            };
+            words.push(ApiWord {
+                flag: Some(flag),
+                value,
+            });
+        } else {
+            let shorts = &arg[1..];
+            for (index, short) in shorts.char_indices() {
+                let flag = match short {
+                    'X' => "--method",
+                    'f' => "--raw-field",
+                    'F' => "--field",
+                    'H' => "--header",
+                    'p' => "--preview",
+                    'q' => "--jq",
+                    't' => "--template",
+                    'i' => "--include",
+                    '=' => break,
+                    _ => continue,
+                };
+                let takes_value = api_value_flag(flag);
+                // The rest of the cluster is the value, else the next word is.
+                let value = match &shorts[index + 1..] {
+                    _ if !takes_value => "",
+                    "" => args.next().unwrap_or(""),
+                    rest => rest.strip_prefix('=').unwrap_or(rest),
+                };
+                words.push(ApiWord {
+                    flag: Some(flag),
+                    value,
+                });
+                if takes_value {
+                    break;
+                }
+            }
+        }
+    }
+    words
+}
+
 pub(crate) fn bypasses(args: &[&str]) -> bool {
     let mut explicit_get = false;
     let mut fields = false;
-    let mut args = args.iter().copied();
-    while let Some(arg) = args.next() {
-        if arg.starts_with("--") {
-            let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
-            if matches!(
-                flag,
-                "--paginate"
-                    | "--jq"
-                    | "--template"
-                    | "--field"
-                    | "--input"
-                    | "--include"
-                    | "--cache"
-            ) {
-                return true;
-            }
-            let method = if arg == "--method" {
-                Some(args.next().unwrap_or(""))
-            } else {
-                arg.strip_prefix("--method=")
-            };
-            if let Some(method) = method {
-                if !method.eq_ignore_ascii_case("GET") {
+    for word in api_words(args) {
+        match word.flag {
+            Some(
+                "--paginate" | "--jq" | "--template" | "--field" | "--input" | "--include"
+                | "--cache",
+            ) => return true,
+            Some("--method") => {
+                if !word.value.eq_ignore_ascii_case("GET") {
                     return true;
                 }
                 explicit_get = true;
             }
-            fields |= flag == "--raw-field";
-        } else if let Some(shorts) = arg.strip_prefix('-') {
-            for (index, flag) in shorts.char_indices() {
-                match flag {
-                    'F' | 'q' | 't' | 'i' => return true,
-                    'X' | 'f' | 'H' | 'p' => {
-                        let rest = &shorts[index + 1..];
-                        let value = if let Some(value) = rest.strip_prefix('=') {
-                            value
-                        } else if rest.is_empty() {
-                            args.next().unwrap_or("")
-                        } else {
-                            rest
-                        };
-                        if flag == 'X' {
-                            if !value.eq_ignore_ascii_case("GET") {
-                                return true;
-                            }
-                            explicit_get = true;
-                        }
-                        fields |= flag == 'f';
-                        break;
-                    }
-                    '=' => break,
-                    _ => {}
-                }
-            }
+            Some("--raw-field") => fields = true,
+            _ => {}
         }
     }
     fields && !explicit_get
@@ -1004,7 +1038,7 @@ pub(crate) async fn run_gh_input_raw_on_host(
     let _epoch_bump = auth_epoch_guard(&GH_AUTH_EPOCH, args);
     let gh = gh_bin().await?;
     let epoch = gh_auth_epoch();
-    run_gh_gated(&gh, host, args, rate_gate(), epoch, || {
+    run_gh_gated(&gh, host, args, rate_gate(), epoch, Some(input), || {
         spawn_gh_resolved(
             &gh,
             repo_path.map(std::path::Path::new),
@@ -1690,6 +1724,8 @@ mod tests {
     use super::tree_fixture::Wrapper;
     use super::*;
     use crate::agent::ChildEnv;
+    use crate::forge::LandedWrite;
+    use crate::github::write::{gh_write, Evict};
     use crate::proc_tree::test_support::{
         remove_when_free, started_within, wait_until, Holder, Keeps, HANG_GUARD,
     };
@@ -2465,15 +2501,20 @@ mod tests {
         static GATE: OnceLock<Mutex<RateGate>> = OnceLock::new();
         let gate = GATE.get_or_init(|| Mutex::new(RateGate::default()));
         seed_rate_hold(gate, "zp-held-input.invalid");
-        let out = run_gh_gated(
-            std::path::Path::new("Z:/zp-nonexistent-gh/gh.exe"),
-            Some("zp-held-input.invalid"),
-            &["api", "repos/o/r/issues", "--input", "-"],
-            gate,
-            7,
-            || -> std::future::Ready<AppResult<GhOutput>> {
-                panic!("a held call must not invoke its spawn closure");
-            },
+        let out = gh_write(
+            Evict::Nothing,
+            LandedWrite::Changed,
+            run_gh_gated(
+                std::path::Path::new("Z:/zp-nonexistent-gh/gh.exe"),
+                Some("zp-held-input.invalid"),
+                &["api", "repos/o/r/issues", "--input", "-"],
+                gate,
+                7,
+                Some("{}"),
+                || -> std::future::Ready<AppResult<GhOutput>> {
+                    panic!("a held call must not invoke its spawn closure");
+                },
+            ),
         )
         .await
         .unwrap();
@@ -2487,17 +2528,88 @@ mod tests {
         static GATE: OnceLock<Mutex<RateGate>> = OnceLock::new();
         let gate = GATE.get_or_init(|| Mutex::new(RateGate::default()));
         seed_rate_hold(gate, "zp-held-2.invalid");
-        assert!(run_gh_raw_resolved_with(
+        let res = run_gh_raw_resolved_with(
             std::path::Path::new("Z:/zp-nonexistent-gh/gh.exe"),
             None,
             Some("zp-held-2.invalid"),
-            &["api", "graphql"],
+            &["api", "graphql", "-f", "query={viewer{login}}"],
             Duration::from_secs(1),
             gate,
             7,
         )
-        .await
-        .is_err());
+        .await;
+        assert!(matches!(res, Err(AppError::GhNotFound)), "{:?}", res.err());
+    }
+
+    /// The gate refuses a write that no entry runs, before it spawns or holds anything, and
+    /// asks a call's stdin too. A read, and a write inside the entry, get past it to a gh
+    /// that isn't there.
+    #[tokio::test]
+    async fn the_gate_refuses_a_write_outside_the_entry() {
+        static GATE: OnceLock<Mutex<RateGate>> = OnceLock::new();
+        let gate = GATE.get_or_init(|| Mutex::new(RateGate::default()));
+        let run = |args: &'static [&'static str]| {
+            run_gh_raw_resolved_with(
+                std::path::Path::new("Z:/zp-nonexistent-gh/gh.exe"),
+                None,
+                None,
+                args,
+                Duration::from_secs(1),
+                gate,
+                7,
+            )
+        };
+        const COMMENT: &[&str] = &["api", "repos/o/r/issues/1/comments", "-f", "body=a secret"];
+        const CLOSE: &[&str] = &["pr", "close", "7", "--repo", "o/r"];
+        for (args, named) in [
+            (COMMENT, "gh api POST repos/o/r/issues/1/comments"),
+            (CLOSE, "gh pr close"),
+        ] {
+            match run(args).await {
+                Err(AppError::InvalidArgument(text)) => assert_eq!(
+                    text,
+                    format!("{named}: a GitHub write has to go through github::write::gh_write")
+                ),
+                other => panic!("{args:?}: {:?}", other.err()),
+            }
+            let inside = gh_write(Evict::Nothing, LandedWrite::Changed, run(args)).await;
+            assert!(
+                matches!(inside, Err(AppError::GhNotFound)),
+                "{args:?}: {:?}",
+                inside.err()
+            );
+        }
+        let read = run(&["api", "repos/o/r"]).await;
+        assert!(
+            matches!(read, Err(AppError::GhNotFound)),
+            "{:?}",
+            read.err()
+        );
+
+        let gated = |input: Option<&'static str>| {
+            run_gh_gated(
+                std::path::Path::new("Z:/zp-nonexistent-gh/gh.exe"),
+                None,
+                &["api", "graphql", "--method", "POST", "--input", "-"],
+                gate,
+                7,
+                input,
+                || std::future::ready(Err(AppError::GhNotFound)),
+            )
+        };
+        for (input, refused) in [
+            (Some(r#"{"query":"query{viewer{login}}"}"#), false),
+            (Some(r#"{"query":"mutation{a{b}}"}"#), true),
+            (None, true),
+        ] {
+            let res = gated(input).await;
+            assert_eq!(
+                matches!(res, Err(AppError::InvalidArgument(_))),
+                refused,
+                "{input:?}: {:?}",
+                res.err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -3771,6 +3883,50 @@ mod tests {
     }
 
     #[test]
+    fn api_words_follow_ghs_own_flag_parser() {
+        let read = |args: &[&'static str]| -> Vec<(Option<&'static str>, &'static str)> {
+            api_words(args).iter().map(|w| (w.flag, w.value)).collect()
+        };
+        let method = Some("--method");
+        for (args, words) in [
+            (&["api"][..], vec![]),
+            (
+                &["api", "-X", "PUT", "e"],
+                vec![(method, "PUT"), (None, "e")],
+            ),
+            (&["api", "-XPUT", "e"], vec![(method, "PUT"), (None, "e")]),
+            (&["api", "-X=PUT", "e"], vec![(method, "PUT"), (None, "e")]),
+            (&["api", "--method=PUT"], vec![(method, "PUT")]),
+            (&["api", "--method"], vec![(method, "")]),
+            (
+                &["api", "-iX", "PUT", "e"],
+                vec![(Some("--include"), ""), (method, "PUT"), (None, "e")],
+            ),
+            (
+                &["api", "-i=true", "e"],
+                vec![(Some("--include"), ""), (None, "e")],
+            ),
+            (
+                &["api", "-f", "-XPUT"],
+                vec![(Some("--raw-field"), "-XPUT")],
+            ),
+            (&["api", "-Fa=b=c"], vec![(Some("--field"), "a=b=c")]),
+            (
+                &["api", "--paginate", "e"],
+                vec![(Some("--paginate"), ""), (None, "e")],
+            ),
+            (&["api", "--input", "-"], vec![(Some("--input"), "-")]),
+            (&["api", "-", "e"], vec![(None, "-"), (None, "e")]),
+            (
+                &["api", "--", "-XPUT", "e"],
+                vec![(None, "-XPUT"), (None, "e")],
+            ),
+        ] {
+            assert_eq!(read(args), words, "{args:?}");
+        }
+    }
+
+    #[test]
     fn conditional_etags_accept_only_quoted_ascii_tokens() {
         for (etag, valid) in [
             ("\"abc\"", true),
@@ -4320,14 +4476,14 @@ mod tests {
 
         let input = Scan::of_fn(LABEL, source, "run_gh_input_raw_on_host");
         let input_routed = |s: &Scan| -> Result<(), String> {
-            // The sixth argument is a zero-parameter, non-`move` closure that spawns.
+            // The seventh argument is a zero-parameter, non-`move` closure that spawns.
             let gate = one(s, GATE).is_some_and(|g| {
-                g.args().len() == 6
-                    && ["&gh", "host", "args", "rate_gate()", "epoch"]
+                g.args().len() == 7
+                    && ["&gh", "host", "args", "rate_gate()", "epoch", "Some(input)"]
                         .iter()
                         .enumerate()
                         .all(|(i, a)| g.arg(i).is_some_and(|x| x.is(a)))
-                    && g.arg(5).is_some_and(|c| {
+                    && g.arg(6).is_some_and(|c| {
                         c.text().starts_with("|| ") && !s.calls(SPAWN).within(&c).is_empty()
                     })
             });
@@ -4390,7 +4546,7 @@ mod tests {
         let gate_closure = input
             .calls(GATE)
             .expect_one()
-            .arg(5)
+            .arg(6)
             .unwrap_or_else(|| panic!("{}: a gate closure", input.label()))
             .src();
         // `stmt` inserted ahead of the guard statement.
@@ -4438,20 +4594,25 @@ mod tests {
                 "gate args",
             ),
             (
-                "an eager spawn",
-                with_call_arg(&input, GATE, 5, &format!("Some({spawn})")),
+                "dropped gate input",
+                with_call_arg(&input, GATE, 5, "None"),
                 "gate args",
             ),
             (
-                "a seventh gate argument",
-                with_call_arg(&input, GATE, 5, &format!("{gate_closure}, x")),
+                "an eager spawn",
+                with_call_arg(&input, GATE, 6, &format!("Some({spawn})")),
+                "gate args",
+            ),
+            (
+                "an eighth gate argument",
+                with_call_arg(&input, GATE, 6, &format!("{gate_closure}, x")),
                 "gate args",
             ),
             (
                 "a spawn outside the gate",
                 appended(
                     input.label(),
-                    &with_call_arg(&input, GATE, 5, "|| other()"),
+                    &with_call_arg(&input, GATE, 6, "|| other()"),
                     &format!("let _ = {spawn}"),
                 ),
                 "gate args",
@@ -4515,7 +4676,7 @@ mod tests {
             ),
             (
                 "a move gate closure",
-                body.replacen("epoch, || {", "epoch, move || {", 1),
+                body.replacen("Some(input), || {", "Some(input), move || {", 1),
                 "gate args",
             ),
             (
@@ -4699,6 +4860,14 @@ mod tests {
             if !spawn {
                 return Err("spawn args".into());
             }
+            let gate_input = s
+                .calls("run_gh_gated")
+                .first()
+                .and_then(|g| g.arg(5))
+                .is_some_and(|a| a.is("Some(input)"));
+            if !gate_input {
+                return Err("gate input".into());
+            }
             let host = s
                 .nodes()
                 .kind(Kind::Local)
@@ -4749,6 +4918,11 @@ mod tests {
                 "a dropped input",
                 with_call_arg(&scan, "spawn_gh_resolved", 4, "None"),
                 "spawn args",
+            ),
+            (
+                "a dropped gate input",
+                with_call_arg(&scan, "run_gh_gated", 5, "None"),
+                "gate input",
             ),
             (
                 "a seventh spawn argument",

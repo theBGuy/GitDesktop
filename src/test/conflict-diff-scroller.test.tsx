@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { type ComponentProps, createRef } from "react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitDiffView as GitDiffViewImpl } from "@/features/diff/DiffSurface";
+import { HIGHLIGHT_MAX_CHARS_HLJS } from "@/features/diff/highlight-budget";
 import { ConflictResolveView } from "@/features/repository/ConflictResolveView";
 import { aiExcludePatterns } from "@/lib/ai/ignore";
 import { getSecret, readRepoInstructions } from "@/lib/git/api";
@@ -120,27 +121,28 @@ beforeEach(() => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
+function renderResolve(path = PATH) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(settingsKeys.settings, structuredClone(DEFAULT_SETTINGS));
+  client.setQueryData(settingsKeys.secret("anthropic"), {
+    length: 14,
+    masked: "sk-tes...0000",
+  });
+  const sink = createRef<HTMLDivElement>();
+  render(
+    <QueryClientProvider client={client}>
+      <div ref={sink} tabIndex={-1} />
+      <ConflictResolveView repoPath={REPO} path={path} focusSink={sink} />
+    </QueryClientProvider>,
+  );
+}
+
 describe("the AI conflict resolution's Diff view", () => {
   it("hands the body scroller to the line anchor, one ref object across views", async () => {
     const user = userEvent.setup();
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    client.setQueryData(
-      settingsKeys.settings,
-      structuredClone(DEFAULT_SETTINGS),
-    );
-    client.setQueryData(settingsKeys.secret("anthropic"), {
-      length: 14,
-      masked: "sk-tes...0000",
-    });
-    const sink = createRef<HTMLDivElement>();
-    render(
-      <QueryClientProvider client={client}>
-        <div ref={sink} tabIndex={-1} />
-        <ConflictResolveView repoPath={REPO} path={PATH} focusSink={sink} />
-      </QueryClientProvider>,
-    );
+    renderResolve();
     await screen.findByTestId("diff-view");
     const body = document.querySelector(".min-h-0.flex-1.overflow-auto");
     expect(body).not.toBeNull();
@@ -153,5 +155,32 @@ describe("the AI conflict resolution's Diff view", () => {
     expect(seen.refs.length).toBeGreaterThan(1);
     for (const r of seen.refs) expect(r).toBe(ref);
     expect(ref?.current).toBe(body);
+  });
+});
+
+describe("the AI conflict resolution's code view", () => {
+  // The proposal is the one text here that can be this long: a side over the
+  // prompt budget blocks the view before any model call.
+  it.each([
+    ["colors a proposal at the highlight budget", 0, true],
+    ["draws one character more as plain text", 1, false],
+  ])("%s", async (_, over, colored) => {
+    const line = "// one ordinary line of code, commented out\n";
+    const size = HIGHLIGHT_MAX_CHARS_HLJS + over;
+    const text = `${line.repeat(Math.ceil(size / line.length)).slice(0, size - 2)}x\n`;
+    stream.text = text;
+    // An empty diff opens the view on the proposal itself.
+    vi.mocked(diffContents).mockResolvedValue("");
+    renderResolve("dir/a.ts");
+    // The streaming preview is a `pre` too, so wait for the one of full length.
+    const pre = await waitFor(() => {
+      const el = document.querySelector("pre");
+      expect(el?.textContent?.length).toBe(size);
+      return el as HTMLElement;
+    });
+    expect(pre.classList.contains("gd-code")).toBe(colored);
+    expect(pre.querySelector(".hljs-comment") !== null).toBe(colored);
+    // A boolean, so a failure doesn't print the whole text.
+    expect(pre.textContent === text).toBe(true);
   });
 });

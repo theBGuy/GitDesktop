@@ -534,6 +534,38 @@ describe("a chat", () => {
     expect(first).toHaveAccessibleDescription("");
   });
 
+  it("quotes nothing of a question that is held back in the title of its answer", async () => {
+    const { user } = await drawSide(
+      [A, chatRow("c", "a")],
+      [
+        session("a"),
+        chat("c", {
+          turns: [
+            turn("t1", {
+              prompt: {
+                text: "A pineapple?",
+                attachments: [],
+                comments: [],
+                context: [],
+              },
+              withheld: "flagged",
+              items: [said("Half an answer.")],
+            }),
+          ],
+        }),
+      ],
+    );
+    await openPane("c");
+    const [add] = inPane().getAllByRole("button", { name: "Add to chat" });
+    await user.click(add);
+    expect(draftOf("a").context).toEqual([
+      { type: "quote", title: "Side chat", body: "Half an answer." },
+    ]);
+    expect(add).toHaveAccessibleDescription(
+      "This is in the session's message box already.",
+    );
+  });
+
   it("is named first by its own voice", async () => {
     await drawSide(
       [A, chatRow("c", "a", { phase: "running" })],

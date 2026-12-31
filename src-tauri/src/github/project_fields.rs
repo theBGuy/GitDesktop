@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
 use crate::github::issue::repo_owner_name;
 use crate::github::pr::validate_graphql_embed;
@@ -16,6 +17,7 @@ use crate::github::project_items::AssigneeRef;
 use crate::github::runner::{
     map_scope_error, run_gh, run_gh_input, GH_NETWORK_TIMEOUT, PROJECT_READ_SCOPE,
 };
+use crate::github::write::{gh_write, Evict};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -853,17 +855,18 @@ pub async fn gh_set_item_field_values(
     }
     let args = build_field_write_args(&project_id, &item_id, &updates, &clears, issue.as_ref())?;
     let input = field_write_input(&args);
-    let out = run_gh_input(
-        Some(&repo_path),
-        &GRAPHQL_INPUT_ARGS,
-        &input,
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &GRAPHQL_INPUT_ARGS,
+            &input,
+            GH_NETWORK_TIMEOUT,
+        ),
     )
     .await
-    .map_err(|e| {
-        let landed = crate::forge::LandedWrite::Changed;
-        map_field_write_error(crate::forge::timed_out_write(e, "GitHub", landed))
-    })?;
+    .map_err(map_field_write_error)?;
     parse_field_write_response(&out.stdout_lossy())
 }
 
@@ -2794,6 +2797,8 @@ mod tests {
         let ids = vec!["PVTI_z".into(), "PVTI_a".into(), "PVTI_z".into()];
         let docs = build_bulk_field_documents("PVT_p", &ids, &field_updates()[..2], &[]).unwrap();
         let outcomes = run_bulk_documents_with(
+            Evict::Nothing,
+            LandedWrite::Changed,
             bulk_outcomes(&ids).unwrap(),
             docs,
             map_field_write_error,
@@ -2837,7 +2842,7 @@ mod tests {
             let docs =
                 build_bulk_field_documents("PVT_p", &ids, &field_updates()[..2], &[]).unwrap();
             let mut calls = 0;
-            let outcomes = run_bulk_documents_with(bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |args, input| {
+            let outcomes = run_bulk_documents_with(Evict::Nothing, LandedWrite::Changed, bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |args, input| {
                 assert_eq!(args, GRAPHQL_INPUT_ARGS);
                 assert!(input.is_some());
                 let call = calls;
@@ -2971,6 +2976,8 @@ mod tests {
         assert!(docs[0].input.as_ref().unwrap().encode_utf16().count() > 32_767);
         let mut calls = 0;
         let outcomes = run_bulk_documents_with(
+            Evict::Nothing,
+            LandedWrite::Changed,
             bulk_outcomes(&ids).unwrap(),
             docs,
             map_field_write_error,
@@ -3448,7 +3455,7 @@ mod tests {
         let docs =
             build_bulk_field_write_documents("PVT_p", &ids, &[], &["due".into()], Some(&issue))
                 .unwrap();
-        let outcomes = run_bulk_documents_with(bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |_, _| {
+        let outcomes = run_bulk_documents_with(Evict::Nothing, LandedWrite::Changed, bulk_outcomes(&ids).unwrap(), docs, map_field_write_error, |_, _| {
             let data = json!({
                 "a0":{"projectV2Item":{"id":"PVTI_a"}}, "a1":{"issue":{"id":"I_a"}},
                 "a2":{"projectV2Item":{"id":"PVTI_b"}}, "a3":null,

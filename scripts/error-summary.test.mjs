@@ -2619,7 +2619,16 @@ test("a commit git can't name an author for leads to Settings", () => {
   assert.equal(presentError(fromStderr).summary, IDENTITY_SUMMARY);
 });
 
-test("a name git can't use gets its own words", () => {
+/** What Details lists below git's text when the name it was given is no good. */
+const NAME_PLACES = `Settings changes user.name in your global Git config. Git can take a name from these instead:
+  GIT_AUTHOR_NAME and GIT_COMMITTER_NAME, set as environment variables
+  author.name and committer.name, in any Git config file
+  user.name, in this repository's own Git config or an included file
+  the author of the commit you're amending, cherry-picking or rebasing, which Git keeps
+To see what your config files hold, run this in the repository:
+  git config --show-origin --get-regexp "^(user|author|committer)\\.name"`;
+
+test("a name git can't use gets its own words, and the places it can come from", () => {
   for (const text of [
     "fatal: empty ident name (for <me@host>) not allowed",
     "fatal: name consists only of disallowed characters: ,",
@@ -2628,12 +2637,19 @@ test("a name git can't use gets its own words", () => {
     assert.deepEqual(presentError(gitError(text)), {
       label: "Git error",
       summary: "Git can't use your name",
-      hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
+      hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings. If that doesn't help, Details lists where else it can come from.",
       fix: "git-identity",
-      fullText: text,
+      fullText: `${text}\n\n${NAME_PLACES}`,
       long: true,
     });
   }
+  // The list comes last, below a stderr that holds the refusal alone.
+  const refusal = "fatal: name consists only of disallowed characters: ,";
+  assert.equal(
+    presentError({ kind: "git", message: "commit failed", stderr: refusal })
+      .fullText,
+    `commit failed\n\n${refusal}\n\n${NAME_PLACES}`,
+  );
 });
 
 test("only git's own whole lines count as a missing author", () => {

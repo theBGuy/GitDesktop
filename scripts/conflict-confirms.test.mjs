@@ -4,7 +4,8 @@
 // hedged ("possible", "any") rather than asserted, naming its refusal (binary,
 // too large) when the caller knows it, and a set of binary files alone asks
 // about the files as they are on disk, with no claim about markers. Also pins the
-// prompt Continue asks before it skips a cherry-pick with nothing staged.
+// prompt Continue asks before it skips a cherry-pick with nothing staged, and what
+// Abort's question says about the other edits that go with it.
 //
 // The import reaches straight into `src/` under Node's type stripping, so
 // `conflict-confirms.ts` must stay free of runtime and aliased imports.
@@ -12,6 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  abortLossesCopy,
   markerStagePrompt,
   skipPickPrompt,
 } from "../src/features/repository/conflict-confirms.ts";
@@ -214,4 +216,50 @@ test("the skip prompt names no file when none could be read", () => {
     skipPickPrompt([]).body,
     `${SKIP_LEAD} If you have unstaged changes that belong to this cherry-pick, go back and stage them first. ${SKIP_TAIL}`,
   );
+});
+
+test("Abort counts the files it names and says how to keep them", () => {
+  const paths = ["a", "b", "c"];
+  const one = "Your other changes in this file will be lost too:";
+  const many = "Your other changes in these 3 files will be lost too:";
+  for (const [keep, single, several] of [
+    [
+      "unstage",
+      "To keep them, go back and unstage the file first.",
+      "To keep them, go back and unstage these files first.",
+    ],
+    [
+      "copy",
+      "To keep them, go back and copy the file somewhere else first.",
+      "To keep them, go back and copy these files somewhere else first.",
+    ],
+    ["nothing", null, null],
+  ]) {
+    assert.deepEqual(abortLossesCopy("merge", { paths: ["a"], keep }), {
+      lead: one,
+      keep: single,
+    });
+    assert.deepEqual(abortLossesCopy("merge", { paths, keep }), {
+      lead: many,
+      keep: several,
+    });
+  }
+});
+
+test("Abort adds nothing when no other edit would go", () => {
+  for (const op of ["merge", "rebase", "cherry-pick", "revert"])
+    assert.equal(abortLossesCopy(op, { paths: [], keep: "nothing" }), null);
+});
+
+test("Abort says that it couldn't check, by what each operation takes", () => {
+  const unknown = { paths: null, keep: "nothing" };
+  for (const op of ["merge", "cherry-pick", "revert"])
+    assert.deepEqual(abortLossesCopy(op, unknown), {
+      lead: "Couldn't check for other changes. Any that are staged will be lost too.",
+      keep: null,
+    });
+  assert.deepEqual(abortLossesCopy("rebase", unknown), {
+    lead: "Couldn't check for other changes. Any you have in other files will be lost too.",
+    keep: null,
+  });
 });

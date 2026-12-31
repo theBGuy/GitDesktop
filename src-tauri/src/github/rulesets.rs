@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
 use crate::github::repo_meta::repo_object_ok;
 use crate::github::runner::{run_gh, run_gh_input, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,60 +73,69 @@ pub async fn gh_ruleset_get(repo_path: String, id: u64) -> AppResult<Value> {
 #[tauri::command]
 pub async fn gh_ruleset_create(repo_path: String, body: Value) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/rulesets"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/rulesets"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn gh_ruleset_update(repo_path: String, id: u64, body: Value) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PUT",
-            &format!("repos/{slug}/rulesets/{id}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PUT",
+                &format!("repos/{slug}/rulesets/{id}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn gh_ruleset_delete(repo_path: String, id: u64) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "DELETE",
-            &format!("repos/{slug}/rulesets/{id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "DELETE",
+                &format!("repos/{slug}/rulesets/{id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 

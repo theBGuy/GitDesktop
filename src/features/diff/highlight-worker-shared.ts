@@ -4,19 +4,17 @@
 // A diff's messages have no `kind`; every other request and reply carries one.
 import type { DiffAST } from "@git-diff-view/core";
 
-/** djb2 over a full string — O(n) at ~1ms/MB, negligible next to tokenize. The
- *  hook keys request signatures with it; the worker tags each captured side's
- *  raw text with it so the main-thread highlighter can look its AST up by hash.
- *  Shared from here so the two never drift. */
+/** djb2 over a full string: a short tag for a text, never its identity. Two
+ *  texts of one length can share its 32 bits, by chance or on purpose. */
 export function djb2(s: string): number {
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = (h * 33) ^ s.charCodeAt(i);
   return h >>> 0;
 }
 
-/** One tokenized side: the raw text's djb2 hash paired with its HAST. */
+/** One tokenized side: its text, which the main thread finds it by, and its HAST. */
 export interface HighlightAst {
-  rawHash: number;
+  raw: string;
   ast: DiffAST;
 }
 

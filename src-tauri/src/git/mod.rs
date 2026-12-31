@@ -1,3 +1,4 @@
+pub mod abort_losses;
 pub mod ai_ignore;
 pub mod autostash;
 pub mod blob_sizes;

@@ -14,8 +14,9 @@ use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
 use crate::forge::session::{classify_gh_failure, GhFailure};
-use crate::github::repo_meta::invalidate_repo_meta_after;
+use crate::forge::LandedWrite;
 use crate::github::runner::{run_gh, run_gh_input, run_gh_raw, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 
 #[derive(Serialize, Default)]
@@ -181,13 +182,16 @@ pub async fn gh_security_get(repo_path: String) -> AppResult<SecurityStatus> {
 /// PUT (enable) / DELETE (disable) a dedicated security endpoint.
 async fn toggle_endpoint(repo_path: &str, slug: &str, path: &str, enabled: bool) -> AppResult<()> {
     let method = if enabled { "PUT" } else { "DELETE" };
-    run_gh(
-        Some(repo_path),
-        &["api", "--method", method, &format!("repos/{slug}/{path}")],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(repo_path),
+            &["api", "--method", method, &format!("repos/{slug}/{path}")],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -224,25 +228,24 @@ async fn apply_feature(repo_path: &str, slug: &str, feature: &str, enabled: bool
             let mut obj = serde_json::Map::new();
             obj.insert(feature.to_string(), json!({ "status": status }));
             let body = json!({ "security_and_analysis": Value::Object(obj) });
-            let result = run_gh_input(
-                Some(repo_path),
-                &[
-                    "api",
-                    "--method",
-                    "PATCH",
-                    &format!("repos/{slug}"),
-                    "--input",
-                    "-",
-                ],
-                &body.to_string(),
-                GH_NETWORK_TIMEOUT,
+            gh_write(
+                Evict::Repo(slug),
+                LandedWrite::Changed,
+                run_gh_input(
+                    Some(repo_path),
+                    &[
+                        "api",
+                        "--method",
+                        "PATCH",
+                        &format!("repos/{slug}"),
+                        "--input",
+                        "-",
+                    ],
+                    &body.to_string(),
+                    GH_NETWORK_TIMEOUT,
+                ),
             )
-            .await;
-            invalidate_repo_meta_after(slug, &result);
-            let result = result.map_err(|e| {
-                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-            });
-            result?;
+            .await?;
         }
         "dependabot_alerts" => {
             toggle_endpoint(repo_path, slug, "vulnerability-alerts", enabled).await?;
@@ -261,23 +264,24 @@ async fn apply_feature(repo_path: &str, slug: &str, feature: &str, enabled: bool
                 "not-configured"
             };
             let body = json!({ "state": state });
-            run_gh_input(
-                Some(repo_path),
-                &[
-                    "api",
-                    "--method",
-                    "PATCH",
-                    &format!("repos/{slug}/code-scanning/default-setup"),
-                    "--input",
-                    "-",
-                ],
-                &body.to_string(),
-                GH_NETWORK_TIMEOUT,
+            gh_write(
+                Evict::Nothing,
+                LandedWrite::Changed,
+                run_gh_input(
+                    Some(repo_path),
+                    &[
+                        "api",
+                        "--method",
+                        "PATCH",
+                        &format!("repos/{slug}/code-scanning/default-setup"),
+                        "--input",
+                        "-",
+                    ],
+                    &body.to_string(),
+                    GH_NETWORK_TIMEOUT,
+                ),
             )
-            .await
-            .map_err(|e| {
-                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-            })?;
+            .await?;
         }
         _ => {
             return Err(AppError::InvalidArgument(format!(

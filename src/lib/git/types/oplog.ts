@@ -22,6 +22,14 @@ export interface RepoOpState {
 
 export type RepoOp = "merge" | "rebase" | "cherry-pick" | "revert";
 
+/** What an Abort would take besides the conflict resolutions: the files whose other
+ *  edits go, from the repository's top and sorted, `null` where Git can't say. `keep`
+ *  is how to keep them first; `nothing` when none of those edits is on disk. */
+export interface OpAbortLosses {
+  paths: string[] | null;
+  keep: "unstage" | "copy" | "nothing";
+}
+
 /** What Continue did. `completed`: the operation went on or ended. `skipped`: the pick
  *  had nothing to commit and was skipped. `askToSkip`: found before anything ran, so
  *  nothing changed; `pick` is the full id of the pick a yes would skip, `paths` the files

@@ -21,12 +21,13 @@ don't wait to be asked:**
    `FeatureRow` in `site/src/pages/index.astro` when it warrants a section. That
    page has two synced views, **AI-native** and **Just Git** — put non-AI features
    in both, AI features in the AI view only. Then `pnpm build:site` to verify.
-3. **In-app user guide** (`src/features/help/content.ts`) — when a change adds or
+3. **In-app user guide** (`src/features/help/pages/<page>.ts`) — when a change adds or
    meaningfully alters a user-facing surface, update the matching guide section (or add a
    new one for a whole new surface), and keep it accurate (verify claims against the
    code, not memory). Shortcuts are `{{kbd:action-id}}` / `{{key:…}}` tokens, **never
    literal keys** (they resolve per-platform and reflect rebindings); gate AI content with
    the `ai: true` section flag + `{{ai}}…{{/ai}}` inline markers so *Hide AI* hides it.
+   The tokens' rules are in the comment in `src/features/help/content.ts`.
    (Conventions + gotchas: `.claude/skills/gd-conventions/SKILL.md` §Docs-sync,
    "Help-content specifics", and the Claude project-memory topic
    `help-guide-content-conventions`.)
@@ -76,7 +77,7 @@ disk before calling a post shipped.
 The blog rules (`.claude/rules/blog.md`) are post-specific in their mechanics
 (wrap band, closers, scheduling), but the core tells are register-independent.
 Apply these to ALL reader-facing prose — `README.md`, `changelog.d/` fragments,
-the in-app guide (`src/features/help/content.ts`), and site copy outside the blog:
+the in-app guide (`src/features/help/pages/`), and site copy outside the blog:
 
 - **No paired "— aside —" interrupters** — recast with commas or parentheses.
   Single em-dash glosses are fine in moderation; the paired interrupter is the
@@ -94,6 +95,10 @@ the in-app guide (`src/features/help/content.ts`), and site copy outside the blo
 
 The in-app guide's back-catalogue predates this rule and gets swept as its own
 change; new or edited guide sections follow it now.
+
+When you report a change, give each changed line of copy its own entry, the
+app's own strings included: the old wording, the new wording and why, never
+inside a bundled item.
 
 ## Everyday commands
 

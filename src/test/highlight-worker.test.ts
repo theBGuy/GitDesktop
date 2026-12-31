@@ -5,7 +5,6 @@ import type {
   FileWorkRequest,
   HighlightWorkRequest,
 } from "@/features/diff/highlight-worker-shared";
-import { djb2 } from "@/features/diff/highlight-worker-shared";
 import { displayLine, type LineRun, runsOf } from "@/features/files/line-runs";
 
 // Each case gets modules of its own: a worker starts with no grammar loaded,
@@ -197,7 +196,7 @@ describe("a diff's request", () => {
     tmGrammar: null,
   };
 
-  it("answers each side's hash and tree", async () => {
+  it("answers each side's text and tree", async () => {
     const { handle, shikiDiffHighlighter } = await freshWorker();
     const answer = await handle(diffRequest);
     const highlighter = shikiDiffHighlighter();
@@ -206,7 +205,7 @@ describe("a diff's request", () => {
       const ast = highlighter.getAST(raw, "a.rs", "rust");
       // The diff library numbers the tree it was handed in place.
       highlighter.processAST(ast);
-      return { rawHash: djb2(raw), ast };
+      return { raw, ast };
     });
     expect(answer).toEqual({ sides: expected });
     expect(answer?.sides[0].ast.children.length).toBeGreaterThan(3);
