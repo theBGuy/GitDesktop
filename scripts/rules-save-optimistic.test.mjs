@@ -188,7 +188,7 @@ function saveHookProblems(files) {
       if (
         shares &&
         !/\(_d, (config|\{ config \}), ctx\) => landRules\(ctx, config\)/.test(
-          members.onSuccess?.raw ?? "",
+          members.onSuccess?.masked ?? "",
         )
       )
         problems.push(`${where} lands other rules than it saved`);
@@ -611,6 +611,14 @@ test("every rules save hook patches at mutate time and rolls back only its own p
       once(
         "(_d, { config }, ctx) => landRules(ctx, config)",
         "(_d, { shown }, ctx) => landRules(ctx, shown)",
+      ),
+    ],
+    // The same, with the right call in a comment beside it.
+    [
+      RULES_QUERIES,
+      once(
+        "(_d, { config }, ctx) => landRules(ctx, config)",
+        "/* (_d, { config }, ctx) => landRules(ctx, config) */ (_d, { shown }, ctx) => landRules(ctx, shown)",
       ),
     ],
     [

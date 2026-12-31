@@ -2971,20 +2971,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `.gitdesktop/syntax.json`) — when GitDesktop reads one, a broken value costs
   only itself; everything else in the file stays in force. A strict check in
   front of the read would switch off the whole file, a protection against
-  deletion included. When it saves, it refuses to write over a file that holds
-  a broken value, and says what to fix. Every field it doesn't know stays in
+  deletion included. When it saves, it refuses to write over a broken value
+  that it would lose, and says what to fix. Every field it doesn't know stays in
   the file, at each level, since a colleague's newer version may have written
   it. A save of a whole draft also compares the file with what the draft was
   started from, since a pull or a repair may have changed it; a save of one
   entry writes only the fields that were edited. An entry is found by what it
   holds before its id, since a pull or a merge can give the id to another one;
   the id decides among several that hold the same, and for a language that a
-  colleague changed. Reading gives an entry without an id, or with one that
-  another entry has too, its own, the same at every read. A form that names a
-  broken value, as Branch rules does, reads the file again every few seconds,
-  so that a repair counts by itself. Where a save counts before it is written,
-  as there, every read answers with what is being saved until then, since the
-  old file would replace it (`rulesBeingSaved` in
+  colleague changed, but not once a pull left it to one that the page showed as
+  another. Reading gives an entry without an id, or with one that another entry
+  has too, its own, the same at every read. A form that names a broken value,
+  as Branch rules does, reads the file again every few seconds, so that a
+  repair counts by itself. Where a save counts before it is written, as there,
+  every read answers with what is being saved until then, since the old file
+  would replace it (`rulesBeingSaved` in
   `src/lib/branch-rules/queries.ts`). Models: `parseSharedBranchRules`
   (`invalid`) and `saveSharedBranchRules` in `src/lib/branch-rules/store.ts`,
   `parseSyntax` (`whole`) and `withOwnIds` in `src/lib/syntax/store.ts`,

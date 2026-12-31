@@ -147,14 +147,17 @@ type JsonObject = Record<string, unknown>;
 function withOwnIds(protections: JsonObject[]): JsonObject[] {
   const taken = new Set(protections.map((p) => p.id));
   const kept = new Set<unknown>();
+  // The number to try next for each pattern, so that many of one pattern stay cheap.
+  const next = new Map<string, number>();
   return protections.map((p) => {
     if (isText(p.id) && !kept.has(p.id)) {
       kept.add(p.id);
       return p;
     }
     const root = asText(p.pattern) || "rule";
-    let n = 1;
+    let n = next.get(root) ?? 1;
     while (taken.has(`${root}-${n}`)) n += 1;
+    next.set(root, n + 1);
     const id = `${root}-${n}`;
     taken.add(id);
     return { ...p, id };
@@ -241,6 +244,7 @@ function parseSharedBranchRules(raw: string | null): {
     protections: withOwnIds(entries.filter(isPlainObject)),
   });
   const { naming } = read;
+  const [invalid] = wrongTypes(file);
   const rules = {
     ...read,
     // Every reader trims these texts, so another type would throw there.
@@ -257,7 +261,7 @@ function parseSharedBranchRules(raw: string | null): {
     // The delete-after-merge start is personal only, so a hand-edited shared
     // value never reaches the Shared draft.
     deleteHeadAfterMerge: false,
-    invalid: [...wrongTypes(file)][0],
+    invalid,
   };
   return { rules, file };
 }
@@ -345,6 +349,7 @@ export async function saveSharedBranchRules(
     }
   // The delete-after-merge start is personal only and never goes into this file.
   const { deleteHeadAfterMerge: _personal, ...kept } = file;
+  const drafted = new Set(config.protections.map((p) => p.id));
   const next = {
     ...kept,
     naming: { ...(kept.naming as JsonObject | null), ...config.naming },
@@ -355,8 +360,9 @@ export async function saveSharedBranchRules(
       return {
         ...entry,
         ...p,
-        // The file's: a colleague's may be newer than the draft's.
-        id,
+        // The file's, since a colleague may have given it, but never one that the draft
+        // has for another rule: the draft's next save would take the two for each other.
+        id: drafted.has(id) ? p.id : id,
         allowedMergeMethods: writtenMethods(
           entry.allowedMergeMethods,
           p.allowedMergeMethods,

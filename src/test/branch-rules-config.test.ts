@@ -503,6 +503,13 @@ describe("what a newer GitDesktop wrote into the shared file", () => {
       ),
     });
 
+  const editEach =
+    (patch: Partial<BranchRulesConfig["protections"][number]>) =>
+    (rules: BranchRulesConfig): BranchRulesConfig => ({
+      ...rules,
+      protections: rules.protections.map((p) => ({ ...p, ...patch })),
+    });
+
   it("stays through an edit elsewhere, in its place", async () => {
     const next = await saveEdited((rules) => ({
       ...rules,
@@ -723,6 +730,38 @@ describe("what a newer GitDesktop wrote into the shared file", () => {
     const next = { ...shown, promotionBranches: ["qa"] };
     await saveSharedBranchRules("C:/repo", next, shown);
     expect(written().protections[0].id).toBe("from-a-colleague");
+  });
+
+  it("stays with its own rule in the save after one that a pull swapped the ids under", async () => {
+    let disk = JSON.stringify({
+      protections: [
+        { ...one, id: "a" },
+        { ...two, id: "b" },
+      ],
+    });
+    vi.mocked(readRepoBranchRules).mockImplementation(async () => disk);
+    vi.mocked(writeRepoBranchRules).mockImplementation(async (_repo, text) => {
+      disk = text;
+    });
+    const shown = await loadSharedBranchRules("C:/repo");
+    disk = JSON.stringify({
+      protections: [
+        { ...one, id: "b" },
+        { ...two, id: "a" },
+      ],
+    });
+    // The two rules do the same from here on, so only their ids tell them apart.
+    const first = editEach({ pattern: "main" })(shown);
+    await saveSharedBranchRules("C:/repo", first, shown);
+    const [kept] = first.protections;
+    await saveSharedBranchRules(
+      "C:/repo",
+      { ...first, protections: [kept] },
+      first,
+    );
+    expect(JSON.parse(disk).protections).toEqual([
+      { ...one, id: "a", allowedMergeMethods: main.allowedMergeMethods },
+    ]);
   });
 
   it("can change in the naming rule under an open draft", async () => {

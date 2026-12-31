@@ -46,6 +46,8 @@ export function withOwnIds(
   const { syntaxMap, customLanguages } = config;
   const last = new Map(customLanguages.map((lang) => [lang.id, lang]));
   const taken = new Set([...last.keys(), ...Object.values(syntaxMap)]);
+  // The number to try next for each name, so that many of one name stay cheap.
+  const next = new Map<string, number>();
   return {
     ...config,
     customLanguages: customLanguages.map((lang) => {
@@ -54,8 +56,11 @@ export function withOwnIds(
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/-$/, "");
-      let id = root;
-      for (let n = 2; taken.has(id); n += 1) id = `${root}-${n}`;
+      const nth = (n: number) => (n > 1 ? `${root}-${n}` : root);
+      let n = next.get(root) ?? 1;
+      while (taken.has(nth(n))) n += 1;
+      next.set(root, n + 1);
+      const id = nth(n);
       taken.add(id);
       return { ...lang, id };
     }),
@@ -132,14 +137,17 @@ export type SyntaxChange = (current: SyntaxConfig) => SyntaxConfig;
 /** Make `change` to the repo's shared config as the file has it now. The whole file is
  *  written anew: run two at once in turn, or one is lost, and a file with anything that
  *  the write would erase (conflict markers, a wrong type) is refused. Fields that this
- *  version doesn't know stay, since a newer one may have written them. */
+ *  version doesn't know stay, since a newer one may have written them. A change that
+ *  finds nothing to change writes no file. */
 export async function saveSharedSyntax(
   repo: string,
   change: SyntaxChange,
 ): Promise<void> {
   const { config, whole, file } = parseSyntax(await readRepoSyntax(repo));
   if (!whole) throw refusal("a mapping or a language in it isn't valid");
-  const json = JSON.stringify({ ...file, ...change(config) }, null, 2);
+  const next = change(config);
+  if (JSON.stringify(next) === JSON.stringify(config)) return;
+  const json = JSON.stringify({ ...file, ...next }, null, 2);
   await writeRepoSyntax(repo, `${json}\n`);
 }
 

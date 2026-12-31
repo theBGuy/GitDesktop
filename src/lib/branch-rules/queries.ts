@@ -1,11 +1,12 @@
 import {
   type QueryClient,
+  type QueryState,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import { useMutation } from "@/lib/started-mutation";
-import { isFirstRead, rereadWhileUnread } from "@/lib/unread-store";
+import { isFirstRead, isUnread, rereadWhileUnread } from "@/lib/unread-store";
 import { mergeBranchRules } from "./match";
 import {
   comparableRules,
@@ -163,19 +164,29 @@ function rulesBeingSaved(queryClient: QueryClient, repo: string) {
 
 const SECOND_LOOK_MS = 500;
 
-/** The file's rules. One that held something at the last read, or couldn't be read, and
- *  is missing or blank now is looked at twice: editors and Git empty or remove a file
- *  before they write it, and "no rules" would end the re-reads that wait for a repair. */
+/** Whether the file held rules or a broken value at the last try, or couldn't be read
+ *  then. That can be a try of the same read, which starts again by itself. */
+function heldSomething(state: QueryState<SharedBranchRules>) {
+  const { data, status, fetchFailureCount } = state;
+  if (status === "error" || fetchFailureCount > 0 || isUnread(state))
+    return true;
+  return (
+    data !== undefined &&
+    (data.invalid !== undefined ||
+      comparableRules(data) !== comparableRules(EMPTY_BRANCH_RULES))
+  );
+}
+
+/** The file's rules. One that held something, and is missing or blank now, is looked at
+ *  twice: editors and Git empty or remove a file before they write it, and "no rules"
+ *  would end the re-reads that wait for a repair. */
 async function readSharedBranchRules(client: QueryClient, repo: string) {
   const rules = await loadSharedBranchRules(repo);
   const last = client.getQueryState<SharedBranchRules>(
     sharedBranchRulesKey(repo),
   );
-  const heldSomething = last?.data
-    ? last.data.invalid ||
-      comparableRules(last.data) !== comparableRules(EMPTY_BRANCH_RULES)
-    : last?.errorUpdateCount;
-  if (rules !== EMPTY_BRANCH_RULES || !heldSomething) return rules;
+  if (rules !== EMPTY_BRANCH_RULES || !last || !heldSomething(last))
+    return rules;
   await new Promise((resolve) => setTimeout(resolve, SECOND_LOOK_MS));
   return loadSharedBranchRules(repo);
 }

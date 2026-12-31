@@ -373,7 +373,7 @@ describe("the rules a dialog shows", () => {
     expect(promotions()).toEqual(["staging"]);
   });
 
-  it("have the file's ids after a pull that changed nothing else", async () => {
+  it("keep their own entries through a save and the next, after a pull swapped their ids", async () => {
     const withIds = (first: string, second: string) =>
       JSON.stringify({
         protections: [
@@ -386,17 +386,28 @@ describe("the rules a dialog shows", () => {
     mount();
     await showShared(user);
     await waitFor(() => expect(patterns()).toEqual(["main", "dev"]));
-    disk = withIds("b", "a");
-    await reread();
-    // Two rules that do the same now, so that their ids tell them apart.
+    // Two rules that do the same now, so that only their ids tell them apart.
     const [, second] = screen.getAllByPlaceholderText("main");
     await user.clear(second);
     await user.type(second, "main");
+    disk = withIds("b", "a");
+    let land: () => void = nothing;
+    vi.mocked(writeRepoBranchRules).mockImplementationOnce(
+      (_repo, contents) =>
+        new Promise((resolve) => {
+          land = () => {
+            disk = contents;
+            resolve();
+          };
+        }),
+    );
     await save(user);
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await reopen(user);
-    await waitFor(() => expect(patterns()).toEqual(["main", "main"]));
+    await waitFor(() => expect(writeRepoBranchRules).toHaveBeenCalledTimes(1));
+    // The same draft goes on, over what that save writes.
     await user.click(screen.getAllByRole("button", { name: "Remove" })[1]);
+    await act(async () => land());
+    await waitFor(() => expect(held()).toBe(false));
+    expect(patterns()).toEqual(["main"]);
     await save(user);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(onDisk().protections).toEqual([
@@ -1667,6 +1678,36 @@ describe("a shared file that can't be read as rules", () => {
       screen.getByText("Protected branches"),
     );
   });
+
+  it.each([
+    ["at the last read", 0],
+    ["at the first try of the same read", 1],
+  ])(
+    "isn't taken for one without rules while it is empty, when it couldn't be read %s",
+    async (_label, retry) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      client = new QueryClient({
+        defaultOptions: { queries: { retry, retryDelay: REREAD_MS } },
+      });
+      const { queryKey } = sharedBranchRulesOptions(REPO);
+      const state = () => client.getQueryState(queryKey);
+      disk = retry ? MARKERS : null;
+      mount();
+      if (retry)
+        await waitFor(() => expect(state()?.fetchFailureCount).toBe(1));
+      else {
+        await waitFor(() => expect(cached()).toEqual([]));
+        disk = MARKERS;
+        await reread();
+        await waitFor(() => expect(state()?.status).toBe("error"));
+      }
+      disk = "";
+      await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
+      disk = MAIN;
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(cached()).toEqual(["main"]);
+    },
+  );
 
   it("stands above an edited draft until the file reads again", async () => {
     const user = userEvent.setup();

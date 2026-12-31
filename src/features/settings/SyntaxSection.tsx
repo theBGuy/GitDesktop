@@ -100,17 +100,69 @@ function uniqueId(base: string, taken: string[]): string {
 // Each change is made to the config as it is by then, which another change may
 // have moved on from what the page showed.
 
-/** Maps `ext` to a language. The config gets that language's `definition` too when
- *  it doesn't hold it, so a shared file carries every language its mappings name. */
-const mappingSet =
-  (ext: string, langId: string, definition?: CustomLanguage): SyntaxChange =>
-  ({ syntaxMap, customLanguages }) => ({
-    syntaxMap: { ...syntaxMap, [ext]: langId },
-    customLanguages:
-      definition && !customLanguages.some((c) => c.id === langId)
-        ? [...customLanguages, definition]
-        : customLanguages,
-  });
+/** The same for two languages that differ in nothing but the id or the order of keys. */
+const holds = ({ id: _id, ...fields }: CustomLanguage) => hashKey([fields]);
+
+const hasLanguage = (languages: CustomLanguage[], one: CustomLanguage) =>
+  languages.some((lang) => lang.id === one.id && holds(lang) === holds(one));
+
+/** The language that the `page` showed as `shown`, if it is still there. By what it holds
+ *  before its id: once a merge brings another one with that id, the two don't keep the ids
+ *  they had. Where two on the page held the same, only the id tells which it was. The id
+ *  alone never leads to another one of the page: a pull that takes `shown` out can leave
+ *  it to that one, which then isn't under its own id any more. */
+function findShown(
+  languages: CustomLanguage[],
+  shown: CustomLanguage,
+  page: CustomLanguage[],
+) {
+  const same = (lang: CustomLanguage) => holds(lang) === holds(shown);
+  const byId = languages.find((lang) => lang.id === shown.id);
+  if (byId && same(byId)) return byId;
+  const alike = page.filter(same).length > 1 ? undefined : languages.find(same);
+  if (alike || !byId) return alike;
+  const isOther = page
+    .filter((lang) => holds(lang) === holds(byId))
+    .some((lang) => !hasLanguage(languages, lang));
+  return isOther ? undefined : byId;
+}
+
+const withFreeId = (lang: CustomLanguage, others: CustomLanguage[]) => ({
+  ...lang,
+  id: uniqueId(
+    lang.id || toLangId(lang.name),
+    others.map((c) => c.id),
+  ),
+});
+
+/** Maps `ext` to `langId`, a built-in language or one that the picker `offered`. One that
+ *  the `page` doesn't show is from the other scope, so an equal one under another id isn't
+ *  it. The config gets the language too when it doesn't hold it, so a shared file carries
+ *  every language its mappings name. */
+const mappingSet = (
+  ext: string,
+  langId: string,
+  page: CustomLanguage[],
+  offered: CustomLanguage[],
+): SyntaxChange => {
+  const chosen = offered.find((c) => c.id === langId);
+  return ({ syntaxMap, customLanguages }) => {
+    const map = (id: string) => ({ ...syntaxMap, [ext]: id });
+    if (!chosen) return { syntaxMap: map(langId), customLanguages };
+    if (page.includes(chosen)) {
+      const held = findShown(customLanguages, chosen, page);
+      if (held) return { syntaxMap: map(held.id), customLanguages };
+    } else if (hasLanguage(customLanguages, chosen))
+      return { syntaxMap: map(langId), customLanguages };
+    // Clear of the other scope's ids too: a personal language hides one of the file's.
+    const others = offered.filter((c) => c !== chosen);
+    const added = withFreeId(chosen, [...customLanguages, ...others]);
+    return {
+      syntaxMap: map(added.id),
+      customLanguages: [...customLanguages, added],
+    };
+  };
+};
 
 const mappingRemoved =
   (ext: string): SyntaxChange =>
@@ -120,25 +172,8 @@ const mappingRemoved =
     return { ...current, syntaxMap };
   };
 
-/** The same for two languages that differ in nothing but the id or the order of keys. */
-const holds = ({ id: _id, ...fields }: CustomLanguage) => hashKey([fields]);
-
-/** The language that the `page` showed as `shown`. By what it holds before its id: once a
- *  merge brings another one with that id, the two don't keep the ids they had. Where two
- *  on the page held the same, only the id tells which it was. */
-function findShown(
-  languages: CustomLanguage[],
-  shown: CustomLanguage,
-  page: CustomLanguage[],
-) {
-  const same = (lang: CustomLanguage) => holds(lang) === holds(shown);
-  const byId = languages.find((lang) => lang.id === shown.id);
-  if ((byId && same(byId)) || page.filter(same).length > 1) return byId;
-  return languages.find(same) ?? byId;
-}
-
 /** Of the language that the dialog `opened` with, only the fields change that were
- *  edited. A new one gets a free id here. */
+ *  edited. A new one, or one that is gone, gets a free id here. */
 const languageSaved =
   (lang: CustomLanguage, { lang: opened, page }: LanguageEdit): SyntaxChange =>
   (current) => {
@@ -156,24 +191,26 @@ const languageSaved =
         ),
       };
     }
-    const ids = customLanguages.map((c) => c.id);
-    const id = lang.id || uniqueId(toLangId(lang.name), ids);
     return {
       ...current,
-      customLanguages: [...customLanguages, { ...lang, id }],
+      customLanguages: [...customLanguages, withFreeId(lang, customLanguages)],
     };
   };
 
-/** Takes the mappings to the language with it. */
+/** Takes the mappings to the language with it. Once it is gone, those to its id can be
+ *  another's, and stay then. */
 const languageRemoved =
   (shown: CustomLanguage, page: CustomLanguage[]): SyntaxChange =>
-  ({ syntaxMap, customLanguages }) => {
-    const id = findShown(customLanguages, shown, page)?.id ?? shown.id;
+  (current) => {
+    const { syntaxMap, customLanguages } = current;
+    const old = findShown(customLanguages, shown, page);
+    const id = old?.id ?? shown.id;
+    if (!old && customLanguages.some((c) => c.id === id)) return current;
     return {
       syntaxMap: Object.fromEntries(
         Object.entries(syntaxMap).filter(([, v]) => v !== id),
       ),
-      customLanguages: customLanguages.filter((c) => c.id !== id),
+      customLanguages: customLanguages.filter((c) => c !== old),
     };
   };
 
@@ -607,11 +644,7 @@ export const SyntaxSection = withForm({
     // its mappings reference (teammates can resolve them), and personal mappings
     // stay portable across repos.
     const mapTo = (ext: string, langId: string) =>
-      mappingSet(
-        ext,
-        langId,
-        allLangs.find((c) => c.id === langId),
-      );
+      mappingSet(ext, langId, customLanguages, allLangs);
 
     const entries = Object.entries(syntaxMap).sort(([a], [b]) =>
       a.localeCompare(b),
