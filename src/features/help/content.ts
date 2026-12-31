@@ -1543,7 +1543,8 @@ whether the commit is on the remote, it says so and offers **Retry**.
 - **File history** — see every commit that touched a specific file.
 - **Blame** — line-by-line, which commit last changed each line. Hover (or
   keyboard-focus) a line's commit in the gutter to preview it; click or press
-  Enter to jump straight to that commit in **History**.
+  Enter to jump straight to that commit in **History**. Blame cuts a line
+  longer than 4,000 characters and says at its end how many more aren't shown.
 
 {{Secondaryclick}} any file row to reach both: in the **Changes** list, in the file list
 of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one

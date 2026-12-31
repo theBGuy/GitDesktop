@@ -13,6 +13,8 @@ import {
   highlightCostLength,
   realLineCount,
   STAGING_DIFF_LINE_CAP,
+  shortenLine,
+  shortenLongLines,
   stagingContentMaxLines,
 } from "../src/features/diff/cap-diff.ts";
 import { parseHunks } from "../src/lib/git/hunks.ts";
@@ -210,4 +212,33 @@ test("highlightCostLength counts both whole files in content mode", () => {
     700,
   );
   assert.equal(highlightCostLength(10, { old: null, new: "b".repeat(30) }), 30);
+});
+
+test("shortenLine cuts only past the cap and counts what it left out", () => {
+  assert.deepEqual(shortenLine("", 4), { text: "", hidden: 0 });
+  assert.deepEqual(shortenLine("abcd", 4), { text: "abcd", hidden: 0 });
+  assert.deepEqual(shortenLine("abcde", 4), { text: "abcd", hidden: 1 });
+});
+
+test("shortenLine never leaves half an emoji at the cut", () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  // Across the cut: the whole emoji goes, and both its units count.
+  assert.deepEqual(shortenLine(`abc${emoji}d`, 4), { text: "abc", hidden: 3 });
+  // Ending at the cut: it stays whole.
+  assert.deepEqual(shortenLine(`ab${emoji}d`, 4), {
+    text: `ab${emoji}`,
+    hidden: 1,
+  });
+});
+
+test("shortenLongLines cuts each long line and keeps the line count", () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  assert.deepEqual(shortenLongLines(`+ab\n+abcd\n+ab${emoji}\n`, 4), {
+    text: "+ab\n+abc\n+ab\n",
+    shortened: 2,
+  });
+  assert.deepEqual(shortenLongLines("+ab\n", 4), {
+    text: "+ab\n",
+    shortened: 0,
+  });
 });
