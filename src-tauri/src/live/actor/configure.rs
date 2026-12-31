@@ -389,6 +389,7 @@ impl<H: Host> Actor<H> {
         self.changing.push(Arc::clone(&change));
         self.asks.push_back(Ask::Adjust {
             change,
+            is_question: false,
             settings: None,
             live,
             told,
@@ -399,6 +400,12 @@ impl<H: Host> Actor<H> {
     /// The agent went to another model by itself. That becomes the session's, unless the user has
     /// picked one meanwhile, or another agent. The turn's record keeps the one it began with.
     pub(super) fn model_switched(&mut self, model: String) -> AppResult<()> {
+        let has = self.connection.as_ref().and_then(Connection::model);
+        if has.is_some_and(|has| has != model) {
+            // The driver's word is the newest: it has taken a pick since, or another switch, which
+            // comes as an event of its own.
+            return Ok(());
+        }
         self.switched = Some(model.clone());
         let record = &self.session.record;
         // One that is on its way is a pick, even when it names what the agent has now.
@@ -413,9 +420,8 @@ impl<H: Host> Actor<H> {
         };
         let before = std::mem::replace(&mut applied.settings.model, model.clone());
         // An agent can leave Auto with its model.
-        let is_at_auto = (applied.access, applied.permission) == (Access::Edit, Permission::Auto);
-        // Not after a stricter pick that nobody confirmed: asking for Auto could take it back.
-        let asks = is_at_auto && applied.hold != Hold::Unsure { permission: true };
+        let is_at_auto = applied.is_at_auto();
+        let asks = applied.asks_for_auto();
         if asks {
             applied.hold = Hold::Unsure { permission: false };
         }
@@ -465,9 +471,9 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// As a page's change of that alone would, which nobody waits for. One that is on its way
-    /// already answers the same question.
-    fn ask_for_level_again(&mut self, permission: Permission) {
+    /// In line with the pages' changes, and nobody waits for it. Not beside one that is on its way:
+    /// that one answers it, or its own answer asks once more when the agent switched during it.
+    pub(super) fn ask_for_level_again(&mut self, permission: Permission) {
         let mut changes = self.changing.iter();
         if !self.capabilities.permission_live || changes.any(|one| one.permission.is_some()) {
             return;
@@ -479,6 +485,7 @@ impl<H: Host> Actor<H> {
         self.changing.push(Arc::clone(&change));
         self.asks.push_back(Ask::Adjust {
             change,
+            is_question: true,
             settings: None,
             live: vec!["permission".into()],
             told: ConfigureResult {
@@ -487,6 +494,18 @@ impl<H: Host> Actor<H> {
             },
             answer: oneshot::channel().0,
         });
+    }
+
+    /// What `question` tells the driver: only what that was last known to have, so it never brings a
+    /// permission. `None` = it has no use any more. Calls ahead of it can have changed that, and a
+    /// pick of a permission behind it answers it.
+    pub(super) fn settings_again(&self, question: &Arc<SessionPatch>) -> Option<TurnSettings> {
+        let mut changes = self.changing.iter();
+        if changes.any(|one| one.permission.is_some() && !Arc::ptr_eq(one, question)) {
+            return None;
+        }
+        let applied = self.applied.as_ref()?;
+        applied.asks_for_auto().then(|| applied.settings.clone())
     }
 
     /// Whether what a change reaches surely has it now. A turn that isn't with its agent yet

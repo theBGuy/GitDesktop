@@ -7484,6 +7484,11 @@ fn a_stop_takes_back_the_files_of_what_was_flagged_in_front() {
         assert_eq!(played.ends(), [(Outcome::Stopped, None, vec![])]);
         assert!(!readable.holds(&ours), "nobody read it");
         assert_eq!(readable.holds(&front), !is_flagged, "{is_flagged}");
+        if !is_flagged {
+            // It can be refused behind the Stop as well.
+            played.json(refuses(json!("s")));
+            assert!(!readable.holds(&front));
+        }
     }
 }
 
@@ -7569,14 +7574,34 @@ fn a_refusal_that_names_no_waiting_steer_begins_no_turn() {
         let events = played.json(asking(&["s"]));
         assert_eq!(events[0]["steerIds"], json!(["s"]), "{named}");
     }
+}
 
-    // Claude read it into the turn that the Stop ended.
-    let (mut played, _) = with_a_steer_left(file, true);
-    let events = played.json(refuses(json!("s")));
-    assert_eq!(kinds_of(&events), ["steerRead"]);
-    assert!(played.mapper.is_idle());
-    let last_words = ends_declined(json!({ "user_message_uuids": ["s"] }));
-    assert_eq!(kinds_of(&played.json(last_words)), none);
+/// Claude read it into the turn that the Stop ended, so no second try needs its files.
+#[test]
+fn a_refusal_behind_a_stop_takes_the_steers_files_back() {
+    let (file, shared) = (Path::new("C:/a.zip"), Path::new("C:/b.zip"));
+    for next in ["its result", "the process ends", "a turn of ours"] {
+        let (mut played, readable) = with_a_steer_left(file, true);
+        for uuid in ["s", "other"] {
+            played.mapper.allow_read(uuid, vec![shared.to_path_buf()]);
+        }
+        let events = played.json(refuses(json!("s")));
+        assert_eq!(kinds_of(&events), ["steerRead"]);
+        assert!(played.mapper.is_idle());
+        assert!(!readable.holds(file), "ahead of {next}");
+        match next {
+            "its result" => {
+                let last_words = ends_declined(json!({ "user_message_uuids": ["s"] }));
+                assert_eq!(kinds_of(&played.json(last_words)), [""; 0]);
+            }
+            "the process ends" => played.mapper.cut_off(),
+            _ => {
+                played.act(&json!({ "do": "turn", "uuid": "u2" }));
+            }
+        }
+        assert!(!readable.holds(file), "behind {next}");
+        assert!(readable.holds(shared), "another message brought it too");
+    }
 }
 
 /// Which message the end of such a turn is known by.

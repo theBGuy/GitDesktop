@@ -5694,10 +5694,9 @@ it has worked here before. Requests that are still open stay with the agent that
 
 When Claude's safety check flags a message, Claude can switch to another model. The
 session then goes on with that one, and the agent's button shows which model Claude is
-on. To go back, pick your model again. If no other model takes over, the message stays
-unanswered and GitDesktop doesn't repeat its words to Claude, so say again what matters
-in your next message. An agent you change to gets it in its summary like any other
-message.
+on. To go back, pick your model again. If the safety check leaves the message
+unanswered, GitDesktop doesn't repeat its words to Claude, so say again what matters in
+your next message. An agent you change to gets it in its summary like any other message.
 
 If the new agent doesn't offer the session's permission, the session goes on at a
 stricter one. Where only looser ones are left, nothing changes until you pick one. MCP

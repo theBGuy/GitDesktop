@@ -703,6 +703,10 @@ impl Mapper {
                 }
                 // Claude has read what it refuses, also where no request named it.
                 self.read_steers(refused.as_slice(), out);
+                if let (Some(refused), true) = (refused, self.is_idle() && self.silenced) {
+                    // No second try comes in a turn that is over, so nothing needs its files.
+                    self.setup.readable.take_back(refused);
+                }
                 if let (Turn::Ours(uuid), Some(refused)) = (&self.turn, refused) {
                     // It says so itself. A steer can be in a turn of either kind.
                     if !self.read.iter().any(|steer| steer == refused) {

@@ -976,6 +976,8 @@ enum Ask {
     Adjust {
         /// Only what the user changed now and the driver can change live.
         change: Arc<SessionPatch>,
+        /// Nobody changed anything: the engine asks whether the agent still has this permission.
+        is_question: bool,
         /// Filled as the call starts, so that two changes in a row can't undo each other.
         settings: Option<TurnSettings>,
         live: Vec<String>,
@@ -1366,6 +1368,15 @@ impl Known {
     /// Whether the driver has nothing to hear before it has these.
     fn is_surely(&self, settings: &TurnSettings) -> bool {
         !matches!(self.hold, Hold::Unsure { .. }) && self.settings == *settings
+    }
+
+    fn is_at_auto(&self) -> bool {
+        (self.access, self.permission) == (Access::Edit, Permission::Auto)
+    }
+
+    /// Not after a stricter pick that nobody confirmed: asking for Auto could take it back.
+    fn asks_for_auto(&self) -> bool {
+        self.is_at_auto() && self.hold != Hold::Unsure { permission: true }
     }
 }
 

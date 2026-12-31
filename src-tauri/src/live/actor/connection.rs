@@ -94,30 +94,45 @@ impl<H: Host> Actor<H> {
             return Ok(());
         }
         while let Some(mut next) = self.asks.pop_front() {
+            let model = self.connection.as_ref().and_then(Connection::model);
             if let Ask::Adjust {
-                change, settings, ..
+                change,
+                is_question,
+                settings,
+                ..
             } = &mut next
             {
-                *settings = self.live_settings(change);
+                *settings = match is_question {
+                    true => self.settings_again(change),
+                    false => self.live_settings(change),
+                };
+                // A pick goes out once the agent has left its model, heard of here or not.
+                let has_left = |wanted: &TurnSettings| {
+                    change.model.is_some() && model.as_ref().is_some_and(|has| *has != wanted.model)
+                };
                 let has = self.applied.as_ref().zip(settings.as_ref());
-                if has.is_none_or(|(applied, wanted)| applied.is_surely(wanted)) {
+                if has
+                    .is_none_or(|(applied, wanted)| applied.is_surely(wanted) && !has_left(wanted))
+                {
                     let has_it = settings.is_some();
                     self.adjusted(next, has_it);
                     continue;
                 }
             }
-            let Some(connection) = &self.connection else {
+            if self.connection.is_none() {
                 self.give_up(next);
                 continue;
-            };
-            let model = connection.model();
+            }
+            // A pick, also of the model that the driver was last known to have.
+            let names_model = matches!(&next, Ask::Adjust { change, .. } if change.model.is_some());
             let mut tells = match &mut next {
                 Ask::Start { input, .. } => Some(&mut input.settings),
                 Ask::Configure { settings, .. } => Some(settings),
                 Ask::Adjust { settings, .. } => settings.as_mut(),
                 _ => None,
             };
-            self.may_set_model = tells.as_ref().is_some_and(|told| self.may_set_model(told));
+            let may_set_model = |told: &&mut TurnSettings| names_model || self.may_set_model(told);
+            self.may_set_model = tells.as_ref().is_some_and(may_set_model);
             // The agent can have gone to another model that nobody here has heard of yet. A call
             // that brings none would take the old one back.
             if let (Some(told), Some(model), false) = (&mut tells, model, self.may_set_model) {
@@ -588,6 +603,7 @@ impl<H: Host> Actor<H> {
             }
             (ask @ Ask::Adjust { .. }, result) => {
                 let Ask::Adjust {
+                    is_question,
                     settings: Some(settings),
                     ..
                 } = &ask
@@ -600,6 +616,9 @@ impl<H: Host> Actor<H> {
                     Said::Applied(how) => Said::Applied(self.unless_switched(how, settings)),
                     said => said,
                 });
+                let is_in_part = matches!(result, Ok(Said::Applied(Applied::InPart)));
+                // Only after a switch, or a driver that never says more is asked without an end.
+                let asks_again = *is_question && is_in_part && self.switched.is_some();
                 let now = match result {
                     Ok(Said::Applied(Applied::Now)) => {
                         self.in_force(settings);
@@ -619,6 +638,9 @@ impl<H: Host> Actor<H> {
                     }
                 };
                 self.adjusted(ask, now);
+                if asks_again {
+                    self.ask_for_level_again(Permission::Auto);
+                }
                 Ok(())
             }
             (Ask::Steer { id, sender, .. }, Ok(_)) => {

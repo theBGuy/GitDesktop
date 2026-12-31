@@ -489,11 +489,7 @@ async fn a_message_being_prepared_goes_with_the_model_the_agent_went_to() {
             world.prepare_gate = Some(Arc::clone(&gate));
         });
         rig.send_and_forget("two");
-        let is_preparing = || {
-            let asked = rig.host.world.lock().unwrap().instructed_for;
-            asked.map(|_| ())
-        };
-        super::until(&rig.host.changed, "the preparation", is_preparing).await;
+        rig.is_preparing().await;
         if picks_before {
             assert_eq!(rig.configure(pick()).await.unwrap().next_turn, ["model"]);
         }
@@ -599,6 +595,347 @@ async fn auto_isnt_asked_for_over_a_pick_of_the_users() {
     rig.marks(LEVEL).await;
     assert_eq!(rig.settings_told().len(), 2);
     assert_eq!(rig.models().await, pair("x", "m"));
+}
+
+/// When Claude goes to another model at Auto, ahead of a message at Manual.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Heard {
+    /// While the message's settings wait behind another call.
+    Waiting,
+    /// Once they are told: the driver alone knew of it.
+    Late,
+    /// While they are told, and the message follows the switch.
+    During,
+    /// The same with a message that brings a model of its own.
+    DuringAPick,
+}
+
+impl Rig {
+    /// Idle at Auto. `pick` came while the message before was prepared, so it is for the next.
+    async fn at_auto_before(pick: Value) -> Self {
+        let rig = Self::at_auto(Agent::Claude).await;
+        rig.finish(1).await;
+        let gate = Arc::new(Semaphore::new(0));
+        rig.host.world(|world| {
+            world.instructed_for = None;
+            world.prepare_gate = Some(Arc::clone(&gate));
+        });
+        rig.send_and_forget("two");
+        rig.is_preparing().await;
+        assert_eq!(rig.configure(pick).await.unwrap().now, NONE);
+        gate.add_permits(9);
+        rig.asked(2).await;
+        rig.finish(2).await;
+        rig.host.world(|world| world.instructed_for = None);
+        rig
+    }
+
+    async fn is_preparing(&self) {
+        let is_preparing = || {
+            let asked = self.host.world.lock().unwrap().instructed_for;
+            asked.map(|_| ())
+        };
+        super::until(&self.host.changed, "the preparation", is_preparing).await;
+    }
+
+    /// Sends "three", and its settings wait behind a change of the effort, which is held.
+    async fn waits_behind_an_effort(&self) {
+        self.script.hold("configure");
+        self.change(json!({ "effort": "low" }));
+        self.configured(2).await;
+        self.send_and_forget("three");
+        self.is_preparing().await;
+        for _ in 0..3 {
+            self.look().await;
+        }
+    }
+
+    fn release_all(&self) {
+        for _ in 0..9 {
+            self.script.release("configure");
+        }
+    }
+
+    fn permissions_told(&self) -> Vec<Permission> {
+        let told = self.settings_told().into_iter();
+        told.map(|told| told.permission).collect()
+    }
+}
+
+#[tokio::test]
+async fn auto_isnt_asked_for_ahead_of_a_message_at_manual() {
+    use Permission::{AskAll, Auto};
+    for heard in [
+        Heard::Waiting,
+        Heard::Late,
+        Heard::During,
+        Heard::DuringAPick,
+    ] {
+        let mut pick = json!({ "permission": "askAll" });
+        let model = match heard {
+            Heard::DuringAPick => "m2",
+            _ => "x",
+        };
+        if heard == Heard::DuringAPick {
+            pick["model"] = json!(model);
+        }
+        let rig = Rig::at_auto_before(pick).await;
+        let mut expected = vec![Auto, AskAll];
+        match heard {
+            Heard::Waiting => {
+                rig.waits_behind_an_effort().await;
+                expected.insert(1, Auto);
+                rig.switches("x").await;
+                rig.look().await;
+                rig.release_all();
+                rig.asked(3).await;
+            }
+            Heard::Late => {
+                rig.script.set_model("x");
+                rig.started("three").await;
+                rig.switches("x").await;
+            }
+            Heard::During | Heard::DuringAPick => {
+                rig.script.hold("configure");
+                rig.send_and_forget("three");
+                rig.configured(2).await;
+                rig.switches("x").await;
+                rig.look().await;
+                rig.script.set_model(model);
+                rig.release_all();
+                rig.asked(3).await;
+            }
+        }
+        rig.heard().await;
+        rig.marks(NONE).await;
+        assert_eq!(rig.permissions_told(), expected, "{heard:?}");
+        let names = rig.script.names();
+        let told = names.iter().rposition(|name| *name == "configure").unwrap();
+        // One that nobody can say the model of gets a new connection.
+        let to_the_start: &[&str] = match heard {
+            Heard::During => &["close", "open", "startTurn"],
+            _ => &["startTurn"],
+        };
+        assert_eq!(&names[told + 1..], to_the_start, "{heard:?}");
+        assert_eq!(rig.told_model(), model, "{heard:?}");
+        let turn = rig.look().await.turns.pop().unwrap();
+        assert_eq!(turn.permission, AskAll, "{heard:?}");
+
+        let change = rig.configure(json!({ "effort": "medium" })).await.unwrap();
+        assert_eq!(change.now, ["effort"], "{heard:?}");
+        let last = rig.settings_told().pop().unwrap();
+        let last = (&*last.model, &*last.effort, last.permission);
+        assert_eq!(last, (model, "medium", AskAll), "{heard:?}");
+        rig.marks(NONE).await;
+    }
+}
+
+/// The agent may have the stricter level although its driver didn't say so.
+#[tokio::test]
+async fn auto_isnt_asked_for_once_a_stricter_level_may_have_been_taken() {
+    use Permission::{AskAll, Auto};
+    for waits in [true, false] {
+        let rig = Rig::at_auto_before(json!({ "permission": "askAll" })).await;
+        let (expected, marks) = if waits {
+            rig.waits_behind_an_effort().await;
+            (vec![Auto, Auto, AskAll], &["effort", "permission"][..])
+        } else {
+            rig.script.hold("configure");
+            rig.send_and_forget("three");
+            rig.configured(2).await;
+            (vec![Auto, AskAll], LEVEL)
+        };
+        rig.switches("x").await;
+        rig.look().await;
+        rig.script.fail("configure", "no answer");
+        rig.release_all();
+        assert_eq!(rig.page.ended(3).await.0, Outcome::Failed);
+        rig.page.phase(Phase::Idle).await;
+        rig.marks(marks).await;
+        assert_eq!(rig.permissions_told(), expected, "{waits}");
+
+        rig.script.mend("configure");
+        rig.started("four").await;
+        rig.marks(NONE).await;
+        assert_eq!(rig.permissions_told()[expected.len()..], [AskAll]);
+    }
+}
+
+/// The question waits for its turn while the user picks something stricter.
+#[tokio::test]
+async fn auto_isnt_asked_for_ahead_of_a_pick_behind_it() {
+    use Permission::{AskAll, Auto};
+    let rig = Rig::at_auto(Agent::Claude).await;
+    rig.script.hold("configure");
+    let effort = rig.change(json!({ "effort": "low" }));
+    rig.configured(2).await;
+    rig.switches("x").await;
+    rig.look().await;
+    let pick = rig.change(json!({ "permission": "askAll" }));
+    rig.changed(2, |patch| patch.permission).await;
+    rig.release_all();
+    effort.await.unwrap();
+    assert_eq!(pick.await.unwrap().now, LEVEL);
+    // The switch came during the effort's call, so nobody knows whether that was taken.
+    rig.marks(&["effort"]).await;
+    assert_eq!(rig.permissions_told(), [Auto, Auto, AskAll]);
+}
+
+/// As a page does that sends both along. The switch isn't heard yet.
+#[tokio::test]
+async fn a_change_that_names_the_known_model_brings_it() {
+    let rig = Rig::working().await;
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m", "effort": "low" }));
+    assert_eq!(rig.configured(1).await.model, "m");
+    rig.switches("x").await;
+    rig.look().await;
+    rig.script.set_model("m");
+    rig.script.release("configure");
+    assert_eq!(pick.await.unwrap().now, ["effort", "model"]);
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await, pair("m", "m"));
+}
+
+#[tokio::test]
+async fn a_pick_of_the_known_model_goes_out_once_the_driver_has_another() {
+    let rig = Rig::working().await;
+    rig.script.set_model("m");
+    let pick = json!({ "model": "m" });
+    let told = rig.configure(pick.clone()).await.unwrap();
+    assert_eq!(
+        (told.now, rig.settings_told().len()),
+        (vec!["model".into()], 0)
+    );
+
+    // Nobody here has heard of that one.
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let pick = rig.change(pick);
+    rig.changed(2, |patch| patch.model.clone()).await;
+    rig.look().await;
+    let told = rig.settings_told();
+    let told: Vec<_> = told.iter().map(|told| &*told.model).collect();
+    assert_eq!(told, ["m"]);
+    rig.script.set_model("m");
+    rig.script.release("configure");
+    assert_eq!(pick.await.unwrap().now, ["model"]);
+    rig.switches("x").await;
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await, pair("m", "m"));
+}
+
+/// The switch waits for the end of a turn whose plan is being read, and a pick overtakes it.
+#[tokio::test]
+async fn a_switch_from_before_a_pick_the_driver_took_is_over() {
+    let rig = Rig::new(PLAN).await;
+    rig.started("one").await;
+    let gate = Arc::new(Semaphore::new(0));
+    rig.host
+        .world(|world| world.artifact_gate = Some(Arc::clone(&gate)));
+    rig.emit(text("p", "The plan.", true)).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    super::until(&rig.host.changed, "the answer", || {
+        (!rig.host.world.lock().unwrap().answers.is_empty()).then_some(())
+    })
+    .await;
+    rig.emit(cli_turn(None)).await;
+    rig.switches("x").await;
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m2" }));
+    assert_eq!(rig.configured(1).await.model, "m2");
+    rig.script.set_model("m2");
+    rig.release_all();
+    assert_eq!(pick.await.unwrap().now, ["model"]);
+    gate.add_permits(9);
+    rig.page.ended(1).await;
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await, pair("m2", "m2"));
+
+    rig.configure(json!({ "effort": "low" })).await.unwrap();
+    let told = rig.configured(2).await;
+    assert_eq!((&*told.model, &*told.effort), ("m2", "low"));
+    rig.finish(2).await;
+    rig.started("two").await;
+    assert_eq!(rig.told_model(), "m2");
+    assert_eq!(rig.models().await, pair("m2", "m2"));
+}
+
+#[tokio::test]
+async fn of_two_switches_in_a_row_the_last_one_counts() {
+    // While a message is prepared.
+    let rig = Rig::working().await;
+    rig.finish(1).await;
+    let gate = Arc::new(Semaphore::new(0));
+    rig.host.world(|world| {
+        world.instructed_for = None;
+        world.prepare_gate = Some(Arc::clone(&gate));
+    });
+    rig.send_and_forget("two");
+    rig.is_preparing().await;
+    rig.script.set_model("y");
+    rig.switches("x").await;
+    rig.switches("y").await;
+    rig.look().await;
+    gate.add_permits(9);
+    rig.asked(2).await;
+    rig.heard().await;
+    rig.marks(NONE).await;
+    assert_eq!(rig.told_model(), "y");
+    assert_eq!(rig.models().await.0, "y");
+    assert_eq!(rig.settings_told(), []);
+
+    // While the connection opens, which hears the second one before or behind that.
+    for is_late in [false, true] {
+        let rig = Rig::new(EDIT).await;
+        rig.script.hold("open");
+        rig.send_and_forget("one");
+        rig.script.called("open", 1).await;
+        rig.script.set_model("y");
+        rig.switches("x").await;
+        if !is_late {
+            rig.switches("y").await;
+        }
+        rig.look().await;
+        rig.script.release("open");
+        rig.asked(1).await;
+        if is_late {
+            rig.switches("y").await;
+        }
+        rig.heard().await;
+        rig.marks(NONE).await;
+        assert_eq!(rig.told_model(), "y", "{is_late}");
+        assert_eq!(rig.models().await.0, "y", "{is_late}");
+    }
+}
+
+/// The agent goes on to a third model while its driver asks for Auto with the second.
+#[tokio::test]
+async fn auto_is_asked_for_once_more_after_a_switch_during_that() {
+    for never_sure in [false, true] {
+        let rig = Rig::at_auto(Agent::Claude).await;
+        rig.script.hold("configure");
+        if never_sure {
+            rig.script.set_applied(Applied::InPart);
+        }
+        rig.script.set_model("x");
+        rig.switches("x").await;
+        assert_eq!(rig.configured(2).await.model, "x");
+        rig.script.set_model("y");
+        rig.switches("y").await;
+        rig.look().await;
+        rig.release_all();
+        let told = rig.configured(3).await;
+        assert_eq!((&*told.model, told.permission), ("y", Permission::Auto));
+        rig.look().await;
+        rig.look().await;
+        assert_eq!(rig.settings_told().len(), 3, "not in a circle");
+        rig.marks(if never_sure { LEVEL } else { NONE }).await;
+        let may = rig.call(Agent::Codex, "X").await;
+        assert_eq!(may.is_err(), never_sure);
+    }
 }
 
 /// As after a restart: no list names the model that Claude went to, and nothing is remembered. The
