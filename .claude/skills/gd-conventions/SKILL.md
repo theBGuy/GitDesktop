@@ -2972,12 +2972,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   only itself; everything else in the file stays in force. A strict check in
   front of the read would switch off the whole file, a protection against
   deletion included. When it saves, it refuses to write over a file that holds
-  a broken value, and says what to fix. A save of a whole draft also compares
-  the file with what the draft was started from, since a pull or a repair may
-  have changed it. Models: `parseSharedBranchRules` (`hasInvalid`) in
-  `src/lib/branch-rules/store.ts` and `parseSyntax` (`whole`) in
+  a broken value, and says what to fix. Every field it doesn't know stays in
+  the file, at each level, since a colleague's newer version may have written
+  it. A save of a whole draft also compares the file with what the draft was
+  started from, since a pull or a repair may have changed it; a save of one
+  entry writes only the fields that were edited. Where an edit finds an entry
+  by its id, reading gives an entry without one, or with one that another entry
+  has too, its own. A file with a broken value is read again every few seconds,
+  like one that can't be read, so that a repair counts by itself. Models:
+  `parseSharedBranchRules` (`invalid`) and `saveSharedBranchRules` in
+  `src/lib/branch-rules/store.ts`, `parseSyntax` (`whole`) and `withOwnIds` in
   `src/lib/syntax/store.ts`. To prove a change to the reading, compare each
-  reader's answer with the last release's, one reader at a time.
+  reader's answer with the last release's, one reader at a time; to prove a
+  save, check that what nobody edited is still there.
 - **A local pull request's approval is for one commit** — it counts only while
   `approved` is exactly `true`, `approvedCommit` is a full object id, and the
   head branch is on that commit. `src/lib/pulls/approval.ts` and

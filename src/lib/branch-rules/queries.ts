@@ -12,6 +12,7 @@ import {
   comparableRules,
   loadBranchRules,
   loadSharedBranchRules,
+  type SharedBranchRules,
   saveBranchRules,
   saveSharedBranchRules,
 } from "./store";
@@ -52,7 +53,7 @@ interface RulesPatch {
   key: readonly unknown[];
   /** The rules a rollback restores. One object for all saves of a key that overlap:
    *  a waiting save's cached rules are another save's patch, which may be refused. */
-  baseline: { rules: BranchRulesConfig | undefined };
+  baseline: { rules: SharedBranchRules | undefined };
   optimistic: BranchRulesConfig | undefined;
 }
 
@@ -75,7 +76,8 @@ function sharedBaseline(
   return baseline;
 }
 
-/** Patches `key` to `config`, returning what a failed save's rollback needs. */
+/** Patches `key` to `config`, returning what a failed save's rollback needs. What the
+ *  last read said about the file stays: the draft's copy of it may be older. */
 async function patchRules(
   queryClient: QueryClient,
   key: readonly unknown[],
@@ -83,7 +85,8 @@ async function patchRules(
 ): Promise<RulesPatch> {
   await queryClient.cancelQueries({ queryKey: key });
   const baseline = sharedBaseline(queryClient, key);
-  queryClient.setQueryData<BranchRulesConfig>(key, config);
+  const invalid = queryClient.getQueryData<SharedBranchRules>(key)?.invalid;
+  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });
   return {
     key,
     baseline,
@@ -97,9 +100,10 @@ function rollBackRules(queryClient: QueryClient, ctx: RulesPatch | undefined) {
     queryClient.setQueryData(ctx.key, ctx.baseline.rules);
 }
 
-/** A landed save's rules are what a later one that is refused falls back to. */
+/** A landed save's rules are what a later one that is refused falls back to. Its file
+ *  held nothing invalid, or it would have been refused itself. */
 function landRules(ctx: RulesPatch, config: BranchRulesConfig) {
-  ctx.baseline.rules = config;
+  ctx.baseline.rules = { ...config, invalid: undefined };
 }
 
 /** A save's mutation key: its cache key under "save", so a settle can count the
@@ -148,13 +152,16 @@ export function useSaveBranchRules(repo: string) {
 // ── Shared scope (committed `.gitdesktop/branch-rules.json`) ─────────────────
 
 /** Keeps the cached rules when a re-read brings the same ones: a protection written
- *  by hand has no id, and the new one each read mints would remount its row. */
+ *  by hand has no id, and the new one each read mints would remount its row. What the
+ *  read says about the file moves on by itself. */
 function shareRules(old: unknown, next: unknown) {
-  const before = old as BranchRulesConfig | undefined;
-  return before &&
-    comparableRules(before) === comparableRules(next as BranchRulesConfig)
+  const before = old as SharedBranchRules | undefined;
+  const after = next as SharedBranchRules;
+  if (!before || comparableRules(before) !== comparableRules(after))
+    return replaceEqualDeep(before, after);
+  return before.invalid === after.invalid
     ? before
-    : replaceEqualDeep(before, next);
+    : { ...before, invalid: after.invalid };
 }
 
 export function sharedBranchRulesOptions(repo: string) {
@@ -171,9 +178,18 @@ export function sharedBranchRulesOptions(repo: string) {
   };
 }
 
-/** This checkout's shared rules; the read is {@link sharedBranchRulesOptions}. */
+/** This checkout's shared rules; the read is {@link sharedBranchRulesOptions}. A file
+ *  with a value that isn't valid is read again like one that can't be read, so that a
+ *  repair counts without a visit to the dialog. */
 export function useSharedBranchRules(repo: string) {
-  return useQuery({ ...sharedBranchRulesOptions(repo), ...rereadWhileUnread });
+  return useQuery({
+    ...sharedBranchRulesOptions(repo),
+    ...rereadWhileUnread,
+    refetchInterval: ({ state }) =>
+      rereadWhileUnread.refetchInterval({
+        state: state.data?.invalid ? { status: "error" } : state,
+      }),
+  });
 }
 
 /** A shared save: the new rules, and the rules on screen they were edited from. */

@@ -178,7 +178,12 @@ function saveHookProblems(files) {
           );
       const landed =
         members.onSuccess && callbackCode(masked, members.onSuccess.masked);
-      if (shares && !/\bctx\.baseline\.rules = config;/.test(landed ?? ""))
+      if (
+        shares &&
+        !/\bctx\.baseline\.rules = \{ \.\.\.config, invalid: undefined \};/.test(
+          landed ?? "",
+        )
+      )
         problems.push(`${where} lands without moving the baseline`);
       const restore =
         /\bgetQueryData\(([\w$.]+)\)\s*===\s*ctx\.optimistic\s*\)\s*queryClient\.setQueryData\(\1,\s*ctx\.([\w.]+)\)/.exec(
@@ -425,10 +430,16 @@ function reseedProblems(text) {
   if (!component) return ["BranchRulesDialog not found"];
   const problems = [];
   const reseed =
-    /if \(\s*open &&\s*active\.data &&\s*\(seededFor !== seedFor \|\| \(draft === shown && shown !== active\.data\)\)\s*\) \{\s*setSeededFor\(seedFor\);\s*setDraft\(active\.data\);\s*setShown\(active\.data\);\s*\}/.exec(
+    /if \(\s*open &&\s*active\.data &&\s*\(seededFor !== seedFor \|\| \(untouched && shown !== active\.data\)\)\s*\) \{\s*setSeededFor\(seedFor\);\s*setDraft\(active\.data\);\s*setShown\(active\.data\);\s*\}/.exec(
       masked,
     );
   if (!reseed) return ["the reseed lost its shape"];
+  if (
+    !/const untouched = JSON\.stringify\(draft\) === JSON\.stringify\(shown\);/.test(
+      masked,
+    )
+  )
+    problems.push("an untouched draft isn't told by what it was made from");
   let depth = 0;
   for (let i = component[0] + 1; i < reseed.index; i++) {
     if (OPEN.has(masked[i])) depth++;
@@ -510,8 +521,8 @@ test("every rules save hook patches at mutate time and rolls back only its own p
     [
       RULES_QUERIES,
       once(
-        "  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return {\n    key,\n    baseline,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
-        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return { key, baseline, optimistic };",
+        "  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });\n  return {\n    key,\n    baseline,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
+        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });\n  return { key, baseline, optimistic };",
       ),
     ],
     // A baseline per save, or one that a landed save or a re-read leaves behind.
@@ -544,7 +555,10 @@ test("every rules save hook patches at mutate time and rolls back only its own p
         "",
       ),
     ],
-    [RULES_QUERIES, once("  ctx.baseline.rules = config;\n", "")],
+    [
+      RULES_QUERIES,
+      once("  ctx.baseline.rules = { ...config, invalid: undefined };\n", ""),
+    ],
     [RULES_QUERIES, once("    baseline.rules = rules;\n", "    void rules;\n")],
     [RULES_QUERIES, once("ctx.baseline.rules);", "ctx.optimistic);")],
     // An unguarded rollback.
@@ -732,7 +746,7 @@ test("BranchRules reseeds a switch and an untouched draft during render", () => 
     // The effect-driven seed (one frame of the other scope's draft).
     once(
       /  if \(\n    open &&\n    active\.data &&[\s\S]*?setShown\(active\.data\);\n  \}\n/,
-      "  useLayoutEffect(() => {\n  if (\n    open &&\n    active.data &&\n    (seededFor !== seedFor || (draft === shown && shown !== active.data))\n  ) {\n    setSeededFor(seedFor);\n    setDraft(active.data);\n    setShown(active.data);\n  }\n  });\n",
+      "  useLayoutEffect(() => {\n  if (\n    open &&\n    active.data &&\n    (seededFor !== seedFor || (untouched && shown !== active.data))\n  ) {\n    setSeededFor(seedFor);\n    setDraft(active.data);\n    setShown(active.data);\n  }\n  });\n",
     ),
     once(
       "  const [seededFor, setSeededFor] = useState<string | null>(null);",
@@ -760,8 +774,9 @@ test("BranchRules reseeds a switch and an untouched draft during render", () => 
           "sessionFor.current = seedFor;",
         ),
     // An edited draft following the data, or an untouched one left behind.
-    once("(draft === shown && shown !== active.data)", "shown !== active.data"),
-    once(" || (draft === shown && shown !== active.data)", ""),
+    once("(untouched && shown !== active.data)", "shown !== active.data"),
+    once(" || (untouched && shown !== active.data)", ""),
+    once("JSON.stringify(draft) === JSON.stringify(shown)", "true"),
     // A landed save acting on another repository or on a draft that is gone, or not
     // at all while another tab is on screen.
     once("!== savedFor || !stillThere()) return;", "!== savedFor) return;"),

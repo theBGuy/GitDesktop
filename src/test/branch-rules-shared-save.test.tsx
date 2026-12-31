@@ -3,6 +3,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   render,
   renderHook,
   screen,
@@ -13,7 +14,11 @@ import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BranchRulesDialog } from "@/features/branch-rules/BranchRulesDialog";
-import { isDeletionBlocked, namingRequirement } from "@/lib/branch-rules/match";
+import {
+  isDeletionBlocked,
+  isPromotionBranch,
+  namingRequirement,
+} from "@/lib/branch-rules/match";
 import {
   branchRulesOptions,
   effectiveBranchRulesNow,
@@ -65,14 +70,18 @@ const nothing = () => undefined;
 const NOT_JSON = {
   title:
     "Couldn't save shared branch rules: .gitdesktop/branch-rules.json isn't valid JSON",
-  description:
-    "GitDesktop left the file as it is. Fix it, then open Branch rules again.",
+  description: "GitDesktop left the file as it is. Fix it, then save again.",
 };
-const NOT_VALID = {
-  title:
-    "Couldn't save shared branch rules: a pattern or a protection in .gitdesktop/branch-rules.json isn't valid",
+const notValid = (where: string) => ({
+  title: `Couldn't save shared branch rules: in .gitdesktop/branch-rules.json, ${where}`,
   description: NOT_JSON.description,
-};
+});
+const noteOf = (where: string) =>
+  `Fix .gitdesktop/branch-rules.json before you save here: ${where}.`;
+/** The note that a value in the file isn't valid, wherever that is. */
+const note = () =>
+  screen.queryByText(/^Fix \.gitdesktop\/branch-rules\.json/)?.textContent ??
+  null;
 const MISMATCH = {
   title:
     "Couldn't save shared branch rules: .gitdesktop/branch-rules.json doesn't match the rules you started from",
@@ -613,6 +622,193 @@ describe("saves that overlap, from two mounts", () => {
   });
 });
 
+describe("the note over a value that isn't valid", () => {
+  /** The same rules with and without a null among the protections, and without ids. */
+  const WHOLE = fileWith(protection("main"));
+  const BROKEN = WHOLE.replace('"protections": [', '"protections": [null,');
+  const WHERE = "protections[0] isn't an object";
+  const retry = () => screen.getByRole("button", { name: "Retry" });
+  async function showNote(user: User) {
+    disk = BROKEN;
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(note()).toBe(noteOf(WHERE)));
+    expect(patterns()).toEqual(["main"]);
+  }
+
+  it("comes over an edited draft, and goes, without touching either", async () => {
+    disk = WHOLE;
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    expect(note()).toBeNull();
+    await promote(user, "staging");
+    const field = screen.getByPlaceholderText("staging");
+    const row = screen.getByPlaceholderText("main");
+    for (const [text, says] of [
+      [BROKEN, noteOf(WHERE)],
+      [WHOLE, null],
+      [BROKEN, noteOf(WHERE)],
+    ] as const) {
+      disk = text;
+      await reread();
+      await waitFor(() => expect(note()).toBe(says));
+      expect(field).toHaveFocus();
+      expect(field).toHaveValue("staging");
+      expect(screen.getByPlaceholderText("main")).toBe(row);
+    }
+
+    // Repaired: the draft saves, though the note still shows what was read before.
+    disk = WHOLE;
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onDisk().promotionBranches).toEqual(["staging"]);
+    expect(toast.error).not.toHaveBeenCalled();
+    await reopen(user);
+    await waitFor(() => expect(promotions()).toEqual(["staging"]));
+    expect(note()).toBeNull();
+  });
+
+  it("keeps the row on screen, and its focus, when only the note goes", async () => {
+    const user = userEvent.setup();
+    await showNote(user);
+    const row = screen.getByPlaceholderText("main");
+    await user.click(row);
+    disk = WHOLE;
+    await reread();
+    await waitFor(() => expect(note()).toBeNull());
+    expect(screen.getByPlaceholderText("main")).toBe(row);
+    expect(row).toHaveFocus();
+    expect(held()).toBe(true);
+  });
+
+  it("is no edit of its own: a draft put back as it was has nothing to save", async () => {
+    const user = userEvent.setup();
+    await showNote(user);
+    const box = screen.getByRole("checkbox", { name: "Require pull request" });
+    await user.click(box);
+    disk = WHOLE;
+    await user.click(retry());
+    await waitFor(() => expect(note()).toBeNull());
+    expect(held()).toBe(false);
+    await user.click(box);
+    expect(held()).toBe(true);
+  });
+
+  it("goes by itself once the file is repaired, and the repaired rule counts", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await showNote(user);
+    const blocks = (branch: string) =>
+      isDeletionBlocked(effectiveBranchRulesNow(client, REPO).config, branch);
+    expect([blocks("main"), blocks("dev")]).toEqual([true, false]);
+    disk = fileWith(protection("dev"), protection("main"));
+    await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
+    await waitFor(() => expect(note()).toBeNull());
+    expect(patterns()).toEqual(["dev", "main"]);
+    expect([blocks("main"), blocks("dev")]).toEqual([true, true]);
+
+    // Nothing is left to wait for.
+    const reads = vi.mocked(readRepoBranchRules).mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(3 * REREAD_MS));
+    expect(readRepoBranchRules).toHaveBeenCalledTimes(reads);
+  });
+
+  it("gives way to the repaired rules when an edit was taken back", async () => {
+    const user = userEvent.setup();
+    await showNote(user);
+    const box = screen.getByRole("checkbox", { name: "Require pull request" });
+    await user.click(box);
+    await user.click(box);
+    disk = fileWith(protection("dev"), protection("main"));
+    await user.click(retry());
+    await waitFor(() => expect(patterns()).toEqual(["dev", "main"]));
+    expect(held()).toBe(true);
+  });
+
+  it.each([
+    ["that the draft was started from", BROKEN],
+    ["that broke later", WHOLE],
+  ])("stays through a save over a file %s", async (_label, first) => {
+    const user = userEvent.setup();
+    disk = first;
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    await promote(user, "staging");
+    disk = BROKEN;
+    await reread();
+    await waitFor(() => expect(note()).toBe(noteOf(WHERE)));
+    let refuse: () => void = nothing;
+    vi.mocked(readRepoBranchRules).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          refuse = () => resolve(disk);
+        }),
+    );
+    const before = retry();
+    await save(user);
+    await settle();
+    expect(client.isMutating()).toBe(1);
+    expect(note()).toBe(noteOf(WHERE));
+    await act(async () => refuse());
+    await expectRefused(1, notValid(WHERE));
+    await settle();
+    expect(note()).toBe(noteOf(WHERE));
+    expect(retry()).toBe(before);
+    expect(disk).toBe(BROKEN);
+  });
+
+  it("isn't on the Personal tab", async () => {
+    const user = userEvent.setup();
+    await showNote(user);
+    await user.click(screen.getByRole("button", { name: "Personal" }));
+    expect(note()).toBeNull();
+    expect(screen.getByText("After merging")).toBeInTheDocument();
+  });
+
+  it("is gone from the rules that a later save falls back to", async () => {
+    const user = userEvent.setup();
+    await showNote(user);
+    await promote(user, "staging");
+    disk = WHOLE;
+    let land: () => void = nothing;
+    vi.mocked(writeRepoBranchRules).mockImplementationOnce(
+      (_repo, contents) =>
+        new Promise((resolve) => {
+          land = () => {
+            disk = contents;
+            resolve();
+          };
+        }),
+    );
+    await save(user);
+    await waitFor(() => expect(writeRepoBranchRules).toHaveBeenCalledTimes(1));
+    cleanup();
+    // A second save waits for the first, and is refused over a file that breaks then.
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(promotions()).toEqual(["staging"]));
+    await promote(user, "qa");
+    await save(user);
+    vi.mocked(readRepoBranchRules).mockImplementationOnce(async () => MARKERS);
+    // Its re-read, held so that the rules it falls back to stay on screen.
+    let answer: () => void = nothing;
+    vi.mocked(readRepoBranchRules).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve(disk);
+        }),
+    );
+    expect(note()).toBe(noteOf(WHERE));
+    await act(async () => land());
+    await waitFor(() => expect(note()).toBeNull());
+    await act(async () => answer());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+  });
+});
+
 describe("a protection copied by hand, id included", () => {
   async function showCopies(user: User) {
     disk = fileWith(protection("main", "a"), protection("dev", "a"));
@@ -1052,12 +1248,7 @@ describe("an import from GitHub", () => {
     resolve: (found: GhBranchProtection[]) => void;
     reject: (e: Error) => void;
   };
-  async function startImport(user: User) {
-    vi.mocked(ghBranchProtections).mockReturnValue(
-      new Promise((resolve, reject) => {
-        answer = { resolve, reject };
-      }),
-    );
+  beforeEach(() => {
     vi.mocked(forgeStatus).mockResolvedValue({
       provider: "github",
       installed: true,
@@ -1065,11 +1256,82 @@ describe("an import from GitHub", () => {
       repo: "o/r",
       implemented: { repoActions: true },
     } as unknown as ForgeStatus);
+  });
+  async function startImport(user: User) {
+    vi.mocked(ghBranchProtections).mockReturnValue(
+      new Promise((resolve, reject) => {
+        answer = { resolve, reject };
+      }),
+    );
     mount();
     await user.click(
       await screen.findByRole("button", { name: "Import from GitHub" }),
     );
   }
+
+  it("keeps what a newer GitDesktop wrote into the rule it replaces", async () => {
+    const [main] = JSON.parse(MAIN).protections;
+    const listed = [...main.allowedMergeMethods, "queue"];
+    disk = JSON.stringify({
+      protections: [{ ...main, label: "Main", allowedMergeMethods: listed }],
+    });
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    vi.mocked(ghBranchProtections).mockResolvedValue([
+      {
+        pattern: "main",
+        allowsDeletions: true,
+        allowsForcePushes: false,
+        requiresApprovingReviews: true,
+        requiresLinearHistory: true,
+      } as GhBranchProtection,
+    ]);
+    await user.click(
+      await screen.findByRole("button", { name: "Import from GitHub" }),
+    );
+    await waitFor(() => expect(held()).toBe(false));
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onDisk().protections).toEqual([
+      {
+        id: "a",
+        label: "Main",
+        pattern: "main",
+        blockDeletion: false,
+        blockForcePush: true,
+        requirePr: true,
+        allowedMergeMethods: ["squash", "rebase", "queue"],
+      },
+    ]);
+  });
+
+  it("leaves every other rule, two for the same branch included", async () => {
+    const twins = [
+      protection("release/*", "a"),
+      {
+        ...protection("release/*", "b"),
+        blockDeletion: false,
+        requirePr: true,
+      },
+    ];
+    disk = JSON.stringify({ protections: twins });
+    vi.mocked(ghBranchProtections).mockResolvedValue([FROM_GITHUB]);
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toHaveLength(2));
+    await user.click(
+      await screen.findByRole("button", { name: "Import from GitHub" }),
+    );
+    await waitFor(() =>
+      expect(patterns()).toEqual(["release/*", "release/*", "live"]),
+    );
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onDisk().protections.slice(0, 2)).toEqual(twins);
+  });
 
   it("adds its rules to the draft that asked for them", async () => {
     const user = userEvent.setup();
@@ -1299,22 +1561,6 @@ describe("a shared file that can't be read as rules", () => {
     expect(screen.getByText("After merging")).toBeInTheDocument();
   });
 
-  it.each([
-    ["protections", '{"protections":{"pattern":"main"}}'],
-    ["a protection", '{"protections":[null]}'],
-  ])("stands in for the form over a wrong type in %s", async (_label, raw) => {
-    disk = raw;
-    const user = userEvent.setup();
-    mount();
-    await showShared(user);
-    await screen.findByText("Couldn't load branch rules.");
-    expect(screen.queryByText("Protected branches")).toBeNull();
-    // What enforces the rules reads them too.
-    const { config } = effectiveBranchRulesNow(client, REPO);
-    expect(namingRequirement(config)).toBeNull();
-    expect(isDeletionBlocked(config, "main")).toBe(false);
-  });
-
   const blocked = (pattern: unknown) => ({ pattern, blockDeletion: true });
   it.each([
     [
@@ -1324,52 +1570,95 @@ describe("a shared file that can't be read as rules", () => {
         protections: [blocked("release")],
       },
       ["release"],
+      "naming.pattern isn't text",
     ],
     [
       "a list before a valid pattern",
       { protections: [blocked(["main"]), blocked("release")] },
       ["", "release"],
+      "protections[0].pattern isn't text",
     ],
     [
       "a number after a valid pattern",
       { protections: [blocked("release"), blocked(5)] },
       ["release", ""],
+      "protections[1].pattern isn't text",
     ],
     [
       "text in place of a protection",
       { protections: ["main", blocked("release")] },
-      ["", "release"],
+      ["release"],
+      "protections[0] isn't an object",
     ],
-  ])("keeps the other rules in force over %s", async (_label, file, rows) => {
-    const raw = JSON.stringify(file);
-    disk = raw;
+    [
+      "null in place of a protection",
+      { protections: [null, blocked("release")] },
+      ["release"],
+      "protections[0] isn't an object",
+    ],
+    [
+      "text for the promotion branches",
+      { protections: [blocked("release")], promotionBranches: "staging" },
+      ["release"],
+      "promotionBranches isn't a list",
+    ],
+  ])(
+    "keeps the other rules in force over %s, and says so before a save",
+    async (_label, file, rows, where) => {
+      const raw = JSON.stringify(file);
+      disk = raw;
+      const user = userEvent.setup();
+      mount();
+      await showShared(user);
+      await waitFor(() => expect(patterns()).toEqual(rows));
+      await waitFor(() => expect(note()).toBe(noteOf(where)));
+      expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+      const { config } = effectiveBranchRulesNow(client, REPO);
+      expect(isDeletionBlocked(config, "release")).toBe(true);
+      expect(isDeletionBlocked(config, "main")).toBe(false);
+      expect(namingRequirement(config)).toBeNull();
+
+      await promote(user, "staging");
+      await save(user);
+      await expectRefused(1, notValid(where));
+      expect(disk).toBe(raw);
+      expect(note()).toBe(noteOf(where));
+
+      await close(user);
+      await reopen(user);
+      await waitFor(() => expect(patterns()).toEqual(rows));
+      // An untouched draft follows the repaired file, and saves again.
+      disk = REPAIRED;
+      await user.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
+      expect(note()).toBeNull();
+      // Retry left with its focus, which the dialog's body took over.
+      expect(document.activeElement).toHaveAttribute("tabindex", "-1");
+      await promote(user, "qa");
+      await save(user);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(onDisk().promotionBranches).toEqual(["qa"]);
+      expect(toast.error).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the name rule and the promotion branches over protections of another shape", async () => {
+    disk = JSON.stringify({
+      naming: { enabled: true, pattern: "x/*" },
+      protections: { pattern: "main" },
+      promotionBranches: ["staging"],
+    });
     const user = userEvent.setup();
     mount();
     await showShared(user);
-    await waitFor(() => expect(patterns()).toEqual(rows));
-    expect(screen.queryByText("Couldn't load branch rules.")).toBeNull();
+    await waitFor(() =>
+      expect(note()).toBe(noteOf("protections isn't a list")),
+    );
+    expect(promotions()).toEqual(["staging"]);
     const { config } = effectiveBranchRulesNow(client, REPO);
-    expect(isDeletionBlocked(config, "release")).toBe(true);
-    expect(isDeletionBlocked(config, "main")).toBe(false);
-    expect(namingRequirement(config)).toBeNull();
-
-    await promote(user, "staging");
-    await save(user);
-    await expectRefused(1, NOT_VALID);
-    expect(disk).toBe(raw);
-
-    await close(user);
-    await reopen(user);
-    await waitFor(() => expect(patterns()).toEqual(rows));
-    // An untouched draft follows the repaired file, and saves again.
-    disk = REPAIRED;
-    await reread();
-    await waitFor(() => expect(patterns()).toEqual(["main", "release/*"]));
-    await promote(user, "qa");
-    await save(user);
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(onDisk().promotionBranches).toEqual(["qa"]);
-    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(namingRequirement(config)).toBe('Branch names must match "x/*"');
+    expect(isPromotionBranch(config, "staging")).toBe(true);
+    expect(config.protections).toEqual([]);
   });
 
   it("leaves the personal name rule in force over a broken shared pattern", async () => {

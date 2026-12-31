@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  allowedMergeMethods,
   mergeBranchRules,
   mergeDeleteStartsTicked,
 } from "@/lib/branch-rules/match";
@@ -10,6 +11,7 @@ import {
   saveSharedBranchRules,
 } from "@/lib/branch-rules/store";
 import {
+  ALL_MERGE_METHODS,
   type BranchRulesConfig,
   EMPTY_BRANCH_RULES,
 } from "@/lib/branch-rules/types";
@@ -20,6 +22,12 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   readRepoBranchRules: vi.fn(),
   writeRepoBranchRules: vi.fn(),
 }));
+
+/** What the one save wrote. */
+function written() {
+  expect(writeRepoBranchRules).toHaveBeenCalledTimes(1);
+  return JSON.parse(vi.mocked(writeRepoBranchRules).mock.calls[0][1]);
+}
 
 beforeEach(() => {
   vi.mocked(readRepoBranchRules).mockReset();
@@ -117,10 +125,7 @@ describe("saveSharedBranchRules over the file as it is now", () => {
   const MARK = String.fromCharCode(0xfeff);
   const INVALID = ".gitdesktop/branch-rules.json isn't valid JSON";
   const NO_RULES = ".gitdesktop/branch-rules.json doesn't hold branch rules";
-  const NOT_VALID =
-    "a pattern or a protection in .gitdesktop/branch-rules.json isn't valid";
-  const FIX =
-    "GitDesktop left the file as it is. Fix it, then open Branch rules again.";
+  const FIX = "GitDesktop left the file as it is. Fix it, then save again.";
 
   it.each([
     [
@@ -132,8 +137,6 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     ["an array", "[]", NO_RULES],
     ["null", "null", NO_RULES],
     ["a string", '"text"', NO_RULES],
-    ["protections of another shape", '{"protections":{}}', NO_RULES],
-    ["a null protection", '{"protections":[null]}', NO_RULES],
   ])("refuses %s, on a load and on a save", async (_label, raw, message) => {
     for (const text of [raw, MARK + raw]) {
       vi.mocked(readRepoBranchRules).mockResolvedValue(text);
@@ -151,42 +154,99 @@ describe("saveSharedBranchRules over the file as it is now", () => {
   });
 
   const release = { ...rule, id: "r", pattern: "release" };
-  const EMPTY_ROW = {
-    pattern: "",
-    blockDeletion: false,
-    blockForcePush: false,
-    requirePr: false,
-    allowedMergeMethods: ["merge", "squash", "rebase"],
-  };
-  it.each([
+  it.each<[string, object, object, string]>([
     [
       "a number for the pattern that new names must match",
       { naming: { ...RULES.naming, pattern: 5 } },
       { naming: { ...RULES.naming, enabled: false, pattern: "" } },
+      "naming.pattern isn't text",
     ],
     [
       "null for the pattern that new names must match",
       { naming: { ...RULES.naming, pattern: null } },
       { naming: { ...RULES.naming, enabled: false, pattern: "" } },
+      "naming.pattern isn't text",
     ],
+    [
+      "numbers for the hint and the pattern with naming off",
+      { naming: { enabled: false, pattern: 5, hint: 5 } },
+      { naming: { enabled: false, pattern: "", hint: "" } },
+      "naming.pattern isn't text",
+    ],
+    [
+      "a list for the hint",
+      { naming: { ...RULES.naming, hint: ["a/b"] } },
+      { naming: { ...RULES.naming, hint: "" } },
+      "naming.hint isn't text",
+    ],
+    ...["feature/*", 5, true, ["x"]].map(
+      (naming): [string, object, object, string] => [
+        `${JSON.stringify(naming)} for the naming rule`,
+        { naming },
+        { naming: EMPTY_BRANCH_RULES.naming },
+        "naming isn't an object",
+      ],
+    ),
     [
       "a list for a protection's pattern",
       { protections: [rule, { ...rule, id: "b", pattern: ["dev"] }, release] },
       { protections: [rule, { ...rule, id: "b", pattern: "" }, release] },
+      "protections[1].pattern isn't text",
     ],
-    ...["main", 5, true, []].map((entry): [string, object, object] => [
-      `${JSON.stringify(entry)} in place of a protection`,
-      { protections: [entry, release] },
-      { protections: [{ ...EMPTY_ROW, id: expect.any(String) }, release] },
-    ]),
+    ...[null, "main", 5, true, []].map(
+      (entry): [string, object, object, string] => [
+        `${JSON.stringify(entry)} in place of a protection`,
+        { protections: [entry, release] },
+        { protections: [release] },
+        "protections[0] isn't an object",
+      ],
+    ),
+    ...["main", 5, true, {}, { pattern: "main" }].map(
+      (protections): [string, object, object, string] => [
+        `${JSON.stringify(protections)} for the protections`,
+        { protections },
+        { protections: [] },
+        "protections isn't a list",
+      ],
+    ),
+    [
+      "text for the merge methods, which allows none",
+      { protections: [{ ...rule, allowedMergeMethods: "squash" }] },
+      { protections: [{ ...rule, allowedMergeMethods: [] }] },
+      "protections[0].allowedMergeMethods isn't a list",
+    ],
+    [
+      "a number among the merge methods",
+      { protections: [{ ...rule, allowedMergeMethods: ["squash", 5] }] },
+      { protections: [{ ...rule, allowedMergeMethods: ["squash"] }] },
+      "protections[0].allowedMergeMethods[1] isn't text",
+    ],
+    [
+      "text for the promotion branches",
+      { promotionBranches: "staging" },
+      { promotionBranches: [] },
+      "promotionBranches isn't a list",
+    ],
+    [
+      "null among the promotion branches",
+      { promotionBranches: ["qa", null] },
+      { promotionBranches: ["qa"] },
+      "promotionBranches[1] isn't text",
+    ],
+    [
+      "two of them, by the first",
+      { protections: [release, null], promotionBranches: "staging" },
+      { protections: [release], promotionBranches: [] },
+      "protections[1] isn't an object",
+    ],
   ])(
-    "loads the rules beside %s, but refuses a save",
-    async (_label, change, healed) => {
+    "loads the rules beside %s, says where, and refuses a save",
+    async (_label, change, healed, invalid) => {
       const raw = JSON.stringify({ ...RULES, ...change });
       for (const text of [raw, MARK + raw]) {
         vi.mocked(readRepoBranchRules).mockResolvedValue(text);
         const loaded = await loadSharedBranchRules("C:/repo");
-        expect(loaded).toEqual({ ...shown, ...healed });
+        expect(loaded).toEqual({ ...shown, ...healed, invalid });
         // Shown as loaded, and as empty.
         for (const before of [loaded, EMPTY_BRANCH_RULES]) {
           const error = await saveSharedBranchRules(
@@ -195,7 +255,10 @@ describe("saveSharedBranchRules over the file as it is now", () => {
             before,
           ).catch((e: unknown) => e);
           expect(error).toBeInstanceOf(SharedBranchRulesError);
-          expect(error).toMatchObject({ message: NOT_VALID, nextStep: FIX });
+          expect(error).toMatchObject({
+            message: `in .gitdesktop/branch-rules.json, ${invalid}`,
+            nextStep: FIX,
+          });
         }
       }
       expect(writeRepoBranchRules).not.toHaveBeenCalled();
@@ -204,14 +267,18 @@ describe("saveSharedBranchRules over the file as it is now", () => {
 
   it.each([
     [
-      "merge methods of another type, as none",
-      { protections: [{ ...rule, allowedMergeMethods: "squash" }] },
-      { protections: [{ ...rule, allowedMergeMethods: [] }] },
+      "fields that are null, as missing ones",
+      { naming: null, protections: null, promotionBranches: null },
+      {
+        naming: EMPTY_BRANCH_RULES.naming,
+        protections: [],
+        promotionBranches: [],
+      },
     ],
     [
-      "promotion branches of another type, as none",
-      { promotionBranches: "staging" },
-      { promotionBranches: [] },
+      "null merge methods, as all of them",
+      { protections: [{ ...rule, allowedMergeMethods: null }] },
+      { protections: [{ ...rule, allowedMergeMethods: ALL_MERGE_METHODS }] },
     ],
     [
       "a flag that is only truthy",
@@ -231,16 +298,6 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     [
       "a null hint with naming off, as an empty one",
       { naming: { enabled: false, pattern: "", hint: null } },
-      { naming: { enabled: false, pattern: "", hint: "" } },
-    ],
-    [
-      "a list for the hint with naming on, as an empty one",
-      { naming: { ...RULES.naming, hint: ["a/b"] } },
-      { naming: { ...RULES.naming, hint: "" } },
-    ],
-    [
-      "numbers for the hint and the pattern with naming off, as empty ones",
-      { naming: { enabled: false, pattern: 5, hint: 5 } },
       { naming: { enabled: false, pattern: "", hint: "" } },
     ],
   ])("still loads and saves over %s", async (_label, change, healed) => {
@@ -313,9 +370,11 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     const next = { ...before, promotionBranches: ["qa"] };
     await saveSharedBranchRules("C:/repo", next, before);
     const { deleteHeadAfterMerge: _personal, ...file } = next;
-    expect(vi.mocked(writeRepoBranchRules).mock.calls).toEqual([
-      ["C:/repo", `${JSON.stringify(file, null, 2)}\n`],
-    ]);
+    // Every method is allowed as long as none is listed.
+    expect(written()).toEqual({
+      ...file,
+      protections: [{ ...file.protections[0], allowedMergeMethods: undefined }],
+    });
   });
 
   it.each([
@@ -348,6 +407,259 @@ describe("saveSharedBranchRules over the file as it is now", () => {
         "GitDesktop left the file as it is. Open Branch rules again to make your changes to its current rules.",
     });
     expect(writeRepoBranchRules).not.toHaveBeenCalled();
+  });
+});
+
+describe("what a newer GitDesktop wrote into the shared file", () => {
+  const main = {
+    owners: ["@core"],
+    pattern: "main",
+    blockDeletion: true,
+    blockForcePush: true,
+    note: { by: "ada", deleteHeadAfterMerge: true },
+    requirePr: false,
+    allowedMergeMethods: ["queue", "squash", "fast-forward", "merge"],
+  };
+  const FILE = {
+    version: 2,
+    protections: [
+      { ...main, id: "a" },
+      { pattern: "dev", label: "Dev" },
+    ],
+    naming: { enabled: true, pattern: "x/*", hint: "", locale: "en" },
+    promotionBranches: ["staging"],
+    reviewers: { main: 2 },
+  };
+  const DEV = {
+    pattern: "dev",
+    label: "Dev",
+    id: expect.any(String),
+    blockDeletion: false,
+    blockForcePush: false,
+    requirePr: false,
+  };
+  /** Saves what `edit` makes of the file's rules, and answers what was written. */
+  async function saveEdited(
+    edit: (rules: BranchRulesConfig) => BranchRulesConfig,
+    file: object = FILE,
+  ) {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(JSON.stringify(file));
+    const shown = await loadSharedBranchRules("C:/repo");
+    await saveSharedBranchRules("C:/repo", edit(shown), shown);
+    return written();
+  }
+  const editMain =
+    (patch: Partial<BranchRulesConfig["protections"][number]>) =>
+    (rules: BranchRulesConfig): BranchRulesConfig => ({
+      ...rules,
+      protections: rules.protections.map((p) =>
+        p.pattern === "main" ? { ...p, ...patch } : p,
+      ),
+    });
+
+  it("stays through an edit elsewhere, in its place", async () => {
+    const next = await saveEdited((rules) => ({
+      ...rules,
+      promotionBranches: ["staging", "qa"],
+    }));
+    expect(next).toEqual({
+      ...FILE,
+      protections: [FILE.protections[0], DEV],
+      promotionBranches: ["staging", "qa"],
+    });
+    expect(Object.keys(next)).toEqual(Object.keys(FILE));
+    expect(Object.keys(next.protections[0])).toEqual([
+      ...Object.keys(main),
+      "id",
+    ]);
+  });
+
+  it("stays in a protection and in the naming rule that were edited", async () => {
+    const next = await saveEdited((rules) => ({
+      ...editMain({ pattern: "trunk", requirePr: true })(rules),
+      naming: { ...rules.naming, pattern: "y/*" },
+    }));
+    expect(next).toEqual({
+      ...FILE,
+      naming: { ...FILE.naming, pattern: "y/*" },
+      protections: [
+        { ...main, id: "a", pattern: "trunk", requirePr: true },
+        DEV,
+      ],
+    });
+  });
+
+  it("goes with a protection that was removed, and joins no new one", async () => {
+    const added = {
+      id: "new",
+      pattern: "main",
+      blockDeletion: true,
+      blockForcePush: true,
+      requirePr: false,
+      allowedMergeMethods: [...ALL_MERGE_METHODS],
+    };
+    const next = await saveEdited((rules) => ({
+      ...rules,
+      protections: [rules.protections[1], added],
+    }));
+    expect(next.protections).toEqual([DEV, added]);
+  });
+
+  it("stays with each of two protections that share an id", async () => {
+    const protections = [
+      { ...main, id: "a", label: "one" },
+      { ...main, id: "a", label: "two", pattern: "dev" },
+    ];
+    const next = await saveEdited(editMain({ blockDeletion: false }), {
+      protections,
+    });
+    expect(next.protections).toEqual([
+      { ...protections[0], blockDeletion: false },
+      { ...protections[1], id: expect.any(String) },
+    ]);
+    expect(next.protections[1].id).not.toBe("a");
+  });
+
+  it("allows nothing as a merge method", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(JSON.stringify(FILE));
+    const rules = await loadSharedBranchRules("C:/repo");
+    expect(rules.invalid).toBeUndefined();
+    expect(allowedMergeMethods(rules, "main")).toEqual(["merge", "squash"]);
+  });
+
+  it.each([
+    [
+      "one was ticked",
+      [...ALL_MERGE_METHODS],
+      [...main.allowedMergeMethods, "rebase"],
+    ],
+    ["one was unticked", ["squash"], ["queue", "squash", "fast-forward"]],
+    ["all were unticked", [], ["queue", "fast-forward"]],
+  ] as const)(
+    "stays as a merge method after %s",
+    async (_label, ticked, all) => {
+      const next = await saveEdited(
+        editMain({ allowedMergeMethods: [...ticked] }),
+      );
+      expect(next.protections[0].allowedMergeMethods).toEqual(all);
+    },
+  );
+
+  it("is the file's as it is now, not as the dialog read it", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(JSON.stringify(FILE));
+    const shown = await loadSharedBranchRules("C:/repo");
+    const now = {
+      ...FILE,
+      version: 3,
+      protections: [
+        { ...FILE.protections[0], owners: ["@docs"] },
+        FILE.protections[1],
+      ],
+    };
+    vi.mocked(readRepoBranchRules).mockResolvedValue(JSON.stringify(now));
+    await saveSharedBranchRules("C:/repo", shown, shown);
+    expect(written()).toEqual({
+      ...now,
+      protections: [now.protections[0], DEV],
+    });
+  });
+
+  it.each([
+    ["with ids", { id: "a" }, { id: "b" }],
+    ["the first without an id", {}, { id: "b" }],
+    ["the second without an id", { id: "a" }, {}],
+  ])(
+    "stays with its own rule when a pull swaps two equal ones, %s",
+    async (_label, one, two) => {
+      const a = { ...main, ...one, label: "one" };
+      const b = { ...main, ...two, label: "two" };
+      vi.mocked(readRepoBranchRules).mockResolvedValue(
+        JSON.stringify({ protections: [a, b] }),
+      );
+      const shown = await loadSharedBranchRules("C:/repo");
+      vi.mocked(readRepoBranchRules).mockResolvedValue(
+        JSON.stringify({ protections: [b, a] }),
+      );
+      await saveSharedBranchRules("C:/repo", shown, shown);
+      expect(written().protections).toEqual([
+        { id: expect.any(String), ...a },
+        { id: expect.any(String), ...b },
+      ]);
+    },
+  );
+
+  it("is the file's id for a rule that had none when the draft was started", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: [main] }),
+    );
+    const shown = await loadSharedBranchRules("C:/repo");
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: [{ ...main, id: "from-a-colleague" }] }),
+    );
+    const next = { ...shown, promotionBranches: ["qa"] };
+    await saveSharedBranchRules("C:/repo", next, shown);
+    expect(written().protections[0].id).toBe("from-a-colleague");
+  });
+
+  it("can change in the naming rule under an open draft", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(JSON.stringify(FILE));
+    const shown = await loadSharedBranchRules("C:/repo");
+    const naming = { ...FILE.naming, locale: "fr" };
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ ...FILE, naming }),
+    );
+    await saveSharedBranchRules("C:/repo", shown, shown);
+    expect(written().naming).toEqual(naming);
+  });
+
+  it("isn't shut out by a list of merge methods that nobody wrote", async () => {
+    const protections = [{ pattern: "main" }, { pattern: "dev" }];
+    const next = await saveEdited(
+      (rules) => ({
+        ...rules,
+        protections: rules.protections.map((p) =>
+          p.pattern === "dev"
+            ? { ...p, allowedMergeMethods: ["squash" as const] }
+            : { ...p, blockDeletion: true },
+        ),
+      }),
+      { protections },
+    );
+    expect(next.protections[0]).toMatchObject({ blockDeletion: true });
+    expect(next.protections[0]).not.toHaveProperty("allowedMergeMethods");
+    expect(next.protections[1].allowedMergeMethods).toEqual(["squash"]);
+  });
+
+  it("doesn't stop the next save when the first one kept the file's order", async () => {
+    let disk = JSON.stringify({
+      protections: [{ ...main, allowedMergeMethods: ["squash", "queue"] }],
+    });
+    vi.mocked(readRepoBranchRules).mockImplementation(async () => disk);
+    vi.mocked(writeRepoBranchRules).mockImplementation(async (_repo, text) => {
+      disk = text;
+    });
+    const shown = await loadSharedBranchRules("C:/repo");
+    // The order that the dialog ticks them in.
+    const first = editMain({ allowedMergeMethods: ["merge", "squash"] })(shown);
+    await saveSharedBranchRules("C:/repo", first, shown);
+    expect(JSON.parse(disk).protections[0].allowedMergeMethods).toEqual([
+      "squash",
+      "queue",
+      "merge",
+    ]);
+    const second = { ...first, promotionBranches: ["qa"] };
+    await saveSharedBranchRules("C:/repo", second, first);
+    expect(JSON.parse(disk).promotionBranches).toEqual(["qa"]);
+  });
+
+  it("stays under a name that every object inherits", async () => {
+    const raw = '{"__proto__":{"a":1},"protections":[{"__proto__":2}]}';
+    vi.mocked(readRepoBranchRules).mockResolvedValue(raw);
+    const shown = await loadSharedBranchRules("C:/repo");
+    await saveSharedBranchRules("C:/repo", shown, shown);
+    const next = written();
+    expect(Object.entries(next)[0]).toEqual(["__proto__", { a: 1 }]);
+    expect(Object.entries(next.protections[0])[0]).toEqual(["__proto__", 2]);
   });
 });
 

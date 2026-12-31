@@ -128,8 +128,7 @@ export async function saveBranchRules(
 // ── Shared scope: committed `<repo>/.gitdesktop/branch-rules.json` ───────────
 
 const SHARED_FILE = ".gitdesktop/branch-rules.json";
-const FIX_FILE =
-  "GitDesktop left the file as it is. Fix it, then open Branch rules again.";
+const FIX_FILE = "GitDesktop left the file as it is. Fix it, then save again.";
 
 /** The committed file doesn't hold rules, or not the ones a save was made on.
  *  `nextStep` is what the user can do about it. */
@@ -154,106 +153,163 @@ function withOwnIds(protections: BranchProtection[]): BranchProtection[] {
   });
 }
 
+type JsonObject = Record<string, unknown>;
+
+/** The committed rules. `invalid` says where the file first holds a value of a wrong
+ *  type, as in "protections[0].pattern isn't text": the rules leave that value out, so
+ *  a save would erase it. */
+export interface SharedBranchRules extends BranchRulesConfig {
+  invalid?: string;
+}
+
 const isText = (value: unknown) => typeof value === "string";
 const asText = (value: unknown) => (typeof value === "string" ? value : "");
-const isPlainObject = (value: unknown) =>
+const isPlainObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The rules in the file's text; no file and a blank one hold none. Any other text
- *  that isn't rules throws: read as "no rules", the next save would erase it.
- *  `hasInvalid`: it holds a pattern or a protection that a save would erase. */
+function* wrongTexts(place: string, list: unknown): Generator<string> {
+  if (Array.isArray(list)) {
+    for (const [i, value] of list.entries())
+      if (!isText(value)) yield `${place}[${i}] isn't text`;
+  } else if (list != null) yield `${place} isn't a list`;
+}
+
+/** Every value that the rules leave out of the file, by its place. A field that is null
+ *  or missing holds nothing. A flag of another type isn't listed, since it keeps its
+ *  value through a save, nor is an id, which is repaired. */
+function* wrongTypes({
+  naming,
+  protections,
+  promotionBranches,
+}: JsonObject): Generator<string> {
+  if (isPlainObject(naming)) {
+    const { enabled, pattern, hint } = naming;
+    // Null too while naming is on: it reads as off then, and a save would write that.
+    if (!isText(pattern ?? "") || (enabled && pattern === null))
+      yield "naming.pattern isn't text";
+    if (!isText(hint ?? "")) yield "naming.hint isn't text";
+  } else if (naming != null) yield "naming isn't an object";
+  if (Array.isArray(protections)) {
+    for (const [i, entry] of protections.entries()) {
+      const place = `protections[${i}]`;
+      if (isPlainObject(entry)) {
+        if (!isText(entry.pattern ?? "")) yield `${place}.pattern isn't text`;
+        yield* wrongTexts(
+          `${place}.allowedMergeMethods`,
+          entry.allowedMergeMethods,
+        );
+      } else yield `${place} isn't an object`;
+    }
+  } else if (protections != null) yield "protections isn't a list";
+  yield* wrongTexts("promotionBranches", promotionBranches);
+}
+
+/** The rules in the file's text, and the `file` as parsed; no file and a blank one hold
+ *  none. A value of a wrong type costs only itself. Text that holds no object throws:
+ *  read as "no rules", the next save would erase it. */
 function parseSharedBranchRules(raw: string | null): {
-  rules: BranchRulesConfig;
-  hasInvalid: boolean;
+  rules: SharedBranchRules;
+  file: JsonObject;
 } {
   // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
   const text = raw?.replace(/^\uFEFF/, "");
-  if (!text?.trim()) return { rules: EMPTY_BRANCH_RULES, hasInvalid: false };
-  let parsed: unknown;
+  if (!text?.trim()) return { rules: EMPTY_BRANCH_RULES, file: {} };
+  let file: unknown;
   try {
-    parsed = JSON.parse(text);
+    file = JSON.parse(text);
   } catch {
     throw new SharedBranchRulesError(
       `${SHARED_FILE} isn't valid JSON`,
       FIX_FILE,
     );
   }
-  try {
-    if (isPlainObject(parsed)) {
-      const read = normalizeBranchRules(parsed);
-      const { naming, protections } = read;
-      const file = parsed as { protections?: unknown[] | null };
-      const rules = {
-        ...read,
-        // Every reader trims these texts, so another type would throw there. Refusing
-        // the file for one would leave its other rules out of force.
-        naming: {
-          ...naming,
-          // On without a pattern, it would still win over the personal name rule.
-          enabled: isText(naming.pattern) && naming.enabled,
-          pattern: asText(naming.pattern),
-          hint: asText(naming.hint),
-        },
-        protections: withOwnIds(
-          protections.map((p) => ({ ...p, pattern: asText(p.pattern) })),
-        ),
-        // The delete-after-merge start is personal only, so a hand-edited shared
-        // value never reaches the Shared draft.
-        deleteHeadAfterMerge: false,
-      };
-      return {
-        rules,
-        hasInvalid:
-          (naming.enabled && !isText(naming.pattern)) ||
-          !protections.every((p) => isText(p.pattern)) ||
-          !(file.protections ?? []).every(isPlainObject),
-      };
-    }
-  } catch {
-    // Refused below, like any other shape.
-  }
-  throw new SharedBranchRulesError(
-    `${SHARED_FILE} doesn't hold branch rules`,
-    FIX_FILE,
-  );
+  if (!isPlainObject(file))
+    throw new SharedBranchRulesError(
+      `${SHARED_FILE} doesn't hold branch rules`,
+      FIX_FILE,
+    );
+  const entries = Array.isArray(file.protections) ? file.protections : [];
+  const read = normalizeBranchRules({
+    ...file,
+    naming: isPlainObject(file.naming) ? file.naming : {},
+    protections: entries.filter(isPlainObject),
+  });
+  const { naming } = read;
+  const rules = {
+    ...read,
+    // Every reader trims these texts, so another type would throw there.
+    naming: {
+      // On without a pattern, it would still win over the personal name rule.
+      enabled: isText(naming.pattern) && naming.enabled,
+      pattern: asText(naming.pattern),
+      hint: asText(naming.hint),
+    },
+    protections: withOwnIds(
+      read.protections.map((p) => ({ ...p, pattern: asText(p.pattern) })),
+    ),
+    // The delete-after-merge start is personal only, so a hand-edited shared
+    // value never reaches the Shared draft.
+    deleteHeadAfterMerge: false,
+    invalid: [...wrongTypes(file)][0],
+  };
+  return { rules, file };
 }
 
 /** Equal for two configs with the same shared rules. Without the ids: a protection
  *  written by hand has none, so each read mints another. Normalized, so the order of
- *  a config's keys doesn't count. */
+ *  a config's keys doesn't count. Nor does that of its merge methods: a save keeps the
+ *  file's order, which the draft doesn't know. */
 export function comparableRules(config: BranchRulesConfig): string {
   const { naming, protections, promotionBranches } =
     normalizeBranchRules(config);
   return JSON.stringify({
     naming,
-    protections: protections.map(({ id: _id, ...rule }) => rule),
+    protections: protections.map(({ id: _id, ...rule }) => ({
+      ...rule,
+      allowedMergeMethods: ALL_MERGE_METHODS.filter((m) =>
+        rule.allowedMergeMethods.includes(m),
+      ),
+    })),
     promotionBranches,
   });
 }
 
 /** The repo's committed rules. Throws {@link SharedBranchRulesError} for a file that
- *  holds something else; a pattern or a protection that isn't valid costs only itself. */
+ *  holds something else. */
 export async function loadSharedBranchRules(
   repo: string,
-): Promise<BranchRulesConfig> {
+): Promise<SharedBranchRules> {
   return parseSharedBranchRules(await readRepoBranchRules(repo)).rules;
 }
 
-/** Replaces the committed file with `config`, but only while it still holds `shown`,
- *  the rules `config` was edited from. Run one repo's saves in turn: the check and the
+/** The merge methods to write for `chosen` into an entry of the file: what `listed` holds
+ *  stays in its order, with the names that only a newer GitDesktop knows. An entry
+ *  without a list allows those too, so it gets none while every method is chosen. */
+function writtenMethods(listed: unknown, chosen: MergeMethod[]) {
+  if (!Array.isArray(listed))
+    return chosen.length < ALL_MERGE_METHODS.length ? chosen : undefined;
+  const dropped = healMergeMethods(listed).filter((m) => !chosen.includes(m));
+  return [
+    ...listed.filter((m) => !dropped.includes(m)),
+    ...chosen.filter((m) => !listed.includes(m)),
+  ];
+}
+
+/** Writes `config` to the committed file, but only while that still holds `shown`, the
+ *  rules `config` was edited from. Anything else in the file stays, since a newer
+ *  GitDesktop may have written it. Run one repo's saves in turn: the check and the
  *  write are two steps, so another program's edit between them is still replaced. */
 export async function saveSharedBranchRules(
   repo: string,
   config: BranchRulesConfig,
   shown: BranchRulesConfig,
 ): Promise<void> {
-  const { rules: current, hasInvalid } = parseSharedBranchRules(
+  const { rules: current, file } = parseSharedBranchRules(
     await readRepoBranchRules(repo),
   );
-  // The dialog shows an empty one, which would replace what somebody wrote.
-  if (hasInvalid)
+  if (current.invalid)
     throw new SharedBranchRulesError(
-      `a pattern or a protection in ${SHARED_FILE} isn't valid`,
+      `in ${SHARED_FILE}, ${current.invalid}`,
       FIX_FILE,
     );
   if (comparableRules(current) !== comparableRules(shown))
@@ -261,12 +317,43 @@ export async function saveSharedBranchRules(
       `${SHARED_FILE} doesn't match the rules you started from`,
       "GitDesktop left the file as it is. Open Branch rules again to make your changes to its current rules.",
     );
-  // Pretty-printed so the committed file stays diff-friendly; the personal-only
-  // delete-after-merge start never reaches the committed file.
-  const json = JSON.stringify(
-    config,
-    (key, v) => (key === "deleteHeadAfterMerge" ? undefined : v),
-    2,
+  // The file holds `shown`'s protections one for one. By id where it has the same one,
+  // since a pull can swap two equal rules, and the others in order: an entry written by
+  // hand has none.
+  const entries = (file.protections ?? []) as JsonObject[];
+  const ids = current.protections.map((p) => p.id);
+  const known = new Set(shown.protections.map((p) => p.id));
+  const others = [...ids.keys()].filter((i) => !known.has(ids[i]));
+  const inFile = new Map(
+    shown.protections.map((p) => {
+      const at = ids.includes(p.id)
+        ? ids.indexOf(p.id)
+        : Number(others.shift());
+      return [p.id, { entry: entries[at], id: ids[at] }];
+    }),
   );
-  await writeRepoBranchRules(repo, `${json}\n`);
+  // The delete-after-merge start is personal only and never goes into this file.
+  const { deleteHeadAfterMerge: _personal, ...kept } = file;
+  const next = {
+    ...kept,
+    naming: { ...(kept.naming as JsonObject | null), ...config.naming },
+    protections: config.protections.map((p) => {
+      const found = inFile.get(p.id);
+      if (!found) return p;
+      const { entry, id } = found;
+      return {
+        ...entry,
+        ...p,
+        // The file's, where it has one: a colleague's may be newer than the draft's.
+        id: isText(entry.id) ? id : p.id,
+        allowedMergeMethods: writtenMethods(
+          entry.allowedMergeMethods,
+          p.allowedMergeMethods,
+        ),
+      };
+    }),
+    promotionBranches: config.promotionBranches,
+  };
+  // Pretty-printed so the committed file stays diff-friendly.
+  await writeRepoBranchRules(repo, `${JSON.stringify(next, null, 2)}\n`);
 }
