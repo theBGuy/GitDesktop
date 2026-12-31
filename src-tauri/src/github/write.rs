@@ -60,9 +60,9 @@ impl Evict<'_> {
     }
 }
 
-/// Runs one GitHub write: `run` is a call of a runner in `github/runner.rs`, or a block
-/// around one. The eviction comes before the error goes up, and a time-out comes back as
-/// `landed`'s may-have-landed error; any other error is unchanged.
+/// Runs one GitHub write: `run` is a call that ends in one run of gh, or a block around it.
+/// The eviction comes before the error goes up, and a time-out comes back as `landed`'s
+/// may-have-landed error; any other error is unchanged.
 pub(crate) async fn gh_write<T>(
     evict: Evict<'_>,
     landed: LandedWrite,
@@ -120,8 +120,9 @@ mod check {
         Err(AppError::InvalidArgument(refusal))
     }
 
-    /// The command as a refusal names it. Never a field, a body, a flag's value or a query:
-    /// those hold the user's text and secrets.
+    /// The command as a refusal names it: for `gh api` its method and path, which can hold a
+    /// branch or user name. Never a field, a body, a query or another flag's value: those hold
+    /// the user's text and secrets.
     fn shown(args: &[&str]) -> String {
         if let ["api", ..] = args {
             let call = ApiCall::read(args);
@@ -136,8 +137,9 @@ mod check {
             .join(" ")
     }
 
-    /// Whether this gh command line writes to GitHub. Anything it doesn't know is a write,
-    /// so a new read has to be listed here before it runs in a debug build.
+    /// Whether this gh command line writes to GitHub. A command it doesn't know is a write, so
+    /// a new kind of read has to be listed here before it runs in a debug build. `auth` and
+    /// `search` count as reads whole.
     pub(super) fn writes_to_github(args: &[&str], input: Option<&str>) -> bool {
         match args {
             ["api", ..] => ApiCall::read(args).writes(input),
@@ -674,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_names_the_command_and_nothing_the_user_typed() {
+    fn a_refusal_names_the_command_without_fields_or_bodies() {
         for (args, named) in [
             (&["pr", "close", "7", "--repo", "o/r"][..], "gh pr close"),
             (
@@ -740,7 +742,7 @@ mod roster_tests {
     ];
 
     /// (file, helper entry, the one entry it calls, whose first two arguments are the
-    /// helper's own)
+    /// helper's own, or built from them)
     const FORWARDS: &[(&str, &str, EntryCall)] = &[
         (
             "github/discussion.rs",
@@ -819,6 +821,10 @@ mod roster_tests {
     /// The same for a board item write whose reply is parsed.
     const REQUESTED: &[EntryCall] = &[("write_request", "Evict::Nothing", "LandedWrite::Changed")];
 
+    /// The roster holds four things about a write: that it goes through the entry, its reach,
+    /// its noun, and that its failure and its time-out wording reach the caller. Which command a
+    /// write sends, in what order and under what condition, is the function's own logic: that
+    /// function's tests hold it, or none does.
     const ROSTER: &[Row] = &[
         (
             "github/lifecycle.rs",
@@ -1556,6 +1562,35 @@ mod roster_tests {
         ("github/pr.rs", "gh_pr_merge_async", Mark::Lit("PUT")),
     ];
 
+    /// (file, a name in it)
+    type Listed = (&'static str, &'static str);
+
+    /// The functions that run gh inside an entry with a runner that answers `Ok` when gh fails.
+    /// Each owes the check: it, or what it hands the output to, reads the exit code and makes a
+    /// failure an error.
+    const UNCHECKED: &[Listed] = &[
+        ("github/pr.rs", "gh_pr_merge"),
+        ("github/pr.rs", "gh_label_create"),
+        ("github/pr.rs", "run_gh_maybe_attached"),
+        ("github/pr.rs", "run_gh_api_write"),
+        ("github/pr.rs", "run_gh_api_write_json"),
+        ("github/project_item_edits.rs", "run_bulk_documents"),
+    ];
+
+    /// What a `map_err` after an entry may take: a function by its name, or a closure by the
+    /// function it is written in. Each rewrites gh's own refusals (`Gh`) alone and hands every
+    /// other kind on, the entry's time-out among them.
+    const MAPPERS: &[Listed] = &[
+        ("github/discussion.rs", "discussion_scope_error"),
+        ("github/issue.rs", "map_issues_disabled"),
+        ("github/pr.rs", "classify_gh_comment_refusal"),
+        ("github/project.rs", "project_scope_error"),
+        ("github/project_fields.rs", "map_field_write_error"),
+        ("github/project_item_edits.rs", "item_edits_scope_error"),
+        ("github/project_status_updates.rs", "write_scope_error"),
+        ("github/actions.rs", "gh_workflow_run"),
+    ];
+
     /// The lists the source is held to.
     #[derive(Clone)]
     struct Rules {
@@ -1563,6 +1598,8 @@ mod roster_tests {
         roster: Vec<Row<'static>>,
         discards: Vec<Marked>,
         readers: Vec<Marked>,
+        unchecked: Vec<Listed>,
+        mappers: Vec<Listed>,
     }
 
     impl Rules {
@@ -1572,6 +1609,8 @@ mod roster_tests {
                 roster: ROSTER.to_vec(),
                 discards: DISCARDS.to_vec(),
                 readers: READERS.to_vec(),
+                unchecked: UNCHECKED.to_vec(),
+                mappers: MAPPERS.to_vec(),
             }
         }
 
@@ -1581,6 +1620,8 @@ mod roster_tests {
             rules.roster.retain(|row| row.0 == file);
             rules.discards.retain(|row| row.0 == file);
             rules.readers.retain(|row| row.0 == file);
+            rules.unchecked.retain(|row| row.0 == file);
+            rules.mappers.retain(|row| row.0 == file);
             rules
         }
 
@@ -1598,6 +1639,9 @@ mod roster_tests {
         faults: Vec<String>,
         /// The rows of `discards` and `readers` that applied.
         used: Vec<Marked>,
+        /// The same of `unchecked` and of `mappers`.
+        unchecked: Vec<Listed>,
+        mappers: Vec<Listed>,
     }
 
     /// `code` as the roster compares it: its tokens, a trailing comma dropped.
@@ -1642,19 +1686,25 @@ mod roster_tests {
         }
     }
 
+    /// What holds `node`, innermost first.
+    fn ups<'s>(node: &Node<'s>) -> impl Iterator<Item = Node<'s>> {
+        std::iter::successors(node.parent(), |n| n.parent())
+    }
+
     /// The name of the innermost function that holds `node`.
     fn function_of<'s>(node: &Node<'s>) -> &'s str {
-        std::iter::successors(node.parent(), |n| n.parent())
+        ups(node)
             .find(|n| n.kind() == Kind::Fn)
             .map_or("no function", |n| n.name())
     }
 
-    /// How an entry call's error is kept from its caller, if it is: by a link of its method
-    /// chain that can drop it, or by what takes the whole result: a `_` pattern, a `drop`, an
-    /// `if let`, a `match` or a let-else. A result bound to a name fits, whatever is done with
-    /// it later. A `?` hands the error to the enclosing block, so what follows it in the chain
-    /// has the value alone, and that block is read instead.
-    fn swallowed(call: &Node) -> Option<String> {
+    /// How an entry call's error is kept from its caller, if it is: by a method that can drop
+    /// it, on the call or on what holds the call, or by what takes the whole result: a `_`
+    /// pattern, a `drop`, an `if let`, a `match` or a let-else. A result bound to a name fits,
+    /// whatever is done with it later. A `?` hands the error to the enclosing block, so what
+    /// follows it has the value alone, and that block is read instead. Each `map_err` the error
+    /// passes on that way is added to `mapped`.
+    fn swallowed<'s>(call: &Node<'s>, mapped: &mut Vec<Node<'s>>) -> Option<String> {
         // The methods of a `Result` that leave an error an error.
         const KEEP: [&str; 5] = ["map", "and_then", "map_err", "inspect", "inspect_err"];
         // Three takers whose code may well handle the error, which this scan can't read.
@@ -1678,24 +1728,30 @@ mod roster_tests {
                 return Some(format!("`.{}` follows it", link.name()));
             }
             awaited |= link.kind() == Kind::Await;
+            if link.name() == "map_err" {
+                mapped.push(*link);
+            }
         }
         let outer = chain.last().unwrap_or(call);
-        let mut ups = std::iter::successors(outer.parent(), |n| n.parent());
         if chain.iter().any(|link| link.kind() == Kind::Try) {
-            let catches = [Kind::Async, Kind::Closure, Kind::TryBlock, Kind::Fn];
-            let block = ups.find(|up| catches.contains(&up.kind()))?;
-            return match block.kind() {
-                Kind::Fn => None,
-                _ => swallowed(&block),
-            };
+            return handed_up(outer, mapped);
         }
-        for up in ups {
-            let takes = || {
-                up.expr()
-                    .is_some_and(|expr| expr.at().contains(&outer.at().start))
-            };
+        for up in ups(outer) {
+            let holds =
+                |part: Option<Node>| part.is_some_and(|part| part.at().contains(&outer.at().start));
+            let takes = || holds(up.expr());
             let into = match up.kind() {
                 Kind::Fn => break,
+                Kind::Try => return handed_up(&up, mapped),
+                Kind::MethodCall if holds(up.receiver()) => {
+                    if !KEEP.contains(&up.name()) {
+                        return Some(format!("`.{}` follows it", up.name()));
+                    }
+                    if up.name() == "map_err" {
+                        mapped.push(up);
+                    }
+                    None
+                }
                 Kind::Let => return taken("an `if let`"),
                 Kind::Match if takes() => return taken("a `match`"),
                 Kind::Local if up.else_body().is_some() && takes() => {
@@ -1713,14 +1769,31 @@ mod roster_tests {
         None
     }
 
+    /// `swallowed` of the block that a `?` at `from` hands its error to, None where that is the
+    /// function, whose caller gets it.
+    fn handed_up<'s>(from: &Node<'s>, mapped: &mut Vec<Node<'s>>) -> Option<String> {
+        let catches = [Kind::Async, Kind::Closure, Kind::TryBlock, Kind::Fn];
+        let block = ups(from).find(|up| catches.contains(&up.kind()))?;
+        match block.kind() {
+            Kind::Fn => None,
+            _ => swallowed(&block, mapped),
+        }
+    }
+
     /// Adds `text`'s production entry calls to `found`, with each fault the calls show by
     /// themselves. An entry named without being called (passed as a value, imported under
     /// another name) is listed as such, since the call behind it is out of this scan's sight.
+    /// `timed_out_write` belongs to the entry alone, so any other mention of it is a fault.
     fn read_entries(rules: &Rules, file: &str, text: &str, found: &mut Found) {
         let is_entry = |name: &str| rules.is_entry(file, name);
         let entries = rules.entries.iter().map(|(entry, _)| *entry);
         let entries: Vec<&str> = entries.filter(|entry| is_entry(entry)).collect();
-        if !entries.iter().any(|entry| text.contains(entry)) {
+        let wording = (file != "github/write.rs").then_some("timed_out_write");
+        if !entries
+            .iter()
+            .chain(&wording)
+            .any(|name| text.contains(name))
+        {
             return;
         }
         let scan = Scan::file(file, text);
@@ -1763,13 +1836,48 @@ mod roster_tests {
                 }
             }
         }
+        for at in wording.iter().flat_map(|name| scan.idents(name)) {
+            let named = scan.text()[at.clone()].rsplit("::").next();
+            if named.map(str::trim) != wording || !live(at.start) {
+                continue;
+            }
+            let holds = |f: &Node| f.at().contains(&at.start);
+            let function = scan.nodes().kind(Kind::Fn).filter(holds).last();
+            found.faults.push(format!(
+                "{file}: {}: `timed_out_write` words a time-out here; the entry does that from \
+                 its `LandedWrite`",
+                function.map_or("no function", |f| f.name())
+            ));
+        }
         for (function, calls) in &calls {
             let row_of = |rows: &[Marked], fits: &dyn Fn(Mark) -> bool| {
                 let mut rows = rows.iter().copied();
                 rows.find(|row| (row.0, row.1) == (file, *function) && fits(row.2))
             };
+            let listed = |rows: &[Listed], name: &str| {
+                let mut rows = rows.iter().copied();
+                rows.find(|row| *row == (file, name))
+            };
             for call in calls {
-                let Some(how) = swallowed(call) else {
+                let mut mapped = Vec::new();
+                let how = swallowed(call, &mut mapped);
+                for map in mapped {
+                    let named = map.arg(0).filter(|arg| arg.kind() == Kind::Path);
+                    let name = named.map_or(*function, |arg| arg.path());
+                    if let Some(row) = listed(&rules.mappers, name) {
+                        found.mappers.push(row);
+                        continue;
+                    }
+                    let taken = named.map_or("a mapper written in place".into(), |arg| {
+                        format!("`{}`", arg.path())
+                    });
+                    found.faults.push(format!(
+                        "{file}: {function}: the `map_err` after the entry takes {taken}; take it \
+                         out, or, if it rewrites `Gh` errors alone, list it in `MAPPERS`, one \
+                         written in place by its function"
+                    ));
+                }
+                let Some(how) = how else {
                     continue;
                 };
                 match row_of(&rules.discards, &|mark| mark.is_in(&scan, call)) {
@@ -1785,13 +1893,28 @@ mod roster_tests {
                 };
                 calls.iter().any(holds)
             };
-            let beside = runners.get(function).into_iter().flatten();
-            let Some(run) = beside.into_iter().find(|run| !inside(run)) else {
+            let runs = || runners.get(function).into_iter().flatten();
+            // The runners that answer `Ok` whatever gh's exit code is.
+            let unchecked =
+                |run: &&Node| run.name().contains("_raw") || run.name() == "run_gh_api_json";
+            for run in runs().filter(unchecked).filter(|run| inside(run)) {
+                match listed(&rules.unchecked, function) {
+                    Some(row) => found.unchecked.push(row),
+                    None => found.faults.push(format!(
+                        "{file}: {function}: `{}` inside the entry answers `Ok` when gh fails; use \
+                         a runner that checks the exit, or, if the function reads the exit itself, \
+                         list the function in `UNCHECKED`",
+                        run.name()
+                    )),
+                }
+            }
+            let Some(run) = runs().find(|run| !inside(run)) else {
                 continue;
             };
             match row_of(&rules.readers, &|_| true) {
                 None => found.faults.push(format!(
-                    "{file}: {function}: `{}` runs outside the entry",
+                    "{file}: {function}: `{}` runs outside the entry; write it inside the entry's \
+                     arguments, or, if it is a read, list the function in `READERS`",
                     run.name()
                 )),
                 Some(row) => {
@@ -1833,6 +1956,16 @@ mod roster_tests {
         for row in rules.discards.iter().chain(&rules.readers) {
             if !found.used.contains(row) {
                 faults.push(format!("{}: {}: {:?} excuses nothing", row.0, row.1, row.2));
+            }
+        }
+        for (list, rows, used) in [
+            ("UNCHECKED", &rules.unchecked, &found.unchecked),
+            ("MAPPERS", &rules.mappers, &found.mappers),
+        ] {
+            for (file, name) in rows.iter().filter(|row| !used.contains(row)) {
+                faults.push(format!(
+                    "{file}: {name}: its `{list}` row excuses nothing; take the row out"
+                ));
             }
         }
         faults
@@ -1956,10 +2089,16 @@ mod roster_tests {
         let rules = Rules::of(file);
         let (function, end) = ("gh_run_cancel", "\n    .await?;");
         assert_eq!(faults_of(&rules, file, &source), Vec::<String>::new());
-        let edited = |from: &str, to: &str| {
-            let text = edited_in(&source, function, from, to);
-            faults_of(&rules, file, &text)
+        // A mapper listed for the texts that take it, so that they show their own fault alone.
+        let mapper = "map_issues_disabled";
+        let faults = |text: &str| {
+            let mut rules = rules.clone();
+            if text.contains(mapper) {
+                rules.mappers.push((file, mapper));
+            }
+            faults_of(&rules, file, text)
         };
+        let edited = |from: &str, to: &str| faults(&edited_in(&source, function, from, to));
         let lost = |how: &str| {
             [format!(
                 "{file}: {function}: a failed write doesn't reach the caller: {how}"
@@ -1977,7 +2116,7 @@ mod roster_tests {
         // The entry between what stands before it and what follows it.
         let taken = |lead: &str, tail: &str| {
             let entry = edited_in(&source, function, "gh_write(", &format!("{lead}gh_write("));
-            faults_of(&rules, file, &edited_in(&entry, function, end, tail))
+            faults(&edited_in(&entry, function, end, tail))
         };
         for (lead, tail, how) in [
             ("let _ = ", ".await;", "it goes to `_`"),
@@ -2014,6 +2153,19 @@ mod roster_tests {
             ),
             ("let _ = f(|| ", ".await?);", "it goes to `_`"),
             ("let _ = try { ", ".await? };", "it goes to `_`"),
+            // A wrapper's own methods.
+            ("Box::pin(", ").await.ok();", "`.ok` follows it"),
+            ("timeout(d, ", ").await.ok();", "`.ok` follows it"),
+            (
+                "Box::pin(",
+                ").await.map_err(map_issues_disabled).ok()?;",
+                "`.ok` follows it",
+            ),
+            (
+                "async { Box::pin(",
+                ").await?; Ok(()) }.await.ok();",
+                "`.ok` follows it",
+            ),
         ] {
             assert_eq!(taken(lead, tail), lost(how), "{lead}{tail}");
         }
@@ -2029,13 +2181,17 @@ mod roster_tests {
             ("let kept = async { ", ".await?; Ok(()) }.await;"),
             ("let text = ", ".await?.stdout_lossy();"),
             ("let _ = ", ".await?.stdout.first().ok();"),
+            ("Box::pin(", ").await?;"),
+            ("Box::pin(", ").await.map_err(map_issues_disabled)?;"),
+            ("let _ = Box::pin(", ").await?.stdout.first().ok();"),
+            ("list.push(", ");"),
         ] {
             assert_eq!(taken(lead, tail), Vec::<String>::new(), "{lead}{tail}");
         }
         for to in [
-            "\n    .await.map_err(f).map(drop)?;",
+            "\n    .await.map_err(map_issues_disabled).map(drop)?;",
             "\n    .await;",
-            "\n    .await.map_err(f)?;",
+            "\n    .await.map_err(map_issues_disabled)?;",
             "\n    .await.map(keep)?;",
             "\n    .await.map(|out| out.stdout_lossy())?;",
             "\n    .await.and_then(|out| parse(&out))?;",
@@ -2090,7 +2246,107 @@ mod roster_tests {
     }
 
     #[test]
+    fn the_roster_reports_a_time_out_worded_beside_the_entry() {
+        let file = "github/actions.rs";
+        let source = include_str!("actions.rs").replace("\r\n", "\n");
+        let again = "\n    .await\n    .map_err(|e| crate::forge::timed_out_write(e, \"GitHub\", \
+                     LandedWrite::Posted))?;";
+        assert_eq!(
+            faults_of(
+                &Rules::of(file),
+                file,
+                &edited_in(&source, "gh_run_cancel", "\n    .await?;", again)
+            ),
+            [
+                format!(
+                    "{file}: gh_run_cancel: `timed_out_write` words a time-out here; the entry \
+                     does that from its `LandedWrite`"
+                ),
+                format!("{file}: gh_run_cancel: {IN_PLACE}"),
+            ]
+        );
+    }
+
+    /// The fault of an unchecked runner inside an entry, behind its file, function and name.
+    const ANSWERS_OK: &str = "inside the entry answers `Ok` when gh fails; use a runner that \
+                              checks the exit, or, if the function reads the exit itself, list \
+                              the function in `UNCHECKED`";
+
+    /// The fault of a mapper written in place, behind its file and function.
+    const IN_PLACE: &str = "the `map_err` after the entry takes a mapper written in place; take \
+                            it out, or, if it rewrites `Gh` errors alone, list it in `MAPPERS`, \
+                            one written in place by its function";
+
+    #[test]
+    fn the_roster_reports_a_mapper_that_can_reword_the_time_out() {
+        let file = "github/release.rs";
+        let source = include_str!("release.rs").replace("\r\n", "\n");
+        let rules = Rules::of(file);
+        assert_eq!(faults_of(&rules, file, &source), Vec::<String>::new());
+        let function = "gh_release_create";
+        let mapped = |lead: &str, tail: &str| {
+            let entry = edited_in(&source, function, "gh_write(", &format!("{lead}gh_write("));
+            let text = edited_in(&entry, function, "\n    .await?;", tail);
+            faults_of(&rules, file, &text)
+        };
+        let in_place = ".map_err(|e| AppError::Gh(e.to_string()))";
+        for (lead, tail) in [
+            ("", format!(".await{in_place}?;")),
+            ("Box::pin(", format!(").await{in_place}?;")),
+            ("async { ", format!(".await }}.await{in_place}?;")),
+            ("async { Ok(", format!(".await?) }}.await{in_place}?;")),
+        ] {
+            assert_eq!(
+                mapped(lead, &tail),
+                [format!("{file}: {function}: {IN_PLACE}")],
+                "{lead}{tail}"
+            );
+        }
+        let named = IN_PLACE.replacen("a mapper written in place", "`AppError::plain`", 1);
+        assert_eq!(
+            mapped("", ".await.map_err(AppError::plain)?;"),
+            [format!("{file}: {function}: {named}")]
+        );
+        // Behind the `?` it maps another error.
+        let after = format!(".await?.stdout.first().ok_or(x){in_place}?;");
+        assert_eq!(mapped("", &after), Vec::<String>::new());
+        let mut stale = rules.clone();
+        stale.mappers.push((file, function));
+        assert_eq!(
+            faults_of(&stale, file, &source),
+            [format!(
+                "{file}: {function}: its `MAPPERS` row excuses nothing; take the row out"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_roster_reports_an_unchecked_runner_inside_the_entry() {
+        let (file, function) = ("github/repo_settings.rs", "gh_hook_create");
+        let source = include_str!("repo_settings.rs").replace("\r\n", "\n");
+        let rules = Rules::of(file);
+        assert_eq!(faults_of(&rules, file, &source), Vec::<String>::new());
+        for run in ["run_gh_input_raw", "run_gh_api_json"] {
+            let text = edited_in(&source, function, "run_gh_input(", &format!("{run}("));
+            assert_eq!(
+                faults_of(&rules, file, &text),
+                [format!("{file}: {function}: `{run}` {ANSWERS_OK}")]
+            );
+        }
+        let mut stale = rules.clone();
+        stale.unchecked.push((file, function));
+        assert_eq!(
+            faults_of(&stale, file, &source),
+            [format!(
+                "{file}: {function}: its `UNCHECKED` row excuses nothing; take the row out"
+            )]
+        );
+    }
+
+    #[test]
     fn the_roster_reports_a_run_beside_the_entry() {
+        const WAYS_OUT: &str = "write it inside the entry's arguments, or, if it is a read, list \
+                                the function in `READERS`";
         let actions = "github/actions.rs";
         let source = include_str!("actions.rs").replace("\r\n", "\n");
         let rules = Rules::of(actions);
@@ -2110,10 +2366,25 @@ mod roster_tests {
             assert_eq!(
                 faults_of(&rules, actions, &beside("gh_run_cancel", run)),
                 [format!(
-                    "{actions}: gh_run_cancel: `{name}` runs outside the entry"
+                    "{actions}: gh_run_cancel: `{name}` runs outside the entry; {WAYS_OUT}"
                 )]
             );
         }
+        // The entry's own run, bound to a name first.
+        let scan = Scan::of_fn(actions, &source, "gh_run_cancel");
+        let run = scan.calls("run_gh").expect_one().src();
+        let named = edited_in(&source, "gh_run_cancel", run, "run");
+        let bound = format!("let run = {run};\n    gh_write(");
+        assert_eq!(
+            faults_of(
+                &rules,
+                actions,
+                &edited_in(&named, "gh_run_cancel", "gh_write(", &bound)
+            ),
+            [format!(
+                "{actions}: gh_run_cancel: `run_gh` runs outside the entry; {WAYS_OUT}"
+            )]
+        );
         let approve = |part| Rules {
             readers: vec![(actions, "gh_run_approve", Mark::Holds(part))],
             ..rules.clone()
@@ -2148,6 +2419,7 @@ mod roster_tests {
             [
                 // That look is a `match`'s scrutinee.
                 format!("{forge}: fork_repo: a failed write doesn't reach the caller: a `match` takes it; bind the result to a name and handle it there"),
+                format!("{forge}: fork_repo: `run_gh_raw` {ANSWERS_OK}"),
                 format!(r#"{forge}: fork_repo: the entry doesn't hold Call("fork_args")"#),
             ]
         );
@@ -2156,7 +2428,7 @@ mod roster_tests {
         assert_eq!(
             faults_of(&unlisted, forge, &source),
             [format!(
-                "{forge}: fork_repo: `run_gh_raw` runs outside the entry"
+                "{forge}: fork_repo: `run_gh_raw` runs outside the entry; {WAYS_OUT}"
             )]
         );
         let mut stale = rules.clone();

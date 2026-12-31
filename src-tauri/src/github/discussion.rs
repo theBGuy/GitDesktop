@@ -619,7 +619,7 @@ fn discussion_scope_error(e: AppError) -> AppError {
     map_scope_error(e, "write:discussion", DISCUSSION_SCOPE_HINT)
 }
 
-/// Runs one discussion mutation through the write entry. Every discussion write goes
+/// Runs one discussion mutation through the write entry. Every write in this file goes
 /// through here or `run_mutation_input`, so each one names a missing scope.
 async fn run_mutation(
     evict: Evict<'_>,

@@ -2168,8 +2168,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   sentence with its caller's noun. A GitHub write never calls it by hand: it
   runs inside `gh_write(evict, landed, run)` (github/write.rs), which drops the
   cached reads the write made stale (*Cached GitHub reads stay true*), then
-  hedges. A helper that runs a write for several callers takes the reach and
-  the noun as its first two arguments and hands them on
+  hedges. A helper whose callers differ in reach or noun takes the two as its
+  first arguments and hands them on
   (`run_gh_api_write_json`, `project_reply`). `gh_write_worded` is for a write
   that words its own timeout: the publish create, and `run_gh_maybe_attached`,
   which maps through `gh_write_error` (github/pr.rs). Debug and test builds

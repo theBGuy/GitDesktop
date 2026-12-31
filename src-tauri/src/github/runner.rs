@@ -753,7 +753,7 @@ fn body_cache_put(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ApiWord<'a> {
     pub(super) flag: Option<&'a str>,
-    /// "" for a flag that takes none or lacks one.
+    /// "" where the flag has none, and for a short flag that takes none.
     pub(super) value: &'a str,
 }
 

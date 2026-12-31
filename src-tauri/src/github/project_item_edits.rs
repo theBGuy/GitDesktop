@@ -199,8 +199,8 @@ fn apply_bulk_response(
     }
 }
 
-/// Each document is a write of its own, so one that fails or times out leaves the other
-/// documents' outcomes alone.
+/// Each document is a write of its own: one that fails or times out marks the items it
+/// carried and no others.
 pub(super) async fn run_bulk_documents_with<F, Fut>(
     evict: Evict<'_>,
     landed: LandedWrite,
