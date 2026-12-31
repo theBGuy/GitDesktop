@@ -1012,7 +1012,18 @@ describe("a folder that gets no offer", () => {
         missingTarget: "C:\\code\\shop\\.git\\worktrees\\x",
         worktreeOf: "C:\\code\\shop",
       },
-      "It's a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair in its new folder.",
+      `It's a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair "C:\\my files" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
+    ],
+    [
+      "a lost worktree whose folder's name a shell would run",
+      {
+        ...broken,
+        at: '/home/me/a$b`c"d',
+        isFile: true,
+        missingTarget: "/code/shop/.git/worktrees/x",
+        worktreeOf: "/code/shop",
+      },
+      `It's a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair "/home/me/a?b?c?d" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
     ],
     [
       "a worktree its repository dropped",
@@ -1064,7 +1075,7 @@ describe("a folder that gets no offer", () => {
         missingTarget: "C:\\code\\shop\\.git\\worktrees\\x",
         worktreeOf: "C:\\code\\shop",
       },
-      "The folder above it, C:\\my files, is a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair in its new folder.",
+      `The folder above it, C:\\my files, is a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair "C:\\my files" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget that worktree.`,
     ],
     [
       "above: a lost target",

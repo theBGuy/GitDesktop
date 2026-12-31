@@ -24,9 +24,9 @@ use crate::git::runner::{
 };
 use crate::git::worktree::{
     changed_since_confirm, checkout_pre_spawn_gate_on, divergence_error,
-    exclude_if_inside_gitdesktop, git_common_dir, on_pr_branch, probe_worktree,
-    refuse_ambiguous_worktree_path, refuse_ownerless_branch_namesake_on, request_noun,
-    resolve_worktree_path, same_wt_path, stdout_path, worktree_path_arg, CheckoutMode,
+    exclude_if_inside_gitdesktop, on_pr_branch, probe_worktree, refuse_ambiguous_worktree_path,
+    refuse_ownerless_branch_namesake_on, request_noun, resolve_worktree_path, same_wt_path,
+    stdout_path, worktree_path_arg, CheckoutMode,
 };
 use crate::github::pr::{
     force_mode, fork_repo, is_full_lowercase_oid, is_git_worktree_path_exists, refuse_session_head,
@@ -1811,21 +1811,72 @@ async fn hold_linked(
 
 /// Whether `wt` still belongs to this repository: its git common dir is the repo's own,
 /// so a clone swapped in with a matching branch and HEAD isn't mutated. A failed read
-/// answers no.
-async fn same_repository(repo_path: &str, wt: &str) -> bool {
-    let theirs = run_git(
-        Some(wt),
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        DEFAULT_TIMEOUT,
-    )
-    .await;
-    let (Ok(theirs), Ok(ours)) = (theirs, git_common_dir(repo_path).await) else {
+/// answers no. `common_dir` asks both sides without `--path-format`, which a git before 2.31
+/// prints back, so that no worktree would match there.
+pub(crate) async fn same_repository(repo_path: &str, wt: &str) -> bool {
+    use crate::git::junctions::common_dir;
+    let (Ok(theirs), Ok(ours)) = (common_dir(wt).await, common_dir(repo_path).await) else {
         return false;
     };
-    let theirs = stdout_path(&theirs.stdout_lossy()).to_string();
-    tokio::task::spawn_blocking(move || same_wt_path(&theirs, &ours))
-        .await
-        .unwrap_or(false)
+    let theirs = theirs.to_string_lossy().into_owned();
+    let ours = ours.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || {
+        let same = same_wt_path(&theirs, &ours);
+        #[cfg(windows)]
+        let same = same || is_one_folder(&theirs, &ours);
+        same
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether both paths open one folder, one of them over the network, by its volume's serial
+/// number and its file index: a folder's local path and its network path stay two paths when
+/// canonicalized. Two local folders are never compared, since ReFS doesn't promise that an
+/// index is unique. The canonical path tells, as a mapped drive's letter looks local. A folder
+/// that can't be read, or one without an index (0 or all ones), answers no.
+#[cfg(windows)]
+fn is_one_folder(a: &str, b: &str) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES,
+    };
+    let is_on_a_share = |path: &str| {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::VerbatimUNC(..) | Prefix::UNC(..))
+        )
+    };
+    if !is_on_a_share(a) && !is_on_a_share(b) {
+        return false;
+    }
+    let open = |path: &str| {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()
+    };
+    let id = |folder: &std::fs::File| {
+        let mut told = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `folder` keeps the handle open for the whole call, which writes to `told`
+        // alone.
+        let is_told = unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut told) };
+        let index = u64::from(told.nFileIndexHigh) << 32 | u64::from(told.nFileIndexLow);
+        let is_unique = is_told != 0 && index != 0 && index != u64::MAX;
+        is_unique.then_some((told.dwVolumeSerialNumber, index))
+    };
+    // Both stay open for the compare: a deleted folder's index can pass to another one.
+    let (Some(a), Some(b)) = (open(a), open(b)) else {
+        return false;
+    };
+    id(&a).is_some_and(|one| id(&b) == Some(one))
 }
 
 /// The checkout's top-level folder, which holds its `.git` entry.
@@ -2491,6 +2542,36 @@ mod tests {
             .await
             .trim()
             .to_string()
+    }
+
+    /// Two paths to one local folder have one index as well, so the no there is the gate's.
+    #[cfg(windows)]
+    #[test]
+    fn one_folder_is_told_by_its_index_only_over_the_network() {
+        let base = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(base.path()).unwrap();
+        let [one, two, link] = ["one", "two", "link"].map(|name| base.join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        crate::fsops::link_cases::link(&link, &one);
+        let [one, two, link] = [one, two, link].map(|at| at.to_string_lossy().replace('\\', "/"));
+        assert!(!is_one_folder(&one, &two));
+        assert!(!is_one_folder(&one, &link));
+        assert!(same_wt_path(&one, &link));
+
+        let shared = |path: &str| format!("//localhost/{}$/{}", &path[..1], &path[3..]);
+        if let Err(e) = std::fs::read_dir(shared(&one)) {
+            println!(
+                "skipped over the network, {} doesn't answer: {e}",
+                shared(&one)
+            );
+            return;
+        }
+        assert!(!same_wt_path(&one, &shared(&one)));
+        assert!(is_one_folder(&one, &shared(&one)));
+        assert!(is_one_folder(&shared(&one), &one));
+        assert!(!is_one_folder(&two, &shared(&one)));
+        assert!(!is_one_folder(&format!("{one}/gone"), &shared(&one)));
     }
 
     /// HEAD's branch with exactly `refs/heads/` stripped.

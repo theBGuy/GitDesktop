@@ -131,7 +131,7 @@ function Asked({
     repoPath,
     NO_GUESS,
   );
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
   const isAsking = isOpen && stage === "asking";
   const isAskingAboutChanges = isOpen && stage === "changes";
   const isEarly = useEarlyPress(isAsking);

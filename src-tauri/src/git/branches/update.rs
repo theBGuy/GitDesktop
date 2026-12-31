@@ -11,8 +11,9 @@ use crate::git::junction_guard::{self, Ff, OwnStash, Writes};
 ///   and a `branch` that moved while that worktree was materializing is refused.
 /// - checked out in ANOTHER checkout → the same fast-forward or merge runs inside that
 ///   checkout, which reports back as `holder`; a session's, mid-operation, dirty or
-///   conflicting holder is refused as [`AppError::BranchHeld`] with nothing changed,
-///   and one whose folder is missing as a plain `Command` error, with nothing to open.
+///   conflicting holder, or another repository found in its place, is refused as
+///   [`AppError::BranchHeld`] with nothing changed, and one whose folder is missing as a
+///   plain `Command` error, with nothing to open.
 ///
 /// When `branch` IS the current branch there's nothing to avoid switching to, so it
 /// merges in place (conflicts surface in the changes list as usual — no abort), and
@@ -100,6 +101,15 @@ fn switched_away_message(holder: &str, branch: &str) -> String {
     format!(
         "The checkout at {holder} switched away from {branch} before it could be updated — \
          try again. {branch} is unchanged."
+    )
+}
+
+/// The refusal for a folder that git still lists as this repository's worktree while
+/// another repository answers there. "Seems", since a failed read counts as another one.
+fn another_repository_message(holder: &str, branch: &str) -> String {
+    format!(
+        "Another repository seems to be at {holder} now, where Git still lists a worktree for \
+         {branch}, so nothing was updated there. {branch} is unchanged."
     )
 }
 
@@ -410,7 +420,16 @@ pub(crate) async fn update_branch_from(
         // Two sibling checkouts' working-tree locks are never held together (only a
         // submodule accept nests, parent then child): release this checkout's first.
         drop(guard);
-        let result = update_in_holder(state, &holder, branch, base, &pins.base_sha, merge).await;
+        let result = update_in_holder(
+            state,
+            repo_path,
+            &holder,
+            branch,
+            base,
+            &pins.base_sha,
+            merge,
+        )
+        .await;
         settle_marker(Some(marker), &tmp.to_string_lossy());
         return result;
     }
@@ -543,6 +562,10 @@ enum HolderMerge {
 /// with the ref. The caller must not hold another working-tree lock, and everything
 /// here runs on lock-free runners because the hold is ours.
 ///
+/// The folder must still belong to the repository at `repo_path`: git goes on listing a
+/// deleted worktree once a clone stands in its place, and the update would move the
+/// clone's branch.
+///
 /// The merge takes `base_sha`, the base PINNED under the first hold, so a base that
 /// moved after the pin cannot change what lands, and runs only while the holder's HEAD
 /// is the branch's tip read under the holder's own hold, which may be past the first
@@ -550,6 +573,7 @@ enum HolderMerge {
 /// `"up-to-date"` without merging.
 async fn update_in_holder(
     state: &AppState,
+    repo_path: &str,
     holder: &str,
     branch: &str,
     base: &str,
@@ -577,6 +601,12 @@ async fn update_in_holder(
     // there since the first read is merged into (the fast-forward arm fails on it), and
     // an unborn HEAD, which would take the merge as its first commit, is refused.
     let now = current_branch_name(holder).await?;
+    // After that read, so a folder git can't read keeps git's own error, and before the
+    // branch is compared, so another repository is named as one whatever it has checked out.
+    if !crate::git::pr_checkout::same_repository(repo_path, holder).await {
+        let message = another_repository_message(holder, branch);
+        return Err(branch_held("moved", holder, branch, message));
+    }
     let still = match now.as_deref() {
         Some(now) => {
             holds_branch(holder, now, branch).await
@@ -2944,6 +2974,7 @@ mod tests {
                 let outcome = update_in_holder(
                     &state,
                     repo_s,
+                    repo_s,
                     dest,
                     base,
                     &base_sha,
@@ -3472,10 +3503,17 @@ mod tests {
             HolderMerge::FastForward,
             HolderMerge::Merge { record: None },
         ] {
-            let outcome =
-                update_in_holder(&state, &porcelain, "held-current", &main, &base_sha, merge)
-                    .await
-                    .expect("a holder already containing the base is not an error");
+            let outcome = update_in_holder(
+                &state,
+                &repo_s,
+                &porcelain,
+                "held-current",
+                &main,
+                &base_sha,
+                merge,
+            )
+            .await
+            .expect("a holder already containing the base is not an error");
             assert_eq!(outcome.outcome, "up-to-date");
             assert_eq!(outcome.holder.as_deref(), Some(porcelain.as_str()));
         }
@@ -3492,6 +3530,7 @@ mod tests {
         let held_tip = tip(&repo_s, "held-equal").await;
         let outcome = update_in_holder(
             &AppState::default(),
+            &repo_s,
             &porcelain,
             "held-equal",
             &main,
@@ -3519,6 +3558,7 @@ mod tests {
 
         let outcome = update_in_holder(
             &AppState::default(),
+            &repo_s,
             &porcelain,
             "held-committed",
             &main,
@@ -3983,6 +4023,7 @@ mod tests {
         let state = AppState::default();
         let err = update_in_holder(
             &state,
+            &repo_s,
             &porcelain,
             "held-moved",
             &main,
@@ -4001,6 +4042,208 @@ mod tests {
             run(&holder, &["symbolic-ref", "HEAD"]).await.trim(),
             "refs/heads/elsewhere"
         );
+    }
+
+    /// What took the place of the holder's folder after it was deleted outside the app.
+    #[derive(Clone, Copy)]
+    enum InItsPlace {
+        Clone,
+        /// A worktree that a clone elsewhere added there.
+        ClonesWorktree,
+    }
+
+    /// Updates `branch` while `there` stands in its worktree's folder, with `there_on` checked
+    /// out from the clone's `origin/<branch>`: the update is refused, and neither repository
+    /// moves.
+    #[allow(clippy::await_holding_lock)]
+    async fn assert_another_repository_is_left_alone(
+        branch: &str,
+        diverge: bool,
+        there: InItsPlace,
+        there_on: &str,
+    ) {
+        let (_guard, repo_s, main, holder, porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, root) = holder_marker_root(&repo_s);
+        if diverge {
+            commit_file(&holder, "feature.txt", "feature\n").await;
+        }
+        commit_file(&repo_s, "base.txt", "base\n").await;
+        let ours = tip(&repo_s, branch).await;
+        std::fs::remove_dir_all(&holder).unwrap();
+
+        let from = format!("origin/{branch}");
+        match there {
+            InItsPlace::Clone => {
+                run(&repo_s, &["clone", "-q", &repo_s, &holder]).await;
+                run(&holder, &["switch", "-qC", there_on, &from]).await;
+            }
+            InItsPlace::ClonesWorktree => {
+                let elsewhere = std::path::Path::new(&repo_s).with_file_name("elsewhere");
+                let elsewhere = elsewhere.to_string_lossy();
+                run(&repo_s, &["clone", "-q", &repo_s, &elsewhere]).await;
+                let add = ["worktree", "add", "-q", "-B", there_on, &holder, &from];
+                run(&elsewhere, &add).await;
+            }
+        }
+        // Without an author a merge there would fail for that, whatever the check does.
+        run(&holder, &["config", "user.email", "t@t.local"]).await;
+        run(&holder, &["config", "user.name", "T"]).await;
+        assert_eq!(tip(&holder, there_on).await, ours, "both at one commit");
+        assert_eq!(
+            worktree_holding_branch(&repo_s, branch).await,
+            Some(porcelain.clone()),
+            "git still lists the folder as this repository's worktree"
+        );
+
+        let state = AppState::default();
+        let updated =
+            update_branch_from(&state, &repo_s, branch, &main, &HashSet::new(), None).await;
+        assert_eq!(tip(&holder, there_on).await, ours, "the other's branch");
+        assert_eq!(run(&holder, &["rev-parse", "HEAD"]).await.trim(), ours);
+        let on = run(&holder, &["symbolic-ref", "--short", "HEAD"]).await;
+        assert_eq!(on.trim(), there_on);
+        assert_eq!(run(&holder, &["status", "--porcelain"]).await, "");
+        assert_eq!(tip(&repo_s, branch).await, ours, "this one's branch");
+        let err = updated.expect_err("another repository is never updated");
+        assert_eq!(
+            expect_branch_held(&err, "moved", &porcelain, branch),
+            format!(
+                "Another repository seems to be at {porcelain} now, where Git still lists a \
+                 worktree for {branch}, so nothing was updated there. {branch} is unchanged."
+            )
+        );
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_clone_in_a_deleted_holders_place_is_never_fast_forwarded() {
+        let branch = "held-cloned-ff";
+        assert_another_repository_is_left_alone(branch, false, InItsPlace::Clone, branch).await;
+    }
+
+    #[tokio::test]
+    async fn a_clone_in_a_deleted_holders_place_is_never_merged_into() {
+        let branch = "held-cloned-merge";
+        assert_another_repository_is_left_alone(branch, true, InItsPlace::Clone, branch).await;
+    }
+
+    /// Named as another repository, not as a checkout that switched away.
+    #[tokio::test]
+    async fn a_clone_on_another_branch_in_a_deleted_holders_place_is_named() {
+        let branch = "held-cloned-other";
+        assert_another_repository_is_left_alone(branch, false, InItsPlace::Clone, "other").await;
+    }
+
+    #[tokio::test]
+    async fn another_repositorys_worktree_in_a_holders_place_is_never_fast_forwarded() {
+        let (branch, there) = ("held-foreign-ff", InItsPlace::ClonesWorktree);
+        assert_another_repository_is_left_alone(branch, false, there, branch).await;
+    }
+
+    #[tokio::test]
+    async fn another_repositorys_worktree_in_a_holders_place_is_never_merged_into() {
+        let (branch, there) = ("held-foreign-merge", InItsPlace::ClonesWorktree);
+        assert_another_repository_is_left_alone(branch, true, there, branch).await;
+    }
+
+    /// Updates `branch` with the repository at `repo_s` opened as `opened`, and asserts that
+    /// its worktree took the fast-forward.
+    async fn assert_holder_takes_the_update(
+        opened: &str,
+        repo_s: &str,
+        branch: &str,
+        main: &str,
+        holder: &str,
+    ) {
+        commit_file(repo_s, "base.txt", "base\n").await;
+        let main_tip = tip(repo_s, main).await;
+        let listed = worktree_holding_branch(opened, branch).await;
+        assert!(listed.is_some(), "{opened} lists the worktree");
+        let state = AppState::default();
+        let outcome = update_branch_from(&state, opened, branch, main, &HashSet::new(), None)
+            .await
+            .expect("a worktree of this repository updates");
+        assert_eq!(outcome.outcome, "fast-forward");
+        assert_eq!(outcome.holder, listed);
+        assert_eq!(tip(repo_s, branch).await, main_tip);
+        assert_eq!(run(holder, &["rev-parse", "HEAD"]).await.trim(), main_tip);
+        assert_eq!(run(holder, &["status", "--porcelain"]).await, "");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_holder_updates_when_the_repository_is_opened_through_a_folder_link() {
+        let branch = "held-repo-link";
+        let (_guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, _root) = holder_marker_root(&repo_s);
+        let link = std::path::Path::new(&repo_s).with_file_name("repo-link");
+        crate::fsops::link_cases::link(&link, std::path::Path::new(&repo_s));
+        let opened = link.to_string_lossy();
+        assert_holder_takes_the_update(&opened, &repo_s, branch, &main, &holder).await;
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_holder_moved_behind_a_folder_link_updates() {
+        let branch = "held-behind-link";
+        let (_guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, _root) = holder_marker_root(&repo_s);
+        let moved = std::path::Path::new(&repo_s).with_file_name("moved-holder");
+        std::fs::rename(&holder, &moved).unwrap();
+        crate::fsops::link_cases::link(std::path::Path::new(&holder), &moved);
+        assert_holder_takes_the_update(&repo_s, &repo_s, branch, &main, &holder).await;
+    }
+
+    /// Git names the shared git folder by the network on one side and by the drive on the
+    /// other.
+    #[cfg(windows)]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_holder_updates_when_the_repository_is_opened_over_the_network() {
+        use crate::git::worktree::git_common_dir;
+        let branch = "held-network";
+        let (_guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, _root) = holder_marker_root(&repo_s);
+        let local = dunce::canonicalize(&repo_s).unwrap();
+        let local = local.to_string_lossy().replace('\\', "/");
+        let (drive, rooted) = local.split_once(':').unwrap();
+        let opened = format!("//localhost/{drive}${rooted}");
+        if let Err(e) = std::fs::read_dir(&opened) {
+            println!("skipped over the network, {opened} doesn't answer: {e}");
+            return;
+        }
+        let ours = git_common_dir(&opened).await.unwrap();
+        let theirs = git_common_dir(&holder).await.unwrap();
+        assert!(ours.starts_with("//localhost/"), "{ours}");
+        assert!(!theirs.starts_with("//"), "{theirs}");
+        assert_holder_takes_the_update(&opened, &repo_s, branch, &main, &holder).await;
+    }
+
+    /// A worktree whose repository was moved away isn't called another repository: git's own
+    /// error stands.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_holder_whose_repository_is_gone_keeps_gits_error() {
+        let branch = "held-orphaned";
+        let (_guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, root) = holder_marker_root(&repo_s);
+        commit_file(&repo_s, "base.txt", "base\n").await;
+        let ours = tip(&repo_s, branch).await;
+        let gone = std::path::Path::new(&repo_s).with_file_name("gone");
+        let pointer = format!("gitdir: {}/.git/worktrees/holder\n", gone.display());
+        std::fs::write(std::path::Path::new(&holder).join(".git"), pointer).unwrap();
+
+        let state = AppState::default();
+        let err = update_branch_from(&state, &repo_s, branch, &main, &HashSet::new(), None)
+            .await
+            .unwrap_err();
+        let AppError::Git { code, stderr } = &err else {
+            panic!("expected git's own error, got {err:?}");
+        };
+        assert_eq!(*code, 128, "{stderr}");
+        assert!(stderr.contains("not a git repository"), "{stderr}");
+        assert_eq!(tip(&repo_s, branch).await, ours);
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
     }
 
     #[test]
@@ -4907,6 +5150,7 @@ mod tests {
         let err = update_in_holder(
             &state,
             &f.repo,
+            &f.repo,
             "local",
             "incoming",
             &f.target,
@@ -4930,6 +5174,7 @@ mod tests {
         update_in_holder(
             &state,
             &f.repo,
+            &f.repo,
             "local",
             "incoming",
             &f.target,
@@ -4950,7 +5195,7 @@ mod tests {
         run(&f.repo, &["config", "pull.twohead", "ours"]).await;
         let state = AppState::default();
         let ff = HolderMerge::FastForward;
-        let err = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
+        let err = update_in_holder(&state, &f.repo, &f.repo, "local", "incoming", &f.target, ff)
             .await
             .unwrap_err();
         let line = crate::git::ops::FF_ONLY_REFUSAL_LINE;
@@ -4979,9 +5224,10 @@ mod tests {
                 run(&f.repo, &["config", "pull.twohead", strategy]).await;
             }
             let ff = HolderMerge::FastForward;
-            let err = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
-                .await
-                .expect_err(&row);
+            let err =
+                update_in_holder(&state, &f.repo, &f.repo, "local", "incoming", &f.target, ff)
+                    .await
+                    .expect_err(&row);
             let message = expect_branch_held(&err, "failed", &f.repo, "local");
             let named = [f.named.to_string()];
             let expected = match twohead {
@@ -4994,9 +5240,10 @@ mod tests {
         let f = Fixture::new(Shape::IgnoredFile, false).await;
         f.remove_ignored();
         let ff = HolderMerge::FastForward;
-        let outcome = update_in_holder(&state, &f.repo, "local", "incoming", &f.target, ff)
-            .await
-            .expect("nothing in the way");
+        let outcome =
+            update_in_holder(&state, &f.repo, &f.repo, "local", "incoming", &f.target, ff)
+                .await
+                .expect("nothing in the way");
         assert_eq!(outcome.outcome, "fast-forward");
         assert_eq!(run(&f.repo, &["rev-parse", "HEAD"]).await, f.target);
         f.assert_landed().await;
@@ -5010,7 +5257,8 @@ mod tests {
         let incoming = f.rev("incoming").await;
         let ff = HolderMerge::FastForward;
         let state = AppState::default();
-        let result = update_in_holder(&state, &f.repo, "main", "incoming", &incoming, ff).await;
+        let result =
+            update_in_holder(&state, &f.repo, &f.repo, "main", "incoming", &incoming, ff).await;
         f.assert_intact("held fast-forward", &result).await;
         let message = expect_branch_held(&result.unwrap_err(), "failed", &f.repo, "main");
         assert_eq!(message, holder_subtree_refusal("main", "incoming", &f.repo));
@@ -5025,7 +5273,10 @@ mod tests {
         let incoming = f.rev("incoming").await;
         let merge = HolderMerge::Merge { record: None };
         let state = AppState::default();
-        let result = update_in_holder(&state, &f.repo, "main", "incoming", &incoming, merge).await;
+        let result = update_in_holder(
+            &state, &f.repo, &f.repo, "main", "incoming", &incoming, merge,
+        )
+        .await;
         f.assert_intact("held merge", &result).await;
         let message = expect_branch_held(&result.unwrap_err(), "failed", &f.repo, "main");
         let expected = holder_subtree_merge_refusal("main", "incoming", &f.repo);

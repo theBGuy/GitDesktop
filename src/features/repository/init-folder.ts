@@ -76,6 +76,12 @@ const folderName = (path: string) =>
 type CheckOf<K extends FolderCheck["kind"]> = Extract<FolderCheck, { kind: K }>;
 type Refusal = Exclude<FolderCheck, { kind: "repository" }>;
 
+/** `path` for between double quotes in a command that the user pastes into a terminal,
+ *  where each of these would end the quotes or start another command. It follows
+ *  `in_command` in src-tauri/src/live/names.rs for those characters alone. */
+const inCommand = (path: string) =>
+  path.replace(/["$`\u201c\u201d\u201e]/g, "?");
+
 /** Why Git refuses the `.git` it found: in the folder itself, or in one above it. */
 function describeBroken({
   at,
@@ -91,8 +97,8 @@ function describeBroken({
       : `It was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`;
   if (worktreeOf !== null)
     return above
-      ? `The folder above it, ${at}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair in its new folder.`
-      : `It's a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair in its new folder.`;
+      ? `The folder above it, ${at}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair "${inCommand(at)}" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget that worktree.`
+      : `It's a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair "${inCommand(at)}" in its new folder. Do that before you open its branch menu or Worktrees…, which can make Git forget this worktree.`;
   if (missingTarget !== null)
     return above
       ? `The .git file of the folder above it, ${at}, points to ${missingTarget}, which isn't there.`

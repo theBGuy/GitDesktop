@@ -2741,6 +2741,8 @@ export function ChangesPanel({
     if (discardScope.kind === "all") {
       try {
         await discardAll.mutateAsync(undefined);
+        // The backup can be the only copy left, so nothing may offer to drop it.
+        useStashReapplyMarker.getState().clearFor(discardScope.repo);
         toast.success("All changes discarded");
         finish();
       } catch (e) {

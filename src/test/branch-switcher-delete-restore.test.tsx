@@ -127,10 +127,13 @@ vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
 }));
+// Whose an opened folder is: a worktree of REPO unless a test says otherwise.
+const landed = vi.hoisted(() => vi.fn(async () => "C:/repos/keep/.git"));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => `${path}/.git`,
   repoIdentityStrict: (path: string) => Promise.resolve(`${path}/.git`),
+  repoIdentityUnmemoized: landed,
 }));
 // The real promotion check unless a test flags a promote.
 const promote = vi.hoisted(() => ({ on: false }));
@@ -383,17 +386,67 @@ const recorded = () =>
     DeletedBranchEntry[],
   ];
 
+const FEAT: UserWorktree = {
+  path: "D:/wt/feat",
+  branch: "feat",
+  head: TIP,
+  isMain: false,
+  isDetached: false,
+  isLocked: false,
+  lockReason: "",
+  lastActivityMs: null,
+};
+
+describe("a row's Open worktree", () => {
+  it.each([
+    ["opens the worktree", "C:/repos/keep/.git", true],
+    ["leaves another repository there alone", "D:/wt/feat/.git", false],
+  ])("%s", async (_name, identity, opens) => {
+    const { openRepo } = useUiStore.getState();
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => {
+      useUiStore.setState({ openRepo });
+      error.mockRestore();
+    });
+    const opened = vi.fn();
+    useUiStore.setState({ openRepo: opened });
+    reads.branches = [
+      trackedRow("main", { isCurrent: true }),
+      trackedRow("feat"),
+    ];
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      { ...FEAT, path: REPO, branch: "main", isMain: true },
+      FEAT,
+    ]);
+    const folder = { root: "D:\\wt\\feat", name: "feat" };
+    vi.mocked(validateRepo).mockResolvedValue(folder);
+    landed.mockResolvedValueOnce(identity);
+    const { user } = renderSwitcher();
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await user.pointer({
+      keys: "[MouseRight]",
+      target: await rowButton("feat"),
+    });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Open worktree" }),
+    );
+    if (opens) {
+      await waitFor(() => expect(opened).toHaveBeenCalledWith(folder, {}));
+      expect(error).not.toHaveBeenCalled();
+      return;
+    }
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith(
+        "Another repository is at D:/wt/feat now",
+        expect.anything(),
+      ),
+    );
+    expect(opened).not.toHaveBeenCalled();
+    expect(useUiStore.getState().repoPath).toBe(REPO);
+  });
+});
+
 describe("a dialog that names a worktree, as another repository lands", () => {
-  const FEAT: UserWorktree = {
-    path: "D:/wt/feat",
-    branch: "feat",
-    head: TIP,
-    isMain: false,
-    isDetached: false,
-    isLocked: false,
-    lockReason: "",
-    lastActivityMs: null,
-  };
   const writes = [removeWorktree, moveUserWorktree, lockWorktree, validateRepo];
 
   it.each<[string, RegExp, string]>([

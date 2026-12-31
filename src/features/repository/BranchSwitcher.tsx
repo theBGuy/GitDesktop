@@ -754,7 +754,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const remotes = useRemotes(repoPath);
   const setBranchArchived = useSetBranchArchived(repoPath);
   const setBranchKeepLocal = useSetBranchKeepLocal(repoPath);
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
   const unlockWorktree = useUnlockUserWorktree(repoPath);
   const recovery = useStashReapplyRecovery(repoPath);
   const settings = useSettings();
@@ -2358,6 +2358,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         if (!discardAllIn) return;
         if (refuseIfSwitched(discardAllIn, "nothing was discarded")) return;
         await discardAll.mutateAsync(undefined);
+        // The backup can be the only copy left, so nothing may offer to drop it.
+        useStashReapplyMarker.getState().clearFor(discardAllIn);
         toast.success("All changes discarded");
       } catch (e) {
         onError(e);
