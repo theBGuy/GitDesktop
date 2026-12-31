@@ -104,7 +104,9 @@ const LABELS: Record<string, string> = {
 };
 
 export function languageLabel(name: string): string {
-  return LABELS[name] ?? name;
+  // Own entries only: a repository's syntax file can map to any name,
+  // "__proto__" included.
+  return Object.hasOwn(LABELS, name) ? LABELS[name] : name;
 }
 
 // Surfaced first in pickers; the long tail follows alphabetically.

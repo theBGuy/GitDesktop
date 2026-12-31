@@ -787,6 +787,7 @@ impl McpArgs {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

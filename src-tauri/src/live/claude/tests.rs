@@ -4846,14 +4846,22 @@ fn own_rules_are_found_wherever_claude_reads_them() {
     ] {
         let folder = tree(&[("repo/.git/HEAD", ""), ("repo/app/a.txt", ""), (path, text)]);
         let at = |name: &str| folder.path().join(name);
-        let may = own_rules::may_skip_asking(&at("repo/app"), Some(&at("user")));
-        assert_eq!(may, found, "{path}: {}", &text[..text.len().min(200)]);
+        let (cwd, user) = (at("repo/app"), at("user"));
+        let text = &text[..text.len().min(200)];
+        let edits = own_rules::may_skip_asking(Some(&cwd), Some(&user));
+        assert_eq!(edits, found, "at Edit, {path}: {text}");
+        // A session that only reads loads nothing of the repository's.
+        let reads = own_rules::may_skip_asking(None, Some(&user));
+        let users = path.starts_with("user/");
+        assert_eq!(reads, found && users, "only reading, {path}: {text}");
     }
     let empty = tree(&[]);
-    assert!(
-        own_rules::may_skip_asking(empty.path(), None),
-        "no home to look in"
-    );
+    for cwd in [Some(empty.path()), None] {
+        assert!(
+            own_rules::may_skip_asking(cwd, None),
+            "no home to look in: {cwd:?}"
+        );
+    }
 }
 
 #[test]
@@ -4869,9 +4877,11 @@ fn a_worktree_also_takes_its_main_checkouts_rules() {
     let pointer = format!("gitdir: {}\n", admin.display());
     let worktree = tree(&[(".git", &pointer)]);
     let user = main.path().join("nobody");
-    assert!(own_rules::may_skip_asking(worktree.path(), Some(&user)));
+    let edits = || own_rules::may_skip_asking(Some(worktree.path()), Some(&user));
+    assert!(edits());
+    assert!(!own_rules::may_skip_asking(None, Some(&user)));
     std::fs::remove_file(main.path().join(".claude/settings.local.json")).unwrap();
-    assert!(!own_rules::may_skip_asking(worktree.path(), Some(&user)));
+    assert!(!edits());
 }
 
 #[test]
@@ -4908,13 +4918,19 @@ fn only_the_top_of_a_skill_counts() {
 
 #[test]
 fn own_rules_are_noted_where_a_command_could_skip_the_question() {
-    let words = "Your Claude settings, rules or hooks can let some actions run without asking.";
+    let edits = "Claude usually doesn't ask about what your own Claude setup or this repository's already allows.";
+    let reads = "Claude doesn't ask about what your own Claude setup already allows.";
     let noted = |access: Access, auto: bool, own_rules: bool| -> Vec<String> {
         let models = auto.then(|| "default".to_string()).into_iter().collect();
         let capabilities = super::capabilities(access, true, Auto::For(models), own_rules, false);
         let notes = capabilities.notes.into_iter();
-        let notes = notes.filter(|note| note.text == words);
-        notes.map(|note| note.feature).collect()
+        let words = match access {
+            Access::Edit => edits,
+            _ => reads,
+        };
+        let notes = notes.filter(|note| [edits, reads].contains(&note.text.as_str()));
+        let said = notes.inspect(|note| assert_eq!(note.text, words));
+        said.map(|note| note.feature).collect()
     };
     let all = ["askAll", "editFreely", "auto"];
     assert_eq!(noted(Access::Edit, true, true), all);
@@ -8645,25 +8661,42 @@ async fn a_session_says_when_own_rules_can_skip_a_question() {
             "user/settings.json",
             r#"{ "hooks": { "PreToolUse": [{}] } }"#,
         ),
-        ("repo/a.txt", ""),
+        (
+            "plain/moved/settings.json",
+            r#"{ "hooks": { "PreToolUse": [{}] } }"#,
+        ),
+        (
+            "ruled/.claude/settings.json",
+            r#"{ "permissions": { "allow": ["Bash(npm *)"] } }"#,
+        ),
     ]);
-    let open = |access: Access, user: &str| {
+    let open = |access: Access, user: PathBuf, repo: &str| {
         let settings = TurnSettings {
-            cwd: folder.path().join("repo"),
+            cwd: folder.path().join(repo),
             ..settings(access, Permission::AskAll)
         };
         let mut request = fake_request("cli", &settings, None);
-        request.launch.env[1].1 = folder.path().join(user).to_string_lossy().into_owned();
+        request.launch.env[1].1 = user.to_string_lossy().into_owned();
         Fake::from(request)
     };
     let noted = |fake: &Fake| {
         let mut notes = fake.capabilities.notes.iter();
-        notes.any(|note| ["askAll", "plan"].contains(&note.feature.as_str()))
+        notes.any(|note| ["research", "plan", "askAll"].contains(&note.feature.as_str()))
     };
-    assert!(noted(&open(Access::Edit, "user").await));
-    assert!(!noted(&open(Access::Edit, "nobody").await));
-    assert!(noted(&open(Access::Plan, "user").await));
-    assert!(!noted(&open(Access::Plan, "nobody").await));
+    for access in ACCESSES {
+        let at = |user: &str| folder.path().join(user);
+        for (user, repo, says) in [
+            (at("user"), "plain", true),
+            (at("nobody"), "ruled", access == Access::Edit),
+            (at("nobody"), "plain", false),
+            // A relative one starts at the session's folder.
+            (PathBuf::from("moved"), "plain", true),
+            (PathBuf::from("moved"), "ruled", access == Access::Edit),
+        ] {
+            let fake = open(access, user.clone(), repo).await;
+            assert_eq!(noted(&fake), says, "{access:?} {user:?} {repo}");
+        }
+    }
 }
 
 #[tokio::test]

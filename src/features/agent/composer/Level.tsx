@@ -1,6 +1,6 @@
 import { FlaskIcon, LightbulbIcon } from "@phosphor-icons/react";
 import type { KeyboardEvent } from "react";
-import type { Access, ResearchStyle } from "@/features/agent/contract";
+import type { Access, Agent, ResearchStyle } from "@/features/agent/contract";
 import {
   ACCESS_LABEL,
   RESEARCH_STYLE_LABEL,
@@ -68,11 +68,16 @@ export function LevelButtons({
 /** The same in one button, for a session. */
 export function LevelMenu({
   value,
+  agent,
+  approvals,
   onPick,
   held,
   editHeld,
 }: {
   value: Access;
+  agent: Agent;
+  /** Whether the agent can ask; undefined while that isn't known. */
+  approvals: boolean | undefined;
   onPick: (level: Access) => void;
   held: string | null;
   /** Why Edit can't be picked now. */
@@ -84,7 +89,7 @@ export function LevelMenu({
     detail:
       level === "edit"
         ? "It can change files."
-        : choicesHelp(level, "none", "unknown"),
+        : choicesHelp(level, "none", "unknown", "host", agent, approvals),
     held: level === "edit" ? editHeld : undefined,
   }));
   return (

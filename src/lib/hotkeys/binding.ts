@@ -213,9 +213,12 @@ const EDITING_COMBOS = new Set([
   "mod+shift+v",
 ]);
 
-/** Whether a binding carries a real modifier — plain keys and `shift+key` are
- *  typing. Every dispatcher gates its editable and typeahead guards on this one
- *  test, so the predicate can't drift between them. */
+/** F1 to F24, the most keys the platforms name. */
+const FUNCTION_KEY = /^f(?:[1-9]|1\d|2[0-4])$/;
+
+/** Whether a binding carries a real modifier. Without one, a character key types
+ *  and a named key may be the focused control's own. Every dispatcher gates its
+ *  typeahead guard on this one test, so the predicate can't drift between them. */
 export function hasModifier(binding: string): boolean {
   return binding.includes("mod+") || binding.includes("alt+");
 }
@@ -269,7 +272,7 @@ export function isModWheel(e: WheelEvent): boolean {
  *  one bindable key whose native job is pressing the focused control, so
  *  consuming it for a registered-but-disabled handler would eat button presses,
  *  checkbox toggles and scroll; every other binding keeps consume-on-registered,
- *  the browser-accelerator guard (F5/Ctrl+R reload, Ctrl+P print). */
+ *  the browser-accelerator guard (Ctrl+P print). */
 export function consumeRequiresDispatch(binding: string): boolean {
   return binding === "space";
 }
@@ -294,10 +297,12 @@ export function bindingKey(binding: string): string {
 }
 
 /**
- * Whether a binding is allowed to fire while focus sits in a text field: it
- * must carry a real modifier and not collide with the native editing combos.
+ * Whether a binding is allowed to fire while focus sits in a text field: a real
+ * modifier outside the native editing combos, or a function key, which types
+ * nothing. Shift+F10 stays the field's own: it opens the menu that pastes and
+ * corrects spelling.
  */
 export function firesInEditable(binding: string): boolean {
-  if (!hasModifier(binding)) return false;
-  return !EDITING_COMBOS.has(binding);
+  if (hasModifier(binding)) return !EDITING_COMBOS.has(binding);
+  return binding !== "shift+f10" && FUNCTION_KEY.test(bindingKey(binding));
 }

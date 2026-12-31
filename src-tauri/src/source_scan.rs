@@ -3414,6 +3414,49 @@ fn respelled_landed(label: &str, start: usize, name: &str, to: &str, out: &str) 
     }
 }
 
+/// The body of the first fn whose header starts at `head`, as the wiring pins read
+/// it: CRLF normalised, whole comment lines dropped, all whitespace stripped, and a
+/// comma directly before `)` dropped (rustfmt adds one when it breaks a call across
+/// lines).
+pub(crate) fn stripped_fn_body(src: &str, head: &str) -> Option<String> {
+    let src = src.replace("\r\n", "\n");
+    let start = src.find(head)?;
+    let open = start + src[start..].find("{\n")? + 2;
+    let close = open + src[open..].find("\n}\n")?;
+    Some(stripped_code(&src[open..close]))
+}
+
+/// `stripped_fn_body`'s normalization of fn code: whole `//` lines dropped, whitespace
+/// removed, and a comma directly before `)` dropped.
+pub(crate) fn stripped_code(code: &str) -> String {
+    let code: String = code
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
+    let stripped: String = code.split_whitespace().collect();
+    stripped.replace(",)", ")")
+}
+
+/// The open text with the `then` and `else` blocks of the `if` on `cond` swapped.
+pub(crate) fn then_else_swapped(scan: &Scan, open: &str, cond: &str) -> String {
+    let arm = scan
+        .nodes()
+        .kind(Kind::If)
+        .iter()
+        .find(|i| i.cond().is_some_and(|c| c.is(cond)) && i.else_body().is_some())
+        .expect("the arm");
+    let then = arm.body().expect("a then block").at();
+    let other = arm.else_body().expect("an else block").at();
+    format!(
+        "{}{}{}{}{}",
+        &open[..then.start],
+        &open[other.clone()],
+        &open[then.end..other.start],
+        &open[then],
+        &open[other.end..]
+    )
+}
+
 /// The open text of a one-fn scan: for `Scan::body`, its text without the `\n}` it appended;
 /// for a text that does not end so (a one-line fn, an indented method's close read by
 /// `Scan::of_fn` or `of_item`), without its final `}` and the whitespace before it.

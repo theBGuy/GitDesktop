@@ -518,62 +518,69 @@ fn a_preview_says_what_a_live_codex_can_do() {
 fn what_a_live_codex_cant_do_is_said() {
     let none = Bypasses::default();
     let features = |rewind, windows, bypasses| -> Vec<String> {
-        let notes = live(rewind, windows, bypasses).notes;
+        let notes = live(Access::Edit, rewind, windows, bypasses).notes;
         notes.into_iter().map(|note| note.feature).skip(1).collect()
     };
-    let reading = ["research", "plan"];
-    assert_eq!(features(true, false, none), reading);
     let outside = "Codex can read files outside this repository.";
-    let notes = live(true, false, none).notes;
-    assert!(notes[1..].iter().all(|note| note.text == outside));
-    let slow = "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.";
-    let notes = live(true, true, none).notes;
-    let slow = notes.iter().filter(|note| note.text == slow);
-    let slow: Vec<&str> = slow.map(|note| note.feature.as_str()).collect();
-    assert_eq!(slow, ["firstCommand"]);
+    let offline = "Commands are told to stay offline. On Windows, some programs, such as Node, can still connect.";
+    let slow = "On Windows, the first command in a large folder can take a minute, while Codex sets up its sandbox.";
+    let background = "If you lower the permission, go into or out of Auto, or leave Edit, commands Codex left running in the background stop when your next turn starts.";
+    // Each under a name of its own that the page looks for, and under no level.
+    let on_windows = [
+        ("offline", offline),
+        ("firstCommand", slow),
+        ("background", background),
+        ("research", outside),
+        ("plan", outside),
+    ];
+    for (windows, expected) in [(true, &on_windows[..]), (false, &on_windows[2..])] {
+        // The page leaves out what isn't so where a session only reads.
+        for access in [Access::Research, Access::Plan, Access::Edit] {
+            let notes = live(access, true, windows, none).notes;
+            let said = notes[1..].iter();
+            let said: Vec<_> = said
+                .map(|n| (n.feature.as_str(), n.text.as_str()))
+                .collect();
+            assert_eq!(said, expected, "{access:?} {windows}");
+        }
+    }
     assert_eq!(
-        features(true, true, none),
-        [
-            "editFreely",
-            "auto",
-            "askAll",
-            "firstCommand",
-            "research",
-            "plan"
-        ]
+        features(false, false, none),
+        ["rewind", "background", "research", "plan"]
     );
-    assert_eq!(features(false, false, none), ["rewind", "research", "plan"]);
-    assert!(!live(false, false, none).rewind);
+    assert!(!live(Access::Edit, false, false, none).rewind);
 }
 
-/// Hooks are off where the session only reads, and full access promises nothing.
+/// Only for what the session does. Hooks are off where it only reads, and full access promises
+/// nothing.
 #[test]
 fn what_can_run_a_command_unasked_is_said_at_each_level() {
+    let levels = ["askAll", "editFreely", "auto"];
     for (rules, hooks, reading, editing) in [
         (true, false, Some("rules"), Some("rules")),
         (false, true, None, Some("hooks")),
-        (true, true, Some("rules"), Some("rules and hooks")),
+        (true, true, Some("rules"), Some("rules or hooks")),
     ] {
-        let sentence = |what: &str| {
-            format!("Codex {what} can let a command run without asking and outside the sandbox.")
+        let reads =
+            |what: &str| format!("Commands that Codex {what} allow can run outside the sandbox.");
+        let edits = |what: &str| {
+            format!("Codex doesn't ask about commands that its {what} allow, and those can run outside the sandbox.")
         };
-        let mut expected = Vec::new();
-        for (feature, what) in [
-            ("research", reading),
-            ("plan", reading),
-            ("askAll", editing),
-            ("editFreely", editing),
-            ("auto", editing),
+        for (access, features, text) in [
+            (Access::Edit, &levels[..], editing.map(edits)),
+            (Access::Research, &["research"], reading.map(reads)),
+            (Access::Plan, &["plan"], reading.map(reads)),
         ] {
-            expected.extend(what.map(|what| (feature.to_string(), sentence(what))));
+            let of = |text: String| {
+                features
+                    .iter()
+                    .map(move |one| (one.to_string(), text.clone()))
+            };
+            let expected: Vec<_> = text.into_iter().flat_map(of).collect();
+            let notes = live(access, true, false, Bypasses { rules, hooks }).notes;
+            let said = notes.into_iter().skip(4).map(|n| (n.feature, n.text));
+            assert_eq!(said.collect::<Vec<_>>(), expected, "{access:?}");
         }
-        let notes = live(true, false, Bypasses { rules, hooks }).notes;
-        let said: Vec<_> = notes
-            .into_iter()
-            .skip(3)
-            .map(|n| (n.feature, n.text))
-            .collect();
-        assert_eq!(said, expected);
     }
 }
 

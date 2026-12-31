@@ -604,8 +604,10 @@ describe("a press", () => {
         run.mockReturnValueOnce(call.promise);
         view?.unmount();
         view = mount();
-        await settle();
-        await userEvent.setup().click(button(label));
+        // Waits for this button, not for "Checking…" to go: a row opened again first draws the
+        // last answer, which can have the other button.
+        const target = await screen.findByRole("button", { name: label });
+        await userEvent.setup().click(target);
         read.mockClear();
         return {
           run: () => {

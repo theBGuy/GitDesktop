@@ -508,7 +508,10 @@ pub enum RebaseStop {
     /// equal to HEAD is recorded first, with the original author when the step's own merge
     /// is proven and the line names an original commit, otherwise under the current user.
     Merge,
-    /// The apply backend (`rebase --apply` or `git am`, no done file), or
+    /// A `git am` in progress, which git's rebase commands leave alone:
+    /// `rebase-apply/applying` exists, and no `rebase-merge` does.
+    Am,
+    /// The apply backend (`rebase --apply`, no done file), or
     /// unreadable or unrecognized state, never a guessed kind; also a merge
     /// instruction whose `MERGE_HEAD` is provably not the step's own.
     Other,
@@ -525,7 +528,8 @@ pub struct RepoOpState {
     /// should amend the commit, then continue.
     pub edit_paused: bool,
     /// Why an in-progress rebase is stopped, from the last line of
-    /// `rebase-merge/done` (git appends the in-flight item before running it).
+    /// `rebase-merge/done` (git appends the in-flight item before running it), or `Am`
+    /// for a stopped `git am`, from `rebase-apply/applying`.
     /// `None` when `rebasing` is false.
     pub rebase_stop: Option<RebaseStop>,
 }

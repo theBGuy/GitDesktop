@@ -390,6 +390,7 @@ pub async fn git_remote_branches(repo_path: String) -> AppResult<Vec<RemoteBranc
     Ok(branches)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

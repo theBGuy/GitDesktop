@@ -575,6 +575,7 @@ fn comment_text(comment: &LineComment) -> String {
     text
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

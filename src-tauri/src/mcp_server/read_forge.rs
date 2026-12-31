@@ -1284,6 +1284,7 @@ fn assignable_users_blocks(
     Ok(blocks)
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

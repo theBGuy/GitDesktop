@@ -20,7 +20,15 @@ import {
   ImageLightbox,
   type LightboxImage,
 } from "@/components/image-lightbox";
+import {
+  DIFF_MAX_LINE_CHARS,
+  hasLineLongerThan,
+} from "@/features/diff/cap-diff";
 import { diffLang } from "@/features/diff/diff-lang";
+import {
+  MARKDOWN_BODY_CODE_MAX_CHARS,
+  MARKDOWN_CODE_MAX_CHARS,
+} from "@/features/diff/highlight-budget";
 import { referencesName } from "@/lib/attachments/references";
 import {
   type StagedImageSource,
@@ -154,8 +162,8 @@ function resolveCodeLang(info: string | undefined): string | null {
  * full ~192-language build (keeping its ~2MB off the startup bundle) and
  * re-highlights once it arrives. Tokens are emitted as `hljs-*`-classed spans,
  * colored by the GitHub palette in `markdown-highlight.css` (scoped to
- * `.markdown-body`). Untagged or still-unknown languages get marked's default
- * escaped block.
+ * `.markdown-body`). Untagged or still-unknown languages, and code past the
+ * limits below, get marked's default escaped block.
  */
 const md = new Marked({ gfm: true });
 /** marked's own block writer, so a mermaid placeholder's text is escaped
@@ -166,6 +174,10 @@ const defaultRenderer = new Renderer();
  *  a key minted per parse. The sanitizer drops it, as no listed `data-*`. */
 const OWN_ATTR = "data-own";
 let ownKey = "";
+
+/** The characters of code this parse may still color. Refilled where `ownKey`
+ *  is minted, so no body starts on what another one spent; zero until then. */
+let codeBudget = 0;
 
 /** Sixteen hex digits a body can't have been written to hold. */
 function mintOwnKey(): string {
@@ -201,8 +213,19 @@ md.use({
       const placeholder = mermaidPlaceholder(token);
       if (placeholder !== false) return own(placeholder);
       const { text, lang } = token;
+      // highlight.js's time can grow with the square of what it is handed. Ahead
+      // of the language lookup, so a block that stays plain loads no grammars.
+      if (
+        text.length > MARKDOWN_CODE_MAX_CHARS ||
+        text.length > codeBudget ||
+        hasLineLongerThan(text, DIFF_MAX_LINE_CHARS)
+      )
+        return own(defaultRenderer.code(token));
       const language = resolveCodeLang(lang);
       if (!language) return own(defaultRenderer.code(token));
+      // The plain-text grammar (`text`, `txt`) draws no colors, so it is free.
+      if (hljs.getLanguage(language) !== hljs.getLanguage("plaintext"))
+        codeBudget -= text.length;
       const { value } = hljs.highlight(text, {
         language,
         ignoreIllegals: true,
@@ -1361,6 +1384,7 @@ export function Markdown({
     const neutralize = neutralizeImages(hostedHost ?? null);
     setActiveMarkdownRefs(refs ?? null);
     ownKey = mintOwnKey();
+    codeBudget = MARKDOWN_BODY_CODE_MAX_CHARS;
     try {
       const raw = md.parse(children, { async: false }) as string;
       // Hooks live on this module's own instance, so the image hook is

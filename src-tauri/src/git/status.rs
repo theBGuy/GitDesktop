@@ -755,6 +755,7 @@ fn submodule_change(field: &str, mw: &str) -> Option<SubmoduleChange> {
     })
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

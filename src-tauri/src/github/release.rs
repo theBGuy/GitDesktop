@@ -710,6 +710,7 @@ pub async fn gh_release_download_asset(
     Ok(())
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

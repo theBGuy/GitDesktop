@@ -6251,8 +6251,9 @@ export const CHECKS = [
       "src/features/repository/SubmodulesDialog.tsx",
       // Seeds the draft once `automations.data` arrives, behind its own latch.
       "src/features/automations/RepoAutomationsDialog.tsx",
-      // Open/close housekeeping only; the scope reseed is render-time, latched
-      // per scope in state.
+      // One reads the shared file again, which a repeat on a re-show may do. The
+      // other clears the latches on close and mints the session token, once per
+      // scope and repository. The draft is seeded at render time.
       "src/features/branch-rules/BranchRulesDialog.tsx",
       // Seeds the applied set once memberships settle, behind `seededSettled`.
       "src/features/conversations/ProjectsPopover.tsx",
@@ -6548,7 +6549,12 @@ export const CHECKS = [
     // allowlist works per file rather than per occurrence.
     appliesTo: () => true,
     scan: perLine(ACTIVITY_JSX_RE),
-    allowlist: ["src/features/repository/TabPanel.tsx"],
+    allowlist: [
+      "src/features/repository/TabPanel.tsx",
+      // The whole repository screen under the user guide, not a tab: it pairs with
+      // PanelActivityBoundary alone, so its floating UI stays at <body>.
+      "src/features/repository/ScreenPanel.tsx",
+    ],
     message:
       "a tab panel's <Activity> must be paired with PanelPortalBoundary and PanelActivityBoundary, or its dialogs and popups strand over the wrong tab — render TabPanel (src/features/repository/TabPanel.tsx) rather than a second <Activity>, or extend the allowlist deliberately for a non-tab Activity",
   },

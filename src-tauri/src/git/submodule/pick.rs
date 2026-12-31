@@ -1837,6 +1837,7 @@ fn moved_gitlinks(raw: &str) -> Option<Vec<&str>> {
     (!moved.iter().any(|path| path.contains(LOSSY))).then_some(moved)
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

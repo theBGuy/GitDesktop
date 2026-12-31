@@ -7,6 +7,7 @@ mod input;
 mod mapping;
 mod options;
 mod requests;
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 mod tools;

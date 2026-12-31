@@ -1627,9 +1627,10 @@ export function EditHistoryDialog({
       open={open}
       // Close requests are ignored while the rewrite runs: a seconds-scale
       // local operation whose outcome this dialog still owes the user. A repo
-      // switch, or leaving the repository view, unmounts it anyway; the
-      // awaited continuation still settles, and its tab hand-off guards on
-      // the live repo. A modal closes only for these three reasons.
+      // switch, or leaving the repository view (for the user guide it only
+      // hides), unmounts it anyway; the awaited continuation still settles, and
+      // its tab hand-off guards on the live repo. A modal closes only for these
+      // three reasons.
       onOpenChange={(next, details) => {
         if (!next && busy) return;
         const userClose =

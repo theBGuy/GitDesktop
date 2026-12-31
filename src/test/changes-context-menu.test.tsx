@@ -160,6 +160,7 @@ async function openMenu({ settings, secret = SECRET, ...props }: Case) {
             trackedPathCount={1}
             discardableCount={1}
             anyConflicted={false}
+            discardAllHint=""
             folderCounts={null}
             actions={actions}
             {...props}
@@ -609,6 +610,28 @@ describe("whole-tree menu", () => {
     const stash = item(menu, "Stash all changes… (resolve conflicts first)");
     expectHeld(stash);
     await expectBlocked(user, stash);
+  });
+
+  it("S3: Discard all waits behind its hint, and stays free over a conflict alone", async () => {
+    const { user, menu } = await openMenu({
+      target: { kind: "global" },
+      discardAllHint: " (finish or abort the merge first)",
+    });
+    const discard = item(
+      menu,
+      "Discard all changes… (finish or abort the merge first)",
+    );
+    expectHeld(discard);
+    await expectBlocked(user, discard);
+    expectDisabled(item(menu, "Stash all changes…"), false);
+    cleanup();
+
+    const free = await openMenu({
+      target: { kind: "global" },
+      anyConflicted: true,
+    });
+    await free.user.click(item(free.menu, "Discard all changes…"));
+    expectOnly("discardAll");
   });
 });
 

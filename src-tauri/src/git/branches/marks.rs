@@ -242,6 +242,7 @@ pub(crate) async fn set_branch_keep_local_core(
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

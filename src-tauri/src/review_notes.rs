@@ -477,6 +477,7 @@ fn clear_branch(store: &mut Map<String, Value>, repo: &str, branch: &str) {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

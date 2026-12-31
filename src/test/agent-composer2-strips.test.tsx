@@ -383,7 +383,9 @@ describe("a plan that is ready", () => {
         "cost",
         "limits",
         "toolOutput",
+        "offline",
         "firstCommand",
+        "background",
       ].map((feature) => ({ feature, text: `About ${feature}.` })),
     });
     await drawComposer([planSession("a")]);

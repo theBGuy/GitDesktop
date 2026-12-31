@@ -476,6 +476,111 @@ async fn notices_show_unless_they_say_that_all_went_well() {
 }
 
 #[tokio::test]
+async fn an_unusable_dockerfile_is_told_once_until_something_changed() {
+    #[derive(Clone, Copy)]
+    enum End {
+        Answered,
+        /// The CLI ran, and gave an error.
+        Erred,
+        /// Ended ahead of the CLI, by an error or a Stop.
+        Refused,
+        Stopped,
+    }
+    use End::{Answered, Erred, Refused, Stopped};
+    type Notice = (&'static str, &'static str);
+    const A: Notice = (NOTICE_CUSTOM_IMAGE_UNUSED, "Reason A.");
+    const B: Notice = (NOTICE_CUSTOM_IMAGE_UNUSED, "Reason B.");
+    const SIGN_IN: Notice = ("signInsNotCopied", "Not copied.");
+    /// The runs of one connection: what each tells, how it ends, and which note shows.
+    type Runs = &'static [(Option<Notice>, End, Option<Notice>)];
+    #[rustfmt::skip]
+    let cases: [(&str, Runs); 9] = [
+        ("the same three times", &[
+            (Some(A), Answered, Some(A)), (Some(A), Answered, None), (Some(A), Answered, None),
+        ]),
+        ("another reason, and back", &[
+            (Some(A), Answered, Some(A)), (Some(B), Answered, Some(B)), (Some(B), Answered, None),
+            (Some(A), Answered, Some(A)),
+        ]),
+        ("repaired in between", &[
+            (Some(A), Answered, Some(A)), (None, Answered, None), (Some(A), Answered, Some(A)),
+        ]),
+        ("repaired, and the CLI failed", &[
+            (Some(A), Answered, Some(A)), (None, Erred, None), (Some(A), Answered, Some(A)),
+        ]),
+        ("failed ahead of the image", &[
+            (Some(A), Answered, Some(A)), (None, Refused, None), (Some(A), Answered, None),
+        ]),
+        ("stopped ahead of the image", &[
+            (Some(A), Answered, Some(A)), (None, Stopped, None), (Some(A), Answered, None),
+        ]),
+        ("failed ahead of the image, after another notice", &[
+            (Some(A), Answered, Some(A)), (Some(SIGN_IN), Refused, Some(SIGN_IN)),
+            (Some(A), Answered, None),
+        ]),
+        ("failed right after it was told", &[
+            (Some(A), Refused, Some(A)), (Some(A), Answered, None),
+        ]),
+        ("another notice, twice", &[
+            (Some(SIGN_IN), Answered, Some(SIGN_IN)), (Some(SIGN_IN), Answered, Some(SIGN_IN)),
+        ]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, runs) in cases {
+        let mut rig = Rig::open(request(Agent::Claude, Some(OLD), plan()), move |play| {
+            let (notice, end, _) = runs[play.nth];
+            Box::pin(async move {
+                if let Some((code, text)) = notice {
+                    play.sink.send(told(code, text));
+                }
+                let last = match end {
+                    Answered => done("x"),
+                    Erred => ReviewEvent::error("It broke."),
+                    Refused => return Err(AppError::Command("No engine.".into())),
+                    Stopped => return Ok(None),
+                };
+                play.sink.send(last.clone());
+                Ok(Some(last))
+            })
+        });
+        let (mut got, mut expected) = (Vec::new(), Vec::new());
+        for (_, _, shows) in runs {
+            let mut lines = rig.turn("hi", plan()).await;
+            lines.retain(|line| line.starts_with("note "));
+            got.push(lines);
+            let note = shows.map(|(code, text)| format!("note {code}: {text}"));
+            expected.push(Vec::from_iter(note));
+        }
+        if got != expected {
+            wrong.push(format!("{case}: got {got:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Everything else comes from the CLI, which starts once the image is chosen: that is how this
+/// driver knows that a run got as far as the image.
+#[test]
+fn a_container_turn_sends_nothing_but_notices_of_its_own() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const NOTICES: &str = "notices alone";
+    let check = |scan: &Scan| {
+        let nodes = scan.nodes();
+        let events = nodes.filter(|node| node.path().starts_with("ReviewEvent::"));
+        let notices = events
+            .iter()
+            .all(|event| event.path() == "ReviewEvent::Notice");
+        first_failing(&[(!events.is_empty() && notices, NOTICES)])
+    };
+    for turn in ["agent_session", "opencode2_container_session"] {
+        let scan = Scan::of_fn("agent.rs", include_str!("../../agent.rs"), turn);
+        assert_eq!(check(&scan), Ok(()), "{turn}");
+        let other = open_text(&scan).replacen("ReviewEvent::Notice", "ReviewEvent::Other", 1);
+        flips(&check, &scan, &other, "another event", NOTICES);
+    }
+}
+
+#[tokio::test]
 async fn a_failed_end_gives_the_clis_reason_and_keeps_the_cost() {
     let long = "x".repeat(301);
     let after = vec![delta("Working."), tool("run", None), bad("API Error: 500")];
@@ -1601,6 +1706,9 @@ fn no_note_says_that_a_session_only_reads() {
         for access in [Access::Research, Access::Plan, Access::Edit] {
             let notes = capabilities(agent, container, access, None).notes;
             for note in &notes {
+                // The page takes these for what a live Codex says about its own sandbox.
+                let lives = ["offline", "firstCommand", "background"];
+                assert!(!lives.contains(&note.feature.as_str()), "{agent:?}");
                 assert!(
                     !note.text.contains("only reads"),
                     "{agent:?}: {}",
@@ -1614,7 +1722,7 @@ fn no_note_says_that_a_session_only_reads() {
         let mut found = notes.into_iter().filter(|note| note.feature == feature);
         found.next().map(|note| note.text).unwrap_or_default()
     };
-    let rules = "Codex rules can let a command run without asking and outside the sandbox. Codex can read files outside this repository.";
+    let rules = "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.";
     let outside = "Antigravity can read files outside this repository.";
     assert_eq!(text(Agent::Antigravity, Access::Plan, "plan"), outside);
     assert_eq!(
@@ -1625,8 +1733,12 @@ fn no_note_says_that_a_session_only_reads() {
     assert_eq!(text(Agent::Codex, Access::Research, "research"), rules);
     assert_eq!(
         text(Agent::Codex, Access::Edit, "editFreely"),
-        "Codex rules and hooks can let a command run without asking and outside the sandbox."
+        "Commands that Codex rules or hooks allow can run outside the sandbox."
     );
+    let own =
+        "opencode's settings and plugins, yours or this repository's, can allow more than reading.";
+    assert_eq!(text(Agent::Opencode, Access::Plan, "plan"), own);
+    assert_eq!(text(Agent::Opencode, Access::Research, "research"), own);
     assert!(text(Agent::Codex, Access::Plan, "mcp").ends_with("Codex can't use them here."));
     let theirs = "The MCP servers in your own opencode settings run here too.";
     assert_eq!(text(Agent::Opencode, Access::Edit, "mcp"), theirs);
@@ -1638,7 +1750,7 @@ fn no_note_says_that_a_session_only_reads() {
 fn codex_offline_is_claimed_only_where_it_holds() {
     let on = |windows| how_it_runs(Agent::Codex, false, true, windows);
     assert!(on(false).contains("keeps commands offline"));
-    assert!(on(true).contains("some may go online anyway"));
+    assert_eq!(on(true), "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some programs, such as Node, can still connect. To let a command go online, you need a live session, where Codex can ask you first.");
     assert!(!on(true).contains("keeps commands offline"));
     // A live Codex can ask, so no level is needed to go online.
     for text in [on(false), on(true)] {

@@ -305,6 +305,24 @@ describe("the filter chord routes by focus (A7, A8)", () => {
     expect(document.activeElement).toBe(filterInput());
   });
 
+  it.each(["F3", "F8"])(
+    "rebound to %s, it opens find from the pane's text field and from the filter",
+    async (key) => {
+      stored = {
+        ...DEFAULT_SETTINGS,
+        hotkeys: { "focus-filter": key.toLowerCase() },
+      } as AppSettings;
+      await renderScreen();
+      await chordOn(reply(), `{${key}}`);
+      expect(bar()).not.toBeNull();
+      expect(lastPrevented(key)).toBe(true);
+      await userEvent.setup().keyboard("{Escape}");
+      expect(bar()).toBeNull();
+      await chordOn(filterInput(), `{${key}}`);
+      expect(bar()).not.toBeNull();
+    },
+  );
+
   it("the chord in the open bar's field keeps it open and selects the query", async () => {
     await renderScreen();
     const user = await chordOn(inPane());

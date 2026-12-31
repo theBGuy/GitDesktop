@@ -1455,6 +1455,7 @@ pub(crate) fn pick_variant<'a>(level: &str, declared: &'a [String]) -> Option<&'
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

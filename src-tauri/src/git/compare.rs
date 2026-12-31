@@ -2364,6 +2364,7 @@ fn is_unknown_option(stderr: &str) -> bool {
         || lower.contains("usage: git grep")
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,7 +62,6 @@ import {
   notesFor,
   type StartPull,
   scheduleHold,
-  startNotes,
   whenHold,
 } from "./start-choices";
 import { composerState } from "./state";
@@ -463,7 +462,7 @@ export function NewComposer({
             ))}
           </div>
           {eachOnce([
-            ...(showsLevel ? startNotes(capabilities, permission) : []),
+            ...(showsLevel ? notesFor(capabilities, permission) : []),
             ...(showsTools ? notesFor(capabilities, "mcp") : []),
           ])
             .filter((note) => !lossNotes.includes(note))

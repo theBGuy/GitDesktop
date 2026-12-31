@@ -851,6 +851,7 @@ pub async fn git_branch_content_merged(
     Ok(row(tip_verdict, Some(tip), None, false))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

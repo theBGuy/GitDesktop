@@ -3026,6 +3026,7 @@ async fn put_json<T: serde::de::DeserializeOwned>(
         .map_err(|e| jira_unreadable(what, format!("could not parse Jira {what}: {e}")))
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

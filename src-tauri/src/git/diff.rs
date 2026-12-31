@@ -1888,6 +1888,7 @@ pub(crate) async fn assert_ambiguous_without_separator(repo: &str, args: &[&str]
     );
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

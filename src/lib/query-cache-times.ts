@@ -5,7 +5,8 @@
  *  the default: `["repo-lens", r]` (holds session-only lens writes; the open
  *  repository's entry stays observed by `OpenRepoLensKeeper`); the
  *  notification baseline `["repo", r, "pr-poll"]`, which a stale snapshot would
- *  prime into a burst of alerts; and `["repo", r, "forge-status"]`, whose
+ *  prime into a burst of alerts (KeptRepositoryView leaves it out of what it holds
+ *  under the user guide for the same reason); and `["repo", r, "forge-status"]`, whose
  *  `retryOnMount: false` would keep an errored entry with no data unretried on
  *  every remount for the whole window. The run-notify list IS cached: its notifier
  *  primes only from polls fetched after it enabled. */

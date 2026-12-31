@@ -1585,6 +1585,7 @@ pub async fn fork_divergence(
     })
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@ import {
   StackIcon,
   TreeViewIcon,
 } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   defaultRangeExtractor,
   type Range,
@@ -58,6 +59,7 @@ import {
   literalPathspec,
 } from "@/lib/git/glob";
 import {
+  repoKeys,
   useAppendRepoAiIgnore,
   useAppendToGitignore,
   useBranchAheadCount,
@@ -65,6 +67,7 @@ import {
   useDiscardAll,
   useDiscardPaths,
   useForgeStatus,
+  useOpState,
   useRepoStatus,
   useStage,
   useStashAll,
@@ -138,6 +141,7 @@ import {
 } from "./changes-confirm-copy";
 import { type MarkerFlag, markerStagePrompt } from "./conflict-confirms";
 import { refusedReadFlag } from "./conflict-read-refusal";
+import { discardAllHold } from "./discard-all-hold";
 import { FileRow, MARKER_CHECK_PENDING } from "./FileRow";
 import {
   entriesUnderFolder,
@@ -615,7 +619,9 @@ export function ChangesPanel({
    *  on mounting, as a backstop: a `<TabPanel>`-hidden panel holds no observers. */
   active: boolean;
 }) {
+  const queryClient = useQueryClient();
   const status = useRepoStatus(repoPath);
+  const opState = useOpState(repoPath);
   const stage = useStage(repoPath);
   const unstage = useUnstage(repoPath);
   const discardPaths = useDiscardPaths(repoPath);
@@ -2386,6 +2392,11 @@ export function ChangesPanel({
       }
     }
     setMenuTarget({ kind: "global" });
+    // An operation that ends in a terminal can leave the cached state behind,
+    // so each open re-reads it and a held item re-renders once it lands.
+    void queryClient.invalidateQueries({
+      queryKey: repoKeys.opState(repoPath),
+    });
   }
 
   /** Stages `targets`, then names the submodule rows of `listed` it left
@@ -3370,6 +3381,7 @@ export function ChangesPanel({
                 trackedPathCount={bulk.trackedPathEntries.length}
                 discardableCount={selectedDiscard.targets.length}
                 anyConflicted={anyConflicted}
+                discardAllHint={discardAllHold(opState.data)?.hint ?? ""}
                 folderCounts={folderCounts}
                 actions={{
                   stageFolder: () => {

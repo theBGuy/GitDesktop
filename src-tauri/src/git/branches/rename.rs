@@ -189,6 +189,7 @@ async fn rename_phase(phase: RenamePhase) {
 pub(super) const RENAMED_CONFIG_LEFT_BEHIND: &str =
     "branch is renamed, but update of config-file failed";
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

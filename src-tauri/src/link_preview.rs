@@ -863,6 +863,7 @@ fn preview_from_html(html: &str, final_url: &Url) -> ParsedPreview {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

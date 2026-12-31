@@ -14,6 +14,7 @@ mod goal;
 mod moves;
 mod requests;
 mod steers;
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests;
 mod turns;

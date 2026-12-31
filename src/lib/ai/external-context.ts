@@ -54,12 +54,17 @@ function normalizeLogin(login: string): string {
   return login.toLowerCase().replace(/\[bot\]$/, "");
 }
 
+// Both lookups take own entries only: a login such as "constructor" must not
+// find an inherited member of the plain object.
 function displayName(login: string): string {
-  return REVIEWER_BOTS[normalizeLogin(login)] ?? login.replace(/\[bot\]$/, "");
+  const key = normalizeLogin(login);
+  return Object.hasOwn(REVIEWER_BOTS, key)
+    ? REVIEWER_BOTS[key]
+    : login.replace(/\[bot\]$/, "");
 }
 
 function isReviewerBotLogin(login: string): boolean {
-  return normalizeLogin(login) in REVIEWER_BOTS;
+  return Object.hasOwn(REVIEWER_BOTS, normalizeLogin(login));
 }
 
 /**

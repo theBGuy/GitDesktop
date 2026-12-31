@@ -164,6 +164,7 @@ pub async fn git_submodules(repo_path: String) -> AppResult<Vec<Submodule>> {
     list_submodules(&repo_path).await
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;

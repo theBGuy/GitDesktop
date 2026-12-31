@@ -52,11 +52,12 @@ gap per file.
    `FeatureRow` in `site/src/pages/index.astro` when it warrants its own section.
    That page has two synced views, **AI-native** and **Just Git** — non-AI features
    belong in both, AI features in the AI view only.
-3. **In-app user guide** — `src/features/help/content.ts`: update the matching
+3. **In-app user guide** — `src/features/help/pages/<page>.ts`: update the matching
    guide section (or add one for a whole new surface) and keep every claim true
    against the code. Shortcuts are `{{kbd:action-id}}` / `{{key:…}}` tokens, never
    literal keys; AI content is gated with the section's `ai: true` flag plus
-   `{{ai}}…{{/ai}}` inline markers.
+   `{{ai}}…{{/ai}}` inline markers. The tokens' rules are in the comment in
+   `src/features/help/content.ts`.
 4. **Changelog fragment** — `changelog.d/<added|changed|fixed>-<slug>.md`, whose
    body is the finished Keep a Changelog bullet, written for humans. Never edit
    `## [Unreleased]` in `CHANGELOG.md` directly; fragments are assembled there at

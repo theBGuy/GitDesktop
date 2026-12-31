@@ -223,6 +223,7 @@ pub async fn forge_web_link(
     Ok(web_link(provider, &base, &target))
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tests {
     use super::*;

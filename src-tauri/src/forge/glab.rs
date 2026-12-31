@@ -1210,6 +1210,7 @@ mod exchange_tests {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod account_hosts_tests {
     use super::{

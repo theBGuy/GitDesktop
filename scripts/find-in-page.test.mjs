@@ -868,8 +868,10 @@ test("control: a stop spelling, an early return or a changed key set fails", () 
       /the find-key guard must never stop propagation or return/,
       insert,
     );
-  // The F7 guard above this one reads Meta too: the anchor takes the next line.
+  // The guards beside this one read Meta and isWindows too: each anchor takes
+  // the next line.
   const meta = "!e.metaKey &&\n      NATIVE_FIND_KEYS.has(";
+  const windows = "isWindows &&\n      !e.metaKey &&";
   for (const [from, to, message, label] of [
     [
       '"mod+shift+g",',
@@ -877,7 +879,12 @@ test("control: a stop spelling, an early return or a changed key set fails", () 
       diffLineRe("+", "mod+shift+h"),
       "changed key set",
     ],
-    ["isWindows &&", "", /the guard is Windows only/, "no Windows check"],
+    [
+      windows,
+      "!e.metaKey &&",
+      /the guard is Windows only/,
+      "no Windows check",
+    ],
     [meta, "NATIVE_FIND_KEYS.has(", /the guard needs Meta up/, "no Meta check"],
     [
       meta,

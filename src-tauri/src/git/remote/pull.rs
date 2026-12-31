@@ -208,10 +208,84 @@ async fn name_fallthrough_refusal(repo: &str, ff_only: bool, err: AppError) -> A
     .await
 }
 
-/// The test-only git version gate, shared with other modules' test rows.
 #[cfg(test)]
-pub(crate) use tests::git_at_least;
+pub(crate) use version_gate::git_at_least;
 
+/// The test-only git version gate, shared with other modules' test rows. Apart from
+/// `tests`, which one half of the macOS test build leaves out.
+#[cfg(test)]
+mod version_gate {
+    use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
+
+    /// Whether the git under test is `least` or later; a row that needs `what` skips,
+    /// saying so, on an older one.
+    pub(crate) async fn git_at_least(row: &str, least: (u32, u32), what: &str) -> bool {
+        let out = run_git_raw(None, &["--version"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "git --version: {}", out.stderr);
+        let text = out.stdout_lossy();
+        if git_version_of(&text) < least {
+            let (major, minor) = least;
+            eprintln!(
+                "{row}: skipped, {what} needs git {major}.{minor} ({})",
+                text.trim()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// The major and minor numbers of a `git --version` answer, read from its third word;
+    /// panics when that word is missing or its first two dot-separated parts are not both
+    /// numbers, so an unreadable answer never reads as version 0.0 and skips the row. The
+    /// words before it are not checked.
+    fn git_version_of(text: &str) -> (u32, u32) {
+        let number = text
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or_else(|| panic!("no version number in {text:?}"));
+        let mut parts = number.split('.').map(|part| {
+            part.parse::<u32>()
+                .unwrap_or_else(|_| panic!("unparsable version part {part:?} in {text:?}"))
+        });
+        let mut next = || {
+            parts
+                .next()
+                .unwrap_or_else(|| panic!("no minor number in {text:?}"))
+        };
+        (next(), next())
+    }
+
+    #[test]
+    fn git_version_of_reads_major_and_minor() {
+        assert_eq!(git_version_of("git version 2.51.1.windows.1\n"), (2, 51));
+        assert_eq!(
+            git_version_of("git version 2.39.3 (Apple Git-146)\n"),
+            (2, 39)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unparsable version part")]
+    fn git_version_of_refuses_an_unparsable_answer() {
+        git_version_of("git version two.fifty\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "no minor number")]
+    fn git_version_of_refuses_a_major_alone() {
+        git_version_of("git version 2\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "no version number")]
+    fn git_version_of_refuses_an_empty_answer() {
+        git_version_of("");
+    }
+}
+
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7836,73 +7910,6 @@ mod tests {
     /// so on stderr and the row skips.
     async fn reftable_git(row: &str) -> bool {
         git_at_least(row, (2, 45), "reftable").await
-    }
-
-    /// Whether the git under test is `least` or later; a row that needs `what` skips,
-    /// saying so, on an older one.
-    pub(crate) async fn git_at_least(row: &str, least: (u32, u32), what: &str) -> bool {
-        let out = run_git_raw(None, &["--version"], TEST_GIT_HANG_GUARD)
-            .await
-            .unwrap();
-        assert_eq!(out.code, 0, "git --version: {}", out.stderr);
-        let text = out.stdout_lossy();
-        if git_version_of(&text) < least {
-            let (major, minor) = least;
-            eprintln!(
-                "{row}: skipped, {what} needs git {major}.{minor} ({})",
-                text.trim()
-            );
-            return false;
-        }
-        true
-    }
-
-    /// The major and minor numbers of a `git --version` answer, read from its third word;
-    /// panics when that word is missing or its first two dot-separated parts are not both
-    /// numbers, so an unreadable answer never reads as version 0.0 and skips the row. The
-    /// words before it are not checked.
-    fn git_version_of(text: &str) -> (u32, u32) {
-        let number = text
-            .split_whitespace()
-            .nth(2)
-            .unwrap_or_else(|| panic!("no version number in {text:?}"));
-        let mut parts = number.split('.').map(|part| {
-            part.parse::<u32>()
-                .unwrap_or_else(|_| panic!("unparsable version part {part:?} in {text:?}"))
-        });
-        let mut next = || {
-            parts
-                .next()
-                .unwrap_or_else(|| panic!("no minor number in {text:?}"))
-        };
-        (next(), next())
-    }
-
-    #[test]
-    fn git_version_of_reads_major_and_minor() {
-        assert_eq!(git_version_of("git version 2.51.1.windows.1\n"), (2, 51));
-        assert_eq!(
-            git_version_of("git version 2.39.3 (Apple Git-146)\n"),
-            (2, 39)
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "unparsable version part")]
-    fn git_version_of_refuses_an_unparsable_answer() {
-        git_version_of("git version two.fifty\n");
-    }
-
-    #[test]
-    #[should_panic(expected = "no minor number")]
-    fn git_version_of_refuses_a_major_alone() {
-        git_version_of("git version 2\n");
-    }
-
-    #[test]
-    #[should_panic(expected = "no version number")]
-    fn git_version_of_refuses_an_empty_answer() {
-        git_version_of("");
     }
 
     /// Gives the origin beside `clone` a branch named `caf<0xE9>` (reftable stores the

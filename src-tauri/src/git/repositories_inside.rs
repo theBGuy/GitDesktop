@@ -16,6 +16,7 @@
 //! about instead. For the names in a folder git reads the `.gitignore` there and those above, and
 //! goes through a junction of that name. Each of these folders has been read by then, and such a
 //! junction in one ends the look: git must not be asked about names before their folder was read.
+//! It holds all those rules in memory, so too many on one way ([`MAX_RULES`]) end the look as well.
 //!
 //! The listing goes through a junction as through a folder, and lists a symbolic link as a file. So
 //! junctions are gone through in rounds, each once it is known that git doesn't ignore it and that
@@ -25,9 +26,11 @@
 //! no others. A junction that leads back to a place on its own way has no end behind it: the look
 //! ends with an error that names it.
 //!
-//! Not covered: a `.git` or a link made between this look and the listing, and a drive letter that
-//! stands for a network folder, where the user is signed in already.
+//! Not covered: a `.git` or a link made between this look and the listing, a `.gitignore` that grows
+//! between this look and git's reading of it, and a drive letter that stands for a network folder,
+//! where the user is signed in already.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::FileType;
 use std::io;
@@ -38,7 +41,7 @@ use std::time::Instant;
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
     blocking, broken_off, closed, in_a_circle, is_absent, is_bare_repository, is_link, is_there,
-    linked_rules, nearness, settled,
+    linked_rules, nearness, settled, too_many_rules,
 };
 use crate::git::runner::run_git_raw_input_bytes;
 use crate::git::submodule::{head_kind, Head};
@@ -51,6 +54,12 @@ pub(super) const LISTING: [&str; 5] = [
     "-c",
     "core.untrackedCache=false",
 ];
+
+/// How many bytes of `.gitignore` files may lie on one way, a folder's own and those above it, which
+/// git holds at one time; the error says 4 MB. With 4 MB of one-letter lines git takes 162 MB of
+/// memory, with 16 MB 527 MB (measured 2026-12-30, git 2.51.1, Windows, private bytes at the peak).
+/// Six large public repositories hold 47 KB at most.
+const MAX_RULES: u64 = 4 << 20;
 
 /// Reading a folder waits for the disk more than for a processor.
 const READERS: usize = 8;
@@ -80,6 +89,8 @@ struct Level {
     inside: Vec<Noted>,
     /// The folders that couldn't be opened, each with the error for it.
     unopened: Vec<(PathBuf, AppError)>,
+    /// The `.gitignore` files in the folders gone into, each with its length.
+    rules: Vec<(PathBuf, u64)>,
 }
 
 /// The repositories below the resolved `folder` that git doesn't ignore, in no particular order:
@@ -97,6 +108,7 @@ pub(super) async fn repositories_below(
         is_junction: false,
     };
     let (mut found, mut junctions, mut unopened) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ways = HashMap::new();
     let mut level = vec![as_folder(folder.to_path_buf())];
     loop {
         let (root, own) = (folder.to_path_buf(), PathBuf::from(git_dir));
@@ -106,6 +118,7 @@ pub(super) async fn repositories_below(
         unopened.append(&mut read.unopened);
         level = read.inside;
         refuse_linked_rules(folder, &level)?;
+        refuse_too_many_rules(folder, read.rules, &mut ways)?;
         let ignored = ignored(folder, git_dir, &level, until).await?;
         level.retain(|one| asked(folder, &one.path).is_none_or(|at| !ignored.contains(&at)));
         if !level.is_empty() {
@@ -158,13 +171,14 @@ fn read_level(root: &Path, own: &Path, level: &[Noted], until: Instant) -> AppRe
             read.junctions.append(&mut other.junctions);
             read.inside.append(&mut other.inside);
             read.unopened.append(&mut other.unopened);
+            read.rules.append(&mut other.rules);
         }
         Ok(read)
     })
 }
 
 /// Adds `one` to the repositories, the junctions or the unopened of `read`, or what lies in it to
-/// `inside`.
+/// `inside` and `rules`.
 fn go_into(
     root: &Path,
     own: &Path,
@@ -219,7 +233,7 @@ fn go_into(
         }
     };
     let entries = entries.map(|entry| entry.map(|entry| (entry.path(), entry.file_type())));
-    note(path, path == root, entries, until, &mut read.inside)
+    note(path, path == root, entries, until, read)
 }
 
 /// The error for the folder at `path`, which can't be opened. Git could open it when it comes by, and
@@ -235,20 +249,22 @@ fn unopened(root: &Path, path: &Path, error: &io::Error) -> Option<AppError> {
         return None;
     }
     Some(match error.kind() {
-        io::ErrorKind::PermissionDenied => closed(path),
+        io::ErrorKind::PermissionDenied => closed(path, path == root),
         _ => broken_off(path, path == root, error),
     })
 }
 
-/// Adds the folders and junctions of `entries`, the listing of `folder`, to `inside`. One that breaks
-/// off is an error: what is missing of it could hold a repository.
+/// Adds the folders and junctions of `entries`, the listing of `folder`, to `inside`, and its
+/// `.gitignore` to `rules`. One that breaks off is an error: what is missing of it could hold a
+/// repository.
 fn note(
     folder: &Path,
     is_root: bool,
     entries: impl Iterator<Item = io::Result<(PathBuf, io::Result<FileType>)>>,
     until: Instant,
-    inside: &mut Vec<Noted>,
+    read: &mut Level,
 ) -> AppResult<()> {
+    let mut rules: Option<PathBuf> = None;
     for entry in entries {
         in_time(until)?;
         let (path, kind) = entry.map_err(|e| broken_off(folder, is_root, &e))?;
@@ -263,10 +279,33 @@ fn note(
         };
         let is_junction = junctions::is_asked_about_first(&path, kind);
         if is_junction || kind.is_dir() {
-            inside.push(Noted { path, is_junction });
+            read.inside.push(Noted { path, is_junction });
+        } else if kind.is_file()
+            && is_named_as_rules(&path)
+            && (rules.is_none() || path.ends_with(".gitignore"))
+        {
+            rules = Some(path);
         }
     }
+    let Some(rules) = rules else {
+        return Ok(());
+    };
+    // Git opens that one name, which finds another spelling only where letter case doesn't count. It
+    // reads none through a symbolic link.
+    match folder.join(".gitignore").symlink_metadata() {
+        Ok(file) if file.is_file() => read.rules.push((rules, file.len())),
+        Ok(_) => {}
+        Err(e) if is_absent(&e) => {}
+        Err(e) => return Err(broken_off(folder, is_root, &e)),
+    }
     Ok(())
+}
+
+/// Whether `path` is named like a folder's rules, in any letter case. Git reads the one it finds as
+/// `.gitignore`, which the name alone doesn't tell.
+fn is_named_as_rules(path: &Path) -> bool {
+    let name = path.file_name();
+    name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
 }
 
 /// Only what is in `at` is looked up, never `at` itself: Windows drops a dot or a space at the end
@@ -278,14 +317,53 @@ fn is_repository(at: &Path) -> io::Result<bool> {
 /// An error when `inside`, which git hasn't been asked about, holds a junction that git would go
 /// through to read a folder's rules. It refuses a symbolic link there.
 fn refuse_linked_rules(folder: &Path, inside: &[Noted]) -> AppResult<()> {
-    let is_rules = |one: &&Noted| {
-        let name = one.path.file_name();
-        one.is_junction && name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
-    };
+    let is_rules = |one: &&Noted| one.is_junction && is_named_as_rules(&one.path);
     let rules = inside.iter().filter(is_rules);
     let ways = rules.map(|one| below(folder, &one.path));
     match ways.min_by_key(|at| nearness(at)) {
         Some(nearest) => Err(linked_rules(folder, &nearest)),
+        None => Ok(()),
+    }
+}
+
+/// The `.gitignore` files that git holds for a folder: its own and those of the folders above.
+struct Way {
+    size: u64,
+    largest: (PathBuf, u64),
+}
+
+/// Adds `rules`, the files of a level with their lengths, to `ways`, which has an entry for each
+/// folder that holds one. An error when one way is over [`MAX_RULES`]. A folder comes after those above it.
+fn refuse_too_many_rules(
+    folder: &Path,
+    rules: Vec<(PathBuf, u64)>,
+    ways: &mut HashMap<PathBuf, Way>,
+) -> AppResult<()> {
+    let mut over = Vec::new();
+    for (at, size) in rules {
+        let Some(inside) = at.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let way = match inside.ancestors().find_map(|above| ways.get(above)) {
+            Some(above) => Way {
+                size: above.size.saturating_add(size),
+                largest: match size > above.largest.1 {
+                    true => (at, size),
+                    false => above.largest.clone(),
+                },
+            },
+            None => Way {
+                size,
+                largest: (at, size),
+            },
+        };
+        if way.size > MAX_RULES {
+            over.push((Reverse(way.size), below(folder, &way.largest.0)));
+        }
+        ways.insert(inside, way);
+    }
+    match over.iter().min_by_key(|(size, at)| (*size, nearness(at))) {
+        Some((_, largest)) => Err(too_many_rules(folder, largest)),
         None => Ok(()),
     }
 }
@@ -522,6 +600,7 @@ mod junctions {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,9 +863,11 @@ mod tests {
         let looked = |is_root, entries: Vec<io::Result<(&str, io::Result<FileType>)>>| {
             let entries = entries.into_iter();
             let entries = entries.map(|one| one.map(|(name, kind)| (root.join(name), kind)));
-            let mut inside = Vec::new();
-            let looked = note(&root, is_root, entries, in_good_time(), &mut inside);
-            looked.map(|()| inside.len()).map_err(|e| e.to_string())
+            let mut read = Level::default();
+            let looked = note(&root, is_root, entries, in_good_time(), &mut read);
+            looked
+                .map(|()| read.inside.len())
+                .map_err(|e| e.to_string())
         };
         let lost = || io::Error::other("the drive is gone");
         for (is_root, way_out) in [
@@ -824,8 +905,18 @@ mod tests {
         assert_eq!(told(lost()), as_text(broken_off(&at, false, &lost())));
         let itself = unopened(&root, &root, &lost()).map(|e| e.to_string());
         assert_eq!(itself, as_text(broken_off(&root, true, &lost())));
-        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
-        assert_eq!(told(denied), as_text(closed(&at)));
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let closed = |at: &Path, way_out: &str| {
+            as_text(AppError::Command(format!(
+                "Git can't open the folder {}, so GitDesktop can't tell whether it holds a \
+                 repository. Give yourself access to it, {way_out}",
+                at.display()
+            )))
+        };
+        let way_out = "or leave it out with a .gitignore file.";
+        assert_eq!(told(denied()), closed(&at, way_out));
+        let itself = unopened(&root, &root, &denied()).map(|e| e.to_string());
+        assert_eq!(itself, closed(&root, "then try again."));
         let gone = io::Error::from(io::ErrorKind::NotFound);
         assert_eq!(told(gone), None);
     }

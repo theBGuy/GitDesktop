@@ -1,4 +1,6 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ComponentProps } from "react";
 import { describe, expect, it } from "vitest";
 import { SelectControl } from "@/components/form/fields";
 
@@ -51,5 +53,37 @@ describe("SelectControl with a placeholder", () => {
     expect(valueSpan.textContent).toBe("main");
     expect(trigger).not.toHaveAttribute("data-placeholder");
     expect(valueSpan).not.toHaveAttribute("data-placeholder");
+  });
+});
+
+describe("SelectControl's option rows", () => {
+  async function optionTexts(
+    rest: Partial<ComponentProps<typeof SelectControl>>,
+  ) {
+    render(
+      <SelectControl
+        label="Branch"
+        items={Object.fromEntries(
+          ["main", "constructor", "__proto__"].map((name) => [name, name]),
+        )}
+        value="main"
+        onValueChange={() => undefined}
+        {...rest}
+      />,
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Branch" }));
+    const options = await screen.findAllByRole("option");
+    return options.map((option) => option.textContent);
+  }
+
+  it("draw an annotation only for a name that has one", async () => {
+    expect(
+      await optionTexts({ annotations: { main: <i> (archived)</i> } }),
+    ).toEqual(["main (archived)", "constructor", "__proto__"]);
+  });
+
+  it("draw the label alone without annotations", async () => {
+    const names = ["main", "constructor", "__proto__"];
+    expect(await optionTexts({ sizeToContent: true })).toEqual(names);
   });
 });

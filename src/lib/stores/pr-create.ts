@@ -136,6 +136,14 @@ const lastFailed = new Set<string>();
 const failKey = (repoPath: string, head: string) =>
   `${normPath(repoPath)}\u0000${head}`;
 
+/** The entry `head` itself holds. Own entries only: a branch named
+ *  "constructor" must not read an inherited member as a running create. */
+const ownEntry = (
+  entries: Record<string, PrCreate> | undefined,
+  head: string,
+): PrCreate | undefined =>
+  entries && Object.hasOwn(entries, head) ? entries[head] : undefined;
+
 /** Why a head branch is blocked, per the phase of the lane holding it — one
  *  source for both readings of that fact: {@link startPrCreate}'s fire-time
  *  refusal toast, and the inline hint a dialog shows beside its held submit.
@@ -173,7 +181,7 @@ export function startPrCreate(
   },
 ): string | null {
   const repo = normPath(repoPath);
-  const blocking = usePrCreateStore.getState().byRepo[repo]?.[head];
+  const blocking = ownEntry(usePrCreateStore.getState().byRepo[repo], head);
   if (blocking && laneBlocks(blocking))
     return LANE_BLOCKED_HINT[blocking.phase](blocking.noun);
   usePrCreateStore.setState((s) => ({
@@ -206,10 +214,10 @@ export function markPrCreated(
   result: { number: number; url: string },
 ): void {
   const repo = normPath(repoPath);
-  if (!usePrCreateStore.getState().byRepo[repo]?.[head]) return;
+  if (!ownEntry(usePrCreateStore.getState().byRepo[repo], head)) return;
   lastFailed.delete(failKey(repoPath, head));
   usePrCreateStore.setState((s) => {
-    const entry = s.byRepo[repo]?.[head];
+    const entry = ownEntry(s.byRepo[repo], head);
     if (!entry) return s;
     return {
       byRepo: {
@@ -251,7 +259,7 @@ export function releasePrCreateGuard(
 ): void {
   const repo = normPath(repoPath);
   usePrCreateStore.setState((s) => {
-    const entry = s.byRepo[repo]?.[head];
+    const entry = ownEntry(s.byRepo[repo], head);
     if (
       entry?.phase !== "created" ||
       entry.startedAt !== startedAt ||
@@ -284,7 +292,7 @@ export function markPrCreateArmed(
 ): void {
   const repo = normPath(repoPath);
   usePrCreateStore.setState((s) => {
-    const entry = s.byRepo[repo]?.[head];
+    const entry = ownEntry(s.byRepo[repo], head);
     if (
       entry?.phase !== "created" ||
       entry.startedAt !== startedAt ||
@@ -332,7 +340,7 @@ export function settlePrCreate(
   const repo = normPath(repoPath);
   usePrCreateStore.setState((s) => {
     const entries = s.byRepo[repo];
-    if (!entries?.[head]) return s;
+    if (!entries || !ownEntry(entries, head)) return s;
     const { [head]: _settled, ...rest } = entries;
     const { [repo]: _emptied, ...otherRepos } = s.byRepo;
     return {
@@ -356,7 +364,10 @@ export function settlePrCreateIfCurrent(
   head: string,
   startedAt: number,
 ): void {
-  const entry = usePrCreateStore.getState().byRepo[normPath(repoPath)]?.[head];
+  const entry = ownEntry(
+    usePrCreateStore.getState().byRepo[normPath(repoPath)],
+    head,
+  );
   if (!entry || entry.startedAt !== startedAt) return;
   if (entry.phase !== "created" || !entry.armed) return;
   settlePrCreate(repoPath, head, "success");
@@ -372,8 +383,8 @@ export function prCreatePhase(
   head: string,
 ): "creating" | "created" | null {
   return (
-    usePrCreateStore.getState().byRepo[normPath(repoPath)]?.[head]?.phase ??
-    null
+    ownEntry(usePrCreateStore.getState().byRepo[normPath(repoPath)], head)
+      ?.phase ?? null
   );
 }
 
@@ -385,8 +396,8 @@ export function prCreateStartedAt(
   head: string,
 ): number | null {
   return (
-    usePrCreateStore.getState().byRepo[normPath(repoPath)]?.[head]?.startedAt ??
-    null
+    ownEntry(usePrCreateStore.getState().byRepo[normPath(repoPath)], head)
+      ?.startedAt ?? null
   );
 }
 
@@ -422,7 +433,9 @@ export function usePrCreatePhase(
   head: string | undefined,
 ): "creating" | "created" | null {
   return usePrCreateStore((s) => {
-    const entry = head ? s.byRepo[normPath(repoPath)]?.[head] : undefined;
+    const entry = head
+      ? ownEntry(s.byRepo[normPath(repoPath)], head)
+      : undefined;
     return entry && laneBlocks(entry) ? entry.phase : null;
   });
 }

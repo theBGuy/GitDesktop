@@ -51,7 +51,7 @@ const LOOKS: [(&str, &str); 17] = [
 
 /// These run git, or make its words, for a fn that has looked: everything that calls one of them
 /// looks first or is in this list as well. With the verbs that it may hold itself.
-const CALLED: [(&str, &str, &[&str]); 19] = [
+const CALLED: [(&str, &str, &[&str]); 20] = [
     ("git/autostash.rs", "autostash_push", &["stash"]),
     ("git/autostash.rs", "put_back", &["stash"]),
     ("git/autostash.rs", "put_back_after_failure", &[]),
@@ -65,6 +65,8 @@ const CALLED: [(&str, &str, &[&str]); 19] = [
     ),
     ("git/ops.rs", "REBASE_CONTINUE_ARGS", &["rebase"]),
     ("git/ops.rs", "REBASE_START_ARGS", &["rebase"]),
+    // Its verb is the operation it is given, which the scan can't read.
+    ("git/ops.rs", "abort_once", &["?"]),
     ("git/ops.rs", "merge_step_record_args", &["commit"]),
     ("git/ops.rs", "rebase_continue_args", &[]),
     ("git/ops.rs", "rebase_start_args", &[]),
@@ -135,7 +137,7 @@ const EXEMPT: [(&str, &str, Calls, &str); 13] = [
     ),
     (
         "git/repo.rs",
-        "set_up_repo",
+        "first_commit",
         &[("commit", 1)],
         "The first commit of a new repository: no merge has stopped in it.",
     ),

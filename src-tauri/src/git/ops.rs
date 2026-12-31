@@ -1,11 +1,12 @@
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::{refuse_linked_file, refuse_off_thread};
 use crate::git::commit::{
     left_moved_hint, marker_oid, or_landed, ref_is_absent, ref_oid, ExpectedLanding, ExpectedRef,
     LandedAs,
@@ -331,9 +332,14 @@ fn last_rebase_instruction(done: &str) -> Option<(&str, Option<&str>)> {
 /// names an original commit, otherwise under the current user. `rebase --abort`
 /// restores the branch. [`op_state_at`] narrows that to `Other` when `MERGE_HEAD` is
 /// provably another merge.
+///
+/// `rebase --apply` and `git am` share the `rebase-apply` folder; only am writes `applying` in it.
 fn rebase_stop_kind(git_dir: &Path) -> Option<RebaseStop> {
     if !rebase_in_progress(git_dir) {
         return None;
+    }
+    if !git_dir.join("rebase-merge").exists() && git_dir.join("rebase-apply/applying").exists() {
+        return Some(RebaseStop::Am);
     }
     let done = read_rebase_done(git_dir).unwrap_or_default();
     Some(rebase_stop_kind_of(git_dir, &done))
@@ -1555,17 +1561,28 @@ pub async fn git_op_abort(
 /// tests can drive it.
 pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> AppResult<()> {
     validate_op(op)?;
-    let out = {
+    {
         let domain = state.working_tree_lock(repo_path).await;
         let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label(op)).await?;
         refuse_paused(repo_path, "Abort", op, Paused::Abort).await?;
-        run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
-    };
-    if out.code != 0 {
-        return Err(AppError::Git {
-            code: out.code,
-            stderr: out.full_failure_text(),
-        });
+        let out = if op == "rebase" {
+            run_git_raw_index_retry(repo_path, &[op, "--abort"], op_abort_timeout(op)).await?
+        } else {
+            let (mut out, may_retry) = abort_once(repo_path, op).await?;
+            if may_retry && blames_index_lock(&out.stderr) {
+                tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
+                (out, _) = abort_once(repo_path, op).await?;
+            }
+            out
+        };
+        if out.code != 0 {
+            // The advice leads, since the frontend shows the first line.
+            let advice = staged_file_advice(repo_path, &out.stderr).await;
+            return Err(AppError::Git {
+                code: out.code,
+                stderr: advice.unwrap_or_default() + &out.full_failure_text(),
+            });
+        }
     }
     // Closes the stop arm's paused record as the user's own abandonment: a cherry-pick
     // owns a `cherry_pick_onto` record, a rebase owns a guarded pull's
@@ -1591,6 +1608,112 @@ pub(crate) async fn op_abort(state: &AppState, repo_path: &str, op: &str) -> App
         _ => {}
     }
     Ok(())
+}
+
+/// How git's refusal to reset a staged file ends, right behind the file's name.
+const NOT_UPTODATE: &str = "' not uptodate. Cannot merge.";
+
+/// One `<op> --abort`, and whether another may follow it: git refused, and the user's edits
+/// in a merge's autostash are safe. Git deletes `MERGE_AUTOSTASH` before it knows whether it
+/// can abort, so a second abort would succeed without them.
+async fn abort_once(repo_path: &str, op: &str) -> AppResult<(GitOutput, bool)> {
+    let autostash = match op {
+        "merge" => marker_oid(repo_path, "MERGE_AUTOSTASH").await,
+        _ => Ok(None),
+    };
+    let run = run_git_raw(Some(repo_path), &[op, "--abort"], op_abort_timeout(op)).await;
+    if matches!(&run, Ok(out) if out.code == 0) {
+        return Ok((run?, false));
+    }
+    let is_safe = match autostash {
+        Ok(None) => true,
+        Ok(Some(id)) => keep_autostash(repo_path, &id, run.is_err()).await,
+        Err(_) => false,
+    };
+    Ok((run?, is_safe))
+}
+
+/// Puts `MERGE_AUTOSTASH` back to `id` where a failed abort took it without applying it, and
+/// answers whether it stands. Git removes `MERGE_HEAD` before it applies the stash: without
+/// one it is applied, or for a run that `was_killed` maybe. The stash list gets it then, and
+/// where it can't be put back.
+async fn keep_autostash(repo_path: &str, id: &str, was_killed: bool) -> bool {
+    match marker_oid(repo_path, "MERGE_AUTOSTASH").await {
+        Ok(Some(_)) => return true,
+        Err(_) => return false,
+        Ok(None) => {}
+    }
+    let is_merging = !ref_is_absent(repo_path, "MERGE_HEAD").await;
+    if is_merging {
+        // The empty old value: only where no ref stands.
+        let put_back = ["update-ref", "--no-deref", "MERGE_AUTOSTASH", id, ""];
+        let kept = run_git_raw(Some(repo_path), &put_back, DEFAULT_TIMEOUT).await;
+        if matches!(kept, Ok(out) if out.code == 0) {
+            return true;
+        }
+    }
+    if is_merging || was_killed {
+        let store = ["stash", "store", "-m", "autostash", "-q", id];
+        let _ = run_git_raw(Some(repo_path), &store, DEFAULT_TIMEOUT).await;
+    }
+    false
+}
+
+/// What to do about an abort that git refused over a staged file. Git won't throw one away
+/// whose working copy or file time differs from the index, and unstaging keeps the file as it
+/// is. `None` for another refusal, for a file with nothing staged, and where unstaging isn't
+/// enough ([`series_left_alone`]).
+async fn staged_file_advice(repo_path: &str, stderr: &str) -> Option<String> {
+    let path = stderr.lines().find_map(|line| {
+        let named = line.strip_prefix("error: Entry '")?;
+        Some(named.rsplit_once(NOT_UPTODATE)?.0)
+    })?;
+    let spec = format!(":(top,literal){path}");
+    let args = [
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--quiet",
+        "--ignore-submodules",
+        "--",
+        &spec,
+    ];
+    let staged = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
+    let helps =
+        matches!(staged, Ok(out) if out.code == 1) && series_left_alone(repo_path, &spec).await;
+    helps.then(|| {
+        format!(
+            "Git can't abort while {path} is staged. Unstage it, then abort again. The file on \
+             disk stays as it is.\n"
+        )
+    })
+}
+
+/// Whether `spec` is the same at `HEAD` as where the running series of picks or reverts began.
+/// An abort goes back to that commit, so git refuses over an unstaged file that differs. True
+/// without a series, whose abort goes back to `HEAD`; false where the start can't be read.
+async fn series_left_alone(repo_path: &str, spec: &str) -> bool {
+    let Some(git_dir) = absolute_git_dir(repo_path).await else {
+        return false;
+    };
+    if matches!(git_dir.join("sequencer/head").try_exists(), Ok(false)) {
+        return true;
+    }
+    let Some(began_at) = sequencer_commit(repo_path, "head").await else {
+        return false;
+    };
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--quiet",
+        "--ignore-submodules",
+        &began_at,
+        "HEAD",
+        "--",
+        spec,
+    ];
+    let same = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
+    matches!(same, Ok(out) if out.code == 0)
 }
 
 /// `op_abort`'s budget. A rebase's abort restores the pre-rebase tree, which can be
@@ -3383,8 +3506,36 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
     result
 }
 
+/// Why Discard all can't run over the operation in `state`, or `None` when none is running.
+/// The hard reset would end a merge without a word, and let a rebase or a sequence go on
+/// without the commit it stopped at. Conflicts with no operation behind them don't refuse.
+/// KEEP IN STEP with `src/features/repository/discard-all-hold.ts`: sentences and order.
+fn discard_all_refusal(state: &RepoOpState) -> Option<String> {
+    let at_merge_step = state.rebase_stop == Some(RebaseStop::Merge);
+    let operation = if state.merging && !at_merge_step {
+        "a merge"
+    } else if state.rebasing && state.rebase_stop == Some(RebaseStop::Am) {
+        return Some(
+            "Can't discard all changes while git am is applying patches. Finish it, or run git am --abort in a terminal first."
+                .into(),
+        );
+    } else if state.rebasing {
+        "a rebase"
+    } else if state.cherry_picking {
+        "a cherry-pick"
+    } else if state.reverting {
+        "a revert"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Can't discard all changes while {operation} is in progress. Finish or abort it first."
+    ))
+}
+
 /// Discards every uncommitted change: untracked files go to the recycle bin,
-/// tracked changes are hard-reset to HEAD.
+/// tracked changes are hard-reset to HEAD. Refused while an operation is in progress
+/// ([`discard_all_refusal`]), or when the git dir can't be resolved.
 #[tauri::command]
 pub async fn git_discard_all(state: State<'_, AppState>, repo_path: String) -> AppResult<()> {
     git_discard_all_core(&state, repo_path).await
@@ -3406,6 +3557,17 @@ pub(crate) async fn git_discard_all_core(state: &AppState, repo_path: String) ->
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a discard").await?;
     // Names from git status are root-relative, so join them onto the checkout root.
     let top = crate::git::runner::worktree_toplevel(&repo_path).await?;
+
+    // Under the hold, so no operation this process starts can come between this and the reset.
+    let running = op_state_strict(&top).await.map_err(|_| {
+        AppError::InvalidArgument(
+            "Couldn't check whether a merge, rebase, cherry-pick or revert is in progress, so nothing was discarded."
+                .into(),
+        )
+    })?;
+    if let Some(refusal) = discard_all_refusal(&running) {
+        return Err(AppError::InvalidArgument(refusal));
+    }
 
     let status_out = run_git(
         Some(&top),
@@ -4113,6 +4275,15 @@ pub async fn git_untrack(
     pathspecs: Vec<String>,
     ignore_patterns: Vec<String>,
 ) -> AppResult<()> {
+    git_untrack_core(&state, repo_path, pathspecs, ignore_patterns).await
+}
+
+pub(crate) async fn git_untrack_core(
+    state: &AppState,
+    repo_path: String,
+    pathspecs: Vec<String>,
+    ignore_patterns: Vec<String>,
+) -> AppResult<()> {
     let specs: Vec<&str> = pathspecs
         .iter()
         .map(|s| s.trim())
@@ -4121,9 +4292,17 @@ pub async fn git_untrack(
     if specs.is_empty() {
         return Ok(());
     }
+    // The append refuses a linked .gitignore too, but by then the files would be untracked and
+    // not ignored.
+    if ignore_patterns
+        .iter()
+        .any(|p| !crate::fsops::trim_ignore_pattern(p).is_empty())
+    {
+        refuse_off_thread(refuse_linked_file, &repo_path, ".gitignore").await?;
+    }
     let mut args: Vec<&str> = vec!["rm", "--cached", "--force", "-r", "--"];
     args.extend(specs);
-    run_git_mutating(&state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
+    run_git_mutating(state, &repo_path, &args, DEFAULT_TIMEOUT).await?;
     crate::fsops::append_to_gitignore(repo_path, ignore_patterns).await?;
     Ok(())
 }
@@ -4362,25 +4541,23 @@ pub struct UnignoreRule {
 /// would delete both lines.
 #[tauri::command]
 pub async fn git_unignore_rules(repo_path: String, rules: Vec<UnignoreRule>) -> AppResult<()> {
-    let mut by_source: std::collections::HashMap<String, Vec<String>> =
+    let mut by_source: std::collections::HashMap<PathBuf, Vec<String>> =
         std::collections::HashMap::new();
     for r in rules {
         let pat = crate::fsops::trim_ignore_pattern(&r.pattern).to_string();
         if r.source.trim().is_empty() || pat.is_empty() {
             continue;
         }
-        by_source.entry(r.source).or_default().push(pat);
+        // An absolute source stands by itself.
+        let path = Path::new(&repo_path).join(&r.source);
+        by_source.entry(path).or_default().push(pat);
+    }
+    // All of them before the first write, so a refusal leaves every file as it is.
+    for path in by_source.keys() {
+        refuse_off_thread(refuse_linked_file, &repo_path, path).await?;
     }
 
-    for (source, patterns) in by_source {
-        let path = {
-            let p = Path::new(&source);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                Path::new(&repo_path).join(&source)
-            }
-        };
+    for (path, patterns) in by_source {
         let raw = match tokio::fs::read_to_string(&path).await {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -4552,6 +4729,8 @@ pub(crate) async fn replace_file_lines(
             "file_path resolves outside the repository: {file_path}"
         )));
     }
+    // A link that stays inside can still lead into the git folder.
+    refuse_off_thread(refuse_linked_file, repo_path, rel).await?;
     let meta = tokio::fs::metadata(&canon_target)
         .await
         .map_err(AppError::Io)?;
@@ -13393,6 +13572,7 @@ pub(crate) async fn remote_of_rev(dir: &str, rev: &str) -> Option<String> {
         .max_by_key(String::len)
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::approval_fixtures::{
@@ -18273,6 +18453,10 @@ mod tests {
         std::fs::remove_dir_all(&merge).unwrap();
         std::fs::create_dir(git_dir.join("rebase-apply")).unwrap();
         assert_eq!(rebase_stop_kind(git_dir), Some(RebaseStop::Other));
+        std::fs::write(git_dir.join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(rebase_stop_kind(git_dir), Some(RebaseStop::Am));
+        std::fs::create_dir(&merge).unwrap();
+        assert_eq!(rebase_stop_kind(git_dir), Some(RebaseStop::Other));
     }
 
     #[test]
@@ -18284,6 +18468,7 @@ mod tests {
             (Some(RebaseStop::Exec), Some("exec")),
             (Some(RebaseStop::Break), Some("break")),
             (Some(RebaseStop::Merge), Some("merge")),
+            (Some(RebaseStop::Am), Some("am")),
             (Some(RebaseStop::Other), Some("other")),
         ] {
             let value = serde_json::to_value(RepoOpState {
@@ -27478,13 +27663,21 @@ mod tests {
         );
     }
 
-    /// One file's production half, CRLF read as LF.
+    /// One file's production half, CRLF read as LF. Further attributes of the test module
+    /// go with it: syn refuses an attribute no item follows.
     fn production_half(text: &str) -> String {
         let text = text.replace("\r\n", "\n");
         let end = text
             .find("\n#[cfg(test)]\nmod tests {")
             .expect("the test module");
-        text[..end].to_string()
+        let mut production = &text[..end];
+        while let Some((rest, last)) = production.rsplit_once('\n') {
+            if !last.starts_with("#[") {
+                break;
+            }
+            production = rest;
+        }
+        production.to_string()
     }
 
     /// `WORKTREE_OP_TIMEOUT` itself, or `<budget>.max(WORKTREE_OP_TIMEOUT)`.
@@ -27597,7 +27790,7 @@ mod tests {
 
     /// Clause (3)'s table. A closure's `timeout` is the
     /// budget `recover_empty_folds` hands it, its own `continue_timeout`.
-    const REBASE_RUNS: [RunRow; 9] = [
+    const REBASE_RUNS: [RunRow; 10] = [
         (
             "op_continue",
             "run_git_raw_index_retry",
@@ -27616,6 +27809,7 @@ mod tests {
             None,
             &["op_abort_timeout(op)"],
         ),
+        ("abort_once", "run_git_raw", None, &["op_abort_timeout(op)"]),
         (
             "start_planned_rebase",
             "run_git_raw_env",
@@ -28209,6 +28403,14 @@ mod tests {
             (
                 &ops,
                 "ops.rs",
+                "op_abort_timeout(op)).await;",
+                "DEFAULT_TIMEOUT).await;",
+                "abort_once: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected \
+                 [op_abort_timeout(op)]",
+            ),
+            (
+                &ops,
+                "ops.rs",
                 "probe, WORKTREE_OP_TIMEOUT).await",
                 "probe, DEFAULT_TIMEOUT).await",
                 "merge_step_record_args: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected \
@@ -28268,13 +28470,14 @@ mod tests {
         ("ops.rs", "amend_commit_dates_core", &["commit"]),
         ("worktree.rs", "worktree_squash", &["commit"]),
         ("checkpoint.rs", "commit_all", &["commit"]),
-        ("repo.rs", "set_up_repo", &["commit"]),
+        ("repo.rs", "first_commit", &["commit"]),
     ];
     const HOOKS: &str = "runs the user's hooks, or writes a large tree";
     const QUIT: &str = "`--quit`, on `DEFAULT_TIMEOUT`, clears git's state and commits nothing";
     const HOOKLESS: &str = "GitDesktop's own commit of a session's turn, with every hook off";
     const ROLLBACK: &str = "reads and the first switch, then the funnel that undoes a pick";
-    const READS: &str = "the run on `DEFAULT_TIMEOUT` is a read or an `add`, no commit";
+    const READS: &str =
+        "the run on `DEFAULT_TIMEOUT` is a read, an `add` or an `update-index`, no commit";
 
     /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
     /// in its fn, so reads and merges that share the runner hold their places too.
@@ -28500,8 +28703,8 @@ mod tests {
         (
             "repo.rs",
             (
-                "set_up_repo",
-                "run_git_mutating",
+                "first_commit",
+                "run_git_raw_env",
                 None,
                 &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
             ),
@@ -28514,9 +28717,9 @@ mod tests {
     /// commit-making argv is an array or `vec!` whose first word after the global options is
     /// `commit`, `cherry-pick` or `revert`, plain or owned (`.to_string()`, `.to_owned()`,
     /// `.into()`). Out of its sight: a verb taken from a variable (`op_continue`'s `other`,
-    /// which its row and the `op_continue_timeout` test cover, and `op_abort`'s `op`), argv
-    /// built word by word, a listed argv handed to one more runner its fn has no row for,
-    /// and files outside these five.
+    /// which its row and the `op_continue_timeout` test cover, and the `op` of `op_abort` and
+    /// `abort_once`), argv built word by word, a listed argv handed to one more runner its fn
+    /// has no row for, and files outside these five.
     fn commit_budget_violations(file: &str, text: &str) -> Vec<String> {
         use crate::source_scan::{Kind, Node, Scan};
         const VERBS: [&str; 3] = ["commit", "cherry-pick", "revert"];
@@ -28948,6 +29151,181 @@ mod tests {
         assert_eq!(out, "\u{feff}build/\n");
     }
 
+    fn rule_in(source: &str) -> UnignoreRule {
+        UnignoreRule {
+            source: source.into(),
+            pattern: "*.log".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unignore_lands_in_the_repository_or_is_refused() {
+        use crate::fsops::link_cases::{self, nothing_more, LinkedFile, Site};
+        link_cases::check(&[Site {
+            name: "git_unignore_rules",
+            file: "sub/.gitignore",
+            holds: "a\n*.log\n",
+            prepare: nothing_more,
+            act: |repo| Box::pin(git_unignore_rules(repo, vec![rule_in("sub/.gitignore")])),
+            linked_file: LinkedFile::Refused,
+        }])
+        .await;
+    }
+
+    /// A source is judged by where its file lies, however git writes it. `<base>` in a source
+    /// stands for the folder that holds the repository, `<rooted>` for it without its drive.
+    #[tokio::test]
+    async fn unignore_judges_a_source_by_the_place_of_its_file() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, Room};
+        const OUT: &[(&str, &str)] = &[("repo/shared", "repo-other")];
+        const INFO: &[(&str, &str)] = &[("repo/.git/info", "repo-other")];
+        const CONF: &[(&str, &str)] = &[("repo/conf", "repo-other/place")];
+        const OWN: &[(&str, &str)] = &[("own", "repo/shared")];
+        const OWN_OUT: &[(&str, &str)] = &[("repo/shared", "repo-other"), ("own", "repo/shared")];
+        /// The source, the links (each with its target) and the file that it names, all three
+        /// below the folder that holds the repository.
+        type Row = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            &'static str,
+        );
+        #[rustfmt::skip]
+        let mut works: Vec<Row> = vec![
+            ("../shared-ignore", &[], "shared-ignore"),
+            ("<base>/shared-ignore", &[], "shared-ignore"),
+            ("<base>/repo-other/ignore", &[], "repo-other/ignore"),
+            (".git/info/exclude", &[], "repo/.git/info/exclude"),
+            (".git/info/exclude", INFO, "repo-other/exclude"),
+            (".git/info/exclude", &[("repo/.git", "git")], "git/info/exclude"),
+            ("<base>/repo/.git/info/exclude", &[], "repo/.git/info/exclude"),
+            ("<base>/repo/.git/info/exclude", INFO, "repo-other/exclude"),
+            ("<base>/repo/shared/ignore", &[], "repo/shared/ignore"),
+            ("conf/../shared/ignore", &[], "repo/shared/ignore"),
+            ("../repo/shared/ignore", &[], "repo/shared/ignore"),
+            ("conf/../ignore", &[], "repo/ignore"),
+            ("<base>/own/ignore", OWN, "repo/shared/ignore"),
+        ];
+        // The refusal names a path below the repository's folder as it was spelled there.
+        #[rustfmt::skip]
+        let mut refused: Vec<(Row, &str)> = vec![
+            (("<base>/repo/shared/ignore", OUT, "repo-other/ignore"), "shared/ignore"),
+            (("conf/../shared/ignore", OUT, "repo-other/ignore"), "conf/../shared/ignore"),
+            (("../repo/shared/ignore", OUT, "repo-other/ignore"), "../repo/shared/ignore"),
+            (("<base>/own/ignore", OWN_OUT, "repo-other/ignore"), "<base>/own/ignore"),
+        ];
+        if cfg!(windows) {
+            // Windows collapses the `..` before it looks at the disk.
+            works.push(("conf/../ignore", CONF, "repo/ignore"));
+            works.push(("<rooted>/shared-ignore", &[], "shared-ignore"));
+        } else {
+            const CONF_GIT: &[(&str, &str)] = &[("repo/conf", "repo/.git/place")];
+            const FILE: &[(&str, &str)] = &[("ignore", "repo/shared/ignore")];
+            const FILE_OUT: &[(&str, &str)] = &[
+                ("repo/ignore", "repo-other/ignore"),
+                ("ignore", "repo/ignore"),
+            ];
+            works.push(("<base>/ignore", FILE, "repo/shared/ignore"));
+            let climbs = "conf/../ignore";
+            refused.push(((climbs, CONF, "repo-other/ignore"), climbs));
+            refused.push(((climbs, CONF_GIT, "repo/.git/ignore"), climbs));
+            refused.push((
+                ("<base>/ignore", FILE_OUT, "repo-other/ignore"),
+                "<base>/ignore",
+            ));
+        }
+        let rows = works.into_iter().map(|row| (row, None));
+        let rows = rows.chain(refused.into_iter().map(|(row, shown)| (row, Some(shown))));
+        let mut wrong = Vec::new();
+        for ((source, links, file), refused) in rows {
+            let room = Room::empty();
+            let base = slashed(&room.base);
+            let rooted = base.split_once(':').map_or("", |(_, rooted)| rooted);
+            let fill = |text: &str| text.replace("<base>", &base).replace("<rooted>", rooted);
+            let file = room.base.join(file);
+            put(&file, "a\n*.log\n");
+            for (at, target) in links {
+                let (at, target) = (room.base.join(at), room.base.join(target));
+                if at.is_dir() {
+                    std::fs::remove_dir_all(&at).unwrap();
+                }
+                if !target.exists() {
+                    std::fs::create_dir_all(&target).unwrap();
+                }
+                link(&at, &target);
+            }
+            if !links.contains(&CONF[0]) && !room.base.join("repo/conf").exists() {
+                std::fs::create_dir(room.base.join("repo/conf")).unwrap();
+            }
+            let case = format!("{source} with {links:?}");
+            let answer = git_unignore_rules(format!("{base}/repo"), vec![rule_in(&fill(source))]);
+            if let Some(shown) = refused {
+                wrong.extend(room.wrong_refusal(&case, &fill(shown), answer).await);
+                continue;
+            }
+            let answer = answer.await.map_err(|e| e.to_string());
+            let left = std::fs::read_to_string(&file).unwrap();
+            if (answer.as_ref(), left.as_str()) != (Ok(&()), "a\n") {
+                wrong.push(format!("{case}: {answer:?}, and the file holds {left:?}"));
+            }
+        }
+        assert_all_right(&wrong);
+    }
+
+    /// The order the sources are taken in is random, so one run could pass by luck.
+    #[tokio::test]
+    async fn unignore_writes_no_source_when_one_is_refused() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, Room};
+        let mut wrong = Vec::new();
+        for run in 0..20 {
+            let room = Room::empty();
+            let repo = room.base.join("repo");
+            put(&repo.join(".gitignore"), "a\n*.log\n");
+            put(&room.base.join("repo-other/.gitignore"), "a\n*.log\n");
+            link(&repo.join("sub"), &room.base.join("repo-other"));
+            let rules = vec![rule_in(".gitignore"), rule_in("sub/.gitignore")];
+            let answer = git_unignore_rules(slashed(&repo), rules);
+            let case = format!("run {run}");
+            wrong.extend(room.wrong_refusal(&case, "sub/.gitignore", answer).await);
+        }
+        assert_all_right(&wrong);
+    }
+
+    #[tokio::test]
+    async fn untrack_takes_the_file_from_the_index_and_ignores_it() {
+        let (dir, repo) = setup_repo("untrack").await;
+        let state = AppState::default();
+        let ignore = vec!["/a.txt".to_string()];
+        git_untrack_core(&state, repo.clone(), vec!["a.txt".into()], ignore)
+            .await
+            .unwrap();
+        assert_eq!(git(&repo, &["ls-files"]).await, "");
+        let ignored = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert_eq!(ignored, "/a.txt\n");
+        assert!(dir.path().join("a.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untrack_with_a_linked_gitignore_changes_nothing_unless_it_appends_nothing() {
+        use crate::fsops::{led_away, link_cases::link};
+        let (dir, repo) = setup_repo("untrack-link").await;
+        let outside = tempfile::tempdir().unwrap();
+        let ignore = outside.path().join("ignore");
+        std::fs::write(&ignore, "kept\n").unwrap();
+        link(&dir.path().join(".gitignore"), &ignore);
+        let state = AppState::default();
+        let untrack = |patterns: &[&str]| {
+            let patterns = patterns.iter().map(|p| p.to_string()).collect();
+            git_untrack_core(&state, repo.clone(), vec!["a.txt".into()], patterns)
+        };
+        let refused = untrack(&["/a.txt"]).await.unwrap_err().to_string();
+        assert_eq!(refused, led_away(Path::new(".gitignore")).to_string());
+        assert_eq!(git(&repo, &["ls-files"]).await, "a.txt\n");
+        untrack(&["", "  "]).await.unwrap();
+        assert_eq!(git(&repo, &["ls-files"]).await, "");
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "kept\n");
+    }
+
     fn lines(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
     }
@@ -29259,6 +29637,75 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// On Windows git looks into a junction as into a folder. On unix it adds nothing from behind
+    /// a linked folder, so that case asks for no staging.
+    #[tokio::test]
+    async fn replace_lines_follows_a_link_only_to_a_place_in_the_working_tree() {
+        use crate::fsops::link_cases::{assert_all_right, link, put, slashed, snapshot, Room};
+        const OUT: &str = "repo-other/place";
+        const INTO_GIT: &str = "repo/.git/place";
+        let mut links = vec![("cur", "cur/src.txt")];
+        if cfg!(unix) {
+            links.push(("src.txt", "src.txt"));
+        }
+        let mut wrong = Vec::new();
+        for (at, file) in links {
+            for place in [OUT, INTO_GIT, "repo/shared"] {
+                let room = Room::empty();
+                let (repo, folder) = (room.base.join("repo"), room.base.join(place));
+                let place_file = folder.join("src.txt");
+                put(&place_file, "a\nb\n");
+                let target = if at == file { &place_file } else { &folder };
+                link(&repo.join(at), target);
+                let repo = slashed(&repo);
+                git(&repo, &["init", "-q", "-b", "main"]).await;
+                git(&repo, &["config", "user.email", "t@t"]).await;
+                git(&repo, &["config", "user.name", "t"]).await;
+                // A commit starts maintenance in the background, whose lock file would show below.
+                git(&repo, &["config", "maintenance.auto", "false"]).await;
+                git(&repo, &["add", "."]).await;
+                git(&repo, &["commit", "-q", "-m", "seed"]).await;
+
+                let case = format!("{at} linked to {place}");
+                let state = AppState::default();
+                let (old, new) = (lines(&["b"]), lines(&["B"]));
+                let stage = cfg!(windows) || at == file;
+                let apply = replace_file_lines(&state, &repo, "main", file, 2, &old, &new, stage);
+                if place == INTO_GIT {
+                    let answer = async { apply.await.map(drop) };
+                    wrong.extend(room.wrong_refusal(&case, file, answer).await);
+                    continue;
+                }
+                let before = snapshot(&room.base);
+                let answer = apply.await.map_err(|e| e.to_string());
+                let answer = answer.map(|done| (done.staged, done.had_local_changes));
+                let expected = match place {
+                    OUT => Err(format!(
+                        "invalid argument: file_path resolves outside the repository: {file}"
+                    )),
+                    _ => Ok((stage, false)),
+                };
+                if answer != expected {
+                    wrong.push(format!("{case}: answered {answer:?}, not {expected:?}"));
+                }
+                if place == OUT {
+                    if snapshot(&room.base) != before {
+                        wrong.push(format!("{case}: something changed"));
+                    }
+                    continue;
+                }
+                let holds = std::fs::read_to_string(&place_file).unwrap();
+                // For a linked file the index holds the link itself, which is as it was.
+                let staged = git(&repo, &["diff", "--cached", "--name-only"]).await;
+                let expected = if cfg!(windows) { "cur/src.txt\n" } else { "" };
+                if (holds.as_str(), staged.as_str()) != ("a\nB\n", expected) {
+                    wrong.push(format!("{case}: holds {holds:?}, staged {staged:?}"));
+                }
+            }
+        }
+        assert_all_right(&wrong);
     }
 
     /// The refusal of a write that named `branch`.
@@ -41922,6 +42369,880 @@ mod tests {
             nlf(std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap()),
             "v0\n"
         );
+    }
+
+    /// Runs `args`, where git stops, on two branches that edit `x`; nothing touches `a.txt`.
+    /// A caller that needs the branches alone passes `status`.
+    /// `main`: base < add x < main edit < add y < add z < later main edit (HEAD).
+    /// `other`, off add x: other edit < add g < add h.
+    async fn stopped_operation(marker: &str, args: &[&str]) -> (tempfile::TempDir, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        discard_pin_excludes(&repo, dir.path()).await;
+        git(&repo, &["branch", "-M", "main"]).await;
+        commit_file(&repo, dir.path(), "x", "base\n", "add x").await;
+        git(&repo, &["switch", "-c", "other"]).await;
+        commit_file(&repo, dir.path(), "x", "other\n", "other edit").await;
+        commit_file(&repo, dir.path(), "g", "g\n", "add g").await;
+        commit_file(&repo, dir.path(), "h", "h\n", "add h").await;
+        git(&repo, &["switch", "main"]).await;
+        commit_file(&repo, dir.path(), "x", "main\n", "main edit").await;
+        commit_file(&repo, dir.path(), "y", "y\n", "add y").await;
+        commit_file(&repo, dir.path(), "z", "z\n", "add z").await;
+        commit_file(&repo, dir.path(), "x", "later\n", "later main edit").await;
+        // Only an interactive rebase reads the sequence editor: it stops at its second commit.
+        // `-i.bak` is the spelling that both GNU and BSD sed take.
+        run_git_raw_env(
+            Some(&repo),
+            args,
+            &[
+                ("GIT_SEQUENCE_EDITOR", "sed -i.bak 2s/pick/edit/"),
+                ("GIT_EDITOR", "true"),
+            ],
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .unwrap();
+        (dir, repo)
+    }
+
+    /// Every file under `root` with its bytes, for the names at its top that `wanted` takes.
+    /// A folder or a link has none, and no link is followed.
+    fn files_under(
+        root: &Path,
+        wanted: impl Fn(&str) -> bool,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        let mut found = std::collections::BTreeMap::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                if folder == root && !wanted(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let kind = entry.file_type().unwrap();
+                let bytes = kind.is_file().then(|| std::fs::read(entry.path()).unwrap());
+                if kind.is_dir() {
+                    folders.push(entry.path());
+                }
+                found.insert(entry.path(), bytes);
+            }
+        }
+        found
+    }
+
+    fn in_progress(operation: &str) -> String {
+        format!(
+            "Can't discard all changes while {operation} is in progress. Finish or abort it first."
+        )
+    }
+
+    const AM_REFUSAL: &str = "Can't discard all changes while git am is applying patches. Finish it, or run git am --abort in a terminal first.";
+
+    /// Discard all over the stopped operation in `repo`, beside an unstaged edit, a new file and,
+    /// on Windows, a junction out of the repository: refused in the words of `refusal`, with
+    /// nothing changed anywhere.
+    async fn assert_discard_all_refused(dir: &Path, repo: &str, refusal: &str) {
+        const OPERATION_FILES: [&str; 8] = [
+            "MERGE_HEAD",
+            "MERGE_MSG",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "AUTO_MERGE",
+            "sequencer",
+            "rebase-merge",
+            "rebase-apply",
+        ];
+        assert!(op_state(repo).await.unwrap().mid_op(), "git must stop");
+        std::fs::write(dir.join("a.txt"), "unstaged\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        #[cfg(windows)]
+        let (outside, link) = (tempfile::tempdir().unwrap(), dir.join("link"));
+        #[cfg(windows)]
+        {
+            std::fs::write(outside.path().join("victim.txt"), "precious\n").unwrap();
+            discard_directory_link(&link, outside.path());
+        }
+        let head = rev(repo, "HEAD").await;
+        let git_dir = absolute_git_dir(repo).await.unwrap();
+        let read = || {
+            (
+                files_under(dir, |name| name != ".git"),
+                files_under(&git_dir, |name| OPERATION_FILES.contains(&name)),
+                std::fs::read(git_dir.join("index")).unwrap(),
+            )
+        };
+        let (tree, operation_files, index) = read();
+
+        let answer = git_discard_all_core(&AppState::default(), repo.to_string()).await;
+        let Err(AppError::InvalidArgument(message)) = &answer else {
+            panic!("discard all must refuse with {refusal:?}, got {answer:?}");
+        };
+        assert_eq!(message, refusal);
+        let (tree_after, operation_files_after, index_after) = read();
+        assert_eq!(tree_after, tree);
+        assert_eq!(operation_files_after, operation_files);
+        assert!(index_after == index, "the index changed");
+        assert_eq!(rev(repo, "HEAD").await, head);
+        #[cfg(windows)]
+        {
+            assert!(link.symlink_metadata().unwrap().is_symlink());
+            assert_eq!(
+                std::fs::read(outside.path().join("victim.txt")).unwrap(),
+                b"precious\n"
+            );
+        }
+    }
+
+    /// Resolves the stop on `x` and continues: `op` ends with the stopped commit on the branch.
+    async fn assert_continue_keeps(dir: &Path, repo: &str, op: &str, stopped: &str) {
+        // A rebase doesn't go on over an unstaged edit.
+        std::fs::write(dir.join("a.txt"), "v0\n").unwrap();
+        std::fs::write(dir.join("x"), "resolved\n").unwrap();
+        git(repo, &["add", "x"]).await;
+        let outcome = op_continue(&AppState::default(), repo, op, None).await;
+        assert_eq!(outcome.unwrap(), OpContinueOutcome::Completed);
+        assert!(!op_state(repo).await.unwrap().mid_op());
+        let subjects = subjects(repo).await;
+        assert!(subjects.iter().any(|s| s == stopped), "{subjects:?}");
+        assert_eq!(nlf(git(repo, &["show", "HEAD:x"]).await), "resolved\n");
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_merge_at_a_conflict() {
+        let (dir, repo) = stopped_operation("discard-merge", &["merge", "other"]).await;
+        assert!(!nothing_unmerged(&repo).await);
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a merge")).await;
+        // This one test also reads the real recycle bin: nothing of the repository is there.
+        #[cfg(windows)]
+        {
+            let place = dir.path().canonicalize().unwrap();
+            let mut bin = trash::os_limited::list().unwrap().into_iter();
+            assert!(!bin.any(|item| item.original_parent.starts_with(dunce::simplified(&place))));
+        }
+    }
+
+    /// The operation is read under the hold: a merge that starts while the call waits for the
+    /// lock refuses it.
+    #[tokio::test]
+    async fn discard_all_reads_the_operation_under_the_hold() {
+        let (dir, repo) = stopped_operation("discard-under-hold", &["status"]).await;
+        std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+        let state = AppState::default();
+        let domain = state.working_tree_lock(&repo).await;
+        let guard = acquire_repo_lock_unbounded(&domain, "a commit").await;
+
+        // Nothing marks the wait itself. The moment is for a read ahead of the lock, which
+        // would find no operation.
+        let moment = std::time::Duration::from_millis(1500);
+        let mut discard = std::pin::pin!(git_discard_all_core(&state, repo.clone()));
+        let early = tokio::time::timeout(moment, &mut discard).await;
+        assert!(early.is_err(), "answered without the lock: {early:?}");
+        run_git_raw(Some(&repo), &["merge", "other"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        let early = tokio::time::timeout(moment / 10, &mut discard).await;
+        assert!(early.is_err(), "answered without the lock: {early:?}");
+
+        drop(guard);
+        let answer = discard.await;
+        let Err(AppError::InvalidArgument(message)) = &answer else {
+            panic!("a merge must refuse, got {answer:?}");
+        };
+        assert_eq!(message, &in_progress("a merge"));
+        assert!(op_state(&repo).await.unwrap().merging);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "unstaged\n");
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_merge_resolved_and_staged() {
+        let (dir, repo) = stopped_operation("discard-staged-merge", &["merge", "other"]).await;
+        std::fs::write(dir.path().join("x"), "resolved\n").unwrap();
+        git(&repo, &["add", "x"]).await;
+        assert!(nothing_unmerged(&repo).await);
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a merge")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_cherry_pick_of_one() {
+        let (dir, repo) = stopped_operation("discard-pick", &["cherry-pick", "other~2"]).await;
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a cherry-pick")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_cherry_pick_of_several() {
+        let args = ["cherry-pick", "other~2", "other~1", "other"];
+        let (dir, repo) = stopped_operation("discard-picks", &args).await;
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a cherry-pick")).await;
+        assert_continue_keeps(dir.path(), &repo, "cherry-pick", "other edit").await;
+    }
+
+    /// Only `sequencer` in the git dir shows this one.
+    #[tokio::test]
+    async fn discard_all_refuses_a_cherry_pick_of_several_without_a_commit() {
+        let args = ["cherry-pick", "-n", "other~2", "other~1"];
+        let (dir, repo) = stopped_operation("discard-picks-n", &args).await;
+        assert!(!dir.path().join(".git/CHERRY_PICK_HEAD").exists());
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a cherry-pick")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_revert_of_one() {
+        let args = ["revert", "--no-edit", "main~3"];
+        let (dir, repo) = stopped_operation("discard-revert", &args).await;
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a revert")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_revert_of_several() {
+        let args = ["revert", "--no-edit", "main~3", "main~2", "main~1"];
+        let (dir, repo) = stopped_operation("discard-reverts", &args).await;
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a revert")).await;
+        assert_continue_keeps(dir.path(), &repo, "revert", "Revert \"main edit\"").await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_rebase_at_a_conflict() {
+        let args = ["rebase", "main", "other"];
+        let (dir, repo) = stopped_operation("discard-rebase", &args).await;
+        assert!(!nothing_unmerged(&repo).await);
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a rebase")).await;
+        assert_continue_keeps(dir.path(), &repo, "rebase", "other edit").await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_rebase_by_patches_at_a_conflict() {
+        let args = ["rebase", "--apply", "main", "other"];
+        let (dir, repo) = stopped_operation("discard-rebase-apply", &args).await;
+        assert!(dir.path().join(".git/rebase-apply").exists());
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a rebase")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_rebase_at_an_edit() {
+        let args = ["rebase", "-i", "main~4", "other"];
+        let (dir, repo) = stopped_operation("discard-rebase-edit", &args).await;
+        assert!(op_state(&repo).await.unwrap().edit_paused);
+        assert_discard_all_refused(dir.path(), &repo, &in_progress("a rebase")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_rebase_at_its_own_merge_step() {
+        let stop = merge_step_stop("discard-merge-step", false).await;
+        let state = op_state(&stop.repo).await.unwrap();
+        assert!(state.merging && state.rebase_stop == Some(RebaseStop::Merge));
+        assert_discard_all_refused(&stop.work, &stop.repo, &in_progress("a rebase")).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_a_stopped_git_am() {
+        let (dir, repo) = stopped_operation("discard-am", &["status"]).await;
+        let patches = tempfile::tempdir().unwrap();
+        let folder = patches.path().to_str().unwrap();
+        git(
+            &repo,
+            &["format-patch", "-q", "-o", folder, "main~4..other"],
+        )
+        .await;
+        let mut paths: Vec<_> = std::fs::read_dir(patches.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        let mut args = vec!["am", "-3"];
+        args.extend(paths.iter().map(String::as_str));
+        run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        let state = op_state(&repo).await.unwrap();
+        assert_eq!(state.rebase_stop, Some(RebaseStop::Am));
+        assert_discard_all_refused(dir.path(), &repo, AM_REFUSAL).await;
+    }
+
+    #[test]
+    fn discard_all_refusal_names_the_operation_the_banner_names() {
+        const NONE: RepoOpState = RepoOpState {
+            merging: false,
+            rebasing: false,
+            cherry_picking: false,
+            reverting: false,
+            edit_paused: false,
+            rebase_stop: None,
+        };
+        assert_eq!(discard_all_refusal(&NONE), None);
+        for (merging, cherry_picking, reverting, operation) in [
+            (true, false, false, "a merge"),
+            (false, true, false, "a cherry-pick"),
+            (false, false, true, "a revert"),
+            (true, true, true, "a merge"),
+            (false, true, true, "a cherry-pick"),
+        ] {
+            let state = RepoOpState {
+                merging,
+                cherry_picking,
+                reverting,
+                ..NONE
+            };
+            assert_eq!(discard_all_refusal(&state), Some(in_progress(operation)));
+        }
+        let (rebase, merge) = (in_progress("a rebase"), in_progress("a merge"));
+        for (kind, alone, over_a_merge) in [
+            (RebaseStop::Edit, rebase.as_str(), &merge),
+            (RebaseStop::Pick, &rebase, &merge),
+            (RebaseStop::Exec, &rebase, &merge),
+            (RebaseStop::Break, &rebase, &merge),
+            (RebaseStop::Merge, &rebase, &rebase),
+            (RebaseStop::Am, AM_REFUSAL, &merge),
+            (RebaseStop::Other, &rebase, &merge),
+        ] {
+            for (merging, expected) in [(false, alone), (true, over_a_merge)] {
+                // A pick beside it never takes the name.
+                for cherry_picking in [false, true] {
+                    let state = RepoOpState {
+                        merging,
+                        rebasing: true,
+                        cherry_picking,
+                        edit_paused: kind == RebaseStop::Edit,
+                        rebase_stop: Some(kind),
+                        ..NONE
+                    };
+                    let refusal = discard_all_refusal(&state);
+                    assert_eq!(refusal.as_deref(), Some(expected), "{state:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_all_refuses_when_the_operation_state_cannot_be_read() {
+        let (dir, repo) = setup_repo("discard-state-fault").await;
+        discard_pin_excludes(&repo, dir.path()).await;
+        std::fs::write(dir.path().join("a.txt"), "staged\n").unwrap();
+        git(&repo, &["add", "a.txt"]).await;
+        std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        let read = || {
+            let index = std::fs::read(dir.path().join(".git/index")).unwrap();
+            (files_under(dir.path(), |name| name != ".git"), index)
+        };
+        let before = read();
+        // The folder itself still resolves under the fault, so the state read is what refuses.
+        with_git_dir_probe_fault(crate::git::runner::worktree_toplevel(&repo))
+            .await
+            .unwrap();
+        let app = AppState::default();
+        let answer = with_git_dir_probe_fault(git_discard_all_core(&app, repo.clone())).await;
+        let Err(AppError::InvalidArgument(message)) = &answer else {
+            panic!("an unread state must refuse, got {answer:?}");
+        };
+        assert_eq!(message, "Couldn't check whether a merge, rebase, cherry-pick or revert is in progress, so nothing was discarded.");
+        assert!(read() == before, "the refused discard changed something");
+
+        // Unscoped, the same call runs. Without the new file nothing reaches the recycle bin.
+        std::fs::remove_file(dir.path().join("new.txt")).unwrap();
+        assert_discards_all(&repo).await;
+
+        // A folder that is no repository keeps git's own error.
+        let plain = tempfile::tempdir().unwrap();
+        let plain = plain.path().to_string_lossy().into_owned();
+        let answer = git_discard_all_core(&app, plain).await;
+        assert!(matches!(answer, Err(AppError::Git { .. })), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn discard_all_goes_by_the_operation_of_its_own_worktree() {
+        let (dir, repo) = stopped_operation("discard-worktree", &["status"]).await;
+        let outside = tempfile::tempdir().unwrap();
+        let work = outside.path().join("linked");
+        let linked = work.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "--detach", &linked]).await;
+        run_git_raw(Some(&linked), &["merge", "other"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_discard_all_refused(&work, &linked, &in_progress("a merge")).await;
+
+        std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+        assert_discards_all(&repo).await;
+        assert!(op_state(&linked).await.unwrap().merging);
+    }
+
+    /// Discard all where no operation is running: every tracked change goes. `repo` holds no
+    /// new file, so nothing reaches the recycle bin.
+    async fn assert_discards_all(repo: &str) {
+        assert!(!op_state(repo).await.unwrap().mid_op());
+        assert_ne!(git(repo, &["status", "--porcelain"]).await, "");
+        git_discard_all_core(&AppState::default(), repo.to_string())
+            .await
+            .unwrap();
+        assert_eq!(git(repo, &["status", "--porcelain"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn discard_all_runs_over_a_stash_put_back_with_conflicts() {
+        let (dir, repo) = stopped_operation("discard-stash", &["status"]).await;
+        std::fs::write(dir.path().join("x"), "stashed\n").unwrap();
+        git(&repo, &["stash", "push"]).await;
+        commit_file(&repo, dir.path(), "x", "newest\n", "newest").await;
+        run_git_raw(Some(&repo), &["stash", "pop"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert!(!nothing_unmerged(&repo).await);
+        let stashes = git(&repo, &["stash", "list"]).await;
+        assert_eq!(stashes.lines().count(), 1);
+        assert_discards_all(&repo).await;
+        assert_eq!(git(&repo, &["stash", "list"]).await, stashes);
+    }
+
+    #[tokio::test]
+    async fn discard_all_runs_over_a_squash_merge_with_conflicts() {
+        let args = ["merge", "--squash", "other"];
+        let (_dir, repo) = stopped_operation("discard-squash", &args).await;
+        assert!(!nothing_unmerged(&repo).await);
+        assert_discards_all(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn discard_all_runs_over_a_cherry_pick_without_a_commit() {
+        let args = ["cherry-pick", "-n", "other~2"];
+        let (_dir, repo) = stopped_operation("discard-pick-n", &args).await;
+        assert!(!nothing_unmerged(&repo).await);
+        assert_discards_all(&repo).await;
+    }
+
+    /// How an abort that git refused over the staged file `path` begins.
+    fn staged_refusal(path: &str) -> String {
+        format!(
+            "Git can't abort while {path} is staged. Unstage it, then abort again. The file on \
+             disk stays as it is.\nerror: Entry '{path}' not uptodate. Cannot merge.\n"
+        )
+    }
+
+    /// What `op_abort` said when git refused with exit 128.
+    fn refused_abort(answer: AppResult<()>) -> String {
+        match answer {
+            Err(AppError::Git { code: 128, stderr }) => stderr,
+            other => panic!("git must refuse the abort, got {other:?}"),
+        }
+    }
+
+    /// Each operation that stops on `x` in [`stopped_beside_two_hunks`].
+    const STOPS: [(&str, &[&str]); 3] = [
+        ("merge", &["merge", "other"]),
+        ("cherry-pick", &["cherry-pick", "other~2"]),
+        ("revert", &["revert", "--no-edit", "main~4"]),
+    ];
+    const AUTOSTASHING: &[&str] = &["merge", "--autostash", "other"];
+
+    /// Twenty numbered lines, with the `edited` ones changed.
+    fn twenty_lines(edited: &[usize]) -> String {
+        let line = |at: usize| match edited.contains(&at) {
+            true => format!("mine {at}\n"),
+            false => format!("{at}\n"),
+        };
+        (0..20).map(line).collect()
+    }
+
+    /// [`stopped_operation`] with `two.txt` committed on `main` ahead of `args`, and two hunks
+    /// of it edited since. `--autostash` puts an edit of `a.txt` aside.
+    async fn stopped_beside_two_hunks(marker: &str, args: &[&str]) -> (tempfile::TempDir, String) {
+        let (dir, repo) = stopped_operation(marker, &["status"]).await;
+        commit_file(&repo, dir.path(), "two.txt", &twenty_lines(&[]), "add two").await;
+        let is_autostashing = args == AUTOSTASHING;
+        if is_autostashing {
+            std::fs::write(dir.path().join("a.txt"), "mine\n").unwrap();
+        }
+        run_git_raw(Some(&repo), args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert!(op_state(&repo).await.unwrap().mid_op(), "git must stop");
+        let autostash = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+        assert_eq!(autostash.is_some(), is_autostashing);
+        assert_eq!(tree_text(dir.path(), "a.txt"), "v0\n");
+        std::fs::write(dir.path().join("two.txt"), twenty_lines(&[3, 16])).unwrap();
+        (dir, repo)
+    }
+
+    /// `git apply` over the first hunk of `file`'s unstaged edit, as the app stages
+    /// (`--cached`) or discards (`--reverse`) one.
+    async fn apply_first_hunk(repo: &str, file: &str, how: &str) {
+        let diff = git(repo, &["diff", "--", file]).await;
+        let second = diff.match_indices("\n@@ ").nth(1);
+        let end = second.map_or(diff.len(), |(at, _)| at + 1);
+        let args = ["apply", "--whitespace=nowarn", how, "-"];
+        let patch = Some(&diff[..end]);
+        let out = run_git_raw_input(Some(repo), &args, patch, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "{}", out.full_failure_text());
+    }
+
+    async fn unstage(repo: &str, file: &str) {
+        let paths = vec![file.to_string()];
+        crate::git::stage::git_unstage_core(&AppState::default(), repo.to_string(), paths)
+            .await
+            .unwrap();
+    }
+
+    /// The merge is over, and the edit that it put aside is on disk and nowhere else.
+    async fn assert_autostash_is_back(dir: &Path, repo: &str) {
+        assert!(!op_state(repo).await.unwrap().mid_op());
+        assert_eq!(tree_text(dir, "a.txt"), "mine\n");
+        assert_eq!(marker_oid(repo, "MERGE_AUTOSTASH").await.unwrap(), None);
+        assert_eq!(git(repo, &["stash", "list"]).await, "");
+    }
+
+    /// The edit that the merge put aside is the one entry of the stash list.
+    async fn assert_autostash_is_listed(repo: &str, autostash: &str) {
+        let stashes = git(repo, &["stash", "list", "--format=%H %gs"]).await;
+        assert_eq!(stashes, format!("{autostash} autostash\n"));
+    }
+
+    /// Git refuses the abort of `op` over `file`, and nothing changes. With the advice followed
+    /// the operation is over, and `file` is on disk as it was.
+    async fn assert_abort_advice_keeps(dir: &Path, repo: &str, op: &str, file: &str) {
+        const KEPT: [&str; 4] = ["MERGE_AUTOSTASH", "MERGE_MSG", "index", "refs"];
+        let git_dir = dir.join(".git");
+        let read = || {
+            (
+                files_under(dir, |name| name != ".git"),
+                files_under(&git_dir, |name| {
+                    name.ends_with("_HEAD") || KEPT.contains(&name)
+                }),
+            )
+        };
+        let (before, edited) = (read(), tree_text(dir, file));
+        let state = AppState::default();
+        let said = refused_abort(op_abort(&state, repo, op).await);
+        let lead = staged_refusal(file) + "fatal: ";
+        assert!(said.starts_with(&lead), "{op}: {said}");
+        assert!(
+            read() == before,
+            "{op}: the refused abort changed something"
+        );
+        assert!(op_state(repo).await.unwrap().mid_op());
+
+        unstage(repo, file).await;
+        op_abort(&state, repo, op).await.unwrap();
+        assert!(!op_state(repo).await.unwrap().mid_op());
+        assert_eq!(tree_text(dir, file), edited, "{op}");
+    }
+
+    /// `git apply --cached` stores no file time, so git refuses over a file whose hunks are
+    /// all staged as well.
+    #[tokio::test]
+    async fn op_abort_names_a_file_staged_by_hunks_and_the_advice_keeps_it() {
+        for (op, args) in STOPS {
+            for staged in [1, 2] {
+                let (dir, repo) = stopped_beside_two_hunks("abort-hunks", args).await;
+                for _ in 0..staged {
+                    apply_first_hunk(&repo, "two.txt", "--cached").await;
+                }
+                // Not by `git diff`, which writes the missing file time into the index.
+                let status = git(&repo, &["status", "--porcelain", "--", "two.txt"]).await;
+                assert_eq!(status.starts_with("M  "), staged == 2, "{status}");
+                assert_abort_advice_keeps(dir.path(), &repo, op, "two.txt").await;
+                let status = git(&repo, &["status", "--porcelain"]).await;
+                assert_eq!(status, " M two.txt\n", "{op}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn op_abort_names_a_resolved_file_whose_later_edit_was_discarded() {
+        for (op, args) in STOPS {
+            let (dir, repo) = stopped_beside_two_hunks("abort-discarded-hunk", args).await;
+            let x = dir.path().join("x");
+            std::fs::write(&x, "resolved\n").unwrap();
+            // Git can compare whole seconds alone, so the staged file time is an old one.
+            let file = std::fs::File::options().write(true).open(&x).unwrap();
+            let hour = std::time::Duration::from_secs(3600);
+            file.set_modified(std::time::SystemTime::now() - hour)
+                .unwrap();
+            drop(file);
+            git(&repo, &["add", "x"]).await;
+            std::fs::write(&x, "resolved\nmine\n").unwrap();
+            apply_first_hunk(&repo, "x", "--reverse").await;
+            assert_eq!(tree_text(dir.path(), "x"), "resolved\n");
+            assert_abort_advice_keeps(dir.path(), &repo, op, "x").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn op_abort_refused_over_a_staged_file_keeps_the_autostash() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-autostash", AUTOSTASHING).await;
+        apply_first_hunk(&repo, "two.txt", "--cached").await;
+        let autostash = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+        refused_abort(op_abort(&AppState::default(), &repo, "merge").await);
+        let kept = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+        assert_eq!(kept, autostash);
+        assert_abort_advice_keeps(dir.path(), &repo, "merge", "two.txt").await;
+        assert_autostash_is_back(dir.path(), &repo).await;
+    }
+
+    /// Runs the abort of `op` with `hook` told the number of each `<op> --abort` before it
+    /// spawns, and every other argv with the number so far. Also answers how many there were.
+    async fn counted_abort(
+        repo: &str,
+        op: &'static str,
+        hook: impl Fn(&[&str], usize) + Send + Sync + 'static,
+    ) -> (AppResult<()>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let aborts = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = aborts.clone();
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            let is_abort = args == [op, "--abort"];
+            let before = count.fetch_add(usize::from(is_abort), Ordering::SeqCst);
+            hook(args, before + usize::from(is_abort));
+        });
+        let state = AppState::default();
+        let abort = op_abort(&state, repo, op);
+        let answer = crate::git::runner::GIT_SPAWN_LOG.scope(log, abort).await;
+        (answer, aborts.load(Ordering::SeqCst))
+    }
+
+    /// Aborts `op` with the index locked for the first try alone: the second one ends it.
+    async fn assert_aborts_past_a_locked_index(dir: &Path, repo: &str, op: &'static str) {
+        let lock = dir.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let (answer, aborts) = counted_abort(repo, op, move |args, nth| {
+            if args == [op, "--abort"] && nth == 2 {
+                std::fs::remove_file(&lock).unwrap();
+            }
+        })
+        .await;
+        assert!(answer.is_ok(), "{op}: {answer:?}");
+        assert_eq!(aborts, 2, "{op}");
+        assert!(!op_state(repo).await.unwrap().mid_op());
+        assert_eq!(tree_text(dir, "two.txt"), twenty_lines(&[3, 16]), "{op}");
+    }
+
+    #[tokio::test]
+    async fn op_abort_brings_an_autostash_back_past_a_locked_index() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-locked", AUTOSTASHING).await;
+        assert_aborts_past_a_locked_index(dir.path(), &repo, "merge").await;
+        assert_autostash_is_back(dir.path(), &repo).await;
+    }
+
+    #[tokio::test]
+    async fn op_abort_without_an_autostash_goes_past_a_locked_index() {
+        for (op, args) in STOPS {
+            let (dir, repo) = stopped_beside_two_hunks("abort-locked-op", args).await;
+            assert_aborts_past_a_locked_index(dir.path(), &repo, op).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn op_abort_tries_no_more_when_the_autostash_cant_be_put_back() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-put-back-fails", AUTOSTASHING).await;
+        let autostash = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        let ref_lock = git_dir.join("MERGE_AUTOSTASH.lock");
+        let (answer, aborts) = counted_abort(&repo, "merge", move |args, _| {
+            if args[0] == "update-ref" {
+                std::fs::write(&ref_lock, "").unwrap();
+            }
+        })
+        .await;
+        let said = refused_abort(answer);
+        assert!(said.contains("index.lock"), "{said}");
+        assert_eq!(marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap(), None);
+        assert_eq!(aborts, 1);
+        assert!(op_state(&repo).await.unwrap().merging);
+        assert_autostash_is_listed(&repo, &autostash.unwrap()).await;
+        let edit = git(&repo, &["show", "stash@{0}:a.txt"]).await;
+        assert_eq!(nlf(edit), "mine\n");
+    }
+
+    /// Git has reset the files and brought the autostash back when it finds that it can't move
+    /// `HEAD`: with the ref put back, the next operation would apply those edits twice.
+    #[tokio::test]
+    async fn op_abort_leaves_an_applied_autostash_alone() {
+        let (dir, repo) = stopped_beside_two_hunks("abort-head-locked", AUTOSTASHING).await;
+        let lock = dir.path().join(".git/HEAD.lock");
+        std::fs::write(&lock, "").unwrap();
+        let (answer, aborts) = counted_abort(&repo, "merge", |_, _| {}).await;
+        assert!(
+            matches!(&answer, Err(AppError::Git { stderr, .. }) if stderr.contains("HEAD.lock")),
+            "{answer:?}"
+        );
+        assert_eq!(aborts, 1);
+        std::fs::remove_file(&lock).unwrap();
+        assert_autostash_is_back(dir.path(), &repo).await;
+    }
+
+    /// The abort is killed in the hook of an index write, once with `MERGE_HEAD` still there
+    /// and once while git applies the autostash.
+    #[tokio::test]
+    async fn op_abort_killed_midway_keeps_the_autostash() {
+        for is_merging in [true, false] {
+            let (dir, repo) = stopped_beside_two_hunks("abort-killed", AUTOSTASHING).await;
+            let autostash = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+            let (_, hold) = expire_in_hook(&repo, "post-index-change", &[]).await;
+            let hooks = dir.path().join(".git/hooks");
+            let hook = hooks.join("post-index-change");
+            std::fs::rename(&hook, hooks.join("held")).unwrap();
+            let git_dir = sh_path(&dir.path().join(".git").to_string_lossy());
+            let not = if is_merging { "!" } else { "" };
+            crate::test_exec::write_executable(
+                &hook,
+                &format!(
+                    "#!/bin/sh\nif [ {not} -e \"{git_dir}/MERGE_HEAD\" ]; then exit 0; fi\n\
+                     exec sh \"{git_dir}/hooks/held\"\n"
+                ),
+            );
+            let started = hooks.join("post-index-change.started");
+            let awaited = started.clone();
+            let expiry: crate::git::runner::RunExpiryHook = std::sync::Arc::new(move |args| {
+                let started = awaited.clone();
+                let in_the_hook = async move {
+                    while !started.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                };
+                (args == ["merge", "--abort"]).then(|| Box::pin(in_the_hook) as _)
+            });
+            let state = AppState::default();
+            let abort = GIT_RUN_EXPIRY.scope(expiry, op_abort(&state, &repo, "merge"));
+            let answer = tokio::time::timeout(TEST_GIT_HANG_GUARD, abort).await;
+            let answer = answer.expect("the hook starts");
+            assert!(matches!(answer, Err(AppError::Timeout(_))), "{answer:?}");
+            assert!(started.exists(), "the abort timed out ahead of its hook");
+            drop(hold);
+            std::fs::remove_file(&hook).unwrap();
+
+            assert_eq!(op_state(&repo).await.unwrap().merging, is_merging);
+            let kept = marker_oid(&repo, "MERGE_AUTOSTASH").await.unwrap();
+            if is_merging {
+                assert_eq!(kept, autostash);
+                op_abort(&state, &repo, "merge").await.unwrap();
+                assert_autostash_is_back(dir.path(), &repo).await;
+            } else {
+                assert_eq!(kept, None);
+                assert_autostash_is_listed(&repo, &autostash.unwrap()).await;
+            }
+        }
+    }
+
+    /// Unstaging helps with neither: `n` is only marked as new, and `g` came with the first
+    /// commit of the sequence.
+    #[tokio::test]
+    async fn op_abort_over_a_file_with_nothing_staged_gives_gits_words_alone() {
+        let picks = ["cherry-pick", "other~1", "other~2"];
+        for (file, args) in [("n", &["cherry-pick", "other~2"][..]), ("g", &picks)] {
+            let (dir, repo) = stopped_operation("abort-nothing-staged", args).await;
+            std::fs::write(dir.path().join(file), "mine\n").unwrap();
+            if file == "n" {
+                git(&repo, &["add", "-N", "n"]).await;
+            }
+            let answer = op_abort(&AppState::default(), &repo, "cherry-pick").await;
+            let said = refused_abort(answer);
+            let gits = format!("error: Entry '{file}' not uptodate. Cannot merge.\n");
+            assert!(said.starts_with(&gits), "{said}");
+            assert_eq!(tree_text(dir.path(), file), "mine\n");
+        }
+    }
+
+    /// `g` came with the first pick and `y` went with the first revert, and the abort goes back
+    /// ahead of both. No earlier commit touched `two.txt`.
+    #[tokio::test]
+    async fn op_abort_of_a_series_advises_only_over_a_file_the_series_left_alone() {
+        const PICKS: &[&str] = &["cherry-pick", "other~1", "other~2"];
+        const REVERTS: &[&str] = &["revert", "--no-edit", "main~3", "main~4"];
+        for (op, args, changed) in [("cherry-pick", PICKS, "g"), ("revert", REVERTS, "y")] {
+            let (dir, repo) = stopped_beside_two_hunks("abort-series", args).await;
+            std::fs::write(dir.path().join(changed), "mine\n").unwrap();
+            git(&repo, &["add", changed]).await;
+            std::fs::write(dir.path().join(changed), "mine again\n").unwrap();
+            let said = refused_abort(op_abort(&AppState::default(), &repo, op).await);
+            let gits = format!("error: Entry '{changed}' not uptodate. Cannot merge.\n");
+            assert!(said.starts_with(&gits), "{op}: {said}");
+            assert_eq!(tree_text(dir.path(), changed), "mine again\n");
+
+            let (dir, repo) = stopped_beside_two_hunks("abort-series", args).await;
+            apply_first_hunk(&repo, "two.txt", "--cached").await;
+            let head = dir.path().join(".git/sequencer/head");
+            let noted = std::fs::read(&head).unwrap();
+            std::fs::write(&head, "no commit\n").unwrap();
+            let gits = "error: Entry 'two.txt' not uptodate. Cannot merge.\n";
+            assert_eq!(staged_file_advice(&repo, gits).await, None);
+            std::fs::write(&head, noted).unwrap();
+            assert_abort_advice_keeps(dir.path(), &repo, op, "two.txt").await;
+            let status = git(&repo, &["status", "--porcelain"]).await;
+            assert_eq!(status, " M two.txt\n", "{op}");
+        }
+    }
+
+    /// Git names the file from the repository's root, raw.
+    #[tokio::test]
+    async fn staged_file_advice_takes_the_whole_name_of_one_staged_file() {
+        let (dir, repo) = setup_repo("abort-odd-names").await;
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        let odd = "it's [a-z]' not uptodate. Cannot merge.é.txt";
+        let said =
+            |path: &str| format!("error: Entry '{path}' not uptodate. Cannot merge.\nfatal: x");
+        // A glob that names the staged file, and is none itself.
+        assert_eq!(staged_file_advice(&repo, &said("sub/[b].txt")).await, None);
+        assert_eq!(staged_file_advice(&repo, &said(odd)).await, None);
+        std::fs::write(dir.path().join(odd), "odd\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        for from in [dir.path(), &sub] {
+            for path in ["sub/b.txt", odd] {
+                let advice = staged_file_advice(from.to_str().unwrap(), &said(path)).await;
+                let lead = staged_refusal(path);
+                let lead = lead.split_inclusive('\n').next();
+                assert_eq!(advice.as_deref(), lead);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn op_abort_says_what_to_do_about_a_staged_file_edited_again() {
+        for (op, args) in [
+            ("merge", vec!["merge", "other"]),
+            ("cherry-pick", vec!["cherry-pick", "other~2"]),
+            ("revert", vec!["revert", "--no-edit", "main~3"]),
+        ] {
+            let (dir, repo) = stopped_operation("abort-edited-again", &args).await;
+            std::fs::write(dir.path().join("x"), "resolved\n").unwrap();
+            git(&repo, &["add", "x"]).await;
+            std::fs::write(dir.path().join("x"), "edited again\n").unwrap();
+            std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+            assert_abort_advice_keeps(dir.path(), &repo, op, "x").await;
+            let status = git(&repo, &["status", "--porcelain"]).await;
+            assert_eq!(status, " M a.txt\n M x\n");
+            for (file, kept) in [("a.txt", "unstaged\n"), ("x", "edited again\n")] {
+                let bytes = std::fs::read(dir.path().join(file)).unwrap();
+                assert_eq!(bytes, kept.as_bytes(), "{op}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn op_abort_gives_another_failure_in_gits_words_alone() {
+        let (_dir, repo) = stopped_operation("abort-nothing", &["status"]).await;
+        let answer = op_abort(&AppState::default(), &repo, "merge").await;
+        let Err(AppError::Git { code: 128, stderr }) = &answer else {
+            panic!("git must refuse the abort, got {answer:?}");
+        };
+        assert!(
+            stderr.starts_with("fatal: There is no merge to abort"),
+            "{stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_all_runs_during_a_bisect_and_leaves_it_running() {
+        let (dir, repo) = stopped_operation("discard-bisect", &["status"]).await;
+        git(&repo, &["bisect", "start", "main", "main~5"]).await;
+        let log = || std::fs::read(dir.path().join(".git/BISECT_LOG")).unwrap();
+        let (before, head) = (log(), rev(&repo, "HEAD").await);
+        std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+        assert_discards_all(&repo).await;
+        assert_eq!(log(), before);
+        assert_eq!(rev(&repo, "HEAD").await, head);
     }
 
     // --- git_stash_paths_core: selective stash must not leak unselected staged files ---

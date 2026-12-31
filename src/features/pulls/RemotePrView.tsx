@@ -79,6 +79,10 @@ import {
 import { ConversationScrollArea } from "@/features/conversations/ConversationScrollArea";
 import { DeleteCommentDialog } from "@/features/conversations/DeleteCommentDialog";
 import {
+  DescriptionReactions,
+  reactionsWaitReason,
+} from "@/features/conversations/DescriptionReactions";
+import {
   EditTitleBodyDialog,
   rereadEditedItem,
   useEditTitleBody,
@@ -88,7 +92,6 @@ import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues";
 import { ProjectsPopover } from "@/features/conversations/ProjectsPopover";
 import { makeQuoteReply } from "@/features/conversations/quoteReply";
-import { ReactionBar } from "@/features/conversations/ReactionBar";
 import {
   detailNoticeMessage,
   offlinePendingMessage,
@@ -99,6 +102,7 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { AuthorAvatar, LabelChip } from "@/features/conversations/Thread";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
+import { useFeedLatch } from "@/features/conversations/useFeedLatch";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
 import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
@@ -1469,15 +1473,7 @@ export function RemotePrView({
     tasks: canTasks ? prTasks : null,
     diff: prDiff,
   });
-  // Once open, the feed stays open for its PR: a later refetch of a read that
-  // failed with nothing loaded turns it pending again, which would close the
-  // feed and unmount the section whose mount refetched it. Each section shows
-  // its own wait or failure from there. A PR switch closes it.
-  const [feedOpenFor, setFeedOpenFor] = useState<string | null>(null);
-  let feedLatch = feedOpenFor === hold.shownKey ? feedOpenFor : null;
-  if (feedAnswered) feedLatch = hold.shownKey;
-  if (feedLatch !== feedOpenFor) setFeedOpenFor(feedLatch);
-  const feedReady = feedLatch !== null;
+  const feedReady = useFeedLatch(hold.shownKey, feedAnswered);
   // The header chip's "View" asks for the tasks section, which mounts with the
   // feed: armed per shown PR and consumed once the section is in the DOM. The
   // wait can last seconds, so a press or a fresh non-modifier key after the
@@ -2692,7 +2688,7 @@ export function RemotePrView({
     ]);
   const currentBase = details.data?.baseRefName ?? "";
   const baseItems =
-    currentBase && !(currentBase in branchItems)
+    currentBase && !Object.hasOwn(branchItems, currentBase)
       ? { [currentBase]: currentBase, ...branchItems }
       : branchItems;
   // Shared chip state machine — enabled only while the edit dialog is open. The
@@ -3675,6 +3671,7 @@ export function RemotePrView({
   // never lift on their own and are the ones still true once the switch lands. A
   // hold draws none of it: its controls keep their look inside the inert frame.
   const staleReason = detailsPlaceholder ? PR_SWITCH_LOADING_REASON : undefined;
+  const reactionsWait = canReact ? reactionsWaitReason(reactions) : null;
   // Which term of `busy` the composer names, ranked: the switch window outranks a
   // write the viewer started, being the hold they can't have caused themselves.
   // Same scoped terms as `busy`, so it only ever names a write that touches this PR.
@@ -4503,10 +4500,15 @@ export function RemotePrView({
   ) {
     // The subject is the rendered PR's body or one of its comments, while the
     // write and its optimistic patch address `number` — GitLab routes by both, so
-    // a mismatched pair awards the wrong note or 404s. The bars disable on the
-    // same flag; this arm is the belt-and-braces behind them, as it is for a
-    // read-only conversation's hold.
-    if (detailsStale || conversationHold.reactions !== null) return;
+    // a mismatched pair awards the wrong note or 404s. The bars are disabled, or
+    // inert under a hold, then, on a read-only conversation and until the
+    // reactions load; this arm is the belt-and-braces behind them.
+    if (
+      detailsStale ||
+      conversationHold.reactions !== null ||
+      reactions.data === undefined
+    )
+      return;
     const sentOn = entityKey;
     try {
       await toggleReactionMutation.mutateAsync({
@@ -5553,8 +5555,8 @@ export function RemotePrView({
                 {canReact && (
                   // The counts are a read and stay; only the toggles hold, and the
                   // bar carries the wait itself (a disabled button swallows `title`).
-                  <ReactionBar
-                    reactions={reactions.data?.body ?? []}
+                  <DescriptionReactions
+                    read={reactions}
                     disabled={
                       detailsPlaceholder || conversationHold.reactions !== null
                     }
@@ -5666,10 +5668,12 @@ export function RemotePrView({
                     // The permission reason ranks above the stale one, as it
                     // does for the menus above.
                     reactionsHeld={
-                      detailsPlaceholder || conversationHold.reactions !== null
+                      detailsPlaceholder ||
+                      conversationHold.reactions !== null ||
+                      reactionsWait !== null
                     }
                     reactionsReason={
-                      conversationHold.reactions ?? staleReason ?? null
+                      conversationHold.reactions ?? staleReason ?? reactionsWait
                     }
                     reactionPickerHeld={reactionPickerHeld}
                   />

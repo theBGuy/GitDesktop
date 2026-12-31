@@ -1,5 +1,6 @@
-//! Whether the user's or the repository's own Claude settings can let an action run without
-//! asking. The files are searched for that one fact: nothing in them is kept or shown.
+//! Whether the user's own Claude settings, or the repository's where Claude loads them, can let
+//! an action run without asking. The files are searched for that one fact: nothing in them is
+//! kept or shown.
 
 use std::fs::DirEntry;
 use std::io::{ErrorKind, Read};
@@ -10,18 +11,22 @@ use serde_json::Value;
 /// Frontmatter stands at the top of a file, however long the file is.
 const FRONTMATTER_MAX_BYTES: u64 = 64 * 1024;
 
-/// `user` is Claude's own folder in the home directory. Whatever can't be read counts as
-/// holding rules: the user is better told once too often.
-pub fn may_skip_asking(cwd: &Path, user: Option<&Path>) -> bool {
+/// `cwd` is the session's folder, or `None` where Claude loads nothing of the repository's:
+/// `--setting-sources user` in `launch_args` decides that. `user` is Claude's own folder, which
+/// can be moved. What can't be read counts as holding rules: better told once too often.
+pub fn may_skip_asking(cwd: Option<&Path>, user: Option<&Path>) -> bool {
     let Some(user) = user else {
         return true;
     };
-    let folders = project_folders(cwd);
     settings_do(&user.join("settings.json"))
         || skills_do(&user.join("skills"))
         || commands_do(&user.join("commands"))
-        || settings_do(&cwd.join(".claude").join("settings.json"))
-        || folders.iter().any(|folder| {
+        || cwd.is_some_and(repository_does)
+}
+
+fn repository_does(cwd: &Path) -> bool {
+    settings_do(&cwd.join(".claude").join("settings.json"))
+        || project_folders(cwd).iter().any(|folder| {
             let claude = folder.join(".claude");
             settings_do(&claude.join("settings.local.json"))
                 || skills_do(&claude.join("skills"))

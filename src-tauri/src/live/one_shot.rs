@@ -25,11 +25,12 @@ use super::launch;
 use super::redact::{redact, Part, Secrets};
 use crate::agent::{
     has_blank_line, EventSink, ReviewEvent, RunLimits, SharedSink, ERROR_TEXT_MAX_CHARS,
-    NOTICE_SESSION_REKEY, NOTICE_SESSION_RESET, NOTICE_SIGN_INS_COPIED,
+    NOTICE_CUSTOM_IMAGE_UNUSED, NOTICE_SESSION_REKEY, NOTICE_SESSION_RESET, NOTICE_SIGN_INS_COPIED,
 };
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::state::AppState;
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
 
@@ -151,6 +152,9 @@ struct State {
     native_id: Option<String>,
     /// The next id a run reports takes the place of one that is gone.
     replaces: bool,
+    /// The last note about a Dockerfile that can't be used. Every run sends it, and it shows once
+    /// per connection and reason.
+    unused_image: Option<String>,
 }
 
 enum Phase {
@@ -232,6 +236,7 @@ impl OneShot {
                     phase: Phase::Idle,
                     native_id: native_id.filter(|id| !id.trim().is_empty()),
                     replaces: false,
+                    unused_image: None,
                 }),
                 ordered: tokio::sync::Mutex::new(()),
                 closed: watch::Sender::new(false),
@@ -595,6 +600,11 @@ async fn finish(end: RunEnd, turn: Turn, shared: &Shared, sink: &DriverSink) {
     let _ordered = shared.ordered.lock().await;
     let lost = {
         let mut state = shared.state();
+        // The CLI starts after the image is chosen, so a run that heard from it got that far. One
+        // that ended before says nothing of the Dockerfile.
+        if turn.heard && !turn.image_unused {
+            state.unused_image = None;
+        }
         let stopped = matches!(state.phase, Phase::Running { stopped: true, .. });
         let lost = !stopped && turn.is_lost(&end);
         // Before the last event is out: the engine may start the next turn at once.
@@ -640,6 +650,8 @@ struct Turn {
     heard: bool,
     spoke: bool,
     missing: bool,
+    /// The run said that the repository's Dockerfile can't be used.
+    image_unused: bool,
     secrets: Secrets,
 }
 
@@ -664,6 +676,7 @@ impl Turn {
             heard: false,
             spoke: false,
             missing: false,
+            image_unused: false,
             secrets: Secrets::of(None, &run.mcp),
         }
     }
@@ -727,7 +740,17 @@ impl Turn {
             }
             ReviewEvent::Notice { code, .. } if code == NOTICE_SIGN_INS_COPIED => Vec::new(),
             ReviewEvent::Notice { text, .. } if text.trim().is_empty() => Vec::new(),
-            ReviewEvent::Notice { code, text } => vec![note(code, &self.said(&text))],
+            ReviewEvent::Notice { code, text } => {
+                let text = self.said(&text);
+                if code == NOTICE_CUSTOM_IMAGE_UNUSED {
+                    self.image_unused = true;
+                    let told = shared.state().unused_image.replace(text.clone());
+                    if told.as_ref() == Some(&text) {
+                        return Vec::new();
+                    }
+                }
+                vec![note(code, &text)]
+            }
         }
     }
 
@@ -1154,8 +1177,7 @@ fn theirs(agent: Agent, container: bool) -> Option<&'static str> {
     }
 }
 
-/// What the user's or the repository's own files can let through and what a session can read, in
-/// the live drivers' words.
+/// What the user's or the repository's own files can let through and what a session can read.
 fn own_rules(
     agent: Agent,
     container: bool,
@@ -1171,11 +1193,11 @@ fn own_rules(
         Access::Unknown => return None,
     };
     let text = match (agent, access) {
-        (Agent::Codex, Access::Edit) => "Codex rules and hooks can let a command run without asking and outside the sandbox.",
-        (Agent::Codex, _) => "Codex rules can let a command run without asking and outside the sandbox. Codex can read files outside this repository.",
+        (Agent::Codex, Access::Edit) => "Commands that Codex rules or hooks allow can run outside the sandbox.",
+        (Agent::Codex, _) => "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
         // Never asks is all it has for edits.
-        (Agent::Opencode, Access::Research | Access::Plan) => "opencode plugins or settings of yours or of this repository can let some actions run without asking.",
+        (Agent::Opencode, Access::Research | Access::Plan) => "opencode's settings and plugins, yours or this repository's, can allow more than reading.",
         _ => return None,
     };
     Some((level, text))
@@ -1187,7 +1209,7 @@ fn how_it_runs(agent: Agent, container: bool, edits: bool, windows: bool) -> Str
     let name = name_of(agent);
     match (edits, agent, container) {
         (false, ..) => format!("{name} can't ask here, so a step this session doesn't allow is refused."),
-        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. To let a command go online, you need a live session, where Codex can ask you first.".into(),
+        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some programs, such as Node, can still connect. To let a command go online, you need a live session, where Codex can ask you first.".into(),
         (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. To let a command go online, you need a live session, where Codex can ask you first.".into(),
         (true, ..) => {
             format!("{name} can't ask here, so it runs every command and edit without asking.")

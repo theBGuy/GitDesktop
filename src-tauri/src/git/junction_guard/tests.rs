@@ -2515,6 +2515,27 @@ async fn discarding_everything_beside_a_file_the_recycle_bin_cant_take_puts_the_
     assert_eq!(held(&b.repo, "HEAD").await, before);
 }
 
+/// A junction taken out and put back would look the same after, so the git calls show that the
+/// refusal comes before the look.
+#[tokio::test]
+async fn discarding_everything_during_a_merge_leaves_the_junction_where_it_is() {
+    let b = Bench::new().await;
+    b.two_sides_of_f().await;
+    write(&b.repo, "x", "x\n");
+    commit(&b.repo, "x").await;
+    stops(&b.repo, &["merge", "other"]).await;
+    b.folder_for_x(&b.repo).await;
+    let link = Path::new(&b.repo).join("x/away");
+    let (data, before) = (link_data(&link), held(&b.repo, "HEAD").await);
+    let (answer, seen) = spawns_with(&[], || (), discard_all(&b)).await;
+    let error = answer.unwrap_err().to_string();
+    assert!(error.contains("while a merge is in progress"), "{error}");
+    let verbs: Vec<_> = seen.iter().map(|argv| argv[0].as_str()).collect();
+    assert_eq!(verbs, ["rev-parse"; 4]);
+    assert_linked(&link, &data);
+    assert_eq!(held(&b.repo, "HEAD").await, before);
+}
+
 #[tokio::test]
 async fn discarding_everything_before_the_first_commit_takes_a_junction_out() {
     let b = Bench::new().await;
@@ -2617,7 +2638,7 @@ async fn discarding_without_a_junction_in_the_way_runs_nothing_but_the_look() {
         };
         let expected = match all {
             true => {
-                "rev-parse rev-parse rev-parse status cat-file diff-index ls-files rev-parse reset"
+                "rev-parse rev-parse rev-parse rev-parse status cat-file diff-index ls-files rev-parse reset"
             }
             false => "rev-parse rev-parse rev-parse status ls-files ls-files restore",
         };

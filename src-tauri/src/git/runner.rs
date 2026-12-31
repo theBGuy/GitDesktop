@@ -1976,6 +1976,7 @@ mod drain_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod config_tests {
     use super::*;
@@ -2934,6 +2935,7 @@ mod config_write_lock_tests {
     }
 }
 
+#[cfg(not(test_half = "2"))]
 #[cfg(test)]
 mod tree_kill_tests {
     use super::*;
