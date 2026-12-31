@@ -25,7 +25,28 @@ const request = (
   lang: string,
   text: string,
   tmGrammar: object | null = null,
-): FileWorkRequest => ({ kind: "file", id: 1, lang, text, tmGrammar });
+  cutLineStarts: number[] = [],
+): FileWorkRequest => ({
+  kind: "file",
+  id: 1,
+  lang,
+  text,
+  cutLineStarts,
+  tmGrammar,
+});
+
+/** The request for a file's lines, those past the display cap cut. */
+function requestFor(lang: string, lines: readonly string[]): FileWorkRequest {
+  const cutLineStarts: number[] = [];
+  let at = 0;
+  const drawn = lines.map((line) => {
+    const { text, hidden } = displayLine(line);
+    if (hidden > 0) cutLineStarts.push(at);
+    at += text.length + 1;
+    return text;
+  });
+  return request(lang, drawn.join("\n"), null, cutLineStarts);
+}
 
 const always = () => true;
 
@@ -36,7 +57,7 @@ const runsByLine = (text: string, tokens: FileTokens | null) => {
 
 const joined = (runs: readonly LineRun[]) => runs.map((r) => r.text).join("");
 
-/** A TextMate grammar that colours the word `magic` as a keyword. */
+/** A TextMate grammar that colors the word `magic` as a keyword. */
 const magicGrammar = {
   scopeName: "source.magic",
   patterns: [{ match: "\\bmagic\\b", name: "keyword.control.magic" }],
@@ -63,15 +84,15 @@ describe("a whole file's tokens", () => {
         .filter((line, i) => joined(runs[i]) !== line);
       expect(wrong).toEqual([]);
 
-      const colours = (parts: { length: number; color?: string }[]) =>
+      const colors = (parts: { length: number; color?: string }[]) =>
         parts.map((p) => `${p.color} `.repeat(p.length)).join("");
       const whole = shikiLineTokens(text, lang).lines;
       expect(whole.length).toBe(runs.length);
       const different = whole.filter(
         (line, i) =>
-          colours(
+          colors(
             line.map((t) => ({ length: t.content.length, color: t.color })),
-          ) !== colours(runs[i].map((r) => ({ length: r.text.length, ...r }))),
+          ) !== colors(runs[i].map((r) => ({ length: r.text.length, ...r }))),
       );
       expect(different).toEqual([]);
     },
@@ -111,7 +132,72 @@ describe("a whole file's tokens", () => {
     expect(tokens?.lineStarts.length).toBe(expected.length + 1);
   });
 
-  it("colours with a custom TextMate grammar", async () => {
+  const LONG = "QUJD".repeat(1_500);
+  // 11 characters with the line break: the first chunk ends after 5,819 of them.
+  const filler = (count: number) => Array<string>(count).fill("let a = 1;");
+  const rest = ['let b = "x";', "fn f() -> i32 { 2 }"];
+
+  it.each([
+    ["between others", ["let a = 1;", 0, ...rest]],
+    ["at the start", [0, ...rest]],
+    ["at the end", [...rest, 0]],
+    ["beside another", ["let a = 1;", 0, 1, ...rest]],
+    ["in a comment", ["/* a", 0, "b", "c */ let d = 1;"]],
+    ["up to a chunk's end", [...filler(5_455), 0, ...rest]],
+    ["just past a chunk's end", [...filler(5_819), 0, ...rest]],
+  ])("color no other line for a cut one %s", async (_name, rows) => {
+    const { fileTokens } = await freshWorker();
+    // A number stands for a line with the value in it, long or short.
+    const colored = async (value: string) => {
+      const own = [`let i = "${value}";`, `/* ${value} */`];
+      const lines = rows.map((r) => (typeof r === "number" ? own[r] : r));
+      const req = requestFor("rust", lines);
+      const tokens = await fileTokens(req, always);
+      const runs = runsByLine(req.text, tokens);
+      expect(runs.map(joined).join("\n")).toBe(req.text);
+      expect(tokens?.lineStarts.length).toBe(lines.length + 1);
+      return { runs, cuts: req.cutLineStarts.length };
+    };
+    const isOwn = (row: string | number) => typeof row === "number";
+    const cut = await colored(LONG);
+    const short = await colored("QUJD");
+    expect(cut.cuts).toBe(rows.filter(isOwn).length);
+    expect(short.cuts).toBe(0);
+    const wrong = cut.runs.filter(
+      (line, i) =>
+        !isOwn(rows[i]) &&
+        JSON.stringify(line) !== JSON.stringify(short.runs[i]),
+    );
+    expect(wrong).toEqual([]);
+    // The cut line itself starts from what comes before it.
+    const first = rows.indexOf(0);
+    expect(cut.runs[first][0].color).toBe(short.runs[first][0].color);
+  });
+
+  it("color a cut line in a comment as the comment", async () => {
+    const { fileTokens } = await freshWorker();
+    const req = requestFor("rust", ["/* a", LONG, "b */"]);
+    const runs = runsByLine(req.text, await fileTokens(req, always));
+    expect(runs[1]).toEqual([
+      {
+        text: LONG.slice(0, 4_000),
+        color: "var(--gd-syn-comment)",
+        italic: true,
+      },
+    ]);
+  });
+
+  it("pause by length, not after every cut line", async () => {
+    const { fileTokens } = await freshWorker();
+    const req = requestFor("rust", Array<string>(100).fill(LONG));
+    await fileTokens(request("rust", "a"), always);
+    const pause = vi.spyOn(globalThis, "setTimeout");
+    expect(await fileTokens(req, always)).not.toBeNull();
+    // 16 of them pass 64,000 characters.
+    expect(pause).toHaveBeenCalledTimes(6);
+  });
+
+  it("colors with a custom TextMate grammar", async () => {
     const { fileTokens } = await freshWorker();
     const text = "some magic here";
     const [runs] = runsByLine(
@@ -153,13 +239,17 @@ describe("a whole file's tokens", () => {
       "</style>",
       "",
     ].join("\n");
-    const text = block.repeat(500);
+    // The restart meets the cut line again.
+    const cut = `<p title="${"QUJD".repeat(1_500)}">a</p>`;
+    const req = requestFor("svelte", [cut, ...block.repeat(500).split("\n")]);
+    const { text } = req;
     expect(text.length).toBeGreaterThan(64_000);
+    expect(req.cutLineStarts).toEqual([0]);
 
     const undisturbed = await freshWorker();
     const expected = runsByLine(
       text,
-      await undisturbed.fileTokens(request("svelte", text), always),
+      await undisturbed.fileTokens(req, always),
     );
 
     const { fileTokens, ensureBuiltinShikiLang, shikiGrammar } =
@@ -174,10 +264,7 @@ describe("a whole file's tokens", () => {
       void ensureBuiltinShikiLang("mdx").then(() => realTimeout(done, 0));
       return 0;
     }) as unknown as typeof setTimeout);
-    const disturbed = runsByLine(
-      text,
-      await fileTokens(request("svelte", text), always),
-    );
+    const disturbed = runsByLine(text, await fileTokens(req, always));
     expect(shikiGrammar("svelte")).not.toBe(before);
     const different = disturbed.filter(
       (line, i) => JSON.stringify(line) !== JSON.stringify(expected[i]),
@@ -262,7 +349,7 @@ describe("a diff's request", () => {
       ]);
     }, 40_000);
 
-    it("replies null when it can't colour a file", async () => {
+    it("replies null when it can't color a file", async () => {
       const { posted, send } = await workerScope();
       send({ ...request("nonsense", "a"), id: 4 });
       await vi.waitFor(() => expect(posted).toHaveLength(1), 30_000);

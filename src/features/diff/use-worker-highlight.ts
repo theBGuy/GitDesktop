@@ -63,7 +63,7 @@ function getWorker(): Worker | null {
       workerUnavailable = true;
       worker = null;
       console.warn(
-        `[diff] highlight worker ${kind}; Shiki-coloured text keeps its interim colours`,
+        `[diff] highlight worker ${kind}; Shiki-colored text keeps its interim colors`,
         err,
       );
       const pending = [...handlers.values()];
@@ -79,7 +79,7 @@ function getWorker(): Worker | null {
   } catch (err) {
     workerUnavailable = true;
     console.warn(
-      "[diff] highlight worker unavailable; Shiki-coloured text keeps its interim colours",
+      "[diff] highlight worker unavailable; Shiki-colored text keeps its interim colors",
       err,
     );
     return null;

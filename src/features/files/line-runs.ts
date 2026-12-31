@@ -1,5 +1,5 @@
 import type { DiffAST } from "@git-diff-view/core";
-import { DIFF_MAX_LINE_CHARS } from "@/features/diff/cap-diff";
+import { DIFF_MAX_LINE_CHARS, shortenLine } from "@/features/diff/cap-diff";
 import type {
   FileTokens,
   TokenStyle,
@@ -15,22 +15,10 @@ export interface LineRun {
   bold?: boolean;
 }
 
-/** `line` cut to `maxChars`, one earlier when that would split a surrogate
- *  pair; the same cut as `shortenLongLines`, without its scan of the whole line. */
-export function cutLine(
-  line: string,
-  maxChars: number,
-): { text: string; hidden: number } {
-  if (line.length <= maxChars) return { text: line, hidden: 0 };
-  const code = line.charCodeAt(maxChars - 1);
-  const cut = code >= 0xd800 && code <= 0xdbff ? maxChars - 1 : maxChars;
-  return { text: line.slice(0, cut), hidden: line.length - cut };
-}
-
 /** A line as drawn: cut at the display cap. `text` is always a prefix of
  *  `line`; `hidden` counts the characters left out. */
 export function displayLine(line: string): { text: string; hidden: number } {
-  return cutLine(line, DIFF_MAX_LINE_CHARS);
+  return shortenLine(line, DIFF_MAX_LINE_CHARS);
 }
 
 function grown<T extends Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer>>(

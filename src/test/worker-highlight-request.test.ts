@@ -11,28 +11,31 @@ import { useWorkerHighlight } from "@/features/diff/use-worker-highlight";
 // The hook's module keeps ONE worker for the process, so every test reads the
 // requests this stand-in collected.
 const posted: HighlightWorkRequest[] = [];
-let worker: FakeWorker;
-class FakeWorker {
+class WorkerHandlers {
   onmessage: ((e: MessageEvent) => void) | null = null;
   onerror: ((e: unknown) => void) | null = null;
   onmessageerror: ((e: unknown) => void) | null = null;
+}
+let worker: FakeWorker;
+class FakeWorker extends WorkerHandlers {
   constructor() {
+    super();
     worker = this;
   }
   postMessage(req: HighlightWorkRequest) {
     posted.push(req);
   }
 }
-vi.stubGlobal("Worker", FakeWorker);
 afterAll(() => vi.unstubAllGlobals());
 beforeEach(() => {
+  vi.stubGlobal("Worker", FakeWorker);
   posted.length = 0;
 });
 
 type Content = { old: string | null; new: string | null } | null;
 const args = (text: string, content: Content = null) => ({
   enabled: true,
-  filePath: "big.tsx",
+  filePath: "a.tsx",
   text,
   lang: "tsx",
   content,
@@ -44,9 +47,14 @@ const mount = (text: string, content: Content = null) =>
     initialProps: args(text, content),
   });
 
-/** Answers the nth request with an object of its own. */
+/** An answer that differs from another by its side's text. */
+const astsOf = (raw: string): WorkerAsts => ({
+  sides: [{ raw, ast: { type: "root", children: [] } }],
+});
+
+/** Answers the nth request with a side text of its own. */
 const answer = (n: number): WorkerAsts => {
-  const result: WorkerAsts = { sides: [] };
+  const result = astsOf(`answer ${posted[n].id}`);
   act(() =>
     worker.onmessage?.({
       data: { id: posted[n].id, result },
@@ -57,7 +65,7 @@ const answer = (n: number): WorkerAsts => {
 
 const line = (name: string) => `export const ${name} = 1;\n`;
 const patch = (name: string) =>
-  `--- /dev/null\n+++ b/row.tsx\n@@ -0,0 +1,151 @@\n+${line(name)}`;
+  `--- /dev/null\n+++ b/a.tsx\n@@ -0,0 +1,1 @@\n+${line(name)}`;
 
 describe("the highlight worker's request", () => {
   it("carries the patch with each blank context row's space restored", () => {
@@ -81,7 +89,6 @@ describe("the highlight worker's request", () => {
   });
 
   it("holds these fields and no others", () => {
-    posted.length = 0;
     renderHook(() => useWorkerHighlight(args("@@ -1 +1 @@\n-x\n+y\n")));
     expect(Object.keys(posted[0])).toEqual([
       "id",
@@ -100,12 +107,12 @@ describe("the highlight worker's answer", () => {
     expect(djb2(patch("aB"))).toBe(djb2(patch("ba")));
     const { result, rerender } = mount(patch("aB"));
     const first = answer(0);
-    expect(result.current).toBe(first);
+    expect(result.current).toEqual(first);
     rerender(args(patch("ba")));
     expect(result.current).toBeNull();
     expect(posted.map((r) => r.hunkText)).toEqual([patch("aB"), patch("ba")]);
     const second = answer(1);
-    expect(result.current).toBe(second);
+    expect(result.current).toEqual(second);
   });
 
   it.each([
@@ -117,7 +124,7 @@ describe("the highlight worker's answer", () => {
       expect(djb2(line("aB"))).toBe(djb2(line("ba")));
       const { result, rerender } = mount(patch("a"), before);
       const first = answer(0);
-      expect(result.current).toBe(first);
+      expect(result.current).toEqual(first);
       rerender(args(patch("a"), after));
       expect(result.current).toBeNull();
       expect(posted.map((r) => r.content)).toEqual([before, after]);
@@ -128,7 +135,7 @@ describe("the highlight worker's answer", () => {
     const { result, rerender } = mount(patch("a"));
     const first = answer(0);
     rerender(args(patch("a").split("").join("")));
-    expect(result.current).toBe(first);
+    expect(result.current).toEqual(first);
     expect(posted).toHaveLength(1);
   });
 
@@ -136,16 +143,21 @@ describe("the highlight worker's answer", () => {
     const { result, rerender } = mount(patch("a"));
     rerender(args(patch("b")));
     const second = answer(1);
-    expect(result.current).toBe(second);
+    expect(result.current).toEqual(second);
     answer(0);
-    expect(result.current).toBe(second);
+    expect(result.current).toEqual(second);
   });
 });
 
 describe("a whole-file request beside a diff's", () => {
   const patch = "@@ -1 +1 @@\n-x\n+y\n";
-  const asts = { sides: [] };
-  const file = { lang: "rust", text: "fn a() {}", tmGrammar: null };
+  const asts = astsOf("the diff's answer");
+  const file = {
+    lang: "rust",
+    text: "fn a() {}",
+    cutLineStarts: [0],
+    tmGrammar: null,
+  };
   const tokens: FileTokens = {
     lineStarts: new Uint32Array([0, 0]),
     ends: new Uint16Array(),
@@ -156,8 +168,8 @@ describe("a whole-file request beside a diff's", () => {
   /** Modules of their own, as a crash ends the worker for the whole module. */
   async function fresh() {
     const sent: { kind?: string; id: number }[] = [];
-    const workers: FakeWorker[] = [];
-    class RecordingWorker extends FakeWorker {
+    const workers: WorkerHandlers[] = [];
+    class RecordingWorker extends WorkerHandlers {
       constructor() {
         super();
         workers.push(this);
@@ -193,7 +205,7 @@ describe("a whole-file request beside a diff's", () => {
     expect(settle.mock.calls).toEqual([[tokens]]);
     expect(diff.result.current).toBeNull();
     reply({ id: diffId, result: asts });
-    expect(diff.result.current).toBe(asts);
+    expect(diff.result.current).toEqual(asts);
     // A second reply finds no one waiting.
     reply({ kind: "file", id: fileId, result: tokens });
     expect(settle).toHaveBeenCalledTimes(1);
@@ -210,7 +222,7 @@ describe("a whole-file request beside a diff's", () => {
     reply({ kind: "file", id: fileId, result: tokens });
     expect(settle).not.toHaveBeenCalled();
     reply({ id: diffId, result: asts });
-    expect(diff.result.current).toBe(asts);
+    expect(diff.result.current).toEqual(asts);
   });
 
   it("sends no cancel once the reply has landed", async () => {

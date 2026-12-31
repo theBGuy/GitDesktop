@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { hiddenNote } from "@/features/diff/cap-diff";
 import { SnapshotMark } from "@/features/diff/snapshot-mark";
 import { inView, revealElement, wholeInView } from "@/features/find/find-dom";
 import type { LineMatches } from "@/features/find/find-text";
@@ -277,7 +278,7 @@ const FileRow = memo(function FileRow({
             className={inHidden ? MARK_CLASS[inHidden] : undefined}
             {...{ [CURRENT_ATTR]: inHidden === "current" ? "" : undefined }}
           >
-            {`… ${hidden.toLocaleString()} more characters not drawn${CUT_NOTE[inHidden ?? "none"]}`}
+            {`${hiddenNote(hidden)}${CUT_NOTE[inHidden ?? "none"]}`}
           </span>
         </span>
       ) : null}
@@ -287,8 +288,8 @@ const FileRow = memo(function FileRow({
 
 const CUT_NOTE: Record<SegmentMark | "none", string> = {
   none: "",
-  match: ", with a match in them",
-  current: ", the current match is in them",
+  match: ", with a match there",
+  current: ", the current match is there",
 };
 
 /**

@@ -24,7 +24,7 @@ the last list up, with a line above it saying it couldn't refresh.
   move between files, and the next {{key:tab}} reaches that row's stage button.
   **Stage all** and **Unstage all** do the whole list.
 
-### Open a file in your editor
+### Open or read a file
 
 - Double-click a file to open it in your external editor (set in **Settings**), or in
   its default program when none is set. A file your system would run rather than open

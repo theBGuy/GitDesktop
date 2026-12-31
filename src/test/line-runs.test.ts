@@ -19,8 +19,8 @@ installPatchedJsGrammars(engine);
 
 const joined = (runs: readonly LineRun[]) => runs.map((r) => r.text).join("");
 
-/** Each line's runs for a whole text coloured in one pass. */
-function coloured(lang: string, lines: readonly string[]): LineRunsByLine {
+/** Each line's runs for a whole text colored in one pass. */
+function colored(lang: string, lines: readonly string[]): LineRunsByLine {
   const drawn = lines.map((line) => displayLine(line).text);
   const tokens = hljsTokens(engine.highlight(lang, drawn.join("\n")));
   return drawn.map((text, i) => runsOf(text, tokens, i));
@@ -132,26 +132,26 @@ describe("highlight.js runs", () => {
     ["a lone carriage return", ["const a = 1;\r", "const b = 2;"]],
     ["an astral character", ['const a = "\u{1f600}";', "b"]],
   ])("keep the text of %s", (_name, lines) => {
-    const runs = coloured("typescript", lines);
+    const runs = colored("typescript", lines);
     expect(runs.map(joined)).toEqual(lines);
   });
 
-  it("colour a construct's middle lines", () => {
-    const comment = coloured("typescript", ["/* a", "middle", "z */ let b;"]);
+  it("color a construct's middle lines", () => {
+    const comment = colored("typescript", ["/* a", "middle", "z */ let b;"]);
     expect(comment[1]).toEqual([{ text: "middle", className: "hljs-comment" }]);
-    const template = coloured("typescript", ["let a = `x", "middle", "y`;"]);
+    const template = colored("typescript", ["let a = `x", "middle", "y`;"]);
     expect(template[1]).toEqual([{ text: "middle", className: "hljs-string" }]);
   });
 
   it("carry the innermost class only", () => {
-    const [runs] = coloured("typescript", ["let a = `x${b}y`;"]);
+    const [runs] = colored("typescript", ["let a = `x${b}y`;"]);
     expect(classesOf(runs, "`x")).toEqual(["hljs-string"]);
     // `hljs-subst`, never the string around it.
     expect(classesOf(runs, "${b}")).toEqual(["hljs-subst"]);
   });
 
   it("mark a class's title, which has no flat rule of its own", () => {
-    const runs = coloured("php", ["<?php", "class Foo { function bar() {} }"]);
+    const runs = colored("php", ["<?php", "class Foo { function bar() {} }"]);
     expect(classesOf(runs[1], "Foo")).toEqual(["hljs-title class_"]);
     expect(classesOf(runs[1], "bar")).toEqual(["hljs-title"]);
   });
@@ -163,7 +163,7 @@ describe("highlight.js runs", () => {
     "join to every drawn line of %s",
     (file, lang) => {
       const lines = readFileSync(file, "utf8").split(/\r?\n/);
-      const runs = coloured(lang, lines);
+      const runs = colored(lang, lines);
       const wrong = lines.filter(
         (line, i) => joined(runs[i]) !== displayLine(line).text,
       );

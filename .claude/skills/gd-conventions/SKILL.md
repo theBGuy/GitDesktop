@@ -2103,6 +2103,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   and puts them back after it, and copies from the text, never from the DOM. An
   element taller than 33,554,428 px can't be scrolled to its end (measured,
   Chromium 161 and WebKit 27.2), so a list of fixed-height rows caps its count.
+- **Limits on text that is drawn or colored** — text of unknown length goes
+  through the shared limits first. `hasLineLongerThan` tests for a long line and
+  `shortenLine` cuts one line, at `DIFF_MAX_LINE_CHARS` where it is drawn (all in
+  `src/features/diff/cap-diff.ts`); the cut never splits a surrogate pair, and
+  `hidden` counts what it left out. How much may be colored at once is a constant
+  in `src/features/diff/highlight-budget.ts`, one per kind of caller (the
+  highlight worker's two ceilings sit in `use-worker-highlight.ts`). It goes by
+  size alone: highlight.js can take time that grows with the square of its
+  input, and no rule about the text's shape bounds that. New code that colors
+  text takes its limit from there, or adds one there. A cut line is colored on
+  its own, since a string it leaves open would color the lines after it
+  (`useFileColors` does it).
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one

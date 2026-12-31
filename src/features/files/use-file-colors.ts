@@ -1,8 +1,11 @@
 import { highlighter } from "@git-diff-view/core";
 import { useEffect, useEffectEvent, useMemo, useState } from "react";
-import { DIFF_MAX_LINE_CHARS } from "@/features/diff/cap-diff";
+import { DIFF_MAX_LINE_CHARS, shortenLine } from "@/features/diff/cap-diff";
 import { diffLang } from "@/features/diff/diff-lang";
-import { HIGHLIGHT_MAX_CHARS_HLJS } from "@/features/diff/highlight-budget";
+import {
+  HIGHLIGHT_LINE_MAX_CHARS,
+  HIGHLIGHT_MAX_CHARS_HLJS,
+} from "@/features/diff/highlight-budget";
 import type { FileTokens } from "@/features/diff/highlight-worker-shared";
 import { installHljsGapIsolation } from "@/features/diff/hljs-gap-isolation";
 import { installPatchedJsGrammars } from "@/features/diff/hljs-ts-no-jsx";
@@ -14,13 +17,7 @@ import {
 } from "@/features/diff/use-worker-highlight";
 import type { CustomLanguage } from "@/lib/settings/api";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
-import {
-  cutLine,
-  displayLine,
-  hljsTokens,
-  type LineRun,
-  runsOf,
-} from "./line-runs";
+import { displayLine, hljsTokens, type LineRun, runsOf } from "./line-runs";
 import type { FileText } from "./viewed-file";
 
 // The engine is one shared object, and the viewer can open before any diff has
@@ -34,10 +31,6 @@ export interface FileColors {
    *  `displayLine(line).text` exactly. */
   runsFor(index: number): readonly LineRun[];
 }
-
-/** How much of a line colored alone gets color: about 90 rows are drawn at
- *  once, and minified text costs highlight.js 0.7 ms per 1,000 characters. */
-const LONE_LINE_CHARS = 1_000;
 
 /** Lines whose runs are kept, so that a drawn row gets the same array again. */
 const RUNS_KEPT = 2_000;
@@ -55,22 +48,34 @@ interface Answer {
   tokens: FileTokens | null;
 }
 
-/** The drawn lines joined, or null when they pass `ceiling`. The length is
- *  summed first, so that a file past it is never copied. */
-function drawnText(lines: readonly string[], ceiling: number): string | null {
+/** The text a pass reads, or null when it is longer than `ceiling`: the lines
+ *  joined, with `cutText` of each one too long to be drawn whole, and where
+ *  those start in it. */
+function passText(
+  lines: readonly string[],
+  ceiling: number,
+  cutText: (line: string) => string,
+): { text: string; cutLineStarts: number[] } | null {
+  const parts: string[] = [];
+  const cutLineStarts: number[] = [];
   let length = 0;
   for (const line of lines) {
-    length += Math.min(line.length, DIFF_MAX_LINE_CHARS) + 1;
+    const isCut = line.length > DIFF_MAX_LINE_CHARS;
+    if (isCut) cutLineStarts.push(length);
+    const part = isCut ? cutText(line) : line;
+    length += part.length + 1;
     if (length > ceiling) return null;
+    parts.push(part);
   }
-  return lines.map((line) => displayLine(line).text).join("\n");
+  return { text: parts.join("\n"), cutLineStarts };
 }
 
-/** One line colored by highlight.js without the lines around it. */
+/** One line colored by highlight.js without the lines around it. About 90 rows
+ *  are drawn at once, and minified text costs 0.7 ms per 1,000 characters. */
 function loneRuns(text: string, lang: string): readonly LineRun[] {
   try {
     if (!engine.registered(lang)) return [{ text }];
-    const head = cutLine(text, LONE_LINE_CHARS).text;
+    const head = shortenLine(text, HIGHLIGHT_LINE_MAX_CHARS).text;
     return runsOf(text, hljsTokens(engine.highlight(lang, head)), 0);
   } catch {
     return [{ text }];
@@ -97,12 +102,17 @@ function colorsOf(
 ): FileColors {
   const kept = new Map<number, readonly LineRun[]>();
   const compute = (index: number): readonly LineRun[] => {
-    const { text } = displayLine(lines[index]);
+    const { text, hidden } = displayLine(lines[index]);
     if (text === "") return NO_RUNS;
     if (!answer || lang === null) return [{ text }];
     if (!answer.tokens) return loneRuns(text, lang);
     const at = sameLineIn(answer, lines, index);
-    return at === null ? [{ text }] : runsOf(text, answer.tokens, at);
+    if (at === null) return [{ text }];
+    // The highlight.js pass had an empty line in place of a cut one.
+    const { lineStarts } = answer.tokens;
+    if (hidden > 0 && lineStarts[at] === lineStarts[at + 1])
+      return loneRuns(text, lang);
+    return runsOf(text, answer.tokens, at);
   };
   return {
     runsFor(index) {
@@ -132,10 +142,7 @@ export function useFileColors({
 }): FileColors {
   const { text, lines } = file;
   const { syntaxMap, customLanguages } = useEffectiveSyntax(repoPath);
-  // The path is someone else's text: for a name such as `a.constructor` the
-  // lookup finds a member every object has, which is no language.
-  const found: unknown = diffLang(path, syntaxMap);
-  const lang = typeof found === "string" ? found : null;
+  const lang = diffLang(path, syntaxMap) ?? null;
   const custom =
     lang === null ? undefined : customLanguages.find((c) => c.id === lang);
 
@@ -160,17 +167,24 @@ export function useFileColors({
 
     const tmGrammar = custom?.tmGrammar ?? null;
     if (tmGrammar !== null || isBuiltinShikiLang(lang)) {
-      const drawn = drawnText(lines, FILE_WORKER_MAX_CHARS);
+      const drawn = passText(
+        lines,
+        FILE_WORKER_MAX_CHARS,
+        (line) => displayLine(line).text,
+      );
       if (drawn !== null)
-        return requestFileTokens({ lang, text: drawn, tmGrammar }, settle);
+        return requestFileTokens({ lang, ...drawn, tmGrammar }, settle);
       settle(null);
       return;
     }
     if (!engine.registered(lang)) return;
-    const drawn = drawnText(lines, HIGHLIGHT_MAX_CHARS_HLJS);
+    // Without the cut lines: a string that one leaves open would color the lines
+    // after it. An empty line keeps the others' places and context.
+    const uncut = passText(lines, HIGHLIGHT_MAX_CHARS_HLJS, () => "");
     let tokens: FileTokens | null = null;
     try {
-      if (drawn !== null) tokens = hljsTokens(engine.highlight(lang, drawn));
+      if (uncut !== null)
+        tokens = hljsTokens(engine.highlight(lang, uncut.text));
     } catch {
       // A grammar that throws on the whole file can still do single lines.
     }

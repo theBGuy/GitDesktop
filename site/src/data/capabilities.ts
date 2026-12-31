@@ -937,7 +937,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
+      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, files you open whole, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
   },
   {
     group: "Keyboard & Markdown",

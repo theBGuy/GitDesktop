@@ -401,9 +401,17 @@ describe("rows", () => {
     await open(`first\n${"x ".repeat(1_000_000)}\nlast\n`);
     expect(drawnLines()).toEqual([1, 2, 3]);
     expect(cell(2).textContent).toHaveLength(4_000);
-    expect(row(2)).toHaveTextContent("… 1,996,000 more characters not drawn");
+    expect(row(2)).toHaveTextContent("… 1,996,000 more characters not shown");
     for (const el of box().querySelectorAll("span"))
       expect((el.textContent ?? "").length).toBeLessThanOrEqual(4_100);
+  });
+
+  it("says how much of a line is left out, one character too", async () => {
+    await open(`${"x".repeat(4_001)}\n${"x".repeat(4_000)}\n`);
+    expect(within(row(1)).getByText(/not shown$/).textContent).toBe(
+      "… 1 more character not shown",
+    );
+    expect(within(row(2)).queryByText(/not shown/)).toBeNull();
   });
 
   it("draws half a character and a whole one as the file has them", async () => {
@@ -462,7 +470,7 @@ describe("copy", () => {
     await select(at(2, 4_000), at(3, 1));
     expect(copied()).toBe(`${"x".repeat(5_000)}\nb`);
     // An end on the note after the text stands for the line's end as well.
-    const note = within(row(2)).getByText(/more characters not drawn/);
+    const note = within(row(2)).getByText(/more characters not shown/);
     // Browsers put a drag that ends on what can't be selected on another line.
     expect(note.closest(".select-none")).toBeNull();
     await select(at(1, 0), [note, 0]);
@@ -1008,14 +1016,14 @@ describe("find", () => {
     await user.keyboard("{Control>}f{/Control}");
     await user.keyboard("needle");
     expect(status()).toBe("1 of 2");
-    const note = () => within(row(2)).getByText(/more characters not drawn/);
+    const note = () => within(row(2)).getByText(/more characters not shown/);
     expect(note()).toHaveTextContent(
-      "… 2,006 more characters not drawn, with a match in them",
+      "… 2,006 more characters not shown, with a match there",
     );
     await user.keyboard("{Enter}");
     expect(status()).toBe("2 of 2");
     expect(note()).toHaveTextContent(
-      "… 2,006 more characters not drawn, the current match is in them",
+      "… 2,006 more characters not shown, the current match is there",
     );
     expect(current()).toBe(note());
     expect(lastRevealed()).toBe(note().textContent);

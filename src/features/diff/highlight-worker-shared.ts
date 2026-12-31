@@ -69,6 +69,9 @@ export interface FileWorkRequest {
   id: number;
   lang: string;
   text: string;
+  /** Where each line that was cut to be drawn starts in `text`, ascending. It is
+   *  colored without a say in the lines after it. */
+  cutLineStarts: readonly number[];
   tmGrammar: object | null;
 }
 
@@ -78,7 +81,7 @@ export interface FileWorkCancel {
   id: number;
 }
 
-/** `result: null`: couldn't colour it. */
+/** `result: null`: couldn't color it. */
 export interface FileWorkResponse {
   kind: "file";
   id: number;

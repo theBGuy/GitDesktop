@@ -201,11 +201,12 @@ describe("the first render", () => {
     expect(allRuns(other.result.current, many).every(isPlain)).toBe(true);
     expect(highlight).not.toHaveBeenCalled();
     await afterPaint();
-    // The long line's drawn part fits the budget; the many lines don't.
-    expect(highlight.mock.calls.map(([, text]) => text.length)).toEqual([
-      4_000,
-    ]);
+    // The pass leaves the long line out; the many lines don't fit the budget.
+    expect(highlight.mock.calls.map(([, text]) => text.length)).toEqual([0]);
     expect(plainLines(one.result.current, long)).toEqual([false]);
+    expect(highlight.mock.calls.map(([, text]) => text.length)).toEqual([
+      0, 1_000,
+    ]);
     expect(isPlain(other.result.current.runsFor(49_999))).toBe(false);
   });
 });
@@ -446,9 +447,27 @@ describe("the ceilings", () => {
     const pair = "\u{1f600}";
     const line = `// ${"word ".repeat(799)}w${pair} the rest`;
     expect(line.indexOf(pair)).toBe(3_999);
-    mount("a.rs", fileOf(`${line}\nfn a() {}\n`));
+    const other = "x".repeat(4_001);
+    mount("a.rs", fileOf(`${line}\nfn a() {}\n${other}\n`));
     await afterPaint();
-    expect(requests()[0].text).toBe(`${line.slice(0, 3_999)}\nfn a() {}`);
+    const { text, cutLineStarts } = requests()[0];
+    expect(text).toBe(
+      `${line.slice(0, 3_999)}\nfn a() {}\n${other.slice(0, 4_000)}`,
+    );
+    // The worker finds the cut lines by these: 3,999 and 9 characters, each
+    // with its line break, come before the second.
+    expect(cutLineStarts).toEqual([0, 4_010]);
+  });
+
+  it("count a highlight.js line too long to be drawn whole as an empty one", async () => {
+    const long = `"${"x".repeat(5_000)}",\n`;
+    const file = fileOf(`/* a\n*/ [\n${long.repeat(200)}/* b\nc */\n`);
+    const { result } = mount("a.ts", file);
+    await afterPaint();
+    // Only the whole-file pass knows that this line is in a comment.
+    expect(result.current.runsFor(file.lines.length - 1)).toEqual([
+      { text: "c */", className: "hljs-comment" },
+    ]);
   });
 
   it("color the first 1,000 characters of a line on its own", async () => {
@@ -464,6 +483,66 @@ describe("the ceilings", () => {
       { text: line.slice(999) },
     ]);
     expect(highlight.mock.calls[0][1].length).toBe(999);
+  });
+});
+
+describe("a line too long to be drawn whole", () => {
+  const LONG = "QUJD".repeat(1_500);
+  const runsWith = async (path: string, lines: string[]) => {
+    const file = fileOf(`${lines.join("\n")}\n`);
+    const { result } = mount(path, file);
+    await afterPaint();
+    return allRuns(result.current, file);
+  };
+
+  it.each([
+    [
+      "between others in JSON",
+      "a.json",
+      ["{", '  "a": 1,'],
+      (s: string) => `  "image": "${s}",`,
+      ['  "after": "b",', '  "n": 1,', '  "z": true', "}"],
+    ],
+    [
+      "between others in Python",
+      "a.py",
+      ["a = 1"],
+      (s: string) => `img = "${s}"`,
+      ['b = "x"', "def f(): return 2", 'c = "y"'],
+    ],
+    [
+      "at the start of a file",
+      "a.js",
+      [],
+      (s: string) => `const img = "${s}";`,
+      ['const b = "x";', "function f() { return 2; }"],
+    ],
+    [
+      "at the end of a file",
+      "a.js",
+      ['const b = "x";', "function f() { return 2; }"],
+      (s: string) => `const img = "${s}";`,
+      [],
+    ],
+  ])("colors its start and no other line, %s", async (...row) => {
+    const [, path, before, line, after] = row;
+    const cut = await runsWith(path, [...before, line(LONG), ...after]);
+    const short = await runsWith(path, [...before, line("QUJD"), ...after]);
+    const [own] = cut.splice(before.length, 1);
+    short.splice(before.length, 1);
+    expect(cut).toEqual(short);
+    expect(cut.some(isPlain)).toBe(false);
+
+    const drawn = displayLine(line(LONG)).text;
+    expect(isPlain(own)).toBe(false);
+    expect(own.at(-1)).toEqual({ text: drawn.slice(1_000) });
+  });
+
+  it("leaves a comment around it open", async () => {
+    const runs = await runsWith("a.js", ["/* a", LONG, "b", "c */ let d;"]);
+    expect(runs[2]).toEqual([{ text: "b", className: "hljs-comment" }]);
+    expect(runs[3][0]).toEqual({ text: "c */", className: "hljs-comment" });
+    expect(runs[3]).toContainEqual({ text: "let", className: "hljs-keyword" });
   });
 });
 

@@ -182,6 +182,14 @@ loaded list.
   discarding them, whether you press {{key:escape}}, click outside it, or use its close
   button or **Cancel**.
 
+> History-rewriting actions (Edit history, squash, and Edit dates on any commit but the
+> latest) are offered only for **unpushed** commits: the ones your branch is ahead of its
+> upstream by, or, with no upstream (or one that's gone), the ones on no remote. In a
+> repository with no remote, that's the commits your branch adds on top of \`main\` or
+> \`master\`, or every commit while you're on that branch or when neither exists. A push
+> of rewritten history becomes a safe **force-with-lease --force-if-includes** push
+> (the second flag needs Git 2.30+; see *Syncing & conflicts*).
+
 ### Branch, tag or check out
 
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
@@ -231,6 +239,14 @@ whether the commit is on the remote, it says so and offers **Retry**.
   more characters aren't shown.
 - **View file** — read the whole file, as it is now or as it was in a commit.
 
+The **Blame file…** command (from the command palette) opens a fuzzy picker of every
+tracked file and blames the one you choose as it is now.
+
+Blame keeps its lines up if a background refresh fails, with a line saying it couldn't
+refresh and a **Retry**. A file that fails to blame says why and offers **Retry**. File
+history and the **Blame file…** picker work the same way: a failed refresh keeps what's
+shown, and a list that can't load says why and offers **Retry**.
+
 ### Read a whole file
 
 **View file** opens a file in a large dialog, with line numbers and syntax colors. The
@@ -258,9 +274,10 @@ click it again, or empty **Line** and press {{key:enter}}, to remove the mark. A
 starts at the line you're reading and, past the end of the file, goes on from the top.
 Drag to select text, or use {{key:shift+up}} and {{key:shift+down}} to select whole lines
 from the marked one on, and {{key:mod+a}} for all of it. Then copy as usual: the copy is
-the file's own text, without the line numbers. **Blame…** and **File history…** open on
-top, so closing them brings you back to the same line. **More actions** copies the whole
-file or its path.
+the file's own text, without the line numbers. A line longer than 4,000 characters is cut
+on screen, and its end says how many more characters aren't shown; a search and a copy
+still take all of it. **Blame…** and **File history…** open on top, so closing them brings
+you back to the same line. **More actions** copies the whole file or its path.
 
 An SVG opens on **Preview**, its picture, and **Raw** shows its source, where find, go to
 line and copying work. Most other picture files show as the picture. A link shows where it
@@ -293,21 +310,5 @@ that path now, and it isn't inside a linked folder, the group reads **Not in you
 tree** and its items are held. For a folder, such as a submodule, or a link, it has only
 **Show in Explorer**. Choosing an item checks the path again first: if the file has gone,
 a short message says so, and if the check fails, or the path is inside a linked folder,
-nothing opens and the error is shown.
-
-The **Blame file…** command (from the command palette) opens a fuzzy picker of every
-tracked file and blames the one you choose as it is now.
-
-Blame keeps its lines up if a background refresh fails, with a line saying it couldn't
-refresh and a **Retry**. A file that fails to blame says why and offers **Retry**. File
-history and the **Blame file…** picker work the same way: a failed refresh keeps what's
-shown, and a list that can't load says why and offers **Retry**.
-
-> History-rewriting actions (Edit history, squash, and Edit dates on any commit but the
-> latest) are offered only for **unpushed** commits: the ones your branch is ahead of its
-> upstream by, or, with no upstream (or one that's gone), the ones on no remote. In a
-> repository with no remote, that's the commits your branch adds on top of \`main\` or
-> \`master\`, or every commit while you're on that branch or when neither exists. A push
-> of rewritten history becomes a safe **force-with-lease --force-if-includes** push
-> (the second flag needs Git 2.30+; see *Syncing & conflicts*).`,
+nothing opens and the error is shown.`,
 };

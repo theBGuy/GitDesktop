@@ -137,7 +137,7 @@ export async function handle(
   return { sides };
 }
 
-/** Characters coloured before waiting messages, a diff's request among them, get
+/** Characters colored before waiting messages, a diff's request among them, get
  *  a turn: 25 to 210 ms in Node, up to 1 s for a grammar's first chunk. */
 const CHUNK_CHARS = 64_000;
 
@@ -145,19 +145,23 @@ const nextTask = () => new Promise<void>((done) => setTimeout(done, 0));
 
 /**
  * A whole file's tokens, in chunks of whole lines that carry the grammar state.
- * Null when the grammar can't load or `wanted` turns false. When the grammar is
- * replaced between two chunks, the pass starts again from the first line.
+ * A cut line is a chunk of its own whose state goes nowhere, since the string it
+ * leaves open would color the lines after it. Null when the grammar can't load or
+ * `wanted` turns false. When the grammar is replaced between two chunks, the pass
+ * starts again from the first line.
  */
 export async function fileTokens(
   req: FileWorkRequest,
   wanted: () => boolean,
 ): Promise<FileTokens | null> {
-  const { lang, text } = req;
+  const { lang, text, cutLineStarts } = req;
   if (!(await ensureGrammar(req))) return null;
   let grammar = shikiGrammar(lang);
   let writer = createTokenWriter();
   let state: LineTokenState | undefined;
   let start = 0;
+  let nextCut = 0;
+  let sincePause = 0;
   while (wanted()) {
     const current = shikiGrammar(lang);
     if (current !== grammar) {
@@ -165,8 +169,18 @@ export async function fileTokens(
       writer = createTokenWriter();
       state = undefined;
       start = 0;
+      nextCut = 0;
     }
-    const newline = text.indexOf("\n", start + CHUNK_CHARS);
+    const isCut = start === cutLineStarts[nextCut];
+    if (isCut) nextCut++;
+    let newline = text.indexOf(
+      "\n",
+      isCut ? start : start + CHUNK_CHARS - sincePause,
+    );
+    // Any other chunk ends before the next cut line.
+    const cutStart = cutLineStarts[nextCut];
+    if (!isCut && cutStart !== undefined)
+      if (newline === -1 || newline >= cutStart) newline = cutStart - 1;
     const end = newline === -1 ? text.length : newline + 1;
     const chunk = shikiLineTokens(text.slice(start, end), lang, state);
     // The chunk keeps its last "\n" so that a "\r" before it reads as in one
@@ -184,8 +198,12 @@ export async function fileTokens(
       writer.endLine();
     }
     if (newline === -1) return writer.finish();
-    state = chunk.state;
+    if (!isCut) state = chunk.state;
+    sincePause += end - start;
     start = end;
+    // Not after every short chunk: a timer costs 4 ms.
+    if (sincePause < CHUNK_CHARS) continue;
+    sincePause = 0;
     await nextTask();
   }
   return null;
