@@ -541,10 +541,21 @@ export async function updateLocalPr(
   });
 }
 
+/** The worktree ids of the unfinished updates whose record this window deleted. */
+const updatesDeletedHere = new Set<string>();
+
+/** Whether this window deleted the record that named the update in `worktreeId`, answered once
+ *  per delete: a backup can bring the same update back, with work in it that no delete was for.
+ *  The update, not the pull request, since such a record can get a new one too. A list that
+ *  lacks a record proves no delete, since the file can be lost or older; {@link listLocalPrs}
+ *  waits in the queue, so one that lacks it because of a delete here is read after the mark. */
+export const takeUpdateDeletedHere = (worktreeId: string): boolean =>
+  updatesDeletedHere.delete(worktreeId);
+
 export async function deleteLocalPr(repo: string, id: string): Promise<void> {
   return serialize(async (reach) => {
     const identity = await repoIdentity(repo);
-    await withAppStoreLock(STORE_FILE, async () => {
+    const update = await withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
       const found = await reloadRaw(reach);
       const store = await getStore();
@@ -556,7 +567,10 @@ export async function deleteLocalPr(repo: string, id: string): Promise<void> {
           key,
           all.filter((p) => p.id !== id),
         );
+        return openPendingUpdate(all.find((p) => p.id === id));
       });
     });
+    // In the queue still, and never for a save that was refused.
+    if (update) updatesDeletedHere.add(update.worktreeId);
   });
 }

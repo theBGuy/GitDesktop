@@ -25,24 +25,20 @@ enum BranchRead {
     Unread,
 }
 
-/// Reads the branch at `full_ref`. `rev-parse` exits 1 without a word for a deleted branch and
-/// for one whose file is empty, held by another program or in a folder it can't read, so only
-/// `show-ref --exists`'s own exit for a missing ref means gone (measured, git 2.51.1).
+/// Reads the branch at `full_ref`. Never through `rev-parse`, which takes a tag named
+/// `refs/heads/<name>` for a branch that is gone. `show-ref --verify` has one exit for every
+/// failure, so a second call tells a missing branch from one that git can't read.
 async fn read_branch(repo_path: &str, full_ref: &str) -> AppResult<BranchRead> {
-    let args = ["rev-parse", "--verify", "--quiet", full_ref];
+    let args = ["show-ref", "--verify", "--hash", full_ref];
     let tip = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
-    match tip.code {
-        0 => return Ok(BranchRead::At(tip.stdout_lossy().trim().to_string())),
-        1 => {}
-        _ => return Ok(BranchRead::Unread),
+    if tip.code == 0 {
+        return Ok(BranchRead::At(tip.stdout_lossy().trim().to_string()));
     }
     let args = ["show-ref", "--exists", full_ref];
     let exists = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
-    let is_gone = match exists.code {
-        2 => true,
-        // A git before 2.43 has no `--exists`.
-        129 => is_unlisted(repo_path, full_ref).await?,
-        _ => false,
+    let is_gone = match says_gone(exists.code) {
+        Some(is_gone) => is_gone,
+        None => is_unlisted(repo_path, full_ref).await?,
     };
     Ok(if is_gone {
         BranchRead::Gone
@@ -51,10 +47,22 @@ async fn read_branch(repo_path: &str, full_ref: &str) -> AppResult<BranchRead> {
     })
 }
 
-/// Whether the branch at `full_ref` is gone, for a git without `show-ref --exists`: git lists no
-/// ref of exactly that name, prints no warning (as it does over a file it can't read, with exit
-/// 0), and no file is at the ref's own place. Only the place tells of a folder that git can't
-/// open, since git says nothing then (measured, git 2.39.5).
+/// What the exit of `show-ref --exists` says of a branch. None is no clear answer: 129 is a git
+/// before 2.43, and 1 a failed lookup, also for a deleted `feat/child` beside a branch `feat`
+/// (measured, git 2.43.0 and 2.51.1). A symbolic branch that leads nowhere counts as there, so its
+/// pull request stays open.
+fn says_gone(exit: i32) -> Option<bool> {
+    match exit {
+        0 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the branch at `full_ref` is gone, where `show-ref --exists` has no clear answer (an
+/// older git, or a failed lookup): git lists no ref of exactly that name, prints no warning (as it
+/// does over a file it can't read, with exit 0), and no file is at the ref's own place. Only the
+/// place tells of a folder that git can't open, since git says nothing then (measured, git 2.39.5).
 async fn is_unlisted(repo_path: &str, full_ref: &str) -> AppResult<bool> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     let args = ["for-each-ref", "--format=%(refname)", full_ref];
@@ -92,11 +100,16 @@ pub async fn git_branch_merge_states(
             Ok(()) => read_branch(&repo_path, &format!("refs/heads/{}", pair.head)).await?,
             Err(_) => BranchRead::Gone,
         };
-        let merged = match &head {
-            // The id just read against the base's full ref: a tag of either name says nothing.
-            BranchRead::At(tip) if validate_branch_name(&pair.base).is_ok() => {
-                let base_ref = format!("refs/heads/{}", pair.base);
-                let args = ["merge-base", "--is-ancestor", tip, &base_ref];
+        let base = match &head {
+            BranchRead::At(_) if validate_branch_name(&pair.base).is_ok() => {
+                read_branch(&repo_path, &format!("refs/heads/{}", pair.base)).await?
+            }
+            _ => BranchRead::Unread,
+        };
+        let merged = match (&head, &base) {
+            // By id: `merge-base` takes a tag for a missing branch, even by its full ref.
+            (BranchRead::At(head_tip), BranchRead::At(base_tip)) => {
+                let args = ["merge-base", "--is-ancestor", head_tip, base_tip];
                 let asked = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
                 asked.code == 0
             }
@@ -737,13 +750,45 @@ mod tests {
         let got = p.state(&p.base, "refs/tags/x").await;
         check("a head named like a tag's ref", got, (false, true));
 
+        // And a tag named like a branch's ref, which git reads for a missing branch.
+        run(&p.repo, &["tag", "refs/heads/target", "refs/heads/feature"]).await;
+        let read = ["rev-parse", "--verify", "refs/heads/target"];
+        let read = run(&p.repo, &read).await;
+        assert_eq!(read.as_bytes(), tip, "the premise: git reads the tag");
+        let got = p.state("target", "feature").await;
+        check("a deleted base beside a tag of its ref", got, (false, true));
+
         run(&p.repo, &["branch", "-D", "feature"]).await;
         let got = p.state(&p.base, "feature").await;
         check("a deleted head beside its tag", got, (false, false));
+        run(&p.repo, &["tag", "refs/heads/feature", &p.base]).await;
+        let got = p.state(&p.base, "feature").await;
+        check(
+            "a deleted head beside a tag of its ref",
+            got,
+            (false, false),
+        );
         assert_eq!(wrong, [""; 0]);
     }
 
-    /// What stands in for `show-ref --exists` on a git before 2.43.
+    /// git's lookup fails for a deleted branch where another branch now stands at its folder.
+    #[tokio::test]
+    async fn branch_merge_states_call_a_deleted_branch_below_another_gone() {
+        let p = Pair::new("states-below").await;
+        run(&p.repo, &["branch", "feat/child"]).await;
+        assert_eq!(p.state(&p.base, "feat/child").await, (true, true));
+        run(&p.repo, &["branch", "-D", "feat/child"]).await;
+        run(&p.repo, &["branch", "feat"]).await;
+        assert_eq!(p.state(&p.base, "feat/child").await, (false, false));
+    }
+
+    #[test]
+    fn only_two_exits_of_show_ref_exists_are_a_clear_answer() {
+        let answers = [0, 2, 1, 128, 129].map(says_gone);
+        assert_eq!(answers, [Some(false), Some(true), None, None, None]);
+    }
+
+    /// What stands in where `show-ref --exists` has no clear answer.
     #[tokio::test]
     async fn an_old_git_calls_only_a_deleted_branch_unlisted() {
         let p = Pair::new("states-old-git").await;

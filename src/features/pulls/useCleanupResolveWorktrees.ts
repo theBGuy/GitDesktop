@@ -18,6 +18,7 @@ import {
   openPendingUpdate,
   type PendingUpdate,
   reloadLocalPrs,
+  takeUpdateDeletedHere,
   updateLocalPr,
 } from "@/lib/pulls/local";
 import { localPrKey, useLocalPrs } from "@/lib/pulls/queries";
@@ -44,15 +45,17 @@ const discardOf = (
 /**
  * The unfinished updates a loaded list shows to be abandoned, and the open ones to
  * compare the next list against:
- * - a PR that is no longer open but still carries the field: a well-formed field is
+ * - a closed or merged PR that still carries the field: a well-formed field is
  *   discarded under its record id and the record's own head (a branch rename rewrites
  *   an OPEN record's head, never the field, and leaves closed records as they are);
  *   one too malformed to name a worktree is listed in
  *   `clears`, to be dropped from the record with nothing to remove;
- * - an open update in `seen` whose PR is gone from this list (deleted): discarded with
- *   a null id and the head it was stored with, since no record is left.
- * `seen` from another repository discards nothing, and an open PR whose field simply
- * cleared was finished or discarded by its own flow.
+ * - an open update in `seen` whose PR is gone from this list: with a null id and the
+ *   head it was stored with, since no record is left. The list can't tell a deleted PR
+ *   from a lost file, so the caller asks before it discards one.
+ * `seen` from another repository discards nothing, an open PR whose field simply cleared
+ * was finished or discarded by its own flow, and a record whose status is missing or no
+ * known word says nothing about its update.
  */
 export function staleUpdateDiscards(
   seen: SeenUpdates | null,
@@ -72,6 +75,7 @@ export function staleUpdateDiscards(
       if (update) updates.set(pr.id, update);
       continue;
     }
+    if (pr.status !== "closed" && pr.status !== "merged") continue;
     if (pr.pendingUpdate === undefined) continue;
     // The field's shape is judged as the open read would judge it.
     const stale = openPendingUpdate({ ...pr, status: "open" });
@@ -157,14 +161,16 @@ async function sweepResolveWorktrees(
  *   begin abandons before its next IPC and asks again. A failed reload or read skips
  *   the sweep for this open (an empty keep-list spares only what shows unfinished work).
  *   Residual: a second window's in-flight start is invisible here. Its worktree goes only
- *   if the command looked before the merge wrote anything there (the removal can then wait
- *   for the worktree lock); the cost is a failed start, never resolved work.
+ *   if the merge had written nothing there by the command's second look, the one it takes
+ *   once it holds the worktree lock; the cost is a failed start, never resolved work.
  * - On EVERY loaded list, a PR that stopped being open with its update still on
- *   record (closed or merged by a route outside the view) has that update discarded,
- *   and an open update whose PR left the list (deleted) is discarded with no record
- *   to clear ({@link staleUpdateDiscards}), unless a record under any key still names
- *   it: a relocate, or a git that can't tell the repository, takes records off this
- *   list too. Each worktree is handed to a discard once.
+ *   record (closed or merged by a route outside the view) has that update discarded
+ *   ({@link staleUpdateDiscards}). An open update whose PR left the list is discarded,
+ *   with no record to clear, only when this window deleted the record that named the
+ *   update and no record under any key still names it: a lost or older file, a relocate,
+ *   or a git that can't tell the repository takes records off this list too. Every
+ *   window discards for its own deletes, and one delete allows one discard. Each
+ *   worktree is handed to a discard once.
  * - A closed PR's field too malformed to name a worktree is dropped from the record,
  *   once per PR.
  *
@@ -291,8 +297,8 @@ export function useCleanupResolveWorktrees(repoPath: string) {
       read ??= listEveryLocalPr();
       return read;
     };
-    /** Whether the update of a PR that left the list is nobody's. The discard goes to the
-     *  repository that is open when it starts, so a switch meanwhile is a no. */
+    /** Whether no record names the update of a record that was deleted here. The discard
+     *  goes to the repository that is open when it starts, so a switch meanwhile is a no. */
     const isNobodys = async (vars: LocalPrUpdateDiscardVars) => {
       const every = await everyRecord();
       const isNamed = ({ pendingUpdate }: LocalPr) =>
@@ -302,13 +308,14 @@ export function useCleanupResolveWorktrees(repoPath: string) {
     };
     const discard = async (vars: LocalPrUpdateDiscardVars) => {
       if (vars.id === null && !(await isNobodys(vars).catch(() => false)))
-        // The PR can come back to the list, and be deleted then.
+        // The PR can come back to the list, and a second delete leaves a new mark.
         handed.current.delete(vars.worktreeId);
       else await discardUpdate(vars);
     };
     const pass = staleUpdateDiscards(seen.current, repoPath, data);
     seen.current = pass.seen;
     for (const vars of pass.discards) {
+      if (vars.id === null && !takeUpdateDeletedHere(vars.worktreeId)) continue;
       if (handed.current.has(vars.worktreeId)) continue;
       handed.current.add(vars.worktreeId);
       discard(vars).catch(() => undefined);

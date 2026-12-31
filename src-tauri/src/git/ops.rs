@@ -6110,6 +6110,11 @@ async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_pat
     if admin.is_err() {
         return;
     }
+    remove_resolve_worktree_held(repo_path, worktree_path).await;
+}
+
+/// The removal of [`remove_resolve_worktree`], for a caller that holds the worktree-admin domain.
+async fn remove_resolve_worktree_held(repo_path: &str, worktree_path: &str) {
     let _ = crate::git::worktree::force_remove_worktree(repo_path, worktree_path).await;
     // The lock first: an add that ends in between has its `.git` by the second look.
     if is_own_resolve_leaf(worktree_path) && is_known_unlocked(repo_path, worktree_path).await {
@@ -9690,7 +9695,7 @@ pub async fn git_close_abandoned_local_pr_updates(
 
 /// Testable core of [`git_close_abandoned_local_pr_updates`], with an explicit worktrees base.
 /// Closes nothing when git's worktree list or its folder for them can't be read (an error), or
-/// while git leaves a resolve worktree out of that list ([`has_unlisted_resolve`]).
+/// while git leaves a resolve worktree out of that list ([`heads_of_other_resolves`]).
 pub(crate) async fn close_abandoned_local_pr_updates(
     repo_path: &str,
     keep_op_ids: &[String],
@@ -9716,14 +9721,9 @@ pub(crate) async fn close_abandoned_local_pr_updates(
     let listed = list_worktree_records(repo_path).await?;
     let paths: Vec<String> = listed.iter().map(|r| r.path.clone()).collect();
     let resolves = orphaned_resolve_worktrees(base, &paths, &[]);
-    let mut heads: Vec<Option<String>> = listed
-        .into_iter()
-        .filter(|r| resolves.contains(&r.path))
-        .map(|r| r.head)
-        .collect();
-    if has_unlisted_resolve(repo_path, &paths).await? {
-        heads.push(None);
-    }
+    let mut heads = heads_of_other_resolves(repo_path, &listed, &resolves).await?;
+    let at_ours = listed.into_iter().filter(|r| resolves.contains(&r.path));
+    heads.extend(at_ours.map(|r| r.head));
     let mut closed = 0;
     for (entry, abandoned) in unkept {
         if can_be_of_one_at(repo_path, entry.pre_op_tip.as_deref(), &heads).await {
@@ -9737,30 +9737,52 @@ pub(crate) async fn close_abandoned_local_pr_updates(
     Ok(closed)
 }
 
-/// Whether git keeps data for a resolve worktree that is not among its `listed` ones. It leaves
-/// one out, with exit 0 and no word, while it can't read where that one is (measured, git 2.51.1
-/// and 2.47.3). Data without a `gitdir`, which a removal cut off half-way can leave, doesn't
-/// count: that is no worktree to git either, and would hold every entry open for good.
-async fn has_unlisted_resolve(repo_path: &str, listed: &[String]) -> AppResult<bool> {
+/// The HEADs of the resolve worktrees that git keeps data for and `found`, the listed ones at a
+/// place of the app's, leaves out. One moved with `git worktree move` keeps its old name here and
+/// can be moved back: it has the HEAD of every `listed` one with the last name of its place. None
+/// is one that git doesn't list, as it does without a word while it can't read the place (measured,
+/// git 2.51.1 and 2.47.3). Data without a `gitdir`, which a removal cut off half-way can leave,
+/// doesn't count: that is no worktree to git, and would hold every entry open for good.
+async fn heads_of_other_resolves(
+    repo_path: &str,
+    listed: &[WorktreeRecord],
+    found: &[String],
+) -> AppResult<Vec<Option<String>>> {
     let common = crate::git::junctions::common_dir(repo_path).await?;
-    let names = listed.iter().filter_map(|path| Path::new(path).file_name());
-    let names: Vec<std::ffi::OsString> = names.map(|name| name.to_os_string()).collect();
+    let name_of = |path: &str| Path::new(path).file_name().map(|name| name.to_os_string());
+    let found: Vec<_> = found.iter().filter_map(|path| name_of(path)).collect();
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|r| (name_of(&r.path), r.head.clone()))
+        .collect();
+    let base = std::path::PathBuf::from(repo_path);
     let look = move || {
+        let mut heads = Vec::new();
         let held = match std::fs::read_dir(common.join("worktrees")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(heads),
             held => held?,
         };
         for entry in held {
-            let entry = entry?;
-            let name = entry.file_name();
-            if has_minted_name(&name.to_string_lossy())
-                && !names.contains(&name)
-                && !crate::git::container_worktree::is_gone(&entry.path().join("gitdir"))
+            let (entry, name) = entry.map(|entry| (entry.path(), entry.file_name()))?;
+            if !has_minted_name(&name.to_string_lossy())
+                || found.contains(&name)
+                || crate::git::container_worktree::is_gone(&entry.join("gitdir"))
             {
-                return Ok(true);
+                continue;
+            }
+            let place = crate::git::junctions::recorded_folder(&entry, &base);
+            let place = place.ok().flatten();
+            let place = place.as_deref().and_then(Path::file_name);
+            let before = heads.len();
+            if place.is_some() {
+                let there = listed.iter().filter(|(name, _)| name.as_deref() == place);
+                heads.extend(there.map(|(_, head)| head.clone()));
+            }
+            if heads.len() == before {
+                heads.push(None);
             }
         }
-        Ok(false)
+        Ok(heads)
     };
     Ok(off_thread(look).await?)
 }
@@ -9768,10 +9790,15 @@ async fn has_unlisted_resolve(repo_path: &str, listed: &[String]) -> AppResult<b
 /// Whether an entry that started at `tip` can be that of a checkout at one of `heads`: one that
 /// builds on the tip, as a finish asks too. An unknown tip or HEAD, or a failed read, can.
 async fn can_be_of_one_at(repo_path: &str, tip: Option<&str>, heads: &[Option<String>]) -> bool {
-    for head in heads {
-        let (Some(tip), Some(head)) = (tip, head) else {
-            return true;
-        };
+    // Without git first: a paused checkout is still at its start tip.
+    let is_at_tip = |head: &Option<String>| head.is_none() || head.as_deref() == tip;
+    if heads.iter().any(is_at_tip) {
+        return true;
+    }
+    let Some(tip) = tip else {
+        return !heads.is_empty();
+    };
+    for head in heads.iter().flatten() {
         if !matches!(is_ancestor(repo_path, tip, head).await, Ok(false)) {
             return true;
         }
@@ -9854,10 +9881,10 @@ const UNFINISHED_MARKS: [&str; 7] = [
 ];
 
 /// Whether the local resolve worktree of `record` holds nothing unfinished: nothing in
-/// progress, no changed or new file that git shows, and no commit its HEAD is or was at that
-/// no branch, tag or remote has. Fails CLOSED: `Ok(false)` and an `Err` both mean keep. In
-/// this order, since a finish elsewhere commits (which ends what is in progress and moves
-/// HEAD) before it moves the branch.
+/// progress, no changed or new file that git shows, and no commit that no branch, tag or remote
+/// has among those its HEAD is at, or was at by what its log still names. Fails CLOSED:
+/// `Ok(false)` and an `Err` both mean keep. In this order, since a finish elsewhere commits
+/// (which ends what is in progress and moves HEAD) before it moves the branch.
 async fn is_done_with(repo_path: &str, record: &WorktreeRecord) -> AppResult<bool> {
     let path = record.path.as_str();
     let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
@@ -9961,6 +9988,20 @@ async fn may_sweep(repo_path: &str, listed: &[WorktreeRecord], path: &str) -> bo
     matches!(Box::pin(is_done_with(repo_path, record)).await, Ok(true))
 }
 
+/// Removes the checkout that `listed` has at `path` if [`may_sweep`] says so. Asked before the
+/// worktree-admin domain, so that a kept one never holds that, and again under it, since work can
+/// start there during the wait. A busy domain leaves it for the next opening.
+async fn sweep_checkout(state: &AppState, repo_path: &str, listed: &[WorktreeRecord], path: &str) {
+    if !may_sweep(repo_path, listed, path).await {
+        return;
+    }
+    let domain = state.worktree_admin_lock(repo_path).await;
+    let admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await;
+    if admin.is_ok() && may_sweep(repo_path, listed, path).await {
+        remove_resolve_worktree_held(repo_path, path).await;
+    }
+}
+
 /// Testable core of [`git_cleanup_orphaned_resolve_worktrees`] — takes a plain
 /// `&AppState` and an explicit worktrees base (see [`find_remote_pr_resolve`]).
 pub(crate) async fn cleanup_orphaned_resolve_worktrees(
@@ -9982,12 +10023,9 @@ pub(crate) async fn cleanup_orphaned_resolve_worktrees(
     let all: Vec<String> = listed.iter().map(|r| r.path.clone()).collect();
     let (leaves, left) = sweep_resolve_leaves(base, &all, keep_paths);
     // Each is looked at right before its own removal: the one before can take minutes.
+    // Best-effort, so one stuck worktree can't stop the rest.
     for path in &leaves {
-        if may_sweep(repo_path, &listed, path).await {
-            // remove_resolve_worktree is itself best-effort (both git calls swallow
-            // errors), so one stuck worktree can't stop the rest.
-            remove_resolve_worktree(state, repo_path, path).await;
-        }
+        sweep_checkout(state, repo_path, &listed, path).await;
     }
     // The records alone go in one call, since each call waits for the worktree lock while that
     // is busy, and nobody can work in a folder that is gone.
@@ -35611,6 +35649,7 @@ mod tests {
         let mut lost = Vec::new();
         for (case, expected) in [
             ("a file edited since", (false, false, true)),
+            ("a file edited and staged since", (false, false, true)),
             // As `status` prints it under this setting.
             ("a new file that the settings hide", (false, true, true)),
         ] {
@@ -35620,6 +35659,9 @@ mod tests {
             let at = |name| Path::new(&p.wt).join(name);
             if case.starts_with("a file") {
                 std::fs::write(at("a.txt"), "later\n").unwrap();
+                if case.contains("staged") {
+                    git(&p.wt, &["add", "a.txt"]).await;
+                }
             } else {
                 git(&p.repo, &["config", "status.showUntrackedFiles", "no"]).await;
                 std::fs::write(at("new.txt"), "mine\n").unwrap();
@@ -35629,6 +35671,41 @@ mod tests {
             lost.extend(kept.err().map(|why| format!("{case}: {why}")));
         }
         assert_eq!(lost, [""; 0]);
+    }
+
+    /// Another window can start work in a checkout while the sweep waits for its turn.
+    #[tokio::test]
+    async fn the_sweep_keeps_a_checkout_in_which_work_starts_while_it_waits() {
+        let (_dir, repo) = setup_repo("sweep-waits").await;
+        let holder = tempfile::tempdir().expect("create temp dir");
+        let (wt_base, root) = resolve_roots(&holder, &repo);
+        let name = "gd-resolve-0123456789ab";
+        let wt = add_leftover(&repo, &root, name, Leftover::Present).await;
+        assert_picked(&repo, &wt_base, &wt).await;
+        let state = AppState::default();
+        let domain = state.worktree_admin_lock(&repo).await;
+        let held = domain.lock().lock_owned().await;
+        let users = || std::sync::Arc::strong_count(&domain.lock());
+        let idle = users();
+        let sweep = cleanup_orphaned_resolve_worktrees(&state, &repo, &[], &wt_base);
+        let work = Path::new(&wt).join("a.txt");
+        let start_work = async {
+            // It asks for the domain only once its first look said yes.
+            while users() == idle {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            std::fs::write(&work, "mine\n").unwrap();
+            drop(held);
+        };
+        let both = async { tokio::join!(sweep, start_work).0 };
+        let swept = tokio::time::timeout(TEST_GIT_HANG_GUARD, both).await;
+        swept.expect("the sweep reaches its wait").unwrap();
+        let text = std::fs::read_to_string(&work);
+        assert_eq!(text.ok().as_deref(), Some("mine\n"));
+        // Control: without the work it goes.
+        git(&wt, &["checkout", "-q", "--", "a.txt"]).await;
+        sweep_without_names(&repo, &wt_base).await;
+        assert!(!Path::new(&wt).exists());
     }
 
     /// A checkout that lost its `.git` or its folder can't be asked, but git's own data still
@@ -35941,6 +36018,87 @@ mod tests {
         assert_eq!(lost, [""; 0]);
     }
 
+    /// git keeps the data of a moved checkout under its old name and lists it by its new one.
+    #[tokio::test]
+    async fn the_closer_ends_an_entry_beside_a_checkout_that_was_moved() {
+        let f = UpdateFixture::new("closer-moved", true).await;
+        let state = AppState::default();
+        let out = f.start(&state, &f.repo, "feature").await.unwrap();
+        remove_resolve_worktree(&state, &f.repo, handles(&out).0).await;
+        let name = "gd-resolve-0123456789ab";
+        let wt = add_leftover(&f.repo, &f.root(), name, Leftover::Present).await;
+        let holder = tempfile::tempdir().expect("create temp dir");
+        let moved = holder.path().join("mine").to_string_lossy().into_owned();
+        git(&f.repo, &["worktree", "move", &wt, &moved]).await;
+        let own = f.dir.path().join(".git/worktrees").join(name);
+        assert!(own.join("gitdir").exists(), "the premise: its old name");
+        assert!(lists_checkout(&f.repo, &moved).await, "and its new one");
+        let tip = journal_entry(&f.repo, &out.op_id).await.pre_op_tip.unwrap();
+        let can_be_its_own = is_ancestor(&f.repo, &tip, &rev(&moved, "HEAD").await).await;
+        assert!(!can_be_its_own.unwrap(), "the premise: unrelated");
+        let closed = close_abandoned_local_pr_updates(&f.repo, &[], &f.managed()).await;
+        assert_eq!(closed.unwrap(), 1);
+        assert_eq!(journal_entry(&f.repo, &out.op_id).await.status, "failed");
+    }
+
+    /// The user can move a paused checkout away and back, and Finish refuses over a closed entry.
+    #[tokio::test]
+    async fn the_closer_spares_the_entry_of_a_paused_checkout_that_was_moved() {
+        let mut lost = Vec::new();
+        for case in ["a new name", "its own name elsewhere"] {
+            let f = UpdateFixture::new("closer-moved-own", true).await;
+            let state = AppState::default();
+            let out = f.start(&state, &f.repo, "feature").await.unwrap();
+            let (wt, _) = handles(&out);
+            // One of the user's with the same last name, which git lists first.
+            let twin = f.outside("a/mine");
+            git(&f.repo, &["worktree", "add", "--detach", &twin, &f.base]).await;
+            let name = match case {
+                "a new name" => "mine",
+                _ => Path::new(wt).file_name().unwrap().to_str().unwrap(),
+            };
+            std::fs::create_dir_all(f.outside("moved")).unwrap();
+            let moved = f.outside(&format!("moved/{name}"));
+            git(&f.repo, &["worktree", "move", wt, &moved]).await;
+            let listed = plain_listing_paths(&git(&f.repo, &TEST_PLAIN_LISTING_ARGV).await);
+            let at = |end: &str| listed.iter().position(|path| path.ends_with(end)).unwrap();
+            assert!(at("/a/mine") < at(&format!("/moved/{name}")), "{listed:?}");
+            let found = orphaned_resolve_worktrees(&f.managed(), &listed, &[]);
+            assert_eq!(found, [""; 0], "the premise: at no place of the app's");
+
+            let closed = close_abandoned_local_pr_updates(&f.repo, &[], &f.managed()).await;
+            let status = journal_entry(&f.repo, &out.op_id).await.status;
+            git(&f.repo, &["worktree", "move", &moved, wt]).await;
+            if (closed.unwrap(), status.as_str()) != (0, "paused") {
+                lost.push(format!("{case}: {status}"));
+                continue;
+            }
+            resolve_update(&out).await;
+            let finished = f.finish(&state, &out).await.unwrap();
+            assert_eq!(finished.status, "updated", "{case}");
+        }
+        assert_eq!(lost, [""; 0]);
+    }
+
+    /// A HEAD at a commit that git doesn't have says nothing of whose checkout it is.
+    #[tokio::test]
+    async fn the_closer_spares_an_entry_beside_a_checkout_it_cant_compare() {
+        let f = UpdateFixture::new("closer-no-commit", true).await;
+        let state = AppState::default();
+        let out = f.start(&state, &f.repo, "feature").await.unwrap();
+        let (wt, _) = handles(&out);
+        let name = Path::new(wt).file_name().unwrap();
+        let head = f.dir.path().join(".git/worktrees").join(name).join("HEAD");
+        let none = "12".repeat(20);
+        std::fs::write(&head, format!("{none}\n")).unwrap();
+        let listed = list_worktree_records(&f.repo).await.unwrap();
+        let is_there = |r: &WorktreeRecord| r.head.as_deref() == Some(none.as_str());
+        assert!(listed.iter().any(is_there), "the premise: git lists it");
+        let closed = close_abandoned_local_pr_updates(&f.repo, &[], &f.managed()).await;
+        assert_eq!(closed.unwrap(), 0);
+        assert_eq!(journal_entry(&f.repo, &out.op_id).await.status, "paused");
+    }
+
     /// What a removal cut off half-way leaves in git's data is no worktree to git either.
     #[tokio::test]
     async fn a_record_without_its_place_holds_no_entry_open() {
@@ -36076,6 +36234,13 @@ mod tests {
             let own_line = whole.lines().find(|line| line[41..].starts_with(&made));
             let own_line = own_line.unwrap();
             let cut_at = whole.find(own_line).unwrap() + 60;
+            // The next line names the commit too, as the one HEAD left.
+            let spoil = |line: &str| match line == own_line {
+                true => format!("no{}\n", &line[2..]),
+                false => format!("{}\n", line.replace(&made, &base)),
+            };
+            let bad: String = whole.lines().map(spoil).collect();
+            assert_eq!(bad.matches(&made).count(), 1, "the bad line alone names it");
             for case in &cases {
                 let held: Option<std::fs::File> = match *case {
                     #[cfg(windows)]
@@ -36094,7 +36259,7 @@ mod tests {
                     _ => {
                         let text = match *case {
                             "damaged" => "no log\n".to_string(),
-                            "one bad line" => whole.replace(own_line, "no line"),
+                            "one bad line" => bad.clone(),
                             _ => whole[..cut_at].to_string(),
                         };
                         std::fs::write(&log, text).unwrap();

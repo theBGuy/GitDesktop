@@ -2943,13 +2943,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
   merge of any record and the unfinished update of an open one, under whatever
   key (`listEveryLocalPr`), since a refused move leaves the open repository's
-  records under its old key. A missing name is no permission, since the file can be
-  damaged or lost: the command takes an unnamed checkout only once `is_done_with`
-  (git/ops.rs) finds nothing in progress in it, no changed or new file that git
-  shows, and no commit its HEAD is or was at that no branch, tag or remote has, and a
-  read that fails keeps it. A new way for such a checkout to hold unfinished work
-  joins that function. Before the hook discards the update of a record that left the
-  open list, it looks under every key too. The automatic fast-forward and the
+  records under its old key. A missing name is no permission, since the file can
+  be damaged, lost or an older copy, and each half of the hook asks something
+  else. For the sweep, the command takes an unnamed checkout only once
+  `is_done_with` (git/ops.rs) finds nothing in progress in it, no changed or new
+  file that git shows, and no commit its HEAD is at, or was at by its log, that
+  no branch, tag or remote has, and a read that fails keeps it. A new way for
+  such a checkout to hold unfinished work joins that function. On every list,
+  the hook discards the open update of a record that left it only when this
+  window deleted the record that named the update (`takeUpdateDeletedHere` in
+  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved, and
+  one delete allows one discard) and no record under any key names it now. It
+  goes by a status only when that says `closed` or `merged`, so a record with
+  a missing or unknown one is left alone. The automatic fast-forward and the
   rename dialog ask first whether a move to the repository is still open
   (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
   local pull request does the same.
