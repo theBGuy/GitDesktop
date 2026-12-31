@@ -24,6 +24,7 @@ use tokio::sync::Notify;
 use crate::agent_sandbox::SessionContainer;
 use crate::error::{AppError, AppResult};
 use crate::fsops::write_owner_only;
+use crate::live::launch::attached::Attached;
 use crate::live::launch::CODEX_UNELEVATED;
 use crate::state::AppState;
 
@@ -2732,6 +2733,8 @@ struct Opencode2Inputs<'a> {
     inherited_content: Option<&'a str>,
     case: crate::opencode2::MatchCase,
     diff_only_proven: bool,
+    /// What a session's run gets behind its other arguments, and its read-back never.
+    attached: &'a [String],
 }
 
 #[derive(Debug)]
@@ -2766,6 +2769,10 @@ where
         return Ok(TurnPlan::Cancelled);
     };
     let variant = picked.as_deref();
+    let with_attached = |mut args: Vec<String>| {
+        args.extend_from_slice(inputs.attached);
+        args
+    };
     match inputs.turn {
         Opencode2Turn::Review { version, pin } => {
             let env_for = |doc: &crate::opencode2::LockDocument| {
@@ -2832,12 +2839,12 @@ where
                 return Ok(TurnPlan::Cancelled);
             };
             let run = SpawnPlan {
-                args: crate::opencode2::session_args(
+                args: with_attached(crate::opencode2::session_args(
                     crate::opencode2::SessionAgent::Locked(&lock),
                     inputs.model,
                     variant,
                     session_id,
-                ),
+                )),
                 cwd: inputs.cwd.to_string(),
                 env: env_for(&lock),
             };
@@ -2852,12 +2859,12 @@ where
             session_id,
         } => Ok(TurnPlan::Run {
             run: SpawnPlan {
-                args: crate::opencode2::session_args(
+                args: with_attached(crate::opencode2::session_args(
                     crate::opencode2::SessionAgent::Write,
                     inputs.model,
                     variant,
                     session_id,
-                ),
+                )),
                 cwd: inputs.cwd.to_string(),
                 env: crate::opencode2::session_env(config_path.map(String::from), None),
             },
@@ -4209,7 +4216,8 @@ fn claude_session_args(
 /// - **Host:** Codex's own OS sandbox, `-s workspace-write` (Seatbelt/Landlock;
 ///   Windows needs `-c windows.sandbox="unelevated"`, which needs no admin).
 ///   `exec` is non-interactive so approval is already "never".
-/// - **Container:** the kernel is the boundary, so full-bypass is safe there.
+/// - **Container:** the container holds it, so it runs with full bypass. One that only reads is
+///   held by the read-only mount of its folder (see [`is_held_by_the_mount`]).
 ///
 /// Task on stdin (`-`); `--skip-git-repo-check` because the worktree's `.git` is
 /// a pointer file. A container session has its own home, so `exec resume --last`
@@ -4225,9 +4233,11 @@ fn codex_session_args(
     // default but cached). Hosted, so it works under the read-only sandbox.
     web: bool,
 ) -> Vec<String> {
+    let without_sandbox =
+        is_held_by_the_mount(AgentKind::Codex, container, read_only) || (container && !read_only);
     let mut args: Vec<String> = vec!["exec".into()];
     // Ahead of `resume`: `exec resume` takes no `-s`, its parent `exec` does.
-    if read_only || !container {
+    if !without_sandbox {
         args.push("-s".into());
         args.push(
             if read_only {
@@ -4249,8 +4259,8 @@ fn codex_session_args(
         }
     }
     if read_only {
-        // A Plan / Research conversation: the read-only sandbox denies every write
-        // (the hard guarantee). Never the container full-bypass, which would allow writes.
+        // A Plan / Research conversation: on this computer Codex's read-only sandbox denies every
+        // write, in a container the mount of the folder does.
         args.push("-c".into());
         args.push(CODEX_HOOKS_OFF.into());
         if cfg!(target_os = "windows") && !container {
@@ -4261,9 +4271,10 @@ fn codex_session_args(
             args.push("-c".into());
             args.push(CODEX_UNELEVATED.into());
         }
-    } else if container {
+    }
+    if without_sandbox {
         args.push("--dangerously-bypass-approvals-and-sandbox".into());
-    } else {
+    } else if !read_only {
         // Host: confine writes to the worktree via Codex's own OS sandbox. `exec`
         // is non-interactive, so approval is already "never" (no `-a` flag exists).
         // It can't ask, so its commands are told to stay offline; Windows's `unelevated`
@@ -4294,6 +4305,14 @@ fn codex_session_args(
     }
     args.push("-".into());
     args
+}
+
+/// Whether nothing but a read-only mount of its folder keeps a run from writing. It decides the
+/// run's flag and its mount together, since the one without the other lets a run that only reads
+/// write. It is Codex's case alone: Codex reads through a sandbox that it builds for itself, and a
+/// container's limits forbid that one, so with it Codex could open no file there.
+fn is_held_by_the_mount(kind: AgentKind, container: bool, read_only: bool) -> bool {
+    kind == AgentKind::Codex && container && read_only
 }
 
 /// The session's worktree as the CLI will see it FOR THIS RUN: `/workspace` in a
@@ -7321,6 +7340,8 @@ pub(crate) struct RunLimits {
     /// Host Codex: its temporary folder. On Windows its sandbox first writes an access entry
     /// on every item below that folder, which takes minutes in a large one.
     pub(crate) codex_temp: Option<PathBuf>,
+    /// The files attached to this turn's message, by their paths in the session's own store.
+    pub(crate) attached: Vec<PathBuf>,
 }
 
 impl RunLimits {
@@ -7414,10 +7435,11 @@ pub(crate) async fn agent_session(
     run_id: String,
     resume: bool,
     // Read-only mode: a Plan conversation. Swaps every CLI's write toolset/sandbox
-    // for its read-only one (Claude read tools + no bypass, Codex `-s read-only`,
-    // Copilot deny-write/shell, opencode its `OPENCODE_PERMISSION` pin), so the turn
-    // can explore but never write, even in the live repo (for opencode, unless the
-    // repo's own opencode config re-enables a tool; see `opencode_session_env`).
+    // for its read-only one (Claude read tools + no bypass, Codex `-s read-only` or, in a
+    // container, a read-only mount, Copilot deny-write/shell, opencode its
+    // `OPENCODE_PERMISSION` pin), so the turn can explore but never write, even in the live
+    // repo (for opencode, unless the repo's own opencode config re-enables a tool; see
+    // `opencode_session_env`).
     // An Antigravity turn runs from an empty GitDesktop folder with read access to the
     // repository by path.
     read_only: bool,
@@ -7496,6 +7518,15 @@ pub(crate) async fn agent_session(
     if let Some(e) = crate::agy::phase_one_refusal(kind, container, !mcp_specs.is_empty()) {
         return Err(e);
     }
+    // Ahead of every branch below, since each one hands the prompt on. So a turn that is refused
+    // further down has already put its files there.
+    let folder = crate::live::launch::attached_folder(&app, &session_id)?;
+    let files = limits.attached.clone();
+    let show = move || crate::live::launch::attached::show(kind, &folder, &files);
+    let attached = tauri::async_runtime::spawn_blocking(show)
+        .await
+        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
+    let user_prompt = attached.told(kind, container, user_prompt);
     if kind == AgentKind::Antigravity {
         return Box::pin(agy_host_session(
             app,
@@ -7508,6 +7539,7 @@ pub(crate) async fn agent_session(
             resume,
             read_only,
             native_session_id,
+            &attached,
             on_event,
         ))
         .await;
@@ -7521,7 +7553,8 @@ pub(crate) async fn agent_session(
                 kind.label()
             ))
         })?;
-        // Ahead of both arms: a refused turn writes nothing and starts no new conversation.
+        // Ahead of both arms: a refused turn starts no new conversation and writes nothing but its
+        // files' copy.
         refuse_repo_programs(&worktree_path)?;
         match opencode_cli(&binary).await? {
             (crate::opencode2::Cli::V2(version), identity) => {
@@ -7535,6 +7568,7 @@ pub(crate) async fn agent_session(
                     effort,
                     system_prompt,
                     user_prompt,
+                    &attached,
                     worktree_path,
                     session_id,
                     resume,
@@ -7761,6 +7795,7 @@ pub(crate) async fn agent_session(
         AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
     };
     let inner = limits.apply(kind, container, inner);
+    let inner = attached.add_to(kind, container, inner);
 
     // Container isolation: wrap the same invocation in an ephemeral,
     // worktree-confined container. The agent CLI lives in the image, so we don't
@@ -7898,6 +7933,7 @@ pub(crate) async fn agent_session(
                 effort,
                 &system_prompt,
                 stdin_text,
+                &attached,
                 worktree_path,
                 workspace,
                 session_id,
@@ -7910,6 +7946,9 @@ pub(crate) async fn agent_session(
             ))
             .await;
         }
+        let workspace = workspace.with_attachments(attached.folder());
+        let held = is_held_by_the_mount(kind, container, read_only);
+        let workspace = workspace.mounted_read_only(held);
         let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;
         let home = seeded_home(kind, home)?;
         // A stop seen here keeps the tools from being written, and one during their write is
@@ -8175,6 +8214,7 @@ async fn opencode2_review(
                 crate::opencode2::MatchCase::Sensitive
             },
             diff_only_proven,
+            attached: &[],
         };
         let notify: &Notify = &cancel;
         let variant = || {
@@ -8256,6 +8296,7 @@ async fn opencode2_host_session(
     effort: String,
     system_prompt: String,
     user_prompt: String,
+    attached: &Attached,
     worktree_path: String,
     session_id: String,
     resume: bool,
@@ -8283,6 +8324,7 @@ async fn opencode2_host_session(
     };
     let servers: Vec<&str> = mcp_specs.iter().map(|s| s.name.as_str()).collect();
     let inherited_content = opencode2_inherited_content(mcp_config_path.as_deref());
+    let files = attached.add_to(AgentKind::Opencode, false, Vec::new());
     let inputs = Opencode2Inputs {
         turn: Opencode2Turn::Session {
             pin,
@@ -8301,6 +8343,7 @@ async fn opencode2_host_session(
             crate::opencode2::MatchCase::Sensitive
         },
         diff_only_proven: false,
+        attached: &files,
     };
     let notify: &Notify = &cancel;
     let variant = || {
@@ -8384,6 +8427,7 @@ async fn opencode2_container_session(
     effort: String,
     system_prompt: &str,
     stdin_text: String,
+    attached: &Attached,
     worktree_path: String,
     workspace: crate::agent_sandbox::Workspace,
     session_id: String,
@@ -8516,6 +8560,9 @@ async fn opencode2_container_session(
             return Ok(None);
         }
     }
+    // After the sign-in import, whose container gets nothing of the conversation's files.
+    let workspace = workspace.with_attachments(attached.folder());
+    let files = attached.add_to(AgentKind::Opencode, true, Vec::new());
     // The mounted path of the file written above.
     let config_path = crate::agent_sandbox::container_mcp_config("opencode")
         .map(|(_, path)| path)
@@ -8537,6 +8584,7 @@ async fn opencode2_container_session(
         inherited_content: None,
         case: crate::opencode2::MatchCase::Sensitive,
         diff_only_proven: false,
+        attached: &files,
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
@@ -8712,6 +8760,7 @@ async fn agy_review(
             &prompt,
             None,
             crate::agy::git_entry_on_disk,
+            None,
         )?;
         if turn_cancel_fired(&cancel) {
             return Ok(None);
@@ -8785,6 +8834,8 @@ fn agy_spawn_setup(
     prompt: &str,
     git_global: Option<PathBuf>,
     probe: crate::agy::GitEntryProbe,
+    // The folder with the conversation's attached files, for a write run.
+    attached: Option<&Path>,
 ) -> AppResult<AgySpawn> {
     let not_unicode = || {
         AppError::Io(std::io::Error::other(format!(
@@ -8797,7 +8848,7 @@ fn agy_spawn_setup(
     }
     let home = crate::agy::agy_home_dir(base);
     std::fs::create_dir_all(&home)?;
-    let run = crate::agy::agy_prepare_run(base, access, worktree, probe)?;
+    let run = crate::agy::agy_prepare_run_with(base, access, worktree, attached, probe)?;
     let cwd = run.cwd().to_str().ok_or_else(not_unicode)?.to_string();
     let env = crate::agy::agy_env(&home, git_global);
     let args = crate::agy::agy_args(&run, model, resume_id)?;
@@ -8880,6 +8931,7 @@ async fn agy_host_session(
     resume: bool,
     read_only: bool,
     native_session_id: Option<String>,
+    attached: &Attached,
     on_event: SharedSink,
 ) -> AppResult<Option<ReviewEvent>> {
     use tauri::Manager;
@@ -8948,6 +9000,7 @@ async fn agy_host_session(
         &prompt,
         crate::agy::real_git_global(),
         crate::agy::git_entry_on_disk,
+        attached.folder(),
     )?;
     if fresh_start {
         if turn_cancel_fired(&cancel) {
@@ -9000,6 +9053,7 @@ fn agy_turn_setup(
     prompt: &str,
     git_global: Vec<PathBuf>,
     probe: crate::agy::GitEntryProbe,
+    attached: Option<&Path>,
 ) -> AppResult<AgySpawn> {
     let base = crate::agy::agy_session_dir(root, session_id)?;
     let (access, worktree, git_global) = if read_only {
@@ -9012,7 +9066,7 @@ fn agy_turn_setup(
         )
     };
     agy_spawn_setup(
-        &base, access, worktree, model, resume_id, prompt, git_global, probe,
+        &base, access, worktree, model, resume_id, prompt, git_global, probe, attached,
     )
 }
 
@@ -10982,6 +11036,7 @@ mod tests {
                 "S\n\nU",
                 None,
                 crate::agy::no_git_entry,
+                None,
             )
             .unwrap_or_else(|e| panic!("{access:?}: {e}"));
 
@@ -11044,6 +11099,7 @@ mod tests {
             "p",
             None,
             crate::agy::no_git_entry,
+            None,
         ) {
             Err(AppError::Io(_)) => {}
             Err(other) => panic!("not an Io refusal: {other}"),
@@ -11641,6 +11697,7 @@ mod tests {
             "hello",
             vec![git_config],
             crate::agy::no_git_entry,
+            None,
         );
         let turn = match turn {
             Ok(turn) => turn,
@@ -11696,6 +11753,7 @@ mod tests {
             "hello",
             vec![g.clone()],
             crate::agy::no_git_entry,
+            None,
         );
         let turn = match turn {
             Ok(turn) => turn,
@@ -11734,6 +11792,42 @@ mod tests {
         );
     }
 
+    /// Antigravity refuses a read outside the worktree while it edits, unless a rule allows it.
+    #[test]
+    fn agy_write_turn_may_read_the_attached_files_only_while_there_are_some() {
+        let root = tempfile::tempdir().expect("root");
+        let worktree = tempfile::tempdir().expect("worktree");
+        let w = worktree.path().to_str().expect("a Unicode worktree");
+        let folder = root.path().join("Doe, Jo (ü)").join("agent-attached");
+        let settings = |read_only, attached: Option<&Path>| {
+            agy_turn_setup(
+                root.path(),
+                "sess-1",
+                w,
+                read_only,
+                "m",
+                None,
+                "p",
+                Vec::new(),
+                crate::agy::no_git_entry,
+                attached,
+            )
+            .unwrap_or_else(|e| panic!("the setup failed: {e}"));
+            let base = crate::agy::agy_session_dir(root.path(), "sess-1").expect("base");
+            std::fs::read_to_string(base.join("settings.json")).expect("settings")
+        };
+        let rule = serde_json::json!(format!("read_file({})", folder.display()));
+        let with_rule = format!(r#"{{"permissions":{{"allow":["command(*)",{rule}]}}}}"#);
+        assert_eq!(settings(false, Some(&folder)), with_rule);
+        let plain = r#"{"permissions":{"allow":["command(*)"]}}"#;
+        assert_eq!(
+            settings(false, None),
+            plain,
+            "a later turn without the folder"
+        );
+        assert_eq!(settings(true, Some(&folder)), settings(true, None));
+    }
+
     #[test]
     fn agy_write_turn_reaches_both_git_global_files_through_an_include_beside_its_settings() {
         use crate::agy::{agy_env, agy_home_dir, agy_session_dir, git_include_text};
@@ -11755,6 +11849,7 @@ mod tests {
             "p",
             files.clone(),
             crate::agy::no_git_entry,
+            None,
         )
         .unwrap_or_else(|e| panic!("the read-only setup failed: {e}"));
         assert_eq!(read.env, agy_env(&agy_home_dir(&base), None));
@@ -11770,6 +11865,7 @@ mod tests {
             "p",
             files.clone(),
             crate::agy::no_git_entry,
+            None,
         )
         .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
         assert_eq!(
@@ -11792,6 +11888,7 @@ mod tests {
             "p",
             files.clone(),
             crate::agy::no_git_entry,
+            None,
         )
         .unwrap_or_else(|e| panic!("the second write setup failed: {e}"));
         assert_eq!(
@@ -11820,6 +11917,7 @@ mod tests {
             "p",
             files,
             crate::agy::no_git_entry,
+            None,
         ) {
             Err(AppError::Io(_)) => {}
             Err(other) => panic!("not an Io refusal: {other}"),
@@ -11850,6 +11948,7 @@ mod tests {
                 "p",
                 Vec::new(),
                 crate::agy::no_git_entry,
+                None,
             )
             .unwrap_or_else(|e| panic!("read_only={read_only}: {e}"))
         };
@@ -11897,6 +11996,7 @@ mod tests {
             "p",
             Vec::new(),
             crate::agy::no_git_entry,
+            None,
         );
         assert!(
             matches!(got, Err(AppError::InvalidArgument(_))),
@@ -11925,6 +12025,7 @@ mod tests {
             "p",
             Vec::new(),
             crate::agy::git_entry_on_disk,
+            None,
         ) {
             Err(AppError::Command(m)) => assert!(m.contains("inside a Git repository"), "{m}"),
             other => panic!(
@@ -11951,6 +12052,7 @@ mod tests {
             "p",
             Vec::new(),
             crate::agy::git_entry_on_disk,
+            None,
         )
         .unwrap_or_else(|e| panic!("the write setup failed: {e}"));
         assert_eq!(turn.cwd, w);
@@ -11963,7 +12065,7 @@ mod tests {
     const AGY_RESUME_ID: &str =
         "let resume_id = if resume { native_session_id.as_deref() } else { None };";
     const AGY_NOTICE: &str = "if fresh_start { if turn_cancel_fired(&cancel) { return Ok(None); } EventSink::send(&on_event, ReviewEvent::Notice { code: NOTICE_SESSION_RESET, text: fresh_start_note(AgentKind::Antigravity), },); }";
-    const AGY_SETUP_ARGS: [&str; 9] = [
+    const AGY_SETUP_ARGS: [&str; 10] = [
         "&root",
         "&session_id",
         "&worktree_path",
@@ -11973,6 +12075,7 @@ mod tests {
         "&prompt",
         "crate::agy::real_git_global()",
         "crate::agy::git_entry_on_disk",
+        "attached.folder()",
     ];
     const AGY_SESSION_SPAWN_ARGS: [&str; 15] = [
         "cancel",
@@ -12235,7 +12338,7 @@ mod tests {
         );
     }
 
-    const AGY_SESSION_DISPATCH: &str = "if kind == AgentKind::Antigravity { return Box::pin(agy_host_session(app, cancel.notify.clone(), model, system_prompt, user_prompt, worktree_path, session_id, resume, read_only, native_session_id, on_event,)).await; }";
+    const AGY_SESSION_DISPATCH: &str = "if kind == AgentKind::Antigravity { return Box::pin(agy_host_session(app, cancel.notify.clone(), model, system_prompt, user_prompt, worktree_path, session_id, resume, read_only, native_session_id, &attached, on_event,)).await; }";
 
     fn agy_session_dispatch(scan: &crate::source_scan::Scan) -> Result<(), String> {
         use crate::source_scan::first_failing;
@@ -12635,7 +12738,7 @@ opencode/x-preview-f-free
         for (container, read_only, mode) in [
             (false, false, Some("workspace-write")),
             (false, true, Some("read-only")),
-            (true, true, Some("read-only")),
+            (true, true, None),
             (true, false, None),
         ] {
             for resume in [false, true] {
@@ -14550,6 +14653,7 @@ opencode/x-preview-f-free
             inherited_content: None,
             case: crate::opencode2::MatchCase::Sensitive,
             diff_only_proven: false,
+            attached: &[],
         }
     }
 
@@ -14573,6 +14677,38 @@ opencode/x-preview-f-free
             inherited_content: None,
             case: crate::opencode2::MatchCase::Sensitive,
             diff_only_proven: false,
+            attached: &[],
+        }
+    }
+
+    /// The read-back only lists the agents, so a file handed to it would be read for nothing.
+    #[tokio::test]
+    async fn opencode2_compose_hands_the_attached_files_to_the_run_alone() {
+        let files = ["--file", "/a/one", "--file", "/a/two.png"].map(String::from);
+        let listed =
+            |_: usize, doc: &str| ProbeAnswer::Stdout(readback_listing(doc, TRAILING_DENIES));
+        for (read_only, web) in [(true, false), (true, true), (false, false)] {
+            let row = format!("read_only: {read_only}, web: {web}");
+            let plain = session_inputs(read_only, web, &[], None, Some("ses_abc"));
+            let without = match compose_with(&plain, listed).await.0 {
+                Ok(TurnPlan::Run { run, .. }) => run.args,
+                other => panic!("{row}: {other:?}"),
+            };
+            let inputs = Opencode2Inputs {
+                attached: &files,
+                ..plain
+            };
+            let (result, probes) = compose_with(&inputs, listed).await;
+            let run = match result {
+                Ok(TurnPlan::Run { run, .. }) => run.args,
+                other => panic!("{row}: {other:?}"),
+            };
+            assert_eq!(run[without.len()..], files, "{row}: {run:?}");
+            assert!(!without.contains(&files[0]), "{row}: {without:?}");
+            assert_eq!(probes.len(), usize::from(read_only), "{row}");
+            for probe in probes {
+                assert_eq!(probe.args, crate::opencode2::READBACK_ARGS, "{row}");
+            }
         }
     }
 
@@ -22949,6 +23085,7 @@ mod session_core_tests {
         let limits = RunLimits {
             copilot_servers_off: Some(vec!["one".into(), "--allow-all".into()]),
             codex_temp: Some(PathBuf::from("temp-of-one")),
+            attached: vec![PathBuf::from("a.png")],
         };
         assert_eq!(
             limits.apply(AgentKind::Copilot, false, args(&["-p", "hi"])),
@@ -23466,6 +23603,317 @@ mod session_core_tests {
         flips(&check, &scan, &swapped, "the look after the check", LAST);
     }
 
+    /// What a turn does with its files, in the order that lets each branch have them.
+    #[test]
+    fn every_branch_of_a_turn_gets_its_attached_files() {
+        const SHOWN: &str = "this turn's files go into its conversation's folder";
+        const TOLD: &str = "the prompt names them ahead of every branch";
+        const HANDED: &str = "every branch of its own gets them";
+        const ADDED: &str = "the arguments right after the limits";
+        const MOUNTED: &str = "the container's mount between opencode's branch and the argv";
+        const FOLDER: &str =
+            "let folder = crate::live::launch::attached_folder(&app, &session_id)?;";
+        const FILES: &str = "let files = limits.attached.clone();";
+        const PUT: &str = "let attached = tauri::async_runtime::spawn_blocking(show)
+            .await
+            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;";
+        const TELL: &str = "let user_prompt = attached.told(kind, container, user_prompt);";
+        const ADD: &str = "let inner = attached.add_to(kind, container, inner);";
+        const LIMITS: &str = "let inner = limits.apply(kind, container, inner);";
+        const MOUNT: &str = "let workspace = workspace.with_attachments(attached.folder());";
+        const BRANCHES: [&str; 3] = [
+            "agy_host_session",
+            "opencode2_host_session",
+            "opencode2_container_session",
+        ];
+        let check = |scan: &Scan| {
+            let lets = |code: &str| scan.nodes().kind(Kind::Local).filter(|at| at.is(code));
+            let shown = scan
+                .calls("show")
+                .filter(|show| show.args_are(&["kind", "&folder", "&files"]));
+            let told = lets(TELL);
+            let handed = |name: &str| {
+                let calls = scan.calls(name);
+                let given = |call: &crate::source_scan::Node| {
+                    call.args().iter().any(|arg| arg.is("&attached"))
+                };
+                calls.len() == 1 && calls.iter().all(|call| given(&call))
+            };
+            let added = lets(LIMITS).first().and_then(|limits| limits.next());
+            let mount = lets(MOUNT);
+            let argv = scan.reach("build_run_args");
+            let after = scan.calls(BRANCHES[2]);
+            first_failing(&[
+                (
+                    shown.len() == 1 && [FOLDER, FILES, PUT].iter().all(|at| lets(at).len() == 1),
+                    SHOWN,
+                ),
+                (
+                    told.len() == 1
+                        && BRANCHES
+                            .iter()
+                            .all(|name| scan.ordered(&[&told, &scan.calls(name)])),
+                    TOLD,
+                ),
+                (BRANCHES.into_iter().all(handed), HANDED),
+                (added.is_some_and(|stmt| stmt.is(ADD)), ADDED),
+                (
+                    mount.len() == 1 && scan.ordered(&[&after, &mount, &argv]),
+                    MOUNTED,
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let moved = |stmt: &str, behind: &str| {
+            assert_eq!(text.matches(stmt).count(), 1, "{stmt}");
+            assert_eq!(text.matches(behind).count(), 1, "{behind}");
+            let without = text.replacen(stmt, "", 1);
+            without.replacen(behind, &format!("{behind}\n{stmt}"), 1)
+        };
+        let nothing = text.replacen("limits.attached.clone()", "Vec::new()", 1);
+        flips(&check, &scan, &nothing, "no files", SHOWN);
+        let answer = "Error::other(e.to_string())))??;";
+        assert_eq!(text.matches(answer).count(), 1);
+        let dropped = answer.replace("??;", "?.unwrap_or_default();");
+        let dropped = text.replacen(answer, &dropped, 1);
+        flips(&check, &scan, &dropped, "its answer thrown away", SHOWN);
+        flips(&check, &scan, &moved(TELL, LIMITS), "told late", TOLD);
+        for (nth, branch) in BRANCHES.into_iter().enumerate() {
+            let at = text
+                .match_indices("&attached,")
+                .nth(nth)
+                .expect("a branch")
+                .0;
+            let other = spliced(&text, at..at + 9, "&Attached::default()");
+            flips(&check, &scan, &other, branch, HANDED);
+        }
+        let first = text.replacen(ADD, "", 1);
+        let first = first.replacen(LIMITS, &format!("{ADD}\n{LIMITS}"), 1);
+        flips(&check, &scan, &first, "ahead of the limits", ADDED);
+        let argv = scan.reach("build_run_args").expect_one();
+        let argv = argv.stmt().expect("the argv's statement").src().to_string();
+        flips(&check, &scan, &moved(MOUNT, &argv), "mounted late", MOUNTED);
+    }
+
+    const EVERY_KIND: [AgentKind; 5] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Copilot,
+        AgentKind::Opencode,
+        AgentKind::Antigravity,
+    ];
+
+    const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+
+    #[test]
+    fn only_a_codex_that_reads_in_a_container_is_held_by_its_mount() {
+        for kind in EVERY_KIND {
+            for container in [false, true] {
+                for read_only in [false, true] {
+                    let held = is_held_by_the_mount(kind, container, read_only);
+                    let wanted = kind == AgentKind::Codex && container && read_only;
+                    assert_eq!(held, wanted, "{kind:?} {container} {read_only}");
+                }
+            }
+        }
+    }
+
+    /// The arguments `kind`'s own builder gives a first turn in a container.
+    fn in_a_container(kind: AgentKind, read_only: bool, temp: &Path) -> Vec<String> {
+        let dir = run_dir(true, "unused");
+        match kind {
+            AgentKind::Claude => {
+                claude_session_args("m", "s", "id", false, read_only, false, None, &[])
+            }
+            AgentKind::Codex => codex_session_args("m", false, true, None, "", read_only, false),
+            AgentKind::Copilot => {
+                copilot_session_args("m", "id", false, dir, "p", "", read_only, false, None)
+            }
+            AgentKind::Opencode => opencode_session_args("m", "", false, "", read_only, false, dir),
+            // It never runs in one, so these are its arguments here.
+            AgentKind::Antigravity => {
+                let (access, worktree) = match read_only {
+                    true => (crate::agy::AgyAccess::RepoRead, None),
+                    false => (crate::agy::AgyAccess::Write, Some(temp)),
+                };
+                let probe = crate::agy::no_git_entry;
+                let run = crate::agy::agy_prepare_run(temp, access, worktree, probe).unwrap();
+                crate::agy::agy_args(&run, "m", None).unwrap()
+            }
+        }
+    }
+
+    /// Whole argument lists: a run that only reads never gets the bypass without the read-only
+    /// mount, and nobody but Codex gets that mount.
+    #[test]
+    fn a_run_that_only_reads_is_never_let_loose_on_a_folder_it_can_write_to() {
+        use crate::agent_sandbox::{build_run_args, Workspace};
+        let temp = tempfile::tempdir().unwrap();
+        for path in ["/repos/wt", "/u/Doe, Jo/wt"] {
+            let git_file = match path.contains(',') {
+                true => ["-v", "/u/Doe, Jo/wt/.git:/workspace/.git:ro"],
+                false => [
+                    "--mount",
+                    "type=bind,source=/repos/wt/.git,target=/workspace/.git,readonly",
+                ],
+            };
+            for engine in ["docker", "podman"] {
+                for (kind, read_only) in
+                    EVERY_KIND.into_iter().flat_map(|k| [(k, false), (k, true)])
+                {
+                    let row = format!("{kind:?}, read_only {read_only}, {engine}, {path}");
+                    let inner = in_a_container(kind, read_only, temp.path());
+                    let name = match kind {
+                        AgentKind::Claude => "claude",
+                        AgentKind::Codex => "codex",
+                        AgentKind::Copilot => "copilot",
+                        AgentKind::Opencode => "opencode",
+                        AgentKind::Antigravity => "agy",
+                    };
+                    let over = |workspace: Workspace| {
+                        let home = Path::new("/home/s1");
+                        let image = "image:latest";
+                        build_run_args(
+                            engine,
+                            name,
+                            &workspace,
+                            home,
+                            "n",
+                            image,
+                            None,
+                            None,
+                            &[],
+                            &inner,
+                        )
+                    };
+                    let held = is_held_by_the_mount(kind, true, read_only);
+                    let list = over(Workspace::at(path).mounted_read_only(held));
+                    let mounted = format!("{path}:/workspace");
+                    let sealed = format!("{mounted}:ro");
+                    if read_only && list.iter().any(|arg| arg == BYPASS) {
+                        assert!(list.contains(&sealed), "{row}: {list:?}");
+                    }
+                    if kind != AgentKind::Codex {
+                        assert_eq!(list, over(Workspace::at(path)), "{row}");
+                        assert!(list.contains(&mounted), "{row}: {list:?}");
+                        continue;
+                    }
+                    let mut wanted = vec!["run", "--rm", "-i", "--name", "n"];
+                    if cfg!(target_os = "linux") && engine == "podman" {
+                        wanted.push("--userns=keep-id");
+                    }
+                    wanted.extend(["--user", "node", "-w", "/workspace", "-v"]);
+                    wanted.push(if read_only { &sealed } else { &mounted });
+                    wanted.extend(git_file);
+                    wanted.extend(["-v", "/home/s1:/home/node/.codex", "--cap-drop", "ALL"]);
+                    wanted.extend(["--security-opt", "no-new-privileges", "--memory", "4g"]);
+                    wanted.extend(["--pids-limit", "1024", "image:latest", "codex", "exec"]);
+                    if read_only {
+                        wanted.extend(["-c", "features.hooks=false"]);
+                    }
+                    wanted.extend([BYPASS, "--skip-git-repo-check", "--json", "-m", "m", "-"]);
+                    assert_eq!(list, wanted, "{row}");
+                }
+            }
+        }
+    }
+
+    /// The flag asks the same function (`codex_session_args`), so the two can't come apart.
+    #[test]
+    fn a_containers_folder_is_mounted_as_its_run_is_held() {
+        const ASKED: &str = "one answer, for this agent, place and level";
+        const MOUNTED: &str = "the answer in the mount, ahead of the argv";
+        const ASK: &str = "let held = is_held_by_the_mount(kind, container, read_only);";
+        const MOUNT: &str = "let workspace = workspace.mounted_read_only(held);";
+        let check = |scan: &Scan| {
+            let lets = |code: &str| scan.nodes().kind(Kind::Local).filter(|at| at.is(code));
+            let (asked, mount) = (lets(ASK), lets(MOUNT));
+            let argv = scan.reach("build_run_args");
+            first_failing(&[
+                (
+                    asked.len() == 1 && scan.calls("is_held_by_the_mount").len() == 1,
+                    ASKED,
+                ),
+                (
+                    mount.len() == 1
+                        && scan.methods("mounted_read_only").len() == 1
+                        && asked
+                            .first()
+                            .and_then(|at| at.next())
+                            .is_some_and(|at| at.is(MOUNT))
+                        && scan.ordered(&[&mount, &argv]),
+                    MOUNTED,
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        for answer in [
+            "false",
+            "is_held_by_the_mount(kind, container, false)",
+            "is_held_by_the_mount(kind, false, read_only)",
+        ] {
+            let other = text.replacen(ASK, &format!("let held = {answer};"), 1);
+            assert_ne!(other, text);
+            flips(&check, &scan, &other, answer, ASKED);
+        }
+        let unheld = text.replacen("mounted_read_only(held)", "mounted_read_only(false)", 1);
+        flips(&check, &scan, &unheld, "mounted for writing", MOUNTED);
+        let argv = scan.reach("build_run_args").expect_one();
+        let argv = argv.stmt().expect("the argv's statement").src().to_string();
+        let both = text.replacen(ASK, "", 1).replacen(MOUNT, "", 1);
+        let late = both.replacen(&argv, &format!("{argv}\n{ASK}\n{MOUNT}"), 1);
+        flips(&check, &scan, &late, "mounted late", MOUNTED);
+    }
+
+    /// The read-back's own arguments are `opencode2_compose`'s, which a test runs.
+    #[test]
+    fn an_opencode_2_run_gets_the_attached_files_and_its_sign_in_import_none() {
+        const HANDED: &str = "the run gets this turn's files, by their paths where it runs";
+        const MOUNTED: &str = "the mount between the sign-in import and the run's plan";
+        const MOUNT: &str = "let workspace = workspace.with_attachments(attached.folder());";
+        for (name, container) in [
+            ("opencode2_host_session", false),
+            ("opencode2_container_session", true),
+        ] {
+            let files = format!(
+                "let files = attached.add_to(AgentKind::Opencode, {container}, Vec::new());"
+            );
+            let check = |scan: &Scan| {
+                let lets = scan.nodes().kind(Kind::Local);
+                let is_let = |code: &str| lets.iter().filter(|at| at.is(code)).count() == 1;
+                let inputs = lets.iter().find(|at| at.text().starts_with("let inputs ="));
+                let given = inputs.is_some_and(|at| at.text().contains("attached : & files ,"));
+                let mount = scan.nodes().kind(Kind::Local).filter(|at| at.is(MOUNT));
+                let import = scan.calls("auth_import_run_args");
+                let between = [&import, &mount, &scan.calls("opencode2_compose")];
+                let mounted = match container {
+                    true => mount.len() == 1 && scan.ordered(&between),
+                    false => mount.is_empty(),
+                };
+                first_failing(&[(is_let(&files) && given, HANDED), (mounted, MOUNTED)])
+            };
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let text = open_text(&scan);
+            let none = text.replacen("attached: &files", "attached: &[]", 1);
+            flips(&check, &scan, &none, "no files", HANDED);
+            let elsewhere = files.replacen(&container.to_string(), &(!container).to_string(), 1);
+            let elsewhere = text.replacen(&files, &elsewhere, 1);
+            flips(&check, &scan, &elsewhere, "the other place's paths", HANDED);
+            if container {
+                let early = text.replacen(MOUNT, "", 1);
+                let fresh = "let fresh =";
+                assert_eq!(early.matches(fresh).count(), 1);
+                let early = early.replacen(fresh, &format!("{MOUNT}\n{fresh}"), 1);
+                flips(&check, &scan, &early, "in the import too", MOUNTED);
+            }
+        }
+    }
+
     /// The arguments are the CLI's own in both, so only the core tells the two apart.
     #[test]
     fn a_containers_run_is_told_apart_from_the_hosts() {
@@ -23964,9 +24412,18 @@ mod session_core_tests {
                     assert!(copies(false, fresh), "{row}, fresh: {fresh}");
                 }
             }
-            if !from_a_host_that_exports {
-                let compared = || -> bool { panic!("{id:?}: the files' times don't count") };
-                assert!(!opencode2_copies(true, false, &stored, compared));
+            // Only a used home of a 1.x conversation, on a computer with opencode 2, is decided by
+            // the files' times.
+            for (host_exports, fresh) in
+                [(true, false), (true, true), (false, true), (false, false)]
+            {
+                if from_a_host_that_exports && host_exports && !fresh {
+                    continue;
+                }
+                let row = format!("{id:?}, exports: {host_exports}, fresh: {fresh}");
+                let compared = || -> bool { panic!("{row}: the files' times don't count") };
+                let copies = opencode2_copies(host_exports, fresh, &stored, compared);
+                assert_eq!(copies, !host_exports, "{row}");
             }
         }
     }

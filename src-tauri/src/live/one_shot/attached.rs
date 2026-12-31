@@ -1,0 +1,844 @@
+//! What a CLI that runs one turn at a time gets of its conversation's attached files: a folder of
+//! its own with the files its turns were sent, and for each file of this turn an argument or a
+//! line in the prompt.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::agent::AgentKind;
+use crate::agent_sandbox::ATTACHMENTS;
+use crate::error::{AppError, AppResult};
+use crate::fsops::remove_entry;
+
+const UNCLEARED: &str = "GitDesktop couldn't clear the folder with this session's attached files, so the turn didn't start. Check that its data folder can be written to, then try again.";
+const NOT_COPIED: &str = "GitDesktop couldn't copy an attached file for the agent, so the turn didn't start. Check that its data folder can be written to, then try again.";
+const UNREAD: &str = "An attached file couldn't be read.";
+
+/// What a CLI reads as a picture or a PDF by the ending alone, so only the bytes give a file one
+/// of these. They never give `svg`, which opencode would send as a picture: an SVG goes without
+/// an ending.
+const CLAIMED: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "pdf"];
+
+/// How many files of a turn go as arguments, of those that can. opencode refuses a run with more
+/// `--file` (measured on 2.6.7), and Windows starts none whose command line grows too long.
+const ARGUMENTS: usize = 100;
+
+/// The id a file is kept under: `id`, then `-` and the name's ending in lower case, when that is
+/// one to ten ASCII letters or digits. It always passes `sessions::validate_id`.
+pub(crate) fn id_for(id: String, name: &str) -> String {
+    let ending = Path::new(name).extension().and_then(|end| end.to_str());
+    let ending = ending.unwrap_or_default().to_ascii_lowercase();
+    match is_ending(&ending) {
+        true => format!("{id}-{ending}"),
+        false => id,
+    }
+}
+
+fn is_ending(text: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=10).contains(&text.len()) && text.bytes().all(plain)
+}
+
+/// Whether `id` is one of `id_for`'s over a new id.
+fn is_id(id: &str) -> bool {
+    let (own, ending) = match id.split_once('-') {
+        Some((own, ending)) => (own, Some(ending)),
+        None => (id, None),
+    };
+    let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    own.len() == 32 && own.bytes().all(hex) && ending.is_none_or(is_ending)
+}
+
+/// Whether `name` is one that `show` gives.
+fn is_ours(name: &str) -> bool {
+    match name.split_once('.') {
+        Some((id, ending)) => is_id(id) && is_ending(ending),
+        None => is_id(name),
+    }
+}
+
+/// What a run gets of its conversation's files.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Attached {
+    folder: Option<PathBuf>,
+    files: Vec<Placed>,
+}
+
+/// One file of this turn, by both of its paths.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Placed {
+    /// On this computer.
+    pub(crate) here: PathBuf,
+    /// In a container: `agent_sandbox::ATTACHMENTS`, then the same name.
+    pub(crate) inside: String,
+    pub(crate) kind: Kind,
+}
+
+/// What the first bytes say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Kind {
+    Picture,
+    Pdf,
+    Other,
+}
+
+/// The kind, and the ending that is sure.
+fn kind_of(head: &[u8]) -> (Kind, Option<&'static str>) {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        (Kind::Picture, Some("png"))
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        (Kind::Picture, Some("jpg"))
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        (Kind::Picture, Some("gif"))
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+        (Kind::Picture, Some("webp"))
+    } else if head.starts_with(b"%PDF-") {
+        (Kind::Pdf, Some("pdf"))
+    } else {
+        (Kind::Other, None)
+    }
+}
+
+/// The name `agent` opens the stored `file` by, and what it is. `None` = it can't be read, or its
+/// id isn't ours. A CLI reads the kind from the ending, and opencode's table calls `.ts` a video,
+/// so opencode gets only an ending that the bytes confirm.
+fn name_for(agent: AgentKind, file: &Path) -> Option<(String, Kind)> {
+    let id = file.file_name()?.to_str().filter(|id| is_id(id))?;
+    let mut head = Vec::with_capacity(12);
+    let mut start = std::fs::File::open(file).ok()?.take(12);
+    start.read_to_end(&mut head).ok()?;
+    let (kind, sure) = kind_of(&head);
+    let own = id.split_once('-').map(|(_, ending)| ending);
+    let own = own.filter(|own| agent != AgentKind::Opencode && !CLAIMED.contains(own));
+    let name = match sure.or(own) {
+        Some(ending) => format!("{id}.{ending}"),
+        None => id.to_string(),
+    };
+    Some((name, kind))
+}
+
+/// Whether `show` failed for a file: it can't be read, or can't be copied. That fails every later
+/// message that brings the file, and none without one. A folder that can't be cleared fails them
+/// all.
+pub(crate) fn is_about_a_file(error: &AppError) -> bool {
+    matches!(error, AppError::Command(why) if why == UNREAD || why.starts_with(NOT_COPIED))
+}
+
+/// Clears `folder` of what isn't ours, then puts `files` (paths in the session's own store) into
+/// it under the names `agent` opens them by. Files of earlier turns stay. It makes no folder for
+/// no files, removes none, and blocks.
+pub(crate) fn show(agent: AgentKind, folder: &Path, files: &[PathBuf]) -> AppResult<Attached> {
+    show_with(agent, folder, files, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn show_with(
+    agent: AgentKind,
+    folder: &Path,
+    files: &[PathBuf],
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> AppResult<Attached> {
+    let refused = |why: &str, e: std::io::Error| AppError::Command(format!("{why} ({e})"));
+    let earlier = clear(folder).map_err(|e| refused(UNCLEARED, e))?;
+    // Every file is read before the first one is put down.
+    let named = files.iter().map(|file| name_for(agent, file));
+    let named: Option<Vec<_>> = named.collect();
+    let named = named.ok_or_else(|| AppError::Command(UNREAD.into()))?;
+    if !named.is_empty() {
+        std::fs::create_dir_all(folder).map_err(|e| refused(NOT_COPIED, e))?;
+    }
+    let mut placed = Vec::with_capacity(named.len());
+    for (file, (name, kind)) in files.iter().zip(named) {
+        let here = folder.join(&name);
+        put(file, &here, &link).map_err(|e| refused(NOT_COPIED, e))?;
+        placed.push(Placed {
+            here,
+            inside: format!("{ATTACHMENTS}/{name}"),
+            kind,
+        });
+    }
+    Ok(Attached {
+        folder: (earlier || !placed.is_empty()).then(|| folder.to_path_buf()),
+        files: placed,
+    })
+}
+
+/// Removes what stands in `folder`'s place or in it and isn't a plain file with one of our names,
+/// and answers whether a file is left. An agent on this computer can write there, and Copilot
+/// loads agents and skills from a folder it is given.
+fn clear(folder: &Path) -> std::io::Result<bool> {
+    match folder.symlink_metadata() {
+        Ok(there) if there.is_dir() => {}
+        Ok(_) => return remove_entry(folder).map(|()| false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    // By its plain path Windows can't remove a file named after a device, such as `nul`, or one
+    // whose name ends in a dot or a space.
+    let folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    let mut left = false;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let ours = entry.file_name().to_str().is_some_and(is_ours);
+        if ours && entry.path().symlink_metadata()?.is_file() {
+            left = true;
+        } else {
+            remove_entry(&entry.path())?;
+        }
+    }
+    Ok(left)
+}
+
+/// A link takes no room for a second file. A drive that has none gets a copy, which never writes
+/// into a file that is there: that can be a second name of the stored one.
+fn put(
+    from: &Path,
+    to: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match to.symlink_metadata() {
+        Ok(there) if there.len() == from.metadata()?.len() => return Ok(()),
+        Ok(_) => remove_entry(to)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if link(from, to).is_ok() {
+        return Ok(());
+    }
+    let mut stored = std::fs::File::open(from)?;
+    let mut copy = std::fs::File::create_new(to)?;
+    let copied = std::io::copy(&mut stored, &mut copy);
+    drop(copy);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(to);
+    }
+    copied.map(|_| ())
+}
+
+/// Removes from `folder` what `show` put there for `files`, by the same names, and nothing else.
+/// For a message that never got to the agent. Best effort, and it blocks.
+pub(crate) fn take_back(agent: AgentKind, folder: &Path, files: &[PathBuf]) {
+    for (name, _) in files.iter().filter_map(|file| name_for(agent, file)) {
+        let _ = remove_entry(&folder.join(name));
+    }
+}
+
+impl Placed {
+    /// Its path where the agent runs.
+    fn path(&self, container: bool) -> String {
+        match container {
+            true => self.inside.clone(),
+            false => self.here.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// Whether an argument can tell `kind` of it. Codex splits the value of `--image` at commas.
+    fn fits_an_argument(&self, kind: AgentKind, container: bool) -> bool {
+        match kind {
+            AgentKind::Codex => self.kind == Kind::Picture && !self.path(container).contains(','),
+            AgentKind::Copilot => self.kind != Kind::Other,
+            AgentKind::Opencode => true,
+            AgentKind::Claude | AgentKind::Antigravity => false,
+        }
+    }
+}
+
+impl Attached {
+    /// This turn's files, in the message's order.
+    pub(crate) fn files(&self) -> &[Placed] {
+        &self.files
+    }
+
+    /// The folder on this computer; `None` while it is missing or empty.
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// This turn's files, each with whether an argument tells `kind` of it. A line in the prompt
+    /// tells it of the others.
+    fn by_argument(
+        &self,
+        kind: AgentKind,
+        container: bool,
+    ) -> impl Iterator<Item = (&Placed, bool)> {
+        let mut arguments = 0;
+        self.files().iter().map(move |file| {
+            let by_it = arguments < ARGUMENTS && file.fits_an_argument(kind, container);
+            arguments += usize::from(by_it);
+            (file, by_it)
+        })
+    }
+
+    /// `args` with what tells this CLI about the files. Copilot, and Claude at Plan, refuse a read
+    /// outside the folders they are given, so they get this one in a later turn without a file too.
+    pub(crate) fn add_to(
+        &self,
+        kind: AgentKind,
+        container: bool,
+        mut args: Vec<String>,
+    ) -> Vec<String> {
+        let folder = self.folder().map(|here| match container {
+            true => ATTACHMENTS.to_string(),
+            false => here.to_string_lossy().into_owned(),
+        });
+        let files = self.by_argument(kind, container);
+        let files = files.filter(|(_, by_it)| *by_it);
+        let paths = files.map(|(file, _)| file.path(container));
+        let after = |flag: &str, path: String| [flag.to_string(), path];
+        match kind {
+            // One argument each and ahead of the rest: the flag takes several values, so it would
+            // swallow the `-` at the end.
+            AgentKind::Codex => {
+                let exec = args.iter().position(|arg| arg == "exec");
+                let at = exec.map_or(0, |at| at + 1);
+                args.splice(at..at, paths.map(|path| format!("--image={path}")));
+            }
+            AgentKind::Claude => {
+                args.extend(folder.into_iter().flat_map(|path| after("--add-dir", path)));
+            }
+            AgentKind::Copilot => {
+                args.extend(folder.into_iter().flat_map(|path| after("--add-dir", path)));
+                args.extend(paths.flat_map(|path| after("--attachment", path)));
+            }
+            AgentKind::Opencode => args.extend(paths.flat_map(|path| after("--file", path))),
+            AgentKind::Antigravity => {}
+        }
+        args
+    }
+
+    /// `prompt` with one line for each file of this turn that no argument carries.
+    pub(crate) fn told(&self, kind: AgentKind, container: bool, mut prompt: String) -> String {
+        for (file, by_it) in self.by_argument(kind, container) {
+            if !by_it {
+                prompt.push_str(&format!(
+                    "\n\nAttached file, which you may open although it is outside the repository: {}",
+                    file.path(container)
+                ));
+            }
+        }
+        prompt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = "0123456789abcdef0123456789abcdef";
+    const TWO: &str = "fedcba9876543210fedcba9876543210";
+    const THREE: &str = "00112233445566778899aabbccddeeff";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and more";
+    const PDF: &[u8] = b"%PDF-1.7 and more";
+
+    const EVERY_AGENT: [AgentKind; 5] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Copilot,
+        AgentKind::Opencode,
+        AgentKind::Antigravity,
+    ];
+
+    /// A session's store and the place of its agent's folder.
+    struct Room(tempfile::TempDir);
+
+    impl Room {
+        fn new() -> Self {
+            let room = Self(tempfile::tempdir().unwrap());
+            std::fs::create_dir(room.0.path().join("store")).unwrap();
+            room
+        }
+
+        fn folder(&self) -> PathBuf {
+            self.0.path().join("agent")
+        }
+
+        fn stored(&self, id: &str, bytes: &[u8]) -> PathBuf {
+            let file = self.0.path().join("store").join(id);
+            std::fs::write(&file, bytes).unwrap();
+            file
+        }
+
+        fn show(&self, agent: AgentKind, files: &[PathBuf]) -> Attached {
+            show(agent, &self.folder(), files).unwrap()
+        }
+
+        /// The name `agent` opens `bytes` by when they are kept under `ONE` and then `ending`.
+        fn name(&self, agent: AgentKind, ending: &str, bytes: &[u8]) -> String {
+            let file = self.stored(&format!("{ONE}{ending}"), bytes);
+            let shown = self.show(agent, &[file]);
+            let name = shown.files()[0].here.file_name().unwrap();
+            name.to_str().unwrap().replacen(ONE, "n", 1)
+        }
+
+        fn listing(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(self.folder()).unwrap();
+            let name = |entry: std::io::Result<std::fs::DirEntry>| entry.unwrap().file_name();
+            let mut names: Vec<String> = entries
+                .map(|entry| name(entry).into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Links `at` to the folder `target`, on Windows as a junction, which needs no rights.
+    fn link_to_folder(target: &Path, at: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(at, target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    #[test]
+    fn an_id_takes_only_a_plain_ending_from_the_name() {
+        let long = format!("{}.txt", "x".repeat(200));
+        for (name, id) in [
+            ("a.CSV", "n-csv"),
+            ("x.tar.gz", "n-gz"),
+            ("con.txt", "n-txt"),
+            ("-rf.sh", "n-sh"),
+            ("a: b, \"c\".md", "n-md"),
+            (&long, "n-txt"),
+            ("x.abcdefghij", "n-abcdefghij"),
+            ("notes", "n"),
+            (".env", "n"),
+            ("a.", "n"),
+            ("../..", "n"),
+            ("x.p\"y", "n"),
+            ("x.a,b", "n"),
+            ("x.csv\n## y", "n"),
+            ("x.ü", "n"),
+            ("x.abcdefghijk", "n"),
+            ("", "n"),
+        ] {
+            let made = id_for("n".into(), name);
+            assert_eq!(made, id, "{name:?}");
+            crate::sessions::validate_id(&made).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_first_bytes_ahead_of_its_own_ending() {
+        let room = Room::new();
+        for (ending, bytes, name) in [
+            ("-txt", PNG, "n-txt.png"),
+            ("", b"\xff\xd8\xff\xe0 and more".as_slice(), "n.jpg"),
+            ("-txt", b"GIF87a and more", "n-txt.gif"),
+            ("-png", b"GIF89a and more", "n-png.gif"),
+            ("-txt", b"RIFF\0\0\0\0WEBPVP8 ", "n-txt.webp"),
+            ("-txt", PDF, "n-txt.pdf"),
+            ("-png", b"a text", "n-png"),
+            ("-svg", b"<svg></svg>", "n-svg"),
+            ("-pdf", b"a text", "n-pdf"),
+            ("-csv", b"a,b", "n-csv.csv"),
+            ("-ts", b"let a;", "n-ts.ts"),
+            ("", b"a text", "n"),
+            ("", b"", "n"),
+            ("-csv", b"", "n-csv.csv"),
+            ("-wav", b"RIFF\0\0\0\0WAVEfmt ", "n-wav.wav"),
+        ] {
+            for agent in EVERY_AGENT {
+                if agent != AgentKind::Opencode {
+                    assert_eq!(room.name(agent, ending, bytes), name, "{agent:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_gets_no_ending_that_the_bytes_dont_confirm() {
+        let room = Room::new();
+        for (ending, bytes, name) in [
+            ("-ts", b"let a;".as_slice(), "n-ts"),
+            ("-rs", b"fn a() {}", "n-rs"),
+            ("", b"a text", "n"),
+            ("-txt", PNG, "n-txt.png"),
+            ("-txt", PDF, "n-txt.pdf"),
+        ] {
+            assert_eq!(room.name(AgentKind::Opencode, ending, bytes), name);
+        }
+    }
+
+    #[test]
+    fn the_folder_holds_only_what_was_sent_and_keeps_it() {
+        let room = Room::new();
+        assert_eq!(room.show(AgentKind::Claude, &[]), Attached::default());
+        assert!(!room.folder().exists(), "no file, no folder");
+
+        let sent = room.stored(&format!("{ONE}-txt"), b"sent");
+        room.stored(&format!("{TWO}-txt"), b"still in the queue");
+        let shown = room.show(AgentKind::Claude, &[sent]);
+        let name = format!("{ONE}-txt.txt");
+        assert_eq!(room.listing(), std::slice::from_ref(&name));
+        assert_eq!(shown.folder(), Some(room.folder().as_path()));
+        assert_eq!(std::fs::read(room.folder().join(&name)).unwrap(), b"sent");
+
+        let later = room.show(AgentKind::Claude, &[]);
+        assert_eq!(later.folder(), Some(room.folder().as_path()));
+        assert_eq!(later.files(), []);
+        assert_eq!(room.listing(), [name]);
+    }
+
+    #[test]
+    fn a_file_that_isnt_ours_or_isnt_there_is_refused_and_nothing_is_written() {
+        let room = Room::new();
+        let good = room.stored(ONE, b"good");
+        let store = good.parent().unwrap();
+        let short = &ONE[1..];
+        for bad in [
+            store.join(TWO),
+            store.join(".."),
+            room.stored("notes.txt", b"x"),
+            room.stored(short, b"x"),
+            room.stored(&format!("{ONE}-a-b"), b"x"),
+        ] {
+            let refused = show(
+                AgentKind::Codex,
+                &room.folder(),
+                &[good.clone(), bad.clone()],
+            );
+            assert!(refused.as_ref().is_err_and(is_about_a_file));
+            let why = refused.map_err(|error| error.to_string());
+            assert_eq!(why, Err(UNREAD.to_string()), "{}", bad.display());
+            assert!(!room.folder().exists(), "{}", bad.display());
+        }
+    }
+
+    #[test]
+    fn only_plain_files_with_our_names_are_left_when_a_cli_starts() {
+        let room = Room::new();
+        let sent = room.stored(&format!("{ONE}-txt"), b"sent");
+        room.show(AgentKind::Copilot, &[sent]);
+        let folder = room.folder();
+        let outside = room.0.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        let plant = || {
+            std::fs::write(folder.join("CLAUDE.md"), "x").unwrap();
+            std::fs::create_dir_all(folder.join(".github/agents")).unwrap();
+            std::fs::write(folder.join(".github/copilot-instructions.md"), "x").unwrap();
+            std::fs::write(folder.join(".github/agents/x.md"), "x").unwrap();
+            std::fs::create_dir(folder.join(format!("{TWO}.md"))).unwrap();
+            std::fs::write(folder.join(format!("{TWO}.md/SKILL.md")), "x").unwrap();
+            link_to_folder(&outside, &folder.join(THREE));
+            #[cfg(unix)]
+            {
+                let link = folder.join(format!("{THREE}-txt.txt"));
+                std::os::unix::fs::symlink(outside.join("kept"), link).unwrap();
+            }
+        };
+        plant();
+        let shown = room.show(AgentKind::Copilot, &[]);
+        assert_eq!(room.listing(), [format!("{ONE}-txt.txt")]);
+        assert_eq!(shown.folder(), Some(folder.as_path()));
+
+        std::fs::remove_file(folder.join(format!("{ONE}-txt.txt"))).unwrap();
+        plant();
+        assert_eq!(room.show(AgentKind::Copilot, &[]).folder(), None);
+        assert_eq!(room.listing(), [""; 0], "the empty folder stays");
+        let kept = || std::fs::read_to_string(outside.join("kept")).unwrap();
+        assert_eq!(kept(), "kept");
+
+        std::fs::remove_dir(&folder).unwrap();
+        link_to_folder(&outside, &folder);
+        assert_eq!(room.show(AgentKind::Copilot, &[]).folder(), None);
+        assert!(folder.symlink_metadata().is_err(), "the link went");
+        assert_eq!(kept(), "kept");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_turn_doesnt_start_over_a_folder_that_cant_be_cleared() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let room = Room::new();
+        std::fs::create_dir(room.folder()).unwrap();
+        let planted = room.folder().join("CLAUDE.md");
+        std::fs::write(&planted, "x").unwrap();
+        let mut alone = std::fs::OpenOptions::new();
+        let held = alone.read(true).share_mode(0).open(&planted).unwrap();
+        let sent = room.stored(ONE, b"sent");
+        let refused = show(AgentKind::Claude, &room.folder(), &[sent]);
+        assert_refused(refused, UNCLEARED);
+        drop(held);
+        assert_eq!(room.show(AgentKind::Claude, &[]).folder(), None);
+    }
+
+    /// The sentence, and then what the system said.
+    fn assert_refused(shown: AppResult<Attached>, sentence: &str) {
+        let error = shown.unwrap_err();
+        assert_eq!(is_about_a_file(&error), sentence == NOT_COPIED);
+        let why = error.to_string();
+        let system = why.strip_prefix(sentence).expect(&why);
+        let system = system
+            .strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(')'));
+        assert!(!system.expect(&why).trim().is_empty(), "{why}");
+    }
+
+    /// An agent on this computer can make them.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_windows_opens_by_no_plain_path_are_cleared_too() {
+        let room = Room::new();
+        std::fs::create_dir(room.folder()).unwrap();
+        let folder = room.folder().canonicalize().unwrap();
+        for name in ["nul", "ends in a dot.", "ends in a space "] {
+            std::fs::write(folder.join(name), "x").unwrap();
+        }
+        assert_eq!(room.listing().len(), 3);
+        let sent = room.stored(ONE, b"sent");
+        let shown = room.show(AgentKind::Claude, &[sent]);
+        assert_eq!(room.listing(), [ONE]);
+        assert_eq!(shown.folder(), Some(room.folder().as_path()));
+    }
+
+    #[test]
+    fn each_file_has_its_path_here_and_in_a_container() {
+        let room = Room::new();
+        let files = [
+            room.stored(&format!("{TWO}-csv"), b"a,b"),
+            room.stored(ONE, PNG),
+        ];
+        let shown = room.show(AgentKind::Claude, &files);
+        let placed = |name: &str, kind| Placed {
+            here: room.folder().join(name),
+            inside: format!("/attachments/{name}"),
+            kind,
+        };
+        let want = [
+            placed(&format!("{TWO}-csv.csv"), Kind::Other),
+            placed(&format!("{ONE}.png"), Kind::Picture),
+        ];
+        assert_eq!(shown.files(), want);
+    }
+
+    #[test]
+    fn a_drive_without_hard_links_gets_a_copy() {
+        let room = Room::new();
+        let file = room.stored(ONE, b"the bytes");
+        let none = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        let shown = show_with(AgentKind::Claude, &room.folder(), &[file], none).unwrap();
+        assert_eq!(std::fs::read(&shown.files()[0].here).unwrap(), b"the bytes");
+    }
+
+    /// Something else can put it there first, and then both names are one file.
+    #[test]
+    fn a_failed_link_never_costs_the_stored_file_its_bytes() {
+        let room = Room::new();
+        let file = room.stored(ONE, b"the bytes");
+        let late = |from: &Path, to: &Path| {
+            std::fs::hard_link(from, to).unwrap();
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        };
+        let files = [file.clone()];
+        let shown = show_with(AgentKind::Claude, &room.folder(), &files, late);
+        assert_eq!(std::fs::read(&file).unwrap(), b"the bytes");
+        assert_refused(shown, NOT_COPIED);
+    }
+
+    #[test]
+    fn a_file_of_another_length_is_put_there_again() {
+        let room = Room::new();
+        let file = room.stored(ONE, b"the bytes");
+        let at = room.folder().join(ONE);
+        std::fs::create_dir(room.folder()).unwrap();
+        std::fs::write(&at, "cut").unwrap();
+        room.show(AgentKind::Claude, &[file]);
+        assert_eq!(std::fs::read(&at).unwrap(), b"the bytes");
+    }
+
+    /// A picture, a PDF and a text in one message, in this order.
+    fn a_message(room: &Room) -> [PathBuf; 3] {
+        [
+            room.stored(ONE, PNG),
+            room.stored(TWO, PDF),
+            room.stored(&format!("{THREE}-txt"), b"a text"),
+        ]
+    }
+
+    #[test]
+    fn a_file_goes_by_an_argument_or_by_a_line_and_never_by_both() {
+        let room = Room::new();
+        for agent in EVERY_AGENT {
+            for container in [false, true] {
+                std::fs::remove_dir_all(room.folder()).ok();
+                let shown = room.show(agent, &a_message(&room));
+                let folder = match container {
+                    true => "/attachments".to_string(),
+                    false => room.folder().to_str().unwrap().to_string(),
+                };
+                let at = |name: String| match container {
+                    true => format!("/attachments/{name}"),
+                    false => room.folder().join(name).to_str().unwrap().to_string(),
+                };
+                let (picture, pdf) = (at(format!("{ONE}.png")), at(format!("{TWO}.pdf")));
+                let text = match agent {
+                    AgentKind::Opencode => at(format!("{THREE}-txt")),
+                    _ => at(format!("{THREE}-txt.txt")),
+                };
+                let line = |path: &str| {
+                    format!("\n\nAttached file, which you may open although it is outside the repository: {path}")
+                };
+                let image = format!("--image={picture}");
+                let (argv, lines): (Vec<&str>, Vec<&str>) = match agent {
+                    AgentKind::Claude => (
+                        vec!["exec", "resume", "-", "--add-dir", &folder],
+                        vec![&picture, &pdf, &text],
+                    ),
+                    AgentKind::Codex => (vec!["exec", &image, "resume", "-"], vec![&pdf, &text]),
+                    AgentKind::Copilot => (
+                        vec![
+                            "exec",
+                            "resume",
+                            "-",
+                            "--add-dir",
+                            &folder,
+                            "--attachment",
+                            &picture,
+                            "--attachment",
+                            &pdf,
+                        ],
+                        vec![&text],
+                    ),
+                    AgentKind::Opencode => (
+                        vec![
+                            "exec", "resume", "-", "--file", &picture, "--file", &pdf, "--file",
+                            &text,
+                        ],
+                        vec![],
+                    ),
+                    AgentKind::Antigravity => {
+                        (vec!["exec", "resume", "-"], vec![&picture, &pdf, &text])
+                    }
+                };
+                let row = format!("{agent:?}, container: {container}");
+                let base = args(&["exec", "resume", "-"]);
+                assert_eq!(shown.add_to(agent, container, base.clone()), argv, "{row}");
+                let lines: String = lines.into_iter().map(line).collect();
+                let told = shown.told(agent, container, "Look".into());
+                assert_eq!(told, format!("Look{lines}"), "{row}");
+
+                let none = Attached::default();
+                assert_eq!(none.add_to(agent, container, base.clone()), base, "{row}");
+                assert_eq!(none.told(agent, container, "Look".into()), "Look", "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_codex_picture_whose_path_holds_a_comma_goes_by_a_line() {
+        let room = Room::new();
+        let folder = room.0.path().join("Doe, Jo");
+        let picture = room.stored(ONE, PNG);
+        let shown = show(AgentKind::Codex, &folder, &[picture]).unwrap();
+        let here = folder.join(format!("{ONE}.png"));
+        let base = args(&["exec", "-"]);
+        let argv = |container| shown.add_to(AgentKind::Codex, container, base.clone());
+        let told = |container| shown.told(AgentKind::Codex, container, String::new());
+        assert_eq!(argv(false), base);
+        let line = "Attached file, which you may open although it is outside the repository: ";
+        assert_eq!(told(false), format!("\n\n{line}{}", here.display()));
+        let image = format!("--image=/attachments/{ONE}.png");
+        assert_eq!(argv(true), ["exec", &image, "-"]);
+        assert_eq!(told(true), "");
+    }
+
+    #[test]
+    fn no_agent_gets_more_than_a_hundred_files_by_argument() {
+        let room = Room::new();
+        let files: Vec<PathBuf> = (0..101)
+            .map(|nth| room.stored(&format!("{nth:032x}"), PNG))
+            .collect();
+        for (agent, flag) in [
+            (AgentKind::Codex, "--image"),
+            (AgentKind::Copilot, "--attachment"),
+            (AgentKind::Opencode, "--file"),
+        ] {
+            let shown = room.show(agent, &files);
+            for container in [false, true] {
+                let argv = shown.add_to(agent, container, args(&["exec"]));
+                let paths = shown.files().iter().map(|file| file.path(container));
+                let mut paths: Vec<String> = paths.collect();
+                let last = paths.pop().unwrap();
+                assert!(last.ends_with(&format!("{:032x}.png", 100)), "{last}");
+                assert_eq!(paths.len(), 100);
+                let by_it = paths.into_iter().flat_map(|path| match agent {
+                    AgentKind::Codex => vec![format!("{flag}={path}")],
+                    _ => vec![flag.to_string(), path],
+                });
+                let by_it: Vec<String> = by_it.collect();
+                assert!(argv.ends_with(&by_it), "{agent:?}: {argv:?}");
+                assert!(!argv.iter().any(|arg| arg.contains(&last)), "{agent:?}");
+                let told = shown.told(agent, container, "Look".into());
+                assert_eq!(told, format!("Look\n\nAttached file, which you may open although it is outside the repository: {last}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_goes_by_a_line_takes_no_arguments_place() {
+        let room = Room::new();
+        let text = |nth: u32| room.stored(&format!("{nth:032x}-txt"), b"text");
+        let mut files: Vec<PathBuf> = (0..100).map(text).collect();
+        files.push(room.stored(ONE, PNG));
+        for agent in [AgentKind::Codex, AgentKind::Copilot] {
+            let shown = room.show(agent, &files);
+            let picture = shown.files()[100].path(false);
+            let argv = shown.add_to(agent, false, args(&["exec"]));
+            let carries = |arg: &&String| arg.ends_with(&picture);
+            assert_eq!(argv.iter().filter(carries).count(), 1, "{agent:?}");
+            let told = shown.told(agent, false, "Look".into());
+            assert!(!told.contains(&picture), "{agent:?}");
+            assert_eq!(
+                told.matches("\n\nAttached file, ").count(),
+                100,
+                "{agent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_turn_without_files_still_opens_the_folder() {
+        let room = Room::new();
+        room.show(AgentKind::Claude, &a_message(&room));
+        let folder = room.folder().to_str().unwrap().to_string();
+        for agent in EVERY_AGENT {
+            let later = room.show(agent, &[]);
+            let opens = matches!(agent, AgentKind::Claude | AgentKind::Copilot);
+            for (container, folder) in [(false, folder.as_str()), (true, "/attachments")] {
+                let want: &[&str] = match opens {
+                    true => &["x", "--add-dir", folder],
+                    false => &["x"],
+                };
+                assert_eq!(later.add_to(agent, container, args(&["x"])), want);
+                assert_eq!(later.told(agent, container, "Look".into()), "Look");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_that_was_held_back_takes_only_its_own_files_along() {
+        for agent in EVERY_AGENT {
+            let room = Room::new();
+            let earlier = room.stored(&format!("{TWO}-md"), b"earlier");
+            room.show(agent, &[earlier]);
+            let before = room.listing();
+            let blocked = [
+                room.stored(&format!("{ONE}-csv"), b"a,b"),
+                room.stored(THREE, PNG),
+            ];
+            room.show(agent, &blocked);
+            assert_eq!(room.listing().len(), 3);
+            take_back(agent, &room.folder(), &blocked);
+            assert_eq!(room.listing(), before, "{agent:?}");
+            assert!(blocked.iter().all(|file| file.exists()), "the store's stay");
+        }
+    }
+}

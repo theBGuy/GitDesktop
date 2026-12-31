@@ -397,6 +397,7 @@ async fn a_forgotten_conversation_leaves_none_of_its_folders() {
         let own = [
             codex_temp_folder(&root.0, id).unwrap(),
             opencode_folder(&root.0, id).unwrap(),
+            attached_in(&root.0, id).unwrap(),
         ];
         let copilots = copilot_folders(&places, id).unwrap();
         own.into_iter().chain(copilots).collect()
@@ -416,6 +417,7 @@ async fn a_forgotten_conversation_leaves_none_of_its_folders() {
     forget_folders(&root.0, &places, ID).await;
     assert!(!shared.exists());
     assert!(folders("another").iter().all(|folder| folder.is_dir()));
+    assert!(attached_in(&root.0, "../up").is_err(), "an id is no path");
 }
 
 /// `launch` needs the app, so what it refuses and hands on is read from its source.

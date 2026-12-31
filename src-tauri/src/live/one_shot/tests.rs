@@ -143,7 +143,19 @@ impl Rig {
         });
         let cancel: Cancel = Arc::new(move |run_id| cancels.of(run_id).notify_one());
         let (sink, events) = DriverSink::channel();
-        let (driver, capabilities) = OneShot::with(request, sink, runner, cancel, own);
+        // Told among the turn's own events, so their order shows.
+        let telling = sink.clone();
+        let take_back: TakeBack = Arc::new(move |agent, conversation_id, files| {
+            let telling = telling.clone();
+            Box::pin(async move {
+                if !files.is_empty() {
+                    let text = format!("{agent:?} {conversation_id} {files:?}");
+                    telling.send(note("taken", &text)).await;
+                }
+            })
+        });
+        let calls = (runner, cancel, take_back);
+        let (driver, capabilities) = OneShot::with(request, sink, calls, own);
         Self {
             driver: Some(driver),
             capabilities,
@@ -555,6 +567,69 @@ async fn a_run_that_never_began_fails_in_its_own_words() {
     }
 }
 
+/// `show`'s own errors: a file that can't be read, one that can't be copied, and a folder that
+/// can't be cleared.
+fn refused_files(room: &std::path::Path) -> [AppError; 3] {
+    let file = room.join("0123456789abcdef0123456789abcdef");
+    std::fs::write(&file, "x").unwrap();
+    let show = |folder: PathBuf, file: PathBuf| {
+        attached::show(crate::agent::AgentKind::Codex, &folder, &[file]).unwrap_err()
+    };
+    let missing = room.join("fedcba9876543210fedcba9876543210");
+    let unread = show(room.join("a"), missing);
+    let under_a_file = file.join("a");
+    #[cfg(windows)]
+    let (uncopied, uncleared) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = room.join("b");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("x"), "x").unwrap();
+        let mut alone = std::fs::OpenOptions::new();
+        let alone = alone.read(true).share_mode(0);
+        let _held = alone.open(folder.join("x")).unwrap();
+        (show(under_a_file, file.clone()), show(folder, file))
+    };
+    #[cfg(unix)]
+    let (uncopied, uncleared) = {
+        let nowhere = room.join("b");
+        std::os::unix::fs::symlink(room.join("nowhere"), &nowhere).unwrap();
+        let uncopied = show(nowhere.join("a"), file.clone());
+        (uncopied, show(under_a_file, file))
+    };
+    [unread, uncopied, uncleared]
+}
+
+/// As unread it would come with every later message, and none of them would ever start.
+#[tokio::test]
+async fn a_message_that_a_file_keeps_from_starting_doesnt_count_as_unread() {
+    let room = tempfile::tempdir().unwrap();
+    let [unread, uncopied, uncleared] = refused_files(room.path());
+    let docker = "Docker is installed but its engine isn't running. Start it, then try again.";
+    for (error, why) in [
+        (unread, "Failed: An attached file couldn't be read."),
+        (
+            uncopied,
+            "Failed: GitDesktop couldn't copy an attached file",
+        ),
+        (
+            uncleared,
+            "Failed unread: GitDesktop couldn't clear the folder",
+        ),
+        (
+            AppError::Command(docker.into()),
+            "Failed unread: Docker is installed but",
+        ),
+    ] {
+        let error = Mutex::new(Some(error));
+        let mut rig = Rig::open(request(Agent::Codex, None, plan()), move |_| {
+            let error = error.lock().unwrap().take().unwrap();
+            Box::pin(async move { Err(error) })
+        });
+        let lines = rig.turn("hi", plan()).await;
+        assert!(lines.len() == 1 && lines[0].starts_with(why), "{lines:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_conversation_is_named_once_and_replaced_only_when_told() {
     let lines = one_turn(
@@ -687,7 +762,7 @@ async fn a_turn_ends_once_after_every_event() {
             || Err(AppError::Command("gone".into())),
             "Failed: gone",
         ),
-        (vec![], || Ok(None), "Stopped"),
+        (vec![], || Ok(None), "Stopped unread"),
     ];
     for (events, end, wanted) in ends {
         let mut rig = Rig::open(request(Agent::Codex, Some(OLD), plan()), move |play| {
@@ -755,7 +830,7 @@ async fn a_conversation_that_never_answered_is_not_named() {
             .await
             .unwrap();
         rig.driver().interrupt().await.unwrap();
-        assert_eq!(rig.rest().await, ["Stopped"]);
+        assert_eq!(rig.rest().await, ["Stopped unread"]);
     }
     assert!(!rig.run(1).resume);
     assert_ne!(rig.run(0).cli_id, rig.run(1).cli_id);
@@ -837,23 +912,48 @@ async fn new_instructions_go_in_front_of_a_message_that_resumes() {
 }
 
 #[tokio::test]
-async fn files_go_by_path_and_stay_out_of_a_container() {
-    let mut on_host = Rig::open(request(Agent::Codex, None, plan()), says(vec![done("x")]));
-    let mut input = turn_of("look", plan());
-    input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
-    on_host.driver().start_turn(input.clone()).await.unwrap();
-    on_host.rest().await;
-    assert_eq!(
-        on_host.run(0).prompt,
-        "look\n\nAttached file: a.png\n\nAttached file: b.txt"
-    );
-    let mut request = request(Agent::Codex, None, plan());
-    request.launch.container = Some("gd-agent-x".into());
-    let mut inside = Rig::open(request, says(vec![done("x")]));
-    inside.driver().start_turn(input).await.unwrap();
-    assert!(inside.rest().await[0].starts_with("note attachments: "));
-    assert_eq!(inside.run(0).prompt, "look");
-    assert!(inside.run(0).container);
+async fn the_runner_gets_a_turns_files_here_and_in_a_container() {
+    for container in [None, Some("gd-agent-x".to_string())] {
+        let mut open = request(Agent::Codex, None, plan());
+        open.launch.container = container.clone();
+        let mut rig = Rig::open(open, says(vec![done("x")]));
+        let mut input = turn_of("look", plan());
+        input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
+        rig.driver().start_turn(input.clone()).await.unwrap();
+        let lines = rig.rest().await;
+        let run = rig.run(0);
+        assert_eq!(run.limits.attached, input.attachments, "{container:?}");
+        assert_eq!(run.prompt, "look");
+        assert_eq!(run.container, container.is_some());
+        let said = |line: &String| line.starts_with("note attachments");
+        assert!(!lines.iter().any(said), "{lines:?}");
+        rig.turn("again", plan()).await;
+        assert!(rig.run(1).limits.attached.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_message_takes_its_files_back_ahead_of_the_turns_end() {
+    let hook = "UserPromptSubmit operation blocked by hook:\nNot this one";
+    for (events, taken) in [
+        (vec![done(hook)], 1),
+        (vec![done("Fine.")], 0),
+        (vec![bad("It broke.")], 0),
+        (vec![delta("Well"), done(hook)], 0),
+    ] {
+        let mut rig = Rig::open(request(Agent::Claude, None, plan()), says(events));
+        let mut input = turn_of("look", plan());
+        input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
+        rig.driver().start_turn(input).await.unwrap();
+        let lines = rig.rest().await;
+        rig.assert_quiet();
+        let told = r#"note taken: Claude 0123456789abcdef0123456789abcdef ["a.png", "b.txt"]"#;
+        let count = lines.iter().filter(|line| *line == told).count();
+        assert_eq!(count, taken, "{lines:?}");
+        if taken == 1 {
+            assert_eq!(lines[0], told, "ahead of everything that ends the turn");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1266,7 +1366,7 @@ async fn stop_returns_before_the_run_does() {
         })
     ));
     hold.add_permits(1);
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
     assert_eq!(rig.runs.lock().unwrap().len(), 1);
 }
 
@@ -1302,7 +1402,7 @@ async fn stop_after_a_lost_conversation_ends_the_turn() {
     );
     assert!(rig.turn("hi", plan()).await[0].starts_with("fresh"));
     rig.driver().interrupt().await.unwrap();
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
     rig.driver().interrupt().await.unwrap();
     rig.assert_quiet();
 }
@@ -1328,7 +1428,7 @@ async fn a_stop_during_a_lost_conversation_ends_it_as_stopped() {
     said.notified().await;
     rig.driver().interrupt().await.unwrap();
     end.notify_one();
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
 }
 
 #[tokio::test]
@@ -1515,7 +1615,6 @@ fn each_agent_says_what_it_cant_do() {
                     "reasoning",
                     "tasks",
                     "subagents",
-                    "attachments",
                     "usage",
                     "limits",
                 ];
@@ -1554,6 +1653,31 @@ fn each_agent_says_what_it_cant_do() {
 }
 
 #[test]
+fn every_known_agent_takes_pictures_and_other_files_everywhere() {
+    for (agent, takes) in [
+        (Agent::Claude, true),
+        (Agent::Codex, true),
+        (Agent::Copilot, true),
+        (Agent::Opencode, true),
+        (Agent::Antigravity, true),
+        (Agent::Unknown, false),
+    ] {
+        for container in [false, true] {
+            for access in [Access::Research, Access::Plan, Access::Edit] {
+                let can = capabilities(agent, container, access, None);
+                let both = AttachmentSupport {
+                    images: takes,
+                    files: takes,
+                };
+                assert_eq!(can.attachments, both, "{agent:?} {container} {access:?}");
+                let about_files = |note: &CapabilityNote| note.feature.starts_with("attachments");
+                assert!(!can.notes.iter().any(about_files), "{agent:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn whole_values_of_two_sessions() {
     let codex = capabilities(Agent::Codex, false, Access::Edit, None);
     let wanted = json!({
@@ -1561,7 +1685,7 @@ fn whole_values_of_two_sessions() {
         "questions": "none", "declineFeedback": false, "permissions": ["editFreely"],
         "permissionLive": false, "modelLive": false, "accessLive": false, "moveFolder": true,
         "fork": false, "rewind": false, "tasks": false, "subagents": false, "reasoning": false,
-        "toolOutput": false, "attachments": { "images": false, "files": false }, "mcp": false,
+        "toolOutput": false, "attachments": { "images": true, "files": true }, "mcp": false,
         "web": true, "goal": false, "usage": false, "limits": false,
     });
     let mut value = serde_json::to_value(&codex).unwrap();
@@ -1780,6 +1904,31 @@ fn every_part_of_a_run_reaches_its_own_place() {
     );
 }
 
+/// Only the app knows the folder, so what is taken back from where is read from the source.
+#[test]
+fn a_blocked_messages_files_leave_the_folder_of_their_conversation() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const FOLDER: &str = "the folder is the conversation's";
+    const TAKEN: &str = "these files are taken out of it, off the runtime";
+    let check = |scan: &Scan| {
+        let one = |call: &str, args: &[&str]| {
+            let calls = scan.calls(call);
+            calls.len() == 1 && calls.expect_one().args_are(args)
+        };
+        let folder = one("attached_folder", &["&taking", "&conversation_id"]);
+        let taken = one("take_back", &["kind", "&folder", "&files"]);
+        let off = one("spawn_blocking", &["take"]);
+        first_failing(&[(folder, FOLDER), (taken && off, TAKEN)])
+    };
+    let scan = Scan::of_fn("one_shot.rs", include_str!("../one_shot.rs"), "runner_of");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    let other = open.replacen("&conversation_id)", "\"another\")", 1);
+    flips(&check, &scan, &other, "another folder", FOLDER);
+    let none = open.replacen("&folder, &files", "&folder, &[]", 1);
+    flips(&check, &scan, &none, "no files", TAKEN);
+}
+
 #[tokio::test]
 async fn a_panic_in_the_runner_ends_the_turn() {
     let mut rig = Rig::open(request(Agent::Codex, Some(OLD), plan()), |play| {
@@ -1829,5 +1978,5 @@ async fn nothing_about_a_lost_conversation_overtakes_it() {
         .is_err());
     drop(held);
     rig.driver = Some(stop.await.unwrap());
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
 }

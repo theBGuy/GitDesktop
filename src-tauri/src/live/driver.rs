@@ -177,9 +177,10 @@ pub enum DriverEvent {
         cost_usd: Option<f64>,
         /// Steers the CLI still holds unread.
         held_steers: Vec<String>,
-        /// The turn's own message never reached the agent: the run failed before the CLI
-        /// started, or it was cancelled or blocked before it was read. Its instructions go out
-        /// again with the next one, and so do its words unless `Withheld` came first.
+        /// The turn's own message never reached the agent, as far as the driver can tell: the run
+        /// failed before the CLI started, it was stopped before the CLI said anything, or it was
+        /// cancelled or blocked before it was read. Its instructions go out again with the next
+        /// one, and so do its words unless `Withheld` came first.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
     },

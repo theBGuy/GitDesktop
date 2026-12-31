@@ -363,8 +363,8 @@ fn longest_that_fits(parts: &[&Part], room: usize) -> usize {
     usize::MAX
 }
 
-/// The user's words in full, line comments and decisions included; of anything else that was
-/// attached, only its name.
+/// The user's words in full, line comments and decisions included; of an issue and the like only
+/// its name. It doesn't name the attached files.
 fn prompt_parts(prompt: &Prompt, parts: &mut Vec<Part>) {
     if !prompt.text.trim().is_empty() {
         parts.push(Part::new(&format!("User: {}", prompt.text)));

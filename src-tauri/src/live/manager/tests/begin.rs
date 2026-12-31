@@ -209,6 +209,7 @@ async fn sessions_of_a_group_each_get_the_files_of_their_draft() {
         .await
         .unwrap();
     assert_eq!((file.mime.as_str(), file.bytes), ("image/png", 4));
+    assert!(file.id.ends_with("-png"), "{}", file.id);
     let mut with_file = prompt("Look");
     with_file["attachments"] = json!([file]);
     let mut change = plan();

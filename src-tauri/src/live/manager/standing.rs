@@ -215,6 +215,7 @@ pub(crate) fn is_unsettled(session: &LoadedSession) -> bool {
 /// Makes such a session read as its next owner will log it. For showing it only.
 pub(crate) fn settle_unowned(session: &mut LoadedSession) {
     session.settle_for_owner();
+    session.note_files_cut_off();
     session.requests.retain(|request| !blocks(request));
     for turn in &mut session.turns {
         turn.outcome.get_or_insert(Outcome::Interrupted);

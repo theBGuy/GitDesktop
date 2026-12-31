@@ -30,6 +30,7 @@ use crate::agent::{
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::state::AppState;
 
+pub(crate) mod attached;
 #[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests;
@@ -61,12 +62,16 @@ type Runner =
     Arc<dyn Fn(Run, SharedSink) -> Pin<Box<dyn Future<Output = RunEnd> + Send>> + Send + Sync>;
 /// Ends the run of this id. It may come before the run registers.
 type Cancel = Arc<dyn Fn(&str) + Send + Sync>;
+/// Takes these files of a conversation out of its agent's folder again.
+type TakeBack = Arc<
+    dyn Fn(Agent, String, Vec<PathBuf>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+>;
 type Names = Pin<Box<dyn Future<Output = AppResult<Vec<String>>> + Send>>;
 /// Asks which MCP servers a host Copilot would start by itself, for these settings.
 type Servers = Arc<dyn Fn(TurnSettings) -> Names + Send + Sync>;
 
-fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel) {
-    let cancelling = app.clone();
+fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel, TakeBack) {
+    let (cancelling, taking) = (app.clone(), app.clone());
     let runner: Runner = Arc::new(move |run, sink| {
         let app = app.clone();
         Box::pin(async move {
@@ -105,7 +110,16 @@ fn runner_of(app: tauri::AppHandle) -> (Runner, Cancel) {
     });
     let cancel: Cancel =
         Arc::new(move |run_id| cancelling.state::<AppState>().cancel_agent(run_id));
-    (runner, cancel)
+    let take_back: TakeBack = Arc::new(move |agent, conversation_id, files| {
+        let folder = launch::attached_folder(&taking, &conversation_id);
+        Box::pin(async move {
+            if let (Ok(kind), Ok(folder)) = (launch::kind_of(agent), folder) {
+                let take = move || attached::take_back(kind, &folder, &files);
+                let _ = tauri::async_runtime::spawn_blocking(take).await;
+            }
+        })
+    });
+    (runner, cancel, take_back)
 }
 
 fn servers_of(app: tauri::AppHandle) -> Servers {
@@ -121,6 +135,7 @@ pub struct OneShot(Box<Held>);
 struct Held {
     runner: Runner,
     cancel: Cancel,
+    take_back: TakeBack,
     sink: DriverSink,
     agent: Agent,
     container: bool,
@@ -191,16 +206,14 @@ impl OneShot {
         };
         let own = (request.agent == Agent::Copilot && request.launch.container.is_none())
             .then(|| servers_of(app.clone()));
-        let (runner, cancel) = runner_of(app);
-        Ok(Self::with(request, sink, runner, cancel, own))
+        Ok(Self::with(request, sink, runner_of(app), own))
     }
 
     /// Starts nothing and sends nothing.
     fn with(
         request: OpenRequest,
         sink: DriverSink,
-        runner: Runner,
-        cancel: Cancel,
+        (runner, cancel, take_back): (Runner, Cancel, TakeBack),
         copilots_own: Option<Servers>,
     ) -> (Self, Capabilities) {
         let OpenRequest {
@@ -218,6 +231,7 @@ impl OneShot {
         let held = Held {
             runner,
             cancel,
+            take_back,
             sink,
             agent,
             container,
@@ -290,17 +304,13 @@ impl OneShot {
         self.0.settings = input.settings;
         let turn = Turn::new(&run);
         let (shared, sink) = (self.0.shared.clone(), self.0.sink.clone());
-        let (runner, cancel) = (self.0.runner.clone(), self.0.cancel.clone());
+        let calls = (
+            self.0.runner.clone(),
+            self.0.cancel.clone(),
+            self.0.take_back.clone(),
+        );
         self.0.task = Some(tokio::spawn(async move {
-            let driving = drive(
-                runner,
-                cancel,
-                shared.clone(),
-                sink.clone(),
-                run,
-                turn,
-                ahead,
-            );
+            let driving = drive(calls, shared.clone(), sink.clone(), run, turn, ahead);
             // A task of its own, so the turn gets its end even when this one panics.
             if tokio::spawn(driving).await.is_err() {
                 shared.state().phase = Phase::Idle;
@@ -326,16 +336,6 @@ impl OneShot {
         let mut prompt = input.text.clone();
         if let (true, Some(instructions)) = (resume, &input.instructions) {
             prompt = format!("{instructions}\n\n{prompt}");
-        }
-        if self.0.container && !input.attachments.is_empty() {
-            notes.push(note(
-                "attachments",
-                "The attached files stayed behind: a container sees only the session's folder.",
-            ));
-        } else {
-            for file in &input.attachments {
-                prompt.push_str(&format!("\n\nAttached file: {}", file.display()));
-            }
         }
         let picked = &settings.mcp;
         let takes_mcp = takes_mcp(self.0.agent, self.0.container);
@@ -377,16 +377,20 @@ impl OneShot {
             } else {
                 Vec::new()
             },
-            limits: self.limits(),
+            limits: RunLimits {
+                attached: input.attachments.clone(),
+                ..self.limits()
+            },
         };
         (run, notes)
     }
 
-    /// All but Copilot's servers, which are asked for once the run is due.
+    /// All but the turn's files and Copilot's servers, which are asked for once the run is due.
     fn limits(&self) -> RunLimits {
         RunLimits {
             copilot_servers_off: None,
             codex_temp: self.0.codex_temp.clone(),
+            attached: Vec::new(),
         }
     }
 
@@ -425,13 +429,12 @@ impl OneShot {
         };
         match run_id {
             Some(run_id) => (self.0.cancel)(&run_id),
-            // Nothing runs that could end the turn.
+            // Nothing runs that could end the turn, and the message went to a conversation that
+            // was gone.
             None => {
                 let _after_fresh = self.0.shared.ordered.lock().await;
-                self.0
-                    .shared
-                    .send(&self.0.sink, turn_done(Outcome::Stopped, None, None))
-                    .await;
+                let end = unread(turn_done(Outcome::Stopped, None, None), true);
+                self.0.shared.send(&self.0.sink, end).await;
             }
         }
         Ok(())
@@ -533,8 +536,7 @@ struct Ahead {
 }
 
 async fn drive(
-    runner: Runner,
-    cancel: Cancel,
+    (runner, cancel, take_back): (Runner, Cancel, TakeBack),
     shared: Arc<Shared>,
     sink: DriverSink,
     mut run: Run,
@@ -559,9 +561,9 @@ async fn drive(
             None => return finish(Ok(None), turn, &shared, &sink).await,
         }
     }
-    turn.begun = true;
     let (events, mut queue) = mpsc::unbounded_channel();
     let run_id = run.run_id.clone();
+    let (conversation_id, files) = (run.conversation_id.clone(), run.limits.attached.clone());
     let mut running = runner(
         run,
         Arc::new(Queue {
@@ -586,6 +588,10 @@ async fn drive(
         for event in turn.on(event, &shared) {
             shared.send(&sink, event).await;
         }
+    }
+    // Ahead of the turn's end, or the next turn could start while they are still there.
+    if matches!(&end, Ok(Some(ReviewEvent::Done { text, .. })) if turn.is_blocked(text)) {
+        take_back(turn.agent, conversation_id, files).await;
     }
 
     finish(end, turn, &shared, &sink).await;
@@ -635,9 +641,7 @@ struct Turn {
     minted: Option<String>,
     /// What a missing conversation is named by; `None` when this run resumes none.
     resumes: Option<String>,
-    /// The run was asked for. Until then nothing can have read the message.
-    begun: bool,
-    /// The CLI said something, if only that it failed.
+    /// The CLI said something, if only that it failed. Until then it may not even have started.
     heard: bool,
     spoke: bool,
     missing: bool,
@@ -661,7 +665,6 @@ impl Turn {
             step: None,
             minted: run.cli_id.clone().filter(|_| !run.resume),
             resumes: id.filter(|_| run.resume),
-            begun: false,
             heard: false,
             spoke: false,
             missing: false,
@@ -841,13 +844,15 @@ impl Turn {
             Ok(None) => {
                 let step = self.settle_step(ToolStatus::Stopped);
                 let mut out: Vec<DriverEvent> = step.into_iter().collect();
-                out.push(unread(turn_done(Outcome::Stopped, None, None), !self.begun));
+                out.push(unread(turn_done(Outcome::Stopped, None, None), !self.heard));
                 out
             }
-            // The runner gives one only for what goes wrong ahead of the CLI.
+            // The runner gives one only for what goes wrong ahead of the CLI. One about a file
+            // doesn't count as unread, or that file would come with every later message.
             Err(error) => {
+                let is_unread = !self.heard && !attached::is_about_a_file(&error);
                 let mut out = self.failed(&sentence(error), None);
-                let end = out.pop().map(|end| unread(end, !self.heard));
+                let end = out.pop().map(|end| unread(end, is_unread));
                 out.extend(end);
                 out
             }
@@ -1267,10 +1272,6 @@ pub(crate) fn capabilities(
             "subagents",
             format!("{name} doesn't show its subagents {one_by_one}"),
         ),
-        (
-            "attachments",
-            format!("Files can't be attached while {name} runs one turn at a time."),
-        ),
     ]);
     let servers = [
         (!mcp).then(|| no_mcp(agent)),
@@ -1323,8 +1324,8 @@ pub(crate) fn capabilities(
         reasoning: false,
         tool_output: false,
         attachments: AttachmentSupport {
-            images: false,
-            files: false,
+            images: agent != Agent::Unknown,
+            files: agent != Agent::Unknown,
         },
         mcp,
         web,

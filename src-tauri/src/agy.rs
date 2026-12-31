@@ -458,27 +458,41 @@ struct AgySettings {
 
 #[derive(Serialize)]
 struct AgyPermissions {
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    allow: &'static [&'static str],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allow: Vec<String>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     deny: &'static [&'static str],
 }
 
 /// The `--settings` file's exact bytes for a mode: the deny list is the only read-only
-/// guard, and a write session may run any command. `Isolated` also denies every file
-/// read, since agy's auto mode reads outside the workspace without asking and only a
-/// deny rule binds in every mode.
+/// guard, and a write session may run any command. `Isolated` also denies every file read: agy
+/// can read outside the workspace without asking, and only a deny rule binds in every mode.
 pub(crate) fn agy_settings_json(access: AgyAccess) -> String {
-    let (allow, deny): (&'static [&'static str], &'static [&'static str]) = match access {
-        AgyAccess::Isolated => (&[], &AGY_ISOLATED_DENY),
-        AgyAccess::RepoRead => (&[], &AGY_READ_ONLY_DENY),
-        AgyAccess::Write => (&AGY_WRITE_ALLOW, &[]),
+    agy_settings_with(access, None)
+}
+
+/// [`agy_settings_json`], where a write session may also read the files in `folder`: it is
+/// refused every read outside its worktree that no rule allows (measured on 1.6.4). The other
+/// modes ignore it, since one reads everywhere and the other nowhere.
+fn agy_settings_with(access: AgyAccess, folder: Option<&str>) -> String {
+    let deny: &'static [&'static str] = match access {
+        AgyAccess::Isolated => &AGY_ISOLATED_DENY,
+        AgyAccess::RepoRead => &AGY_READ_ONLY_DENY,
+        AgyAccess::Write => &[],
+    };
+    let allow = match access {
+        AgyAccess::Write => {
+            let rules = AGY_WRITE_ALLOW.iter().map(|rule| rule.to_string());
+            let read = folder.map(|folder| format!("read_file({folder})"));
+            rules.chain(read).collect()
+        }
+        AgyAccess::Isolated | AgyAccess::RepoRead => Vec::new(),
     };
     let settings = AgySettings {
         permissions: AgyPermissions { allow, deny },
         allow_non_workspace_access: access == AgyAccess::RepoRead,
     };
-    serde_json::to_string(&settings).expect("static strings and a bool always serialize")
+    serde_json::to_string(&settings).expect("strings and a bool always serialize")
 }
 
 /// A prepared agy run: its mode, its settings file and its working folder, which only
@@ -529,6 +543,17 @@ pub(crate) fn agy_prepare_run(
     worktree: Option<&Path>,
     probe: GitEntryProbe,
 ) -> AppResult<AgyRun> {
+    agy_prepare_run_with(base, access, worktree, None, probe)
+}
+
+/// [`agy_prepare_run`], where a `Write` run may also read the files in `readable`.
+pub(crate) fn agy_prepare_run_with(
+    base: &Path,
+    access: AgyAccess,
+    worktree: Option<&Path>,
+    readable: Option<&Path>,
+    probe: GitEntryProbe,
+) -> AppResult<AgyRun> {
     match (access, worktree) {
         (AgyAccess::Isolated | AgyAccess::RepoRead, Some(_)) => {
             return Err(AppError::InvalidArgument(AGY_READ_ONLY_WORKTREE.into()));
@@ -539,6 +564,7 @@ pub(crate) fn agy_prepare_run(
         _ => {}
     }
     let settings = unicode_text(&base.join(AGY_SETTINGS_FILE))?.to_string();
+    let readable = readable.map(unicode_text).transpose()?;
     let cwd = match worktree {
         Some(worktree) => {
             unicode_text(worktree)?;
@@ -550,7 +576,7 @@ pub(crate) fn agy_prepare_run(
             prepare_empty_work_dir_with(base, &work, &|dir| std::fs::remove_dir_all(dir), &probe)?
         }
     };
-    write_settings_file(base, access)?;
+    write_settings_file(base, access, readable)?;
     Ok(AgyRun {
         access,
         settings,
@@ -560,11 +586,11 @@ pub(crate) fn agy_prepare_run(
 
 /// Writes `<base>/settings.json` for the mode, replacing an earlier one only when it
 /// differs: an overlapping same-mode turn's agy may be reading it.
-fn write_settings_file(base: &Path, access: AgyAccess) -> AppResult<()> {
+fn write_settings_file(base: &Path, access: AgyAccess, readable: Option<&str>) -> AppResult<()> {
     std::fs::create_dir_all(base)?;
     write_if_changed(
         &base.join(AGY_SETTINGS_FILE),
-        &agy_settings_json(access),
+        &agy_settings_with(access, readable),
         |path, text| std::fs::write(path, text),
     )?;
     Ok(())
@@ -2995,6 +3021,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_write_session_is_allowed_to_read_one_folder_more() {
+        let folder = "/d/a (1), ü";
+        let with_it = r#"{"permissions":{"allow":["command(*)","read_file(/d/a (1), ü)"]}}"#;
+        for (access, bytes) in [
+            (AgyAccess::Write, with_it),
+            (AgyAccess::Isolated, ISOLATED_BYTES),
+            (AgyAccess::RepoRead, REPO_READ_BYTES),
+        ] {
+            assert_eq!(agy_settings_with(access, Some(folder)), bytes);
+        }
+    }
+
+    #[test]
     fn stdin_line_is_one_json_line() {
         let long = "x".repeat(101 * 1024);
         for prompt in [
@@ -3605,11 +3644,11 @@ mod tests {
                 .modified()
                 .expect("a modified time")
         };
-        write_settings_file(&base, AgyAccess::RepoRead).expect("the first write");
+        write_settings_file(&base, AgyAccess::RepoRead, None).expect("the first write");
         mark();
-        write_settings_file(&base, AgyAccess::RepoRead).expect("the same mode");
+        write_settings_file(&base, AgyAccess::RepoRead, None).expect("the same mode");
         assert_eq!(modified(), marked, "the same settings were written again");
-        write_settings_file(&base, AgyAccess::Write).expect("another mode");
+        write_settings_file(&base, AgyAccess::Write, None).expect("another mode");
         assert_ne!(
             modified(),
             marked,

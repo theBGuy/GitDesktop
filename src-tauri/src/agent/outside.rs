@@ -1,7 +1,7 @@
 //! Runs that start in an empty folder outside every repository. Copilot while it only reads:
 //! started inside a repository it trusts, it runs that repository's hooks and MCP servers
-//! whatever its flags say (measured on 1.0.105), so it reads the repository by path. And a
-//! one-shot run of Codex, where the repository brings Codex settings of its own.
+//! whatever its flags say (measured on 1.0.105), so it reads the repository by path. And a text
+//! written by Codex, where the repository brings Codex settings of its own.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -720,7 +720,7 @@ fn own_instructions(repo: &Path) -> Option<String> {
             false => text,
         };
         texts.extend(text.filter(|text| !text.is_empty() && !texts.contains(text)));
-        if texts.iter().map(String::len).sum::<usize>() > OWN_BYTES {
+        if OWN.len() + texts.iter().map(String::len).sum::<usize>() >= OWN_BYTES {
             break;
         }
     }
@@ -743,7 +743,7 @@ fn codexs_instructions(repo: &Path) -> Option<String> {
             false => folder.join(INSTRUCTIONS[0]),
         };
         texts.extend(instruction_text(root, &file).filter(|text| !text.is_empty()));
-        if texts.iter().map(String::len).sum::<usize>() > CODEXS_BYTES {
+        if OWN.len() + texts.iter().map(String::len).sum::<usize>() >= CODEXS_BYTES {
             break;
         }
     }

@@ -30,6 +30,7 @@ pub enum Call {
     StartTurn {
         turn_id: String,
         text: String,
+        attachments: Vec<PathBuf>,
         instructions: Option<String>,
     },
     Steer {
@@ -294,6 +295,7 @@ impl Fake {
         let call = Call::StartTurn {
             turn_id: input.turn_id,
             text: input.text,
+            attachments: input.attachments,
             instructions: input.instructions,
         };
         self.0.run(call).await
