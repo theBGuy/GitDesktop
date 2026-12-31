@@ -4638,7 +4638,9 @@ mod tests {
                 };
                 run(&repo_s, &add).await;
                 assert!(record.is_dir() && !witness.exists(), "the premise");
-                assert!(!is_long || text(&record).len() > 220, "the premise");
+                // By the full spelling, as the repository's name is measured.
+                let full = text(&dunce::canonicalize(&record).unwrap());
+                assert!(!is_long || full.len() > 220, "the premise: {full}");
                 if what.ends_with("a rebase") {
                     run(&path_s, &["rebase", "-q", "-x", "false", "HEAD~1"]).await;
                     assert!(record.join("rebase-merge").is_dir(), "the premise");
