@@ -54,6 +54,7 @@ import {
   printable,
   RUST_MANIFEST,
   readSidecar,
+  renameOver,
   sidecarPath,
 } from "./full-suite.mjs";
 
@@ -1698,7 +1699,9 @@ function writeJsonAtomic(ctx, file, value) {
     } finally {
       ctx.fs.close(fd);
     }
-    ctx.fs.rename(temp, file);
+    // Not every reader holds this run's lock: `info` takes none, and a run on
+    // another port holds its own.
+    renameOver(temp, file, { platform: ctx.platform, rename: ctx.fs.rename });
   } catch (err) {
     if (created) {
       try {

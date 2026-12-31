@@ -3964,6 +3964,40 @@ test("R15 a failed cache write leaves no temp file and the run goes on", async (
   );
 });
 
+test("R15 a cache rename win32 refuses once is tried again and no failure is logged", async () => {
+  const s = scenario({ pulledToday: false });
+  const refused = new Map();
+  const { code, lines } = await s.run(["test"], {
+    platform: "win32",
+    fs: {
+      rename: (from, to) => {
+        if (!refused.has(from)) {
+          refused.set(from, to);
+          throw Object.assign(new Error("refused"), { code: "EPERM" });
+        }
+        renameSync(from, to);
+      },
+    },
+  });
+  assert.equal(code, 0, lines.join("\n"));
+  const daily = join(s.cacheDir, "rust1-pull.json");
+  const { src } = volumeNames(worktreeKey(s.repoRoot, "win32"));
+  const sync = join(s.cacheDir, `sync-${src}.json`);
+  assert.deepEqual([...refused.values()], [daily, sync]);
+  assert.deepEqual(JSON.parse(readFileSync(daily, "utf8")), {
+    utcDate: TODAY,
+  });
+  assert.equal(existsSync(sync), true);
+  assert.deepEqual(
+    lines.filter((line) => /could not (record|write)/.test(line)),
+    [],
+  );
+  assert.deepEqual(
+    readdirSync(s.cacheDir).filter((name) => name.endsWith(".tmp")),
+    [],
+  );
+});
+
 test("R15 a cache write failing after its temp was created removes the temp", async () => {
   const s = scenario();
   const full = Object.assign(new Error("full"), { code: "ENOSPC" });
