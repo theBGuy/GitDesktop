@@ -49,7 +49,9 @@ export function realLineCount(text: string): number {
   return text.length > 0 && text.charCodeAt(text.length - 1) !== 10 ? n + 1 : n;
 }
 
-/** Per-line display cap: any rendered diff line longer than this is hard-shortened. */
+/** Per-line display cap: a longer line is cut in a diff, in Blame and in the code
+ *  TODO excerpt. Markdown code blocks and `HighlightedCode` keep it whole, without
+ *  colors, and a diff never lays a file holding one around its hunks. */
 export const DIFF_MAX_LINE_CHARS = 4_000;
 /** Longest-line threshold past which a diff is treated as generated/minified. */
 export const DIFF_MEGA_LINE_CHARS = 20_000;
@@ -74,9 +76,39 @@ export function longestLineLength(text: string): number {
 }
 
 /**
+ * Whether a file's `text` has a line longer than `maxChars`. A CR right before
+ * an LF is part of the line break, not of the line; any other CR counts.
+ */
+export function hasLineLongerThan(text: string, maxChars: number): boolean {
+  let start = 0;
+  for (;;) {
+    const lf = text.indexOf("\n", start);
+    if (lf === -1) return text.length - start > maxChars;
+    const end = text.charCodeAt(lf - 1) === 13 /* \r */ ? lf - 1 : lf;
+    if (end - start > maxChars) return true;
+    start = lf + 1;
+  }
+}
+
+/**
+ * Cut one line to at most `maxChars`. `hidden` counts the UTF-16 units left
+ * out, 0 when nothing was cut. A cut that would split a surrogate pair moves
+ * one unit earlier, so no lone half of an emoji is ever shown.
+ */
+export function shortenLine(
+  line: string,
+  maxChars: number,
+): { text: string; hidden: number } {
+  if (line.length <= maxChars) return { text: line, hidden: 0 };
+  const code = line.charCodeAt(maxChars - 1);
+  const cut = code >= 0xd800 && code <= 0xdbff ? maxChars - 1 : maxChars;
+  return { text: line.slice(0, cut), hidden: line.length - cut };
+}
+
+/**
  * Hard-shorten every line longer than `maxChars` so the un-virtualized renderer
- * never mounts a mega-line that freezes the main thread. Shortening a line is a
- * plain `line.slice(0, maxChars)`: the diff marker char (`+`/`-`/space/`\`/`@`)
+ * never mounts a mega-line that freezes the main thread. Shortening a line is
+ * {@link shortenLine}'s cut at its end: the diff marker char (`+`/`-`/space/`\`/`@`)
  * is index 0, so it's preserved, and NO marker/ellipsis text is appended — a
  * diff viewer must not display characters that aren't in the file (the footer
  * strip signals the shortening instead). Line COUNT is unchanged, so `@@` hunk
@@ -95,15 +127,10 @@ export function shortenLongLines(
   const lines = text.split("\n");
   let shortened = 0;
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.length <= maxChars) continue;
+    const { text: kept, hidden } = shortenLine(lines[i], maxChars);
+    if (hidden === 0) continue;
     shortened++;
-    // Surrogate-pair safety: if the last kept char is a high surrogate
-    // (0xD800–0xDBFF), cut one char earlier so an astral char / emoji is never
-    // split into a lone surrogate (a real repo bug class).
-    const code = line.charCodeAt(maxChars - 1);
-    const cut = code >= 0xd800 && code <= 0xdbff ? maxChars - 1 : maxChars;
-    lines[i] = line.slice(0, cut);
+    lines[i] = kept;
   }
   return { text: lines.join("\n"), shortened };
 }

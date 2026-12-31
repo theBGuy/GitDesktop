@@ -53,11 +53,11 @@ export interface GenerateAction {
  * held button never prevents a chord.
  *
  * Two kinds of rebind are declined rather than swallowed, mirroring the guards
- * the global listener applies to the same keystroke. In a text field: a binding
- * carrying no real modifier (a bare or shift-only key), or one of the native
- * editing combos `firesInEditable` excludes (mod+z, mod+c, …). In a menu,
- * menubar, or select trigger: a binding carrying no real modifier whose key is
- * a character, which is all those surfaces consume. Nothing generates behind a
+ * the global listener applies to the same keystroke. In a text field: any
+ * binding `firesInEditable` refuses (Shift+F10, any other bare or shift-only key
+ * but a function key, an editing combo such as mod+z). In a menu, menubar, or
+ * select trigger: a binding carrying no real modifier whose key is a character,
+ * which is all those surfaces consume. Nothing generates behind a
  * dialog in either case, because the global listener declines exactly the same
  * keystrokes — what this hook lets past is what that listener will not act on
  * either.

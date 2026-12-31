@@ -131,7 +131,7 @@ describe("several agents for one task", () => {
       able({
         attachments: { images: false, files: false },
         notes: [
-          { feature: "editFreely", text: "Some may go online." },
+          { feature: "editFreely", text: "Its rules count." },
           { feature: "firstCommand", text: "The first one is slow." },
         ],
       }),
@@ -140,9 +140,48 @@ describe("several agents for one task", () => {
     expect(button("Start 2 sessions")).toHaveAccessibleDescription(
       /^Codex can't read (images|files) here\.$/,
     );
-    expect(within(arms()[1]).getByText("Some may go online.")).toBeVisible();
-    expect(within(arms()[0]).queryByText("Some may go online.")).toBeNull();
+    expect(within(arms()[1]).getByText("Its rules count.")).toBeVisible();
+    expect(within(arms()[0]).queryByText("Its rules count.")).toBeNull();
   });
+
+  it.each([
+    ["the main choice", "full", "editFreely", 1],
+    ["the main choice", "full", "auto", 1],
+    ["another agent", "askAll", "full", 0],
+  ] as const)(
+    "says how Codex's sandbox works in each row that has one: Never asks for %s, %s and %s",
+    async (_, main, arm, sandboxed) => {
+      const OFFLINE = "Told to stay offline.";
+      const SLOW = "The first one is slow.";
+      const STOPS = "What runs in the background stops.";
+      fake.answers.agentCapabilities = able({
+        permissions: ["askAll", "editFreely", "auto", "full"],
+        notes: [
+          { feature: "offline", text: OFFLINE },
+          { feature: "firstCommand", text: SLOW },
+          { feature: "background", text: STOPS },
+        ],
+      });
+      await drawComposer([], { settings: { defaultAgent: "codex" } });
+      setDraft(NEW, {
+        start: {
+          permission: main,
+          compareWith: [
+            { agent: "codex", model: "", effort: "", permission: arm },
+          ],
+        },
+      });
+      await act(flush);
+      expect(arms()).toHaveLength(2);
+      for (const text of [OFFLINE, SLOW]) {
+        const row = within(arms()[sandboxed]);
+        expect(row.getAllByText(text)).toHaveLength(1);
+        const open = within(arms()[1 - sandboxed]);
+        expect(open.queryByText(text)).toBeNull();
+      }
+      expect(screen.queryByText(STOPS)).toBeNull();
+    },
+  );
 
   it("says once why the main choice isn't at the level picked", async () => {
     const CANT = "Auto isn't offered for this model.";

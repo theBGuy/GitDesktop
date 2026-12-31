@@ -6,13 +6,17 @@ import {
 } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  ignoreHeldEnter,
+  landFocus,
   markSwapStop,
   useConfirmSwapFocus,
 } from "@/components/confirm-swap-focus";
+import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LabeledGroup } from "@/components/form/labeled-group";
+import { HeldSwitch } from "@/components/held-switch";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -24,7 +28,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
+import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { LanguagePicker } from "@/features/diff/LanguagePicker";
 import {
@@ -38,8 +42,13 @@ import { readTextFile } from "@/lib/git/api";
 import type { CustomLanguage } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { useSaveSharedSyntax, useSharedSyntax } from "@/lib/syntax/queries";
-import { EMPTY_SYNTAX, type SyntaxConfig } from "@/lib/syntax/store";
+import {
+  EMPTY_SYNTAX,
+  type SyntaxChange,
+  type SyntaxConfig,
+} from "@/lib/syntax/store";
 import { toastError } from "@/lib/toast";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 import { settingsFormOpts } from "./settings-form";
 
@@ -54,6 +63,10 @@ const EMPTY_LANG: CustomLanguage = {
   caseInsensitive: false,
 };
 
+/** One opening of the language dialog. Its identity tells two openings apart, so
+ *  a save that answers late closes only the dialog it was started from. */
+type LanguageEdit = { lang: CustomLanguage | null };
+
 function uniqueId(base: string, taken: string[]): string {
   const root = base || "lang";
   const set = new Set(taken);
@@ -63,16 +76,69 @@ function uniqueId(base: string, taken: string[]): string {
   return `${root}-${n}`;
 }
 
+// Each change is made to the config as it is by then, which another change may
+// have moved on from what the page showed.
+
+/** Maps `ext` to a language. The config gets that language's `definition` too when
+ *  it doesn't hold it, so a shared file carries every language its mappings name. */
+const mappingSet =
+  (ext: string, langId: string, definition?: CustomLanguage): SyntaxChange =>
+  ({ syntaxMap, customLanguages }) => ({
+    syntaxMap: { ...syntaxMap, [ext]: langId },
+    customLanguages:
+      definition && !customLanguages.some((c) => c.id === langId)
+        ? [...customLanguages, definition]
+        : customLanguages,
+  });
+
+const mappingRemoved =
+  (ext: string): SyntaxChange =>
+  (current) => {
+    const syntaxMap = { ...current.syntaxMap };
+    delete syntaxMap[ext];
+    return { ...current, syntaxMap };
+  };
+
+/** A new language has no id yet and gets a free one here. */
+const languageSaved =
+  (lang: CustomLanguage): SyntaxChange =>
+  (current) => {
+    const ids = current.customLanguages.map((c) => c.id);
+    const saved = {
+      ...lang,
+      id: lang.id || uniqueId(toLangId(lang.name), ids),
+    };
+    return {
+      ...current,
+      customLanguages: ids.includes(saved.id)
+        ? current.customLanguages.map((c) => (c.id === saved.id ? saved : c))
+        : [...current.customLanguages, saved],
+    };
+  };
+
+/** Takes the mappings to the language with it. */
+const languageRemoved =
+  (id: string): SyntaxChange =>
+  ({ syntaxMap, customLanguages }) => ({
+    syntaxMap: Object.fromEntries(
+      Object.entries(syntaxMap).filter(([, v]) => v !== id),
+    ),
+    customLanguages: customLanguages.filter((c) => c.id !== id),
+  });
+
 /** One labelled import slot in the custom-language dialog. */
 function ImportSlot({
   kind,
   hint,
   fileName,
+  saving,
   onChoose,
 }: {
   kind: string;
   hint: string;
   fileName?: string;
+  /** The dialog's own save runs, so nothing may change its draft. */
+  saving: boolean;
   onChoose: () => void;
 }) {
   return (
@@ -81,15 +147,18 @@ function ImportSlot({
         {fileName ? `✓ ${fileName}` : kind}
       </p>
       <p className="text-[11px] text-muted-foreground">{hint}</p>
-      <Button
+      <DisabledReasonButton
         type="button"
         variant="outline"
         size="sm"
-        className="mt-0.5 w-full"
+        wrapperClassName="mt-0.5 w-full"
+        className="w-full"
+        disabled={saving}
+        reason="Saving…"
         onClick={onChoose}
       >
         <UploadSimpleIcon /> {fileName ? "Replace…" : "Choose file…"}
-      </Button>
+      </DisabledReasonButton>
     </div>
   );
 }
@@ -99,16 +168,25 @@ function ImportSlot({
  *  VSCode language-configuration.json or *.tmLanguage.json. */
 function CustomLanguageDialog({
   initial,
-  existingIds,
+  held,
+  saving,
   onSave,
   onClose,
 }: {
   initial: CustomLanguage | null;
-  existingIds: string[];
+  /** A write of the repository's file runs, this dialog's or another. */
+  held: boolean;
+  /** The running write is this dialog's own. It saves the draft as it was, so nothing
+   *  in the form changes until it answers. */
+  saving: boolean;
   onSave: (lang: CustomLanguage) => void;
   onClose: () => void;
 }) {
-  const [draft, setDraft] = useState<CustomLanguage>(initial ?? EMPTY_LANG);
+  // A shared file may hold a language without a name.
+  const [draft, setDraft] = useState<CustomLanguage>(
+    initial ? { ...initial, name: initial.name ?? "" } : EMPTY_LANG,
+  );
+  const savingNow = useLatestRef(saving);
   // Filenames imported into each slot, for inline confirmation.
   const [imported, setImported] = useState<{ lc?: string; tm?: string }>({});
   const set = <K extends keyof CustomLanguage>(
@@ -136,6 +214,8 @@ function CustomLanguageDialog({
         toast.error("Couldn't read a grammar from that file");
         return;
       }
+      // Started before Save: the draft that is being saved stays as it is.
+      if (savingNow.current) return;
       setDraft((d) => ({
         ...d,
         ...result.fields,
@@ -158,14 +238,7 @@ function CustomLanguageDialog({
   }
 
   function save() {
-    if (!name) return;
-    const id =
-      initial?.id ||
-      uniqueId(
-        toLangId(name),
-        existingIds.filter((x) => x !== initial?.id),
-      );
-    onSave({ ...draft, name, id });
+    if (name) onSave({ ...draft, name });
   }
 
   return (
@@ -201,12 +274,14 @@ function CustomLanguageDialog({
                 kind="language-configuration.json"
                 hint="comments & strings"
                 fileName={imported.lc}
+                saving={saving}
                 onChoose={importFile}
               />
               <ImportSlot
                 kind=".tmLanguage.json"
                 hint="keywords, comments & strings"
                 fileName={imported.tm}
+                saving={saving}
                 onChoose={importFile}
               />
             </div>
@@ -218,15 +293,17 @@ function CustomLanguageDialog({
                 ✓ Full TextMate grammar loaded — rendered with Shiki (VSCode
                 fidelity). The fields below are ignored while it's loaded.
               </span>
-              <Button
+              <DisabledReasonButton
                 type="button"
                 variant="ghost"
                 size="sm"
-                className="shrink-0"
+                wrapperClassName="shrink-0"
+                disabled={saving}
+                reason="Saving…"
                 onClick={() => set("tmGrammar", undefined)}
               >
                 Remove grammar
-              </Button>
+              </DisabledReasonButton>
             </div>
           )}
 
@@ -242,6 +319,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-name">Name</Label>
                 <Input
                   id="cl-name"
+                  readOnly={saving}
                   autoFocus
                   value={draft.name}
                   onChange={(e) => set("name", e.target.value)}
@@ -258,6 +336,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-keywords">Keywords</Label>
                 <Textarea
                   id="cl-keywords"
+                  readOnly={saving}
                   value={draft.keywords}
                   onChange={(e) => set("keywords", e.target.value)}
                   placeholder="fn let const if else return match while …"
@@ -282,6 +361,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-line"
+                      readOnly={saving}
                       value={draft.lineComment}
                       onChange={(e) => set("lineComment", e.target.value)}
                       placeholder="//"
@@ -297,6 +377,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-block-start"
+                      readOnly={saving}
                       value={draft.blockCommentStart}
                       onChange={(e) => set("blockCommentStart", e.target.value)}
                       placeholder="/*"
@@ -312,6 +393,7 @@ function CustomLanguageDialog({
                     </Label>
                     <Input
                       id="cl-block-end"
+                      readOnly={saving}
                       value={draft.blockCommentEnd}
                       onChange={(e) => set("blockCommentEnd", e.target.value)}
                       placeholder="*/"
@@ -325,6 +407,7 @@ function CustomLanguageDialog({
                 <Label htmlFor="cl-strings">String delimiters</Label>
                 <Input
                   id="cl-strings"
+                  readOnly={saving}
                   value={draft.stringDelimiters}
                   onChange={(e) => set("stringDelimiters", e.target.value)}
                   placeholder={"\"'`"}
@@ -335,8 +418,13 @@ function CustomLanguageDialog({
                 </p>
               </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-xs">
-                <Switch
+              <label
+                className="flex cursor-pointer items-center gap-2 text-xs"
+                title={saving ? "Saving…" : undefined}
+              >
+                <HeldSwitch
+                  inLabel
+                  heldReason={saving ? "Saving…" : undefined}
                   checked={draft.caseInsensitive}
                   onCheckedChange={(checked) => set("caseInsensitive", checked)}
                 />
@@ -350,9 +438,16 @@ function CustomLanguageDialog({
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={save} disabled={!name}>
+          <DisabledReasonButton
+            onClick={save}
+            // A refusal can answer while the Enter that pressed is still down.
+            onKeyDown={ignoreHeldEnter}
+            disabled={held || !name}
+            reason={held ? "Saving…" : null}
+          >
+            {saving && <Spinner data-icon="inline-start" />}
             {initial ? "Save language" : "Add language"}
-          </Button>
+          </DisabledReasonButton>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -380,7 +475,18 @@ export const SyntaxSection = withForm({
 
     const [newExt, setNewExt] = useState("");
     const [newLang, setNewLang] = useState("");
-    const [editing, setEditing] = useState<CustomLanguage | "new" | null>(null);
+    const [editing, setEditing] = useState<LanguageEdit | null>(null);
+    const extRef = useRef<HTMLInputElement>(null);
+    const addRef = useRef<HTMLButtonElement>(null);
+    // What the running write of the repository's file was started from.
+    const [writing, setWriting] = useState<LanguageEdit | "mapping" | null>(
+      null,
+    );
+    // Holds Add and Save, so a second press doesn't write the same text twice.
+    // The writes themselves run one after another, each on the file as it is.
+    const held =
+      activeScope === "repo" && (writing !== null || saveShared.isPending);
+    const latest = useLatestRef({ activeScope, newExt, newLang });
     // A removed mapping hands focus to the next row's language picker, else
     // the previous row's (never another Remove), else the new-extension field.
     const swapFocus = useConfirmSwapFocus();
@@ -406,37 +512,58 @@ export const SyntaxSection = withForm({
       for (const l of customLanguages) byId.set(l.id, l); // active scope wins
       return [...byId.values()];
     })();
-    const ownIds = new Set(customLanguages.map((c) => c.id));
 
-    function update(next: SyntaxConfig) {
+    function update(change: SyntaxChange) {
       if (activeScope === "repo") {
-        if (repoPath) void saveShared.mutateAsync(next).catch(toastError);
+        if (repoPath) void saveShared.mutateAsync(change).catch(toastError);
       } else {
+        const { syntaxMap, customLanguages } = form.state.values;
+        const next = change({
+          syntaxMap: syntaxMap ?? {},
+          customLanguages: customLanguages ?? [],
+        });
         form.setFieldValue("syntaxMap", next.syntaxMap);
         form.setFieldValue("customLanguages", next.customLanguages);
       }
     }
-    const setMap = (m: Record<string, string>) =>
-      update({ ...config, syntaxMap: m });
-    const setCustom = (c: CustomLanguage[]) =>
-      update({ ...config, customLanguages: c });
+    // For a change made of typed text. `onSaved` clears that text, so it runs
+    // only once the change is in, and only while the scope and the repository it
+    // was made in still show. "Just me" goes into the Settings draft at once.
+    async function saveTyped(
+      from: LanguageEdit | "mapping",
+      change: SyntaxChange,
+      onSaved: () => void,
+    ) {
+      if (activeScope !== "repo") {
+        update(change);
+        onSaved();
+        return;
+      }
+      if (!repoPath || held) return;
+      const { repoVisit } = useUiStore.getState();
+      setWriting(from);
+      await saveShared.mutateAsync(change).then(() => {
+        if (
+          latest.current.activeScope === "repo" &&
+          useUiStore.getState().repoVisit === repoVisit
+        ) {
+          onSaved();
+        }
+      }, toastError);
+      setWriting(null);
+    }
 
     // Setting a mapping to a language borrowed from the OTHER scope copies that
     // language's definition into the active scope, so the mapping is self-
     // contained: the repo's .gitdesktop/syntax.json then carries every language
     // its mappings reference (teammates can resolve them), and personal mappings
     // stay portable across repos.
-    function applyMapping(ext: string, langId: string) {
-      const borrowed = allLangs.find(
-        (c) => c.id === langId && !ownIds.has(c.id),
+    const mapTo = (ext: string, langId: string) =>
+      mappingSet(
+        ext,
+        langId,
+        allLangs.find((c) => c.id === langId),
       );
-      update({
-        syntaxMap: { ...syntaxMap, [ext]: langId },
-        customLanguages: borrowed
-          ? [...customLanguages, borrowed]
-          : customLanguages,
-      });
-    }
 
     const entries = Object.entries(syntaxMap).sort(([a], [b]) =>
       a.localeCompare(b),
@@ -445,35 +572,21 @@ export const SyntaxSection = withForm({
     function addMapping() {
       const ext = newExt.trim().toLowerCase().replace(/^\.+/, "");
       if (!ext || !newLang) return;
-      applyMapping(ext, newLang);
-      setNewExt("");
-      setNewLang("");
-    }
-
-    function removeMapping(ext: string) {
-      const next = { ...syntaxMap };
-      delete next[ext];
-      setMap(next);
-    }
-
-    function saveLang(lang: CustomLanguage) {
-      const exists = customLanguages.some((c) => c.id === lang.id);
-      setCustom(
-        exists
-          ? customLanguages.map((c) => (c.id === lang.id ? lang : c))
-          : [...customLanguages, lang],
-      );
-      setEditing(null);
-    }
-
-    function removeLang(id: string) {
-      const next = Object.fromEntries(
-        Object.entries(syntaxMap).filter(([, v]) => v !== id),
-      );
-      update({
-        syntaxMap: next,
-        customLanguages: customLanguages.filter((c) => c.id !== id),
+      void saveTyped("mapping", mapTo(ext, newLang), () => {
+        const now = latest.current;
+        if (now.newExt !== newExt || now.newLang !== newLang) return;
+        // Empty fields disable Add natively, which would drop its focus.
+        if (document.activeElement === addRef.current)
+          landFocus(extRef.current);
+        setNewExt("");
+        setNewLang("");
       });
+    }
+
+    function saveLang(from: LanguageEdit, lang: CustomLanguage) {
+      void saveTyped(from, languageSaved(lang), () =>
+        setEditing((open) => (open === from ? null : open)),
+      );
     }
 
     return (
@@ -549,7 +662,7 @@ export const SyntaxSection = withForm({
                 <span className="text-muted-foreground">→</span>
                 <LanguagePicker
                   value={lang}
-                  onValueChange={(l) => applyMapping(ext, l)}
+                  onValueChange={(l) => update(mapTo(ext, l))}
                   customLanguages={allLangs}
                   triggerClassName="w-44"
                 />
@@ -559,7 +672,7 @@ export const SyntaxSection = withForm({
                   size="icon-sm"
                   aria-label={`Remove .${ext} mapping`}
                   className="ml-auto"
-                  onClick={() => removeMapping(ext)}
+                  onClick={() => update(mappingRemoved(ext))}
                 >
                   <XIcon />
                 </Button>
@@ -569,6 +682,7 @@ export const SyntaxSection = withForm({
 
           <div className="flex items-center gap-2 border-t pt-3">
             <Input
+              ref={extRef}
               data-confirm-fallback
               value={newExt}
               onChange={(e) => setNewExt(e.target.value)}
@@ -593,15 +707,18 @@ export const SyntaxSection = withForm({
               onClear={() => setNewLang("")}
               triggerClassName="w-44"
             />
-            <Button
+            <DisabledReasonButton
+              ref={addRef}
               variant="outline"
               size="sm"
-              className="ml-auto"
-              disabled={!newExt.trim() || !newLang}
+              wrapperClassName="ml-auto"
+              disabled={held || !newExt.trim() || !newLang}
+              reason={held ? "Saving…" : null}
+              onKeyDown={ignoreHeldEnter}
               onClick={addMapping}
             >
-              <PlusIcon /> Add
-            </Button>
+              {held && writing === "mapping" ? <Spinner /> : <PlusIcon />} Add
+            </DisabledReasonButton>
           </div>
         </div>
 
@@ -613,7 +730,8 @@ export const SyntaxSection = withForm({
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setEditing("new")}
+              onKeyDown={ignoreHeldEnter}
+              onClick={() => setEditing({ lang: null })}
             >
               <PlusIcon /> Add custom language
             </Button>
@@ -639,7 +757,8 @@ export const SyntaxSection = withForm({
                       variant="ghost"
                       size="icon-sm"
                       aria-label={`Edit ${cl.name}`}
-                      onClick={() => setEditing(cl)}
+                      onKeyDown={ignoreHeldEnter}
+                      onClick={() => setEditing({ lang: cl })}
                     >
                       <PencilSimpleIcon />
                     </Button>
@@ -647,7 +766,7 @@ export const SyntaxSection = withForm({
                       variant="ghost"
                       size="icon-sm"
                       aria-label={`Remove ${cl.name}`}
-                      onClick={() => removeLang(cl.id)}
+                      onClick={() => update(languageRemoved(cl.id))}
                     >
                       <XIcon />
                     </Button>
@@ -660,10 +779,11 @@ export const SyntaxSection = withForm({
 
         {editing !== null && (
           <CustomLanguageDialog
-            key={editing === "new" ? "new" : editing.id}
-            initial={editing === "new" ? null : editing}
-            existingIds={customLanguages.map((c) => c.id)}
-            onSave={saveLang}
+            key={editing.lang?.id ?? "new"}
+            initial={editing.lang}
+            held={held}
+            saving={held && writing === editing}
+            onSave={(lang) => saveLang(editing, lang)}
             onClose={() => setEditing(null)}
           />
         )}

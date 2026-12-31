@@ -113,16 +113,25 @@ describe("app-wide bare-F7 guard", () => {
     expect(nextConflict).not.toHaveBeenCalled();
   });
 
-  // The guard precedes the editable-target return. firesInEditable("f7") is
-  // false (binding.ts: a modifier-less binding never fires in a text field), so
-  // the press is consumed without dispatching.
-  it("bare F7 in a text field is consumed without dispatching", () => {
+  it("bare F7 in a text field is consumed and dispatches", () => {
     const { getByLabelText } = renderHost();
     const input = getByLabelText("field");
     input.focus();
     const event = pressF7(input);
     expect(event.defaultPrevented).toBe(true);
-    expect(nextConflict).not.toHaveBeenCalled();
+    expect(nextConflict).toHaveBeenCalledTimes(1);
+  });
+
+  // With no live handler for F7, only the guard keeps the caret browsing prompt
+  // away from the field.
+  it("bare F7 in a text field is consumed with no live handler", () => {
+    const { getByLabelText } = renderHost(
+      <>
+        <ListenerOnlyHost />
+        <input aria-label="field" />
+      </>,
+    );
+    expect(pressF7(getByLabelText("field")).defaultPrevented).toBe(true);
   });
 
   // The consumed/repeat return reads the flag captured before the guard, so an

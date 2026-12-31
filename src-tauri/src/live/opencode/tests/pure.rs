@@ -1387,15 +1387,15 @@ fn what_an_opencode_could_do_before_one_runs() {
             assert_eq!(has("web"), !got.web);
             assert_eq!(has("askAll"), edits);
             assert_eq!(has("askAll"), has("editFreely"));
-            let unasked = got.notes.iter().filter(|note| note.feature == "askAll");
+            let levels = ["askAll", "editFreely"];
+            let unasked = got.notes.iter();
+            let unasked = unasked.filter(|note| levels.contains(&note.feature.as_str()));
             for note in unasked {
-                assert!(note.text.starts_with("opencode plugins or settings of yours or of this repository can let some actions run without asking. "));
-                let powershell = cfg!(windows) && !bash;
-                assert_eq!(note.text.contains("PowerShell"), powershell);
-                assert_eq!(
-                    note.text.ends_with("by adding a redirect to `cd`."),
-                    !powershell
-                );
+                let expected = match cfg!(windows) && !bash {
+                    true => "opencode doesn't ask about plugins or formatters, yours or this repository's, or about some PowerShell commands that read or write files. With Git for Windows installed, it asks about more of those.",
+                    false => "opencode doesn't ask about plugins or formatters, yours or this repository's, or about a `cd` with a redirect, which can create or empty a file.",
+                };
+                assert_eq!(note.text, expected);
             }
             assert!(!got.access_live && !got.goal && !got.permissions.contains(&Permission::Auto));
         }

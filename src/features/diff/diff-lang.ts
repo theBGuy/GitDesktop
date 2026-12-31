@@ -1,9 +1,5 @@
-/**
- * Map a file path to a highlight.js language name. Returning undefined means
- * "don't highlight" — the diff renders as plain text. We never let the
- * highlighter auto-detect a language: on unknown content it tries every
- * grammar, which is slow and frequently wrong.
- */
+/** Language names by file extension, for {@link diffLang}. It answers from the
+ *  path alone, never from the content, and undefined for a path it doesn't know. */
 const EXT_LANG: Record<string, string> = {
   ts: "typescript",
   // tsx/jsx → Shiki (highlight.js's typescript/javascript don't highlight JSX).
@@ -96,6 +92,15 @@ const FILE_LANG: Record<string, string> = {
   "cmakelists.txt": "cmake",
 };
 
+/** A map's own entry: the maps are plain objects, so a file named
+ *  "constructor" or "__proto__" must not read an inherited member. */
+function ownEntry(
+  map: Record<string, string>,
+  key: string,
+): string | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 export function diffLang(
   filePath: string,
   /** User extension→language overrides (no dot, lowercase keys). Win over
@@ -107,10 +112,11 @@ export function diffLang(
   const dot = name.lastIndexOf(".");
   // dot <= 0 also rejects dotfiles like ".gitignore" — no extension to map.
   const ext = dot > 0 ? name.slice(dot + 1) : "";
-  if (ext && userMap?.[ext]) return userMap[ext];
-  const byName = FILE_LANG[name];
+  const byUser = ext && userMap ? ownEntry(userMap, ext) : undefined;
+  if (byUser) return byUser;
+  const byName = ownEntry(FILE_LANG, name);
   if (byName) return byName;
-  return ext ? EXT_LANG[ext] : undefined;
+  return ext ? ownEntry(EXT_LANG, ext) : undefined;
 }
 
 /** The extension (no dot, lowercase) of a path, or "" when there's none. */

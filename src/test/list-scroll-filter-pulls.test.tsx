@@ -310,6 +310,19 @@ const scroller = () => {
 };
 const drawn = (count: number) =>
   waitFor(() => expect(rowsIn(scroller())).toHaveLength(count));
+/** The first review group's header, or null in the flat list. Not asked for by role: over 200
+ *  drawn rows one such query can take most of the second that a wait has. */
+const firstGroup = () =>
+  [...scroller().querySelectorAll<HTMLElement>("button:not([data-row])")].find(
+    (button) => button.textContent.startsWith("Not reviewed"),
+  ) ?? null;
+const grouped = () =>
+  waitFor(() => {
+    const header = firstGroup();
+    if (!header) throw new Error("the review groups aren't drawn");
+    return header;
+  });
+const flat = () => waitFor(() => expect(firstGroup()).toBeNull());
 
 /** Scrolls as the user does, and starts a new list of writes. */
 function userScroll(top: number) {
@@ -879,7 +892,7 @@ describe("the other filters of the Pull requests list", () => {
   it("Group by review moves nothing", async () => {
     await scrolledDown(2);
     await run("pr-group-review");
-    await screen.findByRole("button", { name: /^Not reviewed/ });
+    await grouped();
     await ticks();
     expect(writes).toEqual([]);
   });
@@ -944,7 +957,7 @@ describe("a highlighted pull request in a folded part of the list", () => {
     select(50);
     renderList();
     await drawn(200);
-    const group = await screen.findByRole("button", { name: /^Not reviewed/ });
+    const group = await grouped();
     fireEvent.click(group);
     await drawn(100);
     userScroll(1500);
@@ -965,9 +978,17 @@ it("a press that unfolds the group holding the highlighted row moves nothing", a
   select(150);
   renderList();
   await drawn(200);
-  const group = await screen.findByRole("button", { name: /^Not reviewed/ });
+  const group = await grouped();
   fireEvent.click(group);
   await drawn(0);
+  // The headers by role, while there is no row to make that slow: this one is folded, an empty
+  // group's is not.
+  expect(
+    screen.getByRole("button", { name: /^Not reviewed/, expanded: false }),
+  ).toBe(group);
+  expect(
+    screen.getByRole("button", { name: /^Updated since/, expanded: true }),
+  ).toBeInTheDocument();
   type("keep");
   await ticks();
   expectTop();
@@ -995,14 +1016,6 @@ describe("a filter change under Group by review", () => {
     ),
     truncated: false,
   };
-  const grouped = () =>
-    waitFor(() => screen.getByRole("button", { name: /^Not reviewed/ }));
-  const flat = () =>
-    waitFor(() =>
-      expect(
-        screen.queryByRole("button", { name: /^Not reviewed/ }),
-      ).toBeNull(),
-    );
   const pickAuthor = () =>
     act(() => st().toggleListFilterValue(A, "prAuthors", "ann", true));
   /** Row n highlighted in the grouped list, and the next map in hand. */

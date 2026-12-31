@@ -12,9 +12,9 @@
 // id="<id>"` elements, keeps a new registrar from joining without its own tier
 // decision. RepositoryView mounts AppCreateHotkeys twice: on `{null}` as the
 // no-repository return, and on `{repoPath}` outside every TabPanel and
-// Activity element, whose hidden state tears its effects down and would drop
-// both entries on other tabs. A source scan, since nothing mounts
-// RepositoryView in jsdom. Scans run on `maskNonCode`'s output, so comments and
+// Activity element of its own, whose hidden state tears its effects down and
+// would drop both entries on other tabs (the user guide hides the whole screen,
+// both entries with it). Scans run on `maskNonCode`'s output, so comments and
 // string text never count; literals are read from the raw text at the masked
 // offsets. A call's tier is read from its options argument alone (none means
 // no tier), and only registrations of the ids under inspection are read. Every
@@ -341,7 +341,7 @@ test("the {null} mount is the no-repository return", () => {
   checkGuard(hostText());
 });
 
-test("the {repoPath} mount sits outside every TabPanel and Activity", () => {
+test("the {repoPath} mount sits outside every TabPanel and Activity in RepositoryView", () => {
   checkOutsideTabs(hostText());
 });
 

@@ -1000,6 +1000,27 @@ describe("a turn that starts while the user works here", () => {
     expect(ofTax.map(([, from, to]) => [from, to])).toEqual([[A, null]]);
   });
 
+  it("opens a file with a name from Object.prototype, and calls nothing newer", async () => {
+    const NAME = "constructor";
+    git.gitRangeFileDiff.mockImplementation(
+      async (_dir: string, _from: string, _to: string | null, path: string) =>
+        diffOf(path, path === PATH ? TEXT : patch(path, ["-old", "+new line"])),
+    );
+    answerFiles([file(PATH), file(NAME)]);
+    running();
+    const { user } = draw("s");
+    await diffRows();
+    await openAt(3, user, "half");
+    expect(panelSession("s").frozen).toBeDefined();
+    await user.click(fileRow(NAME) as HTMLElement);
+    await diffRows(NAME);
+    expect(openFile()).toBe(NAME);
+    expect(
+      document.querySelector(`[data-panel-diff="${NAME}"]`),
+    ).toHaveTextContent("new line");
+    expect(screen.queryAllByText(WAITING)).toHaveLength(0);
+  });
+
   it("reads nothing more once its folder is about to go", async () => {
     running();
     const { user } = draw("s");

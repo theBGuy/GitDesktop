@@ -1,15 +1,17 @@
 // Pins the rules editors' save paths by source scans: every automations and
-// branch-rules save hook patches its cache at mutate time with an
-// `optimistic` value READ BACK after the write (structural sharing stores a
-// merged copy, so a guard comparing against the passed config never fires),
-// rolls back only while that copy is still cached, and keeps its settle
+// branch-rules save hook patches its cache at mutate time with an `optimistic`
+// value READ BACK after the write (structural sharing stores a merged copy, so
+// a guard comparing against the passed config never fires), rolls back only
+// while that copy is still cached (to one baseline for all branch-rules saves
+// of a key that overlap, moved by each that lands), and keeps its settle
 // invalidation, which only the last in-flight save of its key runs; the
 // repo-override patch folds the way the store's write does; the Automations
-// panel's save joins a write of the same draft and toasts one
-// failure per write, worded by whether the draft is still on screen; both
-// dialogs title their failures; and BranchRules reseeds a scope switch during
-// render. Each scan must pass the real source and go red under every mutation
-// listed with it, so a scan that can't fail on those edits fails here instead.
+// panel's save joins a write of the same draft and toasts one failure per
+// write, worded by whether the draft is still on screen; both dialogs title
+// their failures; and BranchRules reseeds a scope or repository switch, and an
+// untouched draft, during render. Each scan must pass the real source and go
+// red under every mutation listed with it, so a scan that can't fail on those
+// edits fails here instead.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -87,12 +89,41 @@ function callbackCode(masked, value) {
   return rest;
 }
 
+/** Problems with the baseline that the branch-rules saves of one key share, `[]`
+ *  when pinned: found through the saves still pending under that key's mutation key,
+ *  and moved by rules that none of their patches put in the cache. */
+function baselineProblems(text, masked) {
+  const body = functionBody(masked, "sharedBaseline");
+  if (!body) return ["sharedBaseline not found"];
+  const code = text.slice(body[0], body[1] + 1);
+  const problems = [];
+  if (
+    !/const patches = queryClient\s*\.getMutationCache\(\)\s*\.findAll\(\{ mutationKey: saveKey\(key\), status: "pending" \}\)\s*\.map\(\(save\) => save\.state\.context\b/.test(
+      code,
+    ) ||
+    !/const baseline = patches\[0\]\?\.baseline;\s*if \(!baseline\) return \{ rules \};/.test(
+      code,
+    ) ||
+    !/return baseline;\s*\}$/.test(code)
+  )
+    problems.push("overlapping saves don't share a baseline");
+  if (
+    !/if \(!patches\.some\(\(patch\) => patch\.optimistic === rules\)\)\s*baseline\.rules = rules;/.test(
+      code,
+    )
+  )
+    problems.push("the baseline ignores rules read since");
+  return problems;
+}
+
 /** Problems with every save hook in `files` (path to text), `[]` when pinned. */
 function saveHookProblems(files) {
   const problems = [];
   let hooks = 0;
   for (const [rel, text] of files) {
     const masked = maskNonCode(text, false);
+    const shares = rel === RULES_QUERIES;
+    if (shares) problems.push(...baselineProblems(text, masked));
     for (const m of masked.matchAll(/\buseMutation\(\{/g)) {
       hooks++;
       const open = m.index + m[0].length - 1;
@@ -123,7 +154,9 @@ function saveHookProblems(files) {
         problems.push(`${where}'s patch doesn't cancel the read first`);
       const set = mutate.lastIndexOf(".setQueryData");
       const snap = mutate.search(
-        /const snapshot\s*=\s*queryClient\s*\.getQueryData\b/,
+        shares
+          ? /const baseline\s*=\s*sharedBaseline\(queryClient, key\);/
+          : /const snapshot\s*=\s*queryClient\s*\.getQueryData\b/,
       );
       if (set === -1)
         problems.push(`${where}'s onMutate never patches the cache`);
@@ -143,12 +176,15 @@ function saveHookProblems(files) {
           problems.push(
             `${where} stores an optimistic value it didn't read back`,
           );
-      if (
-        !rollback ||
-        !/\bgetQueryData\(([\w$.]+)\)\s*===\s*ctx\.optimistic\s*\)\s*queryClient\.setQueryData\(\1,\s*ctx\.snapshot\)/.test(
-          rollback,
-        )
-      )
+      const landed =
+        members.onSuccess && callbackCode(masked, members.onSuccess.masked);
+      if (shares && !/\bctx\.baseline\.rules = config;/.test(landed ?? ""))
+        problems.push(`${where} lands without moving the baseline`);
+      const restore =
+        /\bgetQueryData\(([\w$.]+)\)\s*===\s*ctx\.optimistic\s*\)\s*queryClient\.setQueryData\(\1,\s*ctx\.([\w.]+)\)/.exec(
+          rollback ?? "",
+        );
+      if (restore?.[2] !== (shares ? "baseline.rules" : "snapshot"))
         problems.push(`${where}'s rollback isn't guarded on its own patch`);
       else if (!/\bgetQueryData\((?:ctx\.key|automationsKey)\)/.test(rollback))
         problems.push(`${where}'s rollback keys from render scope`);
@@ -306,8 +342,14 @@ function joinProblems(text) {
 
 /** Problems with a dialog's failed-save toast, `[]` when pinned: doSave's
  *  catch shows one titled toast described by the submitting session still
- *  being open, and nothing bare. */
-function dialogToastProblems(text, title) {
+ *  being open, and nothing bare. `asked` is that question, as a pattern, and
+ *  `stillHere` its yes arm. */
+function dialogToastProblems(
+  text,
+  title,
+  stillHere = `"${STILL_HERE}"`,
+  asked = "submitted !== null && session\\.current === submitted",
+) {
   const masked = maskNonCode(text, true);
   const save = functionBody(masked, "doSave");
   if (!save) return ["doSave not found"];
@@ -319,41 +361,105 @@ function dialogToastProblems(text, title) {
     problems.push("expected one titled failure toast");
   if (!raw.includes(title)) problems.push("the failure toast lost its title");
   const description = new RegExp(
-    `description:\\s*submitted !== null && session\\.current === submitted\\s*\\?\\s*"${STILL_HERE.replace(/\./g, "\\.")}"\\s*:\\s*"${NOT_SAVED.replace(/\./g, "\\.")}"`,
+    `description:\\s*${asked}\\s*\\?\\s*${stillHere.replace(/\./g, "\\.")}\\s*:\\s*"${NOT_SAVED.replace(/\./g, "\\.")}"`,
   );
   if (!description.test(raw))
     problems.push("the failure isn't described by the submitting session");
   return problems;
 }
 
-/** Problems with BranchRules' scope reseed, `[]` when pinned: it runs during
- *  render, directly in the component body, latched by a scope held in state,
- *  and is the only place the draft takes the active scope's data. */
+/** Problems with the next step BranchRules' failed save offers an open session,
+ *  `[]` when pinned: a refusal of the shared file brings its own, and every other
+ *  failure says that the changes are still here. */
+function nextStepProblems(text) {
+  return text.includes(
+    `      const nextStep =
+        e instanceof SharedBranchRulesError
+          ? e.nextStep
+          : "${STILL_HERE}";`,
+  )
+    ? []
+    : ["the failed save's next step lost its shape"];
+}
+
+/** Problems with how BranchRules' saves and imports ask for their draft, `[]` when
+ *  pinned: the seeded session and the selection both have to be the ones they started
+ *  from, and nothing else in the dialog compares the session. */
+function draftAskedProblems(text) {
+  const masked = maskNonCode(text, true);
+  const problems = [];
+  if (!/const selected = useLatestRef\(seedFor\);/.test(masked))
+    problems.push("the live selection isn't followed");
+  const body = functionBody(masked, "draftAsked");
+  const code = body ? masked.slice(body[0], body[1]) : "";
+  if (
+    !/const asked = session\.current;\s*const stillThere = \(\) => asked !== null && session\.current === asked;/.test(
+      code,
+    )
+  )
+    problems.push("an answer isn't tied to the session that asked");
+  if (
+    !/const stillShown = \(\) => stillThere\(\) && selected\.current === seedFor;\s*return \{ stillThere, stillShown \};/.test(
+      code,
+    )
+  )
+    problems.push("an answer isn't tied to the selection that asked");
+  if (
+    !/const \{ stillShown \} = draftAsked\(\);\s*setImporting\(true\);/.test(
+      masked,
+    ) ||
+    !/const \{ stillThere, stillShown \} = draftAsked\(\);/.test(masked)
+  )
+    problems.push("a save or an import doesn't ask for its draft");
+  if ((masked.match(/\bstillShown\(\)/g) ?? []).length !== 4)
+    problems.push("an answer acts without asking for its draft");
+  return problems;
+}
+
+/** Problems with BranchRules' reseed, `[]` when pinned: only it, during render, gives
+ *  the draft and the shown rules the active scope's data, never over an edit. A landed
+ *  save alone moves the shown rules too, while its draft is there and doesn't close. */
 function reseedProblems(text) {
   const masked = maskNonCode(text, true);
   const component = functionBody(masked, "BranchRulesDialog");
   if (!component) return ["BranchRulesDialog not found"];
   const problems = [];
   const reseed =
-    /if \(open && active\.data && seededScope !== scope\) \{\s*setSeededScope\(scope\);\s*setDraft\(active\.data\);\s*\}/.exec(
+    /if \(\s*open &&\s*active\.data &&\s*\(seededFor !== seedFor \|\| \(draft === shown && shown !== active\.data\)\)\s*\) \{\s*setSeededFor\(seedFor\);\s*setDraft\(active\.data\);\s*setShown\(active\.data\);\s*\}/.exec(
       masked,
     );
-  if (!reseed) return ["the scope reseed lost its shape"];
+  if (!reseed) return ["the reseed lost its shape"];
   let depth = 0;
   for (let i = component[0] + 1; i < reseed.index; i++) {
     if (OPEN.has(masked[i])) depth++;
     else if (CLOSE.has(masked[i])) depth--;
   }
-  if (depth !== 0)
-    problems.push("the scope reseed no longer runs during render");
+  if (depth !== 0) problems.push("the reseed no longer runs during render");
   if (
-    !/const \[seededScope, setSeededScope\] = useState<typeof scope \| null>\(null\);/.test(
+    !/const \[seededFor, setSeededFor\] = useState<string \| null>\(null\);/.test(
       masked,
     )
   )
-    problems.push("the reseed's scope latch isn't held in state");
+    problems.push("the reseed's latch isn't held in state");
+  if (!text.includes("  const seedFor = `${scope}:${repoPath}`;\n"))
+    problems.push("the reseed isn't latched on both scope and repository");
+  if (
+    !/if \(session\.current === null \|\| sessionFor\.current !== seededFor\) \{\s*session\.current = \{\};\s*sessionFor\.current = seededFor;\s*\}\s*\}, \[open, seededFor\]\);/.test(
+      masked,
+    )
+  )
+    problems.push("the session token isn't latched with the reseed");
   if ((masked.match(/\bsetDraft\(active\.data\)/g) ?? []).length !== 1)
     problems.push("the draft takes the scope's data somewhere else too");
+  if (
+    !/if \(useUiStore\.getState\(\)\.repoPath !== savedFor \|\| !stillThere\(\)\) return;\s*const now = latestDraft\.current;\s*const changed = JSON\.stringify\(now\) !== JSON\.stringify\(draft\);\s*if \(!changed && stillShown\(\)\) onOpenChange\(false\);\s*else setShown\(changed \? draft : now\);/.test(
+      masked,
+    ) ||
+    !/const latestDraft = useLatestRef\(draft\);/.test(masked)
+  )
+    problems.push("a landed save lost its shape");
+  if ((masked.match(/\bsetShown\(/g) ?? []).length !== 2)
+    problems.push("the shown rules move without the draft");
   return problems;
 }
 
@@ -404,10 +510,43 @@ test("every rules save hook patches at mutate time and rolls back only its own p
     [
       RULES_QUERIES,
       once(
-        "  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return {\n    key,\n    snapshot,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
-        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return { key, snapshot, optimistic };",
+        "  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return {\n    key,\n    baseline,\n    optimistic: queryClient.getQueryData<BranchRulesConfig>(key),\n  };",
+        "  const optimistic = queryClient.getQueryData<BranchRulesConfig>(key);\n  queryClient.setQueryData<BranchRulesConfig>(key, config);\n  return { key, baseline, optimistic };",
       ),
     ],
+    // A baseline per save, or one that a landed save or a re-read leaves behind.
+    [
+      RULES_QUERIES,
+      once(
+        "  const baseline = sharedBaseline(queryClient, key);\n",
+        "  const baseline = { rules: queryClient.getQueryData<BranchRulesConfig>(key) };\n",
+      ),
+    ],
+    [
+      RULES_QUERIES,
+      once(
+        'saveKey(key), status: "pending" })',
+        'saveKey(key), status: "error" })',
+      ),
+    ],
+    [
+      RULES_QUERIES,
+      once("  if (!baseline) return { rules };\n", "  return { rules };\n"),
+    ],
+    [
+      RULES_QUERIES,
+      once("    onSuccess: (_d, config, ctx) => landRules(ctx, config),\n", ""),
+    ],
+    [
+      RULES_QUERIES,
+      once(
+        "    onSuccess: (_d, { config }, ctx) => landRules(ctx, config),\n",
+        "",
+      ),
+    ],
+    [RULES_QUERIES, once("  ctx.baseline.rules = config;\n", "")],
+    [RULES_QUERIES, once("    baseline.rules = rules;\n", "    void rules;\n")],
+    [RULES_QUERIES, once("ctx.baseline.rules);", "ctx.optimistic);")],
     // An unguarded rollback.
     [
       RULES_QUERIES,
@@ -549,39 +688,101 @@ test("both rules dialogs title their failed saves by what survived", () => {
     ),
   );
   pin(
-    (t) =>
-      dialogToastProblems(
+    (t) => [
+      ...dialogToastProblems(
         t,
         'title: `Couldn\'t save ${savedShared ? "shared branch rules" : "branch rules"}: ${presentError(e).summary}`',
+        "nextStep",
+        "stillShown\\(\\)",
       ),
+      ...nextStepProblems(t),
+      ...draftAskedProblems(t),
+    ],
     source(RULES_DIALOG),
     once(
       'savedShared ? "shared branch rules" : "branch rules"',
       '"branch rules"',
     ),
     once(
-      '          submitted !== null && session.current === submitted\n            ? "Your changes are still here',
-      '          mounted\n            ? "Your changes are still here',
+      "description: stillShown() ? nextStep",
+      "description: open ? nextStep",
+    ),
+    // An answer tied to the session alone, to the selection alone, or to neither.
+    once(" && session.current === asked;", ";"),
+    once("stillThere() && selected.current === seedFor", "stillThere()"),
+    once(
+      "stillThere() && selected.current === seedFor",
+      "selected.current === seedFor",
+    ),
+    once("useLatestRef(seedFor)", "useRef(seedFor)"),
+    once("      if (!stillShown()) return;\n", ""),
+    once("      if (stillShown()) toastError(e);", "      toastError(e);"),
+    once("          ? e.nextStep\n", "          ? e.message\n"),
+    once(
+      '          : "Your changes are still here',
+      '          : "Your changes are gone',
     ),
   );
 });
 
-test("BranchRules reseeds a scope switch during render", () => {
+test("BranchRules reseeds a switch and an untouched draft during render", () => {
   pin(
     reseedProblems,
     source(RULES_DIALOG),
     // The effect-driven seed (one frame of the other scope's draft).
     once(
-      "  if (open && active.data && seededScope !== scope) {\n    setSeededScope(scope);\n    setDraft(active.data);\n  }\n",
-      "  useLayoutEffect(() => {\n  if (open && active.data && seededScope !== scope) {\n    setSeededScope(scope);\n    setDraft(active.data);\n  }\n  }, [open, active.data, seededScope, scope]);\n",
+      /  if \(\n    open &&\n    active\.data &&[\s\S]*?setShown\(active\.data\);\n  \}\n/,
+      "  useLayoutEffect(() => {\n  if (\n    open &&\n    active.data &&\n    (seededFor !== seedFor || (draft === shown && shown !== active.data))\n  ) {\n    setSeededFor(seedFor);\n    setDraft(active.data);\n    setShown(active.data);\n  }\n  });\n",
     ),
     once(
-      "  const [seededScope, setSeededScope] = useState<typeof scope | null>(null);",
-      "  const seededScopeRef = useRef<typeof scope | null>(null);\n  const seededScope = seededScopeRef.current;\n  const setSeededScope = (s: typeof scope) => { seededScopeRef.current = s; };",
+      "  const [seededFor, setSeededFor] = useState<string | null>(null);",
+      "  const seededForRef = useRef<string | null>(null);\n  const seededFor = seededForRef.current;\n  const setSeededFor = (s: string | null) => { seededForRef.current = s; };",
     ),
     once(
-      "      sessionScope.current = seededScope;\n",
-      "      sessionScope.current = seededScope;\n      if (active.data) setDraft(active.data);\n",
+      "      sessionFor.current = seededFor;\n",
+      "      sessionFor.current = seededFor;\n      if (active.data) setDraft(active.data);\n",
+    ),
+    // The repository out of the latch, and the seed out of the session token's.
+    once("const seedFor = `${scope}:${repoPath}`;", "const seedFor = scope;"),
+    once(
+      "session.current === null || sessionFor.current !== seededFor",
+      "session.current === null",
+    ),
+    once("  }, [open, seededFor]);", "  }, [open, seedFor]);"),
+    (s) =>
+      s
+        .replace(
+          "sessionFor.current !== seededFor",
+          "sessionFor.current !== seedFor",
+        )
+        .replace(
+          "sessionFor.current = seededFor;",
+          "sessionFor.current = seedFor;",
+        ),
+    // An edited draft following the data, or an untouched one left behind.
+    once("(draft === shown && shown !== active.data)", "shown !== active.data"),
+    once(" || (draft === shown && shown !== active.data)", ""),
+    // A landed save acting on another repository or on a draft that is gone, or not
+    // at all while another tab is on screen.
+    once("!== savedFor || !stillThere()) return;", "!== savedFor) return;"),
+    once("useUiStore.getState().repoPath !== savedFor || !still", "!still"),
+    once("!== savedFor || !stillThere()", "!== savedFor || !stillShown()"),
+    // Closing over an edit or another tab, never closing, or comparing the draft it
+    // sent with itself.
+    once("if (!changed && stillShown())", "if (stillShown())"),
+    once("if (!changed && stillShown())", "if (!changed)"),
+    once("if (!changed && stillShown())", "if (false)"),
+    once("useLatestRef(draft)", "useRef(draft)"),
+    // Leaving the shown rules as they were, taking an edit for them, or taking one
+    // that was undone for an edit.
+    once("    else setShown(changed ? draft : now);\n", ""),
+    once("setShown(changed ? draft : now)", "setShown(now)"),
+    once("setShown(changed ? draft : now)", "setShown(draft)"),
+    // The shown rules never taken, or following the query under an open draft.
+    once("    setShown(active.data);\n", ""),
+    once(
+      "      sessionFor.current = seededFor;\n",
+      "      sessionFor.current = seededFor;\n      if (active.data) setShown(active.data);\n",
     ),
   );
 });

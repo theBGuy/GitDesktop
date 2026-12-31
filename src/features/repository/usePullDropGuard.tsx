@@ -120,9 +120,9 @@ export function usePullDropGuard(
     return handleError(e);
   }
 
-  // Asked once the menu's close has settled. A repo switch or an unmount during
-  // that wait (opening Settings, Help or Explore unmounts the repo view and
-  // leaves the repo open) is reported the way the caller reports a refusal it
+  // Asked once the menu's close has settled. A repo switch, an unmount or a hide
+  // during that wait (Settings and Explore unmount the repo view, Help hides it,
+  // and the repo stays open) is reported the way the caller reports a refusal it
   // can no longer answer: no question was on screen yet, so nothing is asked.
   async function askReplay(refusal: PullWouldReplay, repo: string) {
     await waitClosed?.();

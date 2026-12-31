@@ -183,7 +183,7 @@ registerRepoShellWarmup((root, place) => {
  * landing in worktree-removal by awaiting `claimWarmRepoShell` before `openRepo`.
  *
  * The recents write finishes BEFORE the switch, so the row exists when
- * RepositoryView mounts and its open-time visibility probe persists onto it; a
+ * RepositoryWatchers' open-time visibility probe persists onto it; a
  * superseded open still records its repo. A recents redirect records the
  * clicked main row (`recordAs`) and opens a worktree, whose probe still
  * reaches that row: the probe writes match rows by repo identity.

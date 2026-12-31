@@ -274,8 +274,13 @@ it.each([
   },
 );
 
-it("says so when the name is set but Git can't use it", async () => {
-  mount();
+it("says so when the name is set but Git can't use it, and Details lists where it can come from", async () => {
+  mount(
+    <>
+      <Host />
+      <ErrorDialog />
+    </>,
+  );
   act(() =>
     toastError(
       gitError("fatal: name consists only of disallowed characters: ,"),
@@ -286,11 +291,19 @@ it("says so when the name is set but Git can't use it", async () => {
   ).toBeInTheDocument();
   expect(
     screen.getByText(
-      "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
+      "It's blank or has only punctuation that Git leaves out. Change it in Settings. If that doesn't help, Details lists where else it can come from.",
     ),
   ).toBeInTheDocument();
   expect(
     screen.getByRole("button", { name: "Open Settings" }),
+  ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(
+    dialog.getByText(/GIT_AUTHOR_NAME and GIT_COMMITTER_NAME/),
+  ).toHaveTextContent("fatal: name consists only of disallowed characters: ,");
+  expect(
+    dialog.getByRole("button", { name: "Open Settings" }),
   ).toBeInTheDocument();
 });
 

@@ -2507,13 +2507,18 @@ async fn an_open_says_what_lets_commands_run_unasked() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir(home.path().join("rules")).unwrap();
     let inline = json!({ "hooks": { "PermissionRequest": [{}] } });
-    for (file, config, layers, notes) in [
-        ("notes.md", json!({}), json!([]), 0),
-        ("notes.md", inline, json!([]), 3),
-        ("hooks.json", json!({}), json!([]), 3),
-        ("rules/default.rules", json!({}), json!([]), 5),
+    let levels = &["askAll", "editFreely", "auto"][..];
+    let editing = Access::Edit;
+    // A file stays for the rows after it.
+    for (access, file, config, layers, expected) in [
         // Nobody could look, so all of it may be there.
-        ("notes.md", json!({}), Value::Null, 5),
+        (editing, "notes.md", json!({}), Value::Null, levels),
+        (editing, "notes.md", json!({}), json!([]), &[]),
+        (editing, "notes.md", inline, json!([]), levels),
+        (editing, "hooks.json", json!({}), json!([]), levels),
+        (Access::Plan, "hooks.json", json!({}), json!([]), &[]),
+        (editing, "rules/default.rules", json!({}), json!([]), levels),
+        (Access::Plan, "notes.md", json!({}), json!([]), &["plan"]),
     ] {
         std::fs::write(home.path().join(file), "").unwrap();
         let path = home.path().to_path_buf();
@@ -2530,11 +2535,13 @@ async fn an_open_says_what_lets_commands_run_unasked() {
             }
             _ => None,
         };
-        let (opened, _server) = try_open(open_request(editing()), answer).await;
+        let settings = turn_settings(access, Permission::EditFreely);
+        let (opened, _server) = try_open(open_request(settings), answer).await;
         let (_codex, capabilities) = opened.unwrap();
         let said = capabilities.notes.iter();
-        let said = said.filter(|note| note.text.contains("run without asking and outside"));
-        assert_eq!(said.count(), notes, "{file}");
+        let said = said.filter(|note| note.text.contains("can run outside the sandbox"));
+        let said: Vec<_> = said.map(|note| note.feature.as_str()).collect();
+        assert_eq!(said, expected, "{access:?} {file}");
     }
 }
 

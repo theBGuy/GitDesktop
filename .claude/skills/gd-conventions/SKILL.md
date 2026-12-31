@@ -91,7 +91,9 @@ the length of the run; its exit code is the suite's.
   scans `src/test/` too, and tsc, biome and vitest all pass code it fails; the
   required `guards` job runs it.
   In a session whose worktree-isolated Bash guard refuses a cargo filter
-  containing `git::`, run the same command with the PowerShell tool.
+  containing `git::`, run the same command with the PowerShell tool. The same
+  guard refuses `for` loops over files and compounds with `$()`: send plain
+  single commands, or use the PowerShell tool.
 - **Full, once, at the end.** Before reporting done, commit-ready, or handing
   a package back: `pnpm test:rust:full` (Rust changed),
   `pnpm test:vitest:full` (frontend changed), `pnpm test:all:full` (both). It
@@ -266,6 +268,9 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   `transform`) runs with `test.fsModuleCache: false` in its own config: the
   on-disk cache keys on plugin names, not their code, so with it on a control can
   silently rerun the previous one's code. Print how many files the swap hit.
+- Never wait by role over a long list: in jsdom one `getByRole` over 200 rows
+  can take a second, which is all a wait has by default. Wait for the element
+  itself, and check it by role once, where the page is small.
 
 ## Frontend conventions
 
@@ -1159,6 +1164,23 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   they fetch nothing while hidden; the re-show refetches anything past its
   staleTime. Keep a heavy query's `enabled` gated on the active tab as a
   backstop; gate agent-surface notifications on the tab being watched.
+- **Polls keep running while the window is unfocused** (owner ruling: the user
+  works in an editor with GitDesktop on another screen): never pause a poll on
+  blur, cut each poll's cost instead; a minimized-only pause is an open owner
+  call.
+- **CI run polling** (run lists, run details, PR rollups) takes its cadence
+  from `src/lib/github/run-poll.ts` (a run-age ladder that `waiting` runs ride
+  like any active run, and a list rule congruent with `notifyPollInterval`),
+  never a flat per-run interval; the branch badge's `useLatestRun` and the run
+  notifier keep their own cadence. GitHub PR rollups watch runs through one
+  head-sha list poll plus jobs reads only while the rollup is open
+  (`useHeadRuns` / `useRunJobs`). While open, the bounded re-check in
+  `src/features/pulls/check-recheck.ts` covers a check still pending over a
+  finished row. Keyed on the check's attempt (the run's full job-id set),
+  never the row, it reads the head list on first sight, re-reads it with the
+  PR's checks at 15/30/60 s, then parks. A row seen executing pauses it and
+  its next finish starts one fresh episode; collapsing the rollup or hiding
+  its tab pauses it without resolving it.
 - Never keep content hidden until an image's `onLoad` without a time limit: an
   `<img>` that mounts or changes `src` in a hidden `<Activity>` tab can lose
   that event for good when its bytes are cached, and the content stays blank.
@@ -1171,6 +1193,10 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   carve-out: data-arrival seeds (`[open, thatQuery.data]`) and `onOpenChange`
   seeds stay bare, and each must be idempotent — never stomping a user's pick.
   The `seed-effect-on-open` guard allowlists the recorded ones.
+- Mount a dialog whose success path switches tabs once in `RepositoryView`,
+  outside the tab panels, and open it through the ui store
+  (`CreateLocalPrDialog` is the reference): in a tab panel the switch hides
+  its host, so its close waits until that tab is shown again.
 - A create dialog whose form a reopen can reseed while its create runs holds
   through `useDraftCreateHold` (`src/lib/use-draft-create-hold.ts`): form-core
   keeps ONE `isSubmitting` per form, which a reseed clears and an older draft's
@@ -1405,8 +1431,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one every entry but app zoom is inert, its own included. Precedence is a tier
   per entry: an app-level fallback takes `tier: "fallback"` (AppCreateHotkeys,
   RepositoryView's create-issue pair), a popup's content takes `tier: "popup"`
-  (RepoList), and registration order decides only inside one tier
-  (`scripts/app-create-hotkeys-mount.test.mjs` pins the tiers). A local matcher
+  (RepoList), and an entry without `tier` is a surface. The highest tier among
+  enabled entries answers (popup, then surface, then fallback); registration
+  order decides only inside one tier, where the newest wins: among entries
+  registered in one commit a later sibling, or a parent over its children,
+  and after that whatever registered last (a later mount, a tab shown again,
+  an `enabled` flip) (`scripts/app-create-hotkeys-mount.test.mjs` pins the
+  tiers). A local matcher
   comparing `eventToBinding` against an effective binding swallows only a chord
   its action owns, asked through `useOwnsChord` (the listener's first-holder map,
   from `chordOwners` in binding.ts); the roster in
@@ -1432,13 +1463,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   focused control, for a fresh press of the unmodified key it natively means
   (Shift allowed) while no enabled action is bound to that key, or an exact
   `eventToBinding` chord it owns. A text field keeps every key without
-  Ctrl/Meta/Alt, bound or not (F5 included), and the native editing chords;
-  a typeahead list keeps its bare character keys and Space. Every other key
-  bound to an enabled action, and every other key carrying Ctrl/Meta/Alt,
-  belongs to the window listener, which consumes a fresh press of a
-  registered chord even when nothing runs (bare Space only when its
-  action ran). The listener applies the whole order, and `eventToBinding`
-  answers null for an input-method key.
+  Ctrl/Meta/Alt, bound or not, but the function keys, which type nothing
+  (`firesInEditable`; Shift+F10 stays its own, for its menu), and it keeps
+  the native editing chords; a typeahead list keeps its bare character keys
+  and Space. Every other key bound to an enabled action, and every other key
+  carrying Ctrl/Meta/Alt, belongs to the window listener, which consumes a
+  fresh press of a registered chord even when nothing runs (bare Space only
+  when its action ran). The listener applies the whole order, and
+  `eventToBinding` answers null for an input-method key. One exception to
+  the order: outside a composition the listener prevents, whatever owns the
+  key, what the webview itself would do with bare F7 and, on Windows, with its
+  find keys and its reload chords (`isNativeReload` in hotkeys.tsx, by key
+  code). A reload drops every unsaved text, so its chords are prevented inside
+  a composition too.
   The palette, the shared Markdown editor and its mention list, the projects
   board and table, and Edit History apply the input-method tier; a local IME
   branch also stops propagation, since Base UI's document-level Escape
@@ -1463,10 +1500,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provider (`registerNavAnchorProvider`) and consumes its return request while
   active, epoch-checked (`useBoardReturn` on Projects is the instance); leaving
   the repo view for an overlay records the current tab's anchor first, since
-  the panel unmounts under the overlay. A tab whose panel can stop rendering is
-  reported through `setNavHiddenTabs`. The history is a list of segments, one
-  per stretch of one repository under one lens, and `useNavLensSync` re-seeds
-  the current segment alone when the live lens differs. A repository change
+  the panel unmounts, or hides, under the overlay. A tab whose panel can stop
+  rendering is reported through `setNavHiddenTabs`. The history is a list of
+  segments, one per stretch of one repository under one lens, and
+  `useNavLensSync` re-seeds the current segment alone when the live lens
+  differs from the one that segment was recorded under. A repository change
   empties it, unless the landing re-points the departing repository tab or
   restores a tab's saved place (both below), or is a navigator landing
   that passes `carryHistory: true` (the board's card opens, the Activity
@@ -1654,8 +1692,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the user set, never what the loaded rows leave of it, except Repository files'
   rule filter (a reload with fewer rules clears it).
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
-  such state leaks into every tab. A panel tells repository visits apart
-  through `UiState.repoVisit`, which every `crossRepoReset` advances, read
+  such state leaks into every tab. The user guide hides it instead of
+  unmounting it (`KeptRepositoryView`), so a half-written comment survives F1;
+  any other screen, and a return to another visit, unmounts it. The header
+  mounts anew on the return; the banners and the hoisted dialogs get the same
+  `<Activity>` hide as the panels, but their floating UI stays at `<body>`
+  (`ScreenPanel` publishes no portal target), so a raw `Popover.Portal` in the
+  header needs no container. A poller or sweep that takes a mount for a
+  fresh start goes in `RepositoryWatchers`, which the guide unmounts, never in
+  `RepositoryView`. A panel tells repository visits apart through
+  `UiState.repoVisit`, which every `crossRepoReset` advances, read
   through `useRepoVisitKey(repoPath)` for a remount key or an effect's
   compare, or `useRepoVisitReset(repoPath, reset)`, whose `reset` calls only
   the panel's own setters in the render that first sees a new visit (both in
@@ -1673,7 +1719,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reason.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
-  checkout path; a raw-path key diverges across worktrees of one repo.
+  checkout path; a raw-path key diverges across worktrees of one repo. The
+  GUI and the MCP server share one Rust resolver,
+  `git::repo::repo_identity`. A store file that both TypeScript and Rust
+  write needs a cross-side check of its layout: each side's own tests
+  round-trip only itself.
+- **Per-repo state outside `ui.ts`** — a separate Zustand store either keys
+  its state by repository or clears it itself, in a `useUiStore.subscribe`
+  that fires when `repoPath` changes (`src/lib/stores/confirm.ts`):
+  `CROSS_REPO_RESET` can't reach it, so unkeyed state leaks into the next
+  repo, where remounted views act on it.
 - **My work account isolation** — a route that changes the signed-in forge
   account calls `bumpMyWorkGeneration` (`src/lib/account-change.ts`) once the
   change has succeeded; inbox page and review keys come from the builders in
@@ -2354,6 +2409,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
+- **Read-looking commands can write** — before a paint-time or polled read
+  calls a Tauri command, read its Rust body: a `list` command can prune, sweep
+  or write first. Call its side-effect-free form, or add one
+  (`listUserWorktrees(repo, { prune: false })` is the model).
 - **Missing worktrees** — git counts the branch of a worktree whose folder is
   missing as in use, until its record is pruned. A passive list read never
   prunes, since that forgets a worktree on an unplugged drive for good;
@@ -2908,6 +2967,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `scripts/app-store-lock.test.mjs`'s ADOPTED roster — a record that skips one
   strands across worktrees, races another writer (a second app instance, or
   the MCP server for a store it writes) or orphans on relocate.
+- **Settings files that people edit by hand** (`.gitdesktop/branch-rules.json`,
+  `.gitdesktop/syntax.json`) — when GitDesktop reads one, a broken value costs
+  only itself; everything else in the file stays in force. A strict check in
+  front of the read would switch off the whole file, a protection against
+  deletion included. When it saves, it refuses to write over a file that holds
+  a broken value, and says what to fix. A save of a whole draft also compares
+  the file with what the draft was started from, since a pull or a repair may
+  have changed it. Models: `parseSharedBranchRules` (`hasInvalid`) in
+  `src/lib/branch-rules/store.ts` and `parseSyntax` (`whole`) in
+  `src/lib/syntax/store.ts`. To prove a change to the reading, compare each
+  reader's answer with the last release's, one reader at a time.
 - **A local pull request's approval is for one commit** — it counts only while
   `approved` is exactly `true`, `approvedCommit` is a full object id, and the
   head branch is on that commit. `src/lib/pulls/approval.ts` and
@@ -3083,6 +3153,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   contract value live in `src/features/agent/words/`. The old stores and screens
   of Delegate, Plan and Research are gone: `live/import.rs` reads their files,
   and never writes them.
+- **Notes on the Agent page** — before adding or rewording a note
+  (`src/features/agent`, or a `CapabilityNote` in `src-tauri/src/live`), count
+  what the default form already shows and check the sentence for every runner
+  and permission level. Say what the agent does, not what fails. Tone and
+  truth checks: the Claude project-memory topic `agent-page-copy-tone`.
 - **Ways into the Agent tab** — everything outside `src/features/agent` enters
   through `src/features/agent/store/entry.ts`: `openNewSession(repoPath, seed)`
   shows the new-session box (a seed joins what the user typed there and starts
@@ -3658,6 +3733,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   querying it.
 - **Sync Tauri commands run on the main thread** — take the value under the
   lock, drop the guard, then block; prefer `try_wait`-style non-blocking.
+- **Cancel by id for a spawned child** — cancel creates the entry when absent
+  and calls `notify_one` (a stored permit; never a lookup only, never
+  `notify_waiters`), and schedules a sweep for an entry no run adopts.
+  Register with `entry().or_insert_with` before the first await, with an RAII
+  unregister (`forge/session.rs`). Where an id is reused across runs, register
+  adopts such a tombstone only inside a short window
+  (`TOMBSTONE_ADOPTION_WINDOW`, `state.rs`) and replaces an older one.
+  StrictMode's double mount cancels before the spawn, so verify by counting OS
+  child processes.
+- **A file step in async code goes through `fsops::off_thread`** when it
+  answers an `io::Result`: the app's data can be on a slow drive or share,
+  which would hold up an async worker. Dropping the future doesn't end a step
+  that has begun: a caller that no step may outlive awaits it to its end.
 - **Command futures stay small:** the invoke handler CONSTRUCTS a
   `#[tauri::command]`'s future on the WebView2 UI-thread stack before the
   runtime polls it on a worker — a large command future overflows that stack
@@ -3695,6 +3783,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   values either side. Third-party timestamps validate before formatting —
   `parseableDate` for ISO strings, `validEpochMs` for epoch numbers
   (`src/lib/time.ts`); never raw `new Date(x)` on forge/CLI data.
+- **Neutral forge fields** — a field that one provider fills from server truth
+  is never a confident constant for another: make it `Option`, or, where a
+  placeholder stays (`ExternalReviewItem.is_bot`, always true on GitLab), have
+  every consumer that trusts it branch per provider (`isReviewerFinding`).
+  Before hardcoding one in a mapper, grep its consumers on both sides of the
+  IPC.
+- **MCP tools and third-party prose** — a tool that returns prose other forge
+  or Jira users wrote (titles, bodies, comments) answers through
+  `json_result_untrusted`, and a pull request's raw diff or CI logs through
+  `text_result_untrusted`: both prepend a treat-as-DATA note. Local git reads
+  and the local PR and issue tools need no note. The note is defense in depth
+  only; the real guards are the `--allow-*` flag on every write tool and human
+  review.
 - **Windows spawning:** never pass multi-line argv to `.cmd` shims
   (BatBadBut rejection) — feed multi-line input via stdin. Generated launcher
   scripts build through `agent_sandbox`'s `cmd_script_quoted`/`cmd_script_arg`
@@ -3893,6 +3994,30 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`gd-resolve-*`, `gd-pr-resolve-*`, `gd-update-*`) none once a container has
   worked for that repository. A new hidden checkout takes its name from that
   module's list.
+- **The app's own writes don't follow a link out:** an ordinary write follows
+  one, and a folder that a container can write to may hold one. A file the app
+  writes into such a folder (a session's home) goes through
+  `fsops::write_owner_only`, which replaces the link. A repository file the app
+  writes itself (`.gitignore`, `.gitdesktop`, `.github`, a report) is checked
+  first with `fsops::refuse_linked_file`, or `refuse_linked_folder` where the
+  entry itself is removed or replaced, before anything is written, a folder
+  included, and off the async thread (`refuse_off_thread`). `git/conflict.rs`,
+  the discard of lines and the move to the recycle bin have stricter checks of
+  their own (`refuse_linked_path`, `linked_component`, `refuse_linked`), and
+  `replace_file_lines` has a check of its own and this one. A hooks folder
+  or an ignore file that a Git setting names goes through the same check with
+  its path as it stands, absolute or with a `..`: the check walks the path as the
+  system opens it, so never sort such a path into "ours" or "the user's" first.
+  A link that stays in the repository and out of its Git folder is fine, a link
+  that lies outside the working tree or in `.git` is the user's own, and what
+  can't be told in the working tree is refused or an error.
+- **A file in `.git` that we replace by rename keeps the permissions Git gave
+  it:** Git gives its files the rights that `core.sharedRepository` asks for, and
+  a new file has only what the umask leaves, so the others in the group can lose
+  access until Git writes that file again. On Unix copy the mode, before the
+  rename, from the file Git wrote: `IndexLock::put` (`git/repo.rs`) does it for
+  an index, and `fsops::open_up_like` takes the group along too. A file system
+  that refuses the change is no reason to fail the write.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of
@@ -3915,7 +4040,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   No test sets a `GIT_CONFIG_*` variable on the process, and a test pins that.
   The consts behind it are private, so a hand-copied `.envs(…)` fails to compile.
 - **Rust tests never read the real settings store** — use the
-  `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`). The other
+  `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`).
+  `jira_links.rs` and `jira_field_maps.rs` have no seam yet: add one before a
+  test reaches either. The other
   app-data modules carry their own seams in the same arm order (`oplog.rs`
   `GD_OPLOG_DIR`, `review_notes.rs` `GD_REVIEW_NOTES_DIR`: the `cfg!(test)` temp
   arm outranks the env override, which only non-test builds read) — a new store
@@ -4041,7 +4168,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   guard/dispatch on the common key and carry both id pairs. Write-access
   axes: availability decides what RENDERS; permission decides what's ENABLED
   (disable-with-reason, never hide); triage is its own lower tier — see
-  `src/features/pulls/usePrCapabilities.ts`.
+  `src/features/pulls/usePrCapabilities.ts`. Turning a shared flag on for
+  another provider needs three sweeps on both sides of the IPC: controls that
+  used the flag to mean the old provider (guard those on the provider),
+  placeholder values whose comment cites the old gating, and, when a field
+  goes from constant to computed, logic that never read it and now should. A
+  new prop default on a shared component is the same flip: check every call
+  site.
 - A server-constrained field in a shared PATCH rejects the whole request when
   ineligible — model as `Option` + eligibility check; hide/omit when ineligible.
 - **A Tauri package's two halves move together:** the crate
@@ -4085,23 +4218,6 @@ one grep away on the named symbol. Grows via Conventions-sync.
   unknown argv is never held. Frontend retry and backoff key on the shared
   `isRateLimitError` / `isAuthError` (`src/lib/forge-backoff.ts`), never a
   re-spelled match.
-- **CI run polling** (run lists, run details, PR rollups) takes its cadence
-  from `src/lib/github/run-poll.ts` (a run-age ladder that `waiting` runs ride
-  like any active run, and a list rule congruent with `notifyPollInterval`),
-  never a flat per-run interval; the branch badge's `useLatestRun` and the run
-  notifier keep their own cadence. GitHub PR rollups watch runs through one
-  head-sha list poll plus jobs reads only while the rollup is open
-  (`useHeadRuns` / `useRunJobs`). While open, the bounded re-check in
-  `src/features/pulls/check-recheck.ts` covers a check still pending over a
-  finished row. Keyed on the check's attempt (the run's full job-id set),
-  never the row, it reads the head list on first sight, re-reads it with the
-  PR's checks at 15/30/60 s, then parks. A row seen executing pauses it and
-  its next finish starts one fresh episode; collapsing the rollup or hiding
-  its tab pauses it without resolving it.
-- **Polls keep running while the window is unfocused** (owner ruling: the user
-  works in an editor with GitDesktop on another screen): never pause a poll on
-  blur, cut each poll's cost instead; a minimized-only pause is an open owner
-  call.
 
 ## Code comments
 
@@ -4127,7 +4243,7 @@ doc-comment edit.
 
 CLAUDE.md defines the full rule; short form for a user-facing feature: site
 `capabilities` (+ `FeatureRow` when it warrants; non-AI features in both site
-views) → in-app guide `src/features/help/content.ts` → a
+views) → in-app guide `src/features/help/pages/<page>.ts` → a
 `changelog.d/<added|changed|fixed>-<slug>.md` fragment (its body is the finished
 Keep-a-Changelog bullet). The README is an overview: it changes only for a
 headline capability (a one-line *Highlights* bullet) or a setup, requirements or
@@ -4169,16 +4285,16 @@ gated with `ai: true` + `{{ai}}…{{/ai}}`. Verify every claim against code; swe
 stale "coming soon" mentions when a feature ships. A guide line never STARTS
 with three backticks (or tildes) unless it opens a real fence that a later
 line closes: an unclosed fence turns the rest of its section into one raw code
-block (`src/test/help-guide-markdown.test.tsx` fails on one). Every page sets a
-`group` and has its place in `GUIDE_GROUPS`
-(`src/features/help/guide-groups.ts`). Its `##` and `###` headings feed the
-guide's **On this page** outline and its search, so a heading says in two to
-six words what the reader wants to do or know, covers everything down to the
-next one, and is not repeated on its page (`src/test/guide-outline.test.tsx`
-fails on one). Keep each stretch under one heading to about 800 words (a single
-longer list item is the exception). A heading over AI-only text sits inside the
-`{{ai}}` block, and a heading or the end of the page follows that block's
-`{{/ai}}`.
+block (`src/test/help-guide-markdown.test.tsx` fails on one). Every page is
+listed in `GUIDE_SECTIONS` (`src/features/help/content.ts`), sets a `group` and
+has its place in `GUIDE_GROUPS` (`src/features/help/guide-groups.ts`). Its `##`
+and `###` headings feed the guide's **On this page** outline and its search, so
+a heading says in two to six words what the reader wants to do or know, covers
+everything down to the next one, and is not repeated on its page
+(`src/test/guide-outline.test.tsx` fails on one). Keep each stretch under one
+heading to about 800 words (a single longer list item is the exception). A
+heading over AI-only text sits inside the `{{ai}}` block, and a heading or the
+end of the page follows that block's `{{/ai}}`.
 
 ## Prevention standing rules (owner-adopted 2026-08-15)
 
@@ -4265,6 +4381,9 @@ longer list item is the exception). A heading over AI-only text sits inside the
   exemption and the cycle was passing the dependency in from the caller
   (`toastComposedError`'s required `view.open`). Before ruling, run every test
   file that mocks either module of the would-be cycle.
+- Under `scripts/`, replace a file another process may read with `renameOver`
+  (blocks) or `renameOverAsync` (awaits) from `full-suite.mjs`, never a bare
+  `renameSync`: Windows refuses the rename while the file is open.
 
 ## Definition of done
 

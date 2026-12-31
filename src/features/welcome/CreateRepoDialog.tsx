@@ -102,7 +102,8 @@ const folderIdentityOptions = (folder: string) => ({
 type AuthorAsk =
   { perFolder: false; folder: null } | { perFolder: true; folder: string };
 
-/** What an answer asks for, null when Git has a name. `folder` is the one it is about. */
+/** What an answer asks for, null when Git has a name or when none typed here could help.
+ *  `folder` is the one it is about. */
 function askOf(
   answer: CommitIdentity | undefined | null,
   folder: string,

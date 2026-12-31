@@ -7,7 +7,7 @@ import { checkoutHold } from "@/features/agent/composer/isolation";
 import { detailOf } from "@/features/agent/composer/Permission";
 import type { Agent, Permission, Workspace } from "@/features/agent/contract";
 import { PERMISSION_LABEL } from "@/features/agent/words/copy";
-import { permissionHelp } from "@/features/agent/words/timeline";
+import { choicesHelp, permissionHelp } from "@/features/agent/words/timeline";
 import names from "../../src-tauri/src/live/fixtures/permission-names.json";
 import {
   answer,
@@ -40,10 +40,13 @@ afterAll(() => expect(unmockedCommands).toEqual([]));
 const CLAUDE =
   "Edits files in its folder freely, and runs common file commands there, such as mkdir, mv and rm. Asks before other commands and anything beyond.";
 const CODEX_ALONE = "Edits files and runs commands freely inside its sandbox.";
-const CODEX_UNGUARDED = `${CODEX_ALONE} It also changes files that can start programs, such as Git hooks in .husky, without asking.`;
+const CODEX_UNGUARDED = `${CODEX_ALONE} Its edits can include files that start programs, such as Git hooks in .husky.`;
 const CODEX = `${CODEX_ALONE} Asks when one has to leave it.`;
 const IN_CHECKOUT =
-  "In your current checkout, Codex also changes files that can start programs, such as Git hooks in .husky, without asking.";
+  "Codex's edits here can include files that start programs, such as Git hooks in .husky.";
+/** Where nothing before it names the place. */
+const IN_CHECKOUT_ALONE =
+  "Codex's edits in your current checkout can include files that start programs, such as Git hooks in .husky.";
 const ON_BRANCH =
   "Edit works on its own branch, so your files stay as they are.";
 
@@ -159,6 +162,84 @@ describe("the line under the form", () => {
   });
 });
 
+describe("what Research and Plan promise", () => {
+  const READS = {
+    Research: "Research reads your files and the web.",
+    Plan: "Plan reads your files.",
+  };
+  const PROMISE = "It changes nothing.";
+  const LEVELS = ["Research", "Plan"] as const;
+
+  it.each([
+    ["opencode", false, ""],
+    ["opencode", true, ` ${PROMISE}`],
+    ...(["claude", "codex", "copilot", "antigravity"] as const).flatMap(
+      (agent) =>
+        [
+          [agent, false, ` ${PROMISE}`],
+          [agent, true, ` ${PROMISE}`],
+        ] as const,
+    ),
+  ] as const)(
+    "in the form, with %s where asking is %s",
+    async (agent, approvals, promise) => {
+      fake.answers.agentCapabilities = able({ approvals });
+      const { user } = await form(agent);
+      for (const level of LEVELS) {
+        await press(user, level);
+        expect(screen.getByText(`${READS[level]}${promise}`)).toBeVisible();
+      }
+    },
+  );
+
+  it("stays in the form while nothing is known yet", async () => {
+    delete fake.answers.agentCapabilities;
+    const { user } = await form("opencode");
+    await press(user, "Plan");
+    expect(screen.getByText(`${READS.Plan} ${PROMISE}`)).toBeVisible();
+  });
+
+  it.each([
+    ["opencode", false, ""],
+    ["opencode", true, ` ${PROMISE}`],
+    ["claude", false, ` ${PROMISE}`],
+    ["claude", true, ` ${PROMISE}`],
+  ] as const)(
+    "in a session's menu, with %s where asking is %s",
+    async (agent, approvals, promise) => {
+      const capabilities = able({ approvals });
+      fake.answers.agentCapabilities = capabilities;
+      const { user } = await drawComposer([
+        session("a", {
+          record: { agent },
+          turns: [turn("t1", { agent })],
+          capabilities,
+        }),
+      ]);
+      await user.click(button(/^What the agent may do/));
+      const rows = await screen.findAllByRole("menuitemradio");
+      expect(rows.map((one) => one.textContent)).toEqual([
+        ...LEVELS.map((level) => `${level}${READS[level]}${promise}`),
+        "EditIt can change files.",
+      ]);
+    },
+  );
+
+  it("is nothing for a level it doesn't know", () => {
+    for (const approvals of [true, false])
+      expect(
+        choicesHelp(
+          "unknown",
+          "none",
+          "unknown",
+          "host",
+          "opencode",
+          approvals,
+        ),
+      ).toBe("");
+  });
+});
+
 describe("the bar of a ready plan", () => {
   it.each(AGENTS)("is about %s", async (agent, line) => {
     await drawComposer([planSession("a", { record: { agent } })]);
@@ -182,7 +263,7 @@ describe("the bar of a ready plan", () => {
 
 describe("the current checkout, among the places to edit a plan in", () => {
   const WARNING =
-    "Codex can change files that start programs there, such as Git hooks in .husky, without asking.";
+    "Codex edits freely there, including files that start programs, such as Git hooks in .husky.";
   async function places(record: Parameters<typeof planSession>[1]) {
     fake.answers.agentCapabilities = able({
       permissions: ["askAll", "editFreely", "auto", "full"],
@@ -242,7 +323,7 @@ describe("Edit picked for the next message of a plan", () => {
       },
     });
     await act(flush);
-    return screen.queryByText(IN_CHECKOUT);
+    return screen.queryByText(IN_CHECKOUT_ALONE);
   };
 
   it("says what Codex changes in the current checkout, before it is sent", async () => {
@@ -269,7 +350,7 @@ describe("a session that goes on with Codex in the current checkout", () => {
         turns: [turn("t1", { agent: before })],
       }),
     ]);
-    return screen.queryByText(IN_CHECKOUT);
+    return screen.queryByText(IN_CHECKOUT_ALONE);
   };
 
   it("says what Codex changes there, until its first turn", async () => {
@@ -278,7 +359,7 @@ describe("a session that goes on with Codex in the current checkout", () => {
       kind: "turnStarted",
       turn: turn("t2", { agent: "codex" }),
     });
-    expect(screen.queryByText(IN_CHECKOUT)).toBeNull();
+    expect(screen.queryByText(IN_CHECKOUT_ALONE)).toBeNull();
   });
 
   it("says nothing with the other agent, or in a worktree", async () => {
