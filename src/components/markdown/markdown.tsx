@@ -67,6 +67,11 @@ import { isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
+import {
+  CODE_BLOCK_ATTR,
+  markCodeBlock,
+  useCodeCopy,
+} from "./markdown-code-copy";
 import { hljsUpgradeStore, upgradeToFullHljs } from "./markdown-hljs";
 import {
   ANY_SCHEME,
@@ -126,6 +131,7 @@ import {
   type MarkdownRefs,
   setActiveMarkdownRefs,
 } from "./markdown-refs";
+import "./markdown-code-copy.css";
 import "./markdown-highlight.css";
 import "./markdown-mermaid.css";
 
@@ -210,9 +216,10 @@ function mermaidPlaceholder(token: Tokens.Code): string | false {
 md.use({
   renderer: {
     code(token) {
+      const { text, lang, raw } = token;
+      const block = (html: string) => own(markCodeBlock(html, raw));
       const placeholder = mermaidPlaceholder(token);
-      if (placeholder !== false) return own(placeholder);
-      const { text, lang } = token;
+      if (placeholder !== false) return block(placeholder);
       // highlight.js's time can grow with the square of what it is handed. Ahead
       // of the language lookup, so a block that stays plain loads no grammars.
       if (
@@ -220,9 +227,9 @@ md.use({
         text.length > codeBudget ||
         hasLineLongerThan(text, DIFF_MAX_LINE_CHARS)
       )
-        return own(defaultRenderer.code(token));
+        return block(defaultRenderer.code(token));
       const language = resolveCodeLang(lang);
-      if (!language) return own(defaultRenderer.code(token));
+      if (!language) return block(defaultRenderer.code(token));
       // The plain-text grammar (`text`, `txt`) draws no colors, so it is free.
       if (hljs.getLanguage(language) !== hljs.getLanguage("plaintext"))
         codeBudget -= text.length;
@@ -230,7 +237,7 @@ md.use({
         language,
         ignoreIllegals: true,
       });
-      return own(
+      return block(
         `<pre><code class="hljs language-${language}">${value}</code></pre>`,
       );
     },
@@ -316,6 +323,7 @@ const SANITIZE_CONFIG = {
     "data-ref",
     "data-ref-num",
     "data-ref-user",
+    CODE_BLOCK_ATTR,
     MERMAID_SOURCE_ATTR,
   ],
 };
@@ -1287,8 +1295,8 @@ export function Markdown({
   /** This body's text may still change (a reply mid-stream). While true a new
    *  or changed mermaid fence is held as code, since one paused mid-stream
    *  would otherwise be drawn half-written; a diagram already drawn from an
-   *  unchanged fence stays drawn. Feeds the diagram pass only, never the
-   *  parse. */
+   *  unchanged fence stays drawn. A code block gets its copy button once its
+   *  fence is closed. Feeds those two passes only, never the parse. */
   streaming?: boolean;
   /** Forge context that linkifies `#N` / `!N` / `@user` and routes a click on
    *  one in-app. Omitted (or before forge status resolves) the body renders
@@ -1573,6 +1581,7 @@ export function Markdown({
         ownsImageUrl(v, hostedHost ?? null),
       );
   };
+  useCodeCopy(bodyRef, htmlProp, streaming, rescueFocus);
   useMermaidBlocks(bodyRef, htmlProp, rescueFocus, streaming, markDiagram);
   // Null is closed. The viewer copies src strings rather than nodes, so this
   // holds nothing a re-parse could detach; retaining the last set keeps the

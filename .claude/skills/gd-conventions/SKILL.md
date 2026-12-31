@@ -481,7 +481,12 @@ chords).
 - Icon-only copy buttons are `CopyIconButton`
   (`src/components/CopyIconButton.tsx`), never a raw button around `CopyIcon`;
   it always stops click propagation, and the `raw-copy-icon-button` guard in
-  `pnpm run checks` fails on a new one.
+  `pnpm run checks` fails on a new one. A code block in a rendered Markdown
+  body is injected HTML, so its button is a DOM twin
+  (`src/components/markdown/markdown-code-copy.ts`), which
+  `src/test/markdown-code-copy.test.tsx` compares with the component. In such a
+  block the `code` scrolls and takes focus, never the `pre`, which holds the
+  button as well.
 - Disabled actions explain why via `DisabledReasonButton`
   (`src/components/disabled-reason-button.tsx`) — reason as tooltip + AT
   announcement; menu/popover trigger sites take the render arm with `disabled`
@@ -3352,7 +3357,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
   editor's keep id, so a restore refocuses that comment's field or the control
   that had focus (its Comment actions menu, a pending draft's Edit), never a
-  same-labelled one of another comment in the row. A control is recorded only
+  same-labelled one of another comment in the row, and among several of its own
+  (Copy code on two blocks) the one at the same place. A control is recorded only
   by its `aria-label`, so each of these carries one. Focus a guard's discard
   prompt holds counts as on the element the prompt hands it back to
   (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same

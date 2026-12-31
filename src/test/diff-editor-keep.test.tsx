@@ -28,6 +28,7 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { Markdown } from "@/components/markdown/markdown";
 import { Thread } from "@/features/conversations/Thread";
 import { DIFF_LINE_CAP, DIFF_MEGA_LINE_CHARS } from "@/features/diff/cap-diff";
 import {
@@ -1907,6 +1908,38 @@ describe("round zero: keep records", () => {
     rerender(<div />);
     rerender(<Row ids={["edit:new", "edit:a", "edit:b"]} />);
     expect(document.activeElement).toBe(screen.getByText("edit:b"));
+  });
+
+  it("A9: and among a comment's own code blocks, on the same one's Copy code", () => {
+    const keep = createEditorKeep();
+    const file = build(TEXT);
+    const row = (ids: string[]) => (
+      <QueryClientProvider client={client}>
+        <KeptRow
+          keep={keep}
+          kind="anchor"
+          side="new"
+          line={3}
+          file={file}
+          record="r"
+        >
+          {ids.map((id) => (
+            <div key={id} data-keep-id={id}>
+              <Markdown>{"```\none\n```\n\n```\ntwo\n```"}</Markdown>
+            </div>
+          ))}
+        </KeptRow>
+      </QueryClientProvider>
+    );
+    const copyOf = (id: string, nth: number) =>
+      document.querySelectorAll<HTMLElement>(
+        `[data-keep-id="${id}"] [aria-label="Copy code"]`,
+      )[nth];
+    const { rerender } = render(row(["edit:a", "edit:b"]));
+    act(() => copyOf("edit:b", 1).focus());
+    rerender(<div />);
+    rerender(row(["edit:new", "edit:a", "edit:b"]));
+    expect(document.activeElement).toBe(copyOf("edit:b", 1));
   });
 
   it("A8: a restored edit closed with Cancel takes focus when opened again", async () => {

@@ -324,6 +324,11 @@ bullets, and the two largest heading levels are underlined so a long description
 its outline. Language-tagged fenced code blocks are syntax-highlighted in about
 190 languages, using the same colors as diffs and blame in both light and dark themes.
 Very long blocks stay plain, and so can later ones in a text with a great deal of code.
+**Copy code**, the button in a block's top-right corner, copies its text as written. A
+diagram (below) has it once its source shows; a block inside a table or a link has
+none.{{ai}}
+In AI-written text that is still arriving, a block gets the button once it is
+complete.{{/ai}}
 
 A fenced code block tagged \`mermaid\` that describes a flowchart is drawn as a diagram in
 place of its source, in the colors of the theme you're using; colors the diagram gives

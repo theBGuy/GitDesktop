@@ -41,8 +41,8 @@ export const LINE_COMPOSER_KEEP_ID = "line";
 export const KEEP_ID_ATTR = "data-keep-id";
 
 /** A focused field or control: its label, the keep id of the comment it sits
- *  in (null outside a marked one), and its place among the row's same-labelled
- *  ones, the fallback when it has no id. */
+ *  in (null outside a marked one), and its place among the same-labelled ones
+ *  of that comment, or of the whole row when it has no id. */
 interface FocusMark {
   label: string;
   id: string | null;
@@ -136,26 +136,32 @@ function keepIdOf(el: Element): string | null {
   return el.closest(`[${KEEP_ID_ATTR}]`)?.getAttribute(KEEP_ID_ATTR) ?? null;
 }
 
-function markOf(node: Element, el: HTMLElement, label: string): FocusMark {
-  const field = el instanceof HTMLTextAreaElement;
-  return {
-    label,
-    id: keepIdOf(el),
-    index: labelled(node, label, field).indexOf(el),
-  };
+/** The same-labelled elements of the comment `id` names, or, without an id, of
+ *  the whole row. */
+function peers(
+  node: Element,
+  label: string,
+  field: boolean,
+  id: string | null,
+) {
+  const all = labelled(node, label, field);
+  return id === null ? all : all.filter((el) => keepIdOf(el) === id);
 }
 
-/** The element a mark names in `node`: by its comment's keep id when it had
- *  one (none when that comment is gone), else by its place. */
+function markOf(node: Element, el: HTMLElement, label: string): FocusMark {
+  const id = keepIdOf(el);
+  const field = el instanceof HTMLTextAreaElement;
+  return { label, id, index: peers(node, label, field, id).indexOf(el) };
+}
+
+/** The element a mark names in `node`: by its place among its comment's own
+ *  when that has a keep id (none when that comment is gone), else in the row. */
 function findMark(
   node: Element,
   mark: FocusMark,
   field: boolean,
 ): HTMLElement | undefined {
-  const all = labelled(node, mark.label, field);
-  return mark.id === null
-    ? all[mark.index]
-    : all.find((el) => keepIdOf(el) === mark.id);
+  return peers(node, mark.label, field, mark.id)[mark.index];
 }
 
 function plainLine(

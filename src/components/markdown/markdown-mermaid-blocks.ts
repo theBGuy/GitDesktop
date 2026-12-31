@@ -18,6 +18,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
+import { isCodeCopyButton } from "./markdown-code-copy";
 import { IMAGE_ICON_PATH, IMAGE_ICON_VIEWBOX } from "./markdown-images";
 import {
   cachedDiagram,
@@ -72,10 +73,11 @@ const REFUSING_ANCESTORS = new Set(["a", "summary"]);
 /** A fence's source when `pre` is exactly the parse side's placeholder, else
  *  null. Nothing is read from an attribute value. */
 function acceptedSource(pre: Element, root: Element): string | null {
-  if (pre.localName !== "pre" || pre.children.length !== 1) return null;
-  const code = pre.children[0];
+  if (pre.localName !== "pre") return null;
+  const [code, ...others] = pre.children;
   if (
-    code.localName !== "code" ||
+    code?.localName !== "code" ||
+    !others.every(isCodeCopyButton) ||
     code.className !== MERMAID_CODE_CLASS ||
     code.children.length !== 0
   )
@@ -127,9 +129,9 @@ interface Block {
   shown: boolean;
 }
 
-/** A block control that can hold focus. A source node is one: an overflowing
- *  `pre` takes focus. */
-type FocusControl = "diagram" | "button" | "source";
+/** A block control that can hold focus: "source" is the fence's `code`, which
+ *  takes focus while it overflows, and "copy" the copy button beside it. */
+type FocusControl = "diagram" | "button" | "source" | "copy";
 
 interface Instance {
   /** source -> palette key -> verdict. Only this body writes it; a walk prunes
@@ -354,25 +356,30 @@ function controlAt(
   return null;
 }
 
-/** Which of `block`'s controls `el` is; anything else in the block counts as
- *  its button. */
-function controlOf(block: Block, el: Element | null): FocusControl {
+/** Which of `block`'s controls `el` is, where `held` inside it has the focus;
+ *  anything else in the block counts as its button. */
+function controlOf(
+  block: Block,
+  el: Element | null,
+  held: EventTarget | null,
+): FocusControl {
   if (el === block.img) return "diagram";
-  if (el === block.pre) return "source";
-  return "button";
+  if (el !== block.pre) return "button";
+  return held instanceof Element && isCodeCopyButton(held) ? "copy" : "source";
 }
 
 /** Where focus that `control` held goes once a mutation removed it, in order:
- *  a source to the block's current `pre` while that stands in the document as
- *  code, a source or a diagram to the diagram while the image viewer's marks
- *  make it focusable, then the button. */
+ *  a source or its copy button to the same of the block's current `pre` while
+ *  that stands in the document as code, all but the button to the diagram while
+ *  the image viewer's marks make it focusable, then the button. */
 function successors(block: Block, control: FocusControl): (Element | null)[] {
   const asCode = !block.shown || block.view === "source";
   const viewerImage = block.img?.hasAttribute("data-lightbox")
     ? block.img
     : null;
   return [
-    control === "source" && asCode ? block.pre : null,
+    control === "source" && asCode ? block.pre.querySelector("code") : null,
+    control === "copy" && asCode ? block.pre.querySelector("button") : null,
     control === "button" ? null : viewerImage,
     block.button,
   ];
@@ -435,12 +442,14 @@ function restorePre(
   // as `focusin` does.
   const active = document.activeElement;
   const focused = element.contains(active);
-  const held = controlAt(inst, active, root)?.node ?? active;
+  const node = controlAt(inst, active, root)?.node ?? active;
   element.before(pre);
   element.remove();
   block.shown = false;
-  if (focused)
-    land(inst, block.key, block, controlOf(block, held), root, rescueFocus);
+  if (focused) {
+    const control = controlOf(block, node, active);
+    land(inst, block.key, block, control, root, rescueFocus);
+  }
 }
 
 function showFailed(
@@ -783,7 +792,10 @@ export function useMermaidBlocks(
       const hit = controlAt(inst, e.target, root);
       if (!hit) return;
       const { block, node } = hit;
-      inst.focus = { key: block.key, control: controlOf(block, node) };
+      inst.focus = {
+        key: block.key,
+        control: controlOf(block, node, e.target),
+      };
       doc.addEventListener("pointerdown", onPress, true);
     };
     const onFocusOut = (e: FocusEvent) => {
