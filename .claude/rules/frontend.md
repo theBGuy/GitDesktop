@@ -39,6 +39,9 @@ paths:
 - Before a paint-time or polled read calls a Tauri command, read its Rust body: a `list`
   command can prune, sweep or write first. Call its side-effect-free form, or add one
   (`listUserWorktrees(repo, { prune: false })` is the model).
+- Never pause a poll when the window loses focus (owner ruling: the user works in an
+  editor with GitDesktop on another screen): cut each poll's cost instead. A
+  minimized-only pause is an open owner call.
 - A mutation whose host can unmount mid-flight rides `await mutateAsync` continuations,
   never `.mutate(vars, { onSuccess })` — react-query drops per-call callbacks on unmount.
 - Open-transition resets ride `useSeedOnOpen` — a bare `if (open)` effect re-fires when a

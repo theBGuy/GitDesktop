@@ -1161,6 +1161,10 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   they fetch nothing while hidden; the re-show refetches anything past its
   staleTime. Keep a heavy query's `enabled` gated on the active tab as a
   backstop; gate agent-surface notifications on the tab being watched.
+- **Polls keep running while the window is unfocused** (owner ruling: the user
+  works in an editor with GitDesktop on another screen): never pause a poll on
+  blur, cut each poll's cost instead; a minimized-only pause is an open owner
+  call.
 - Never keep content hidden until an image's `onLoad` without a time limit: an
   `<img>` that mounts or changes `src` in a hidden `<Activity>` tab can lose
   that event for good when its bytes are cached, and the content stays blank.
@@ -3985,7 +3989,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   No test sets a `GIT_CONFIG_*` variable on the process, and a test pins that.
   The consts behind it are private, so a hand-copied `.envs(…)` fails to compile.
 - **Rust tests never read the real settings store** — use the
-  `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`). The other
+  `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`).
+  `jira_links.rs` and `jira_field_maps.rs` have no seam yet: add one before a
+  test reaches either. The other
   app-data modules carry their own seams in the same arm order (`oplog.rs`
   `GD_OPLOG_DIR`, `review_notes.rs` `GD_REVIEW_NOTES_DIR`: the `cfg!(test)` temp
   arm outranks the env override, which only non-test builds read) — a new store
@@ -4174,10 +4180,6 @@ one grep away on the named symbol. Grows via Conventions-sync.
   PR's checks at 15/30/60 s, then parks. A row seen executing pauses it and
   its next finish starts one fresh episode; collapsing the rollup or hiding
   its tab pauses it without resolving it.
-- **Polls keep running while the window is unfocused** (owner ruling: the user
-  works in an editor with GitDesktop on another screen): never pause a poll on
-  blur, cut each poll's cost instead; a minimized-only pause is an open owner
-  call.
 
 ## Code comments
 
