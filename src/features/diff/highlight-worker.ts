@@ -110,24 +110,29 @@ export async function handle(
   // request's own char ceiling (WORKER_MAX_CHARS) is the work bound.
   const inner = shikiDiffHighlighter();
   const sides: HighlightAst[] = [];
-  const seen = new Set<number>();
+  const seen = new Map<number, string>();
+  let collided = false;
   const capturing = {
     ...inner,
     getAST: (raw: string, fileName?: string, lang?: string) => {
       const ast = inner.getAST(raw, fileName, lang);
       const rawHash = djb2(raw);
       // Dedupe by hash: an unchanged side (identical old/new content) tokenizes
-      // to the same AST, so store it once.
-      if (!seen.has(rawHash)) {
-        seen.add(rawHash);
+      // to the same AST, so store it once. The main thread finds a side's tree by
+      // this hash alone, so two texts that share one would show the same text.
+      const known = seen.get(rawHash);
+      if (known === undefined) {
+        seen.set(rawHash, raw);
         sides.push({ rawHash, ast });
+      } else if (known !== raw) {
+        collided = true;
       }
       return ast;
     },
   };
   file.initSyntax({ registerHighlighter: capturing });
 
-  return { sides };
+  return collided ? null : { sides };
 }
 
 // Only wire the message handler inside a real Worker context (no `document`).

@@ -45,3 +45,25 @@ it.each([
     ]);
   },
 );
+
+const change = (old: string, now: string): HighlightWorkRequest => ({
+  id: 1,
+  filePath: "row.tsx",
+  lang: "tsx",
+  hunkText: `--- a/row\n+++ b/row\n@@ -1,1 +1,1 @@\n-${old}+${now}`,
+  content: { old, new: now },
+  tmGrammar: null,
+});
+
+it("gives no answer when two different sides share a hash", async () => {
+  const old = "export const aB = 1;\n";
+  const now = "export const ba = 1;\n";
+  expect(djb2(old)).toBe(djb2(now));
+  expect(await handle(change(old, now))).toBeNull();
+  expect(await handle(change(old, now))).toBeNull();
+});
+
+it("sends one tree for two identical sides", async () => {
+  const text = "export const same = 1;\n";
+  expect(await hashes(change(text, text))).toEqual([djb2(text)]);
+});
