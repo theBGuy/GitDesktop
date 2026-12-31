@@ -91,7 +91,9 @@ the length of the run; its exit code is the suite's.
   scans `src/test/` too, and tsc, biome and vitest all pass code it fails; the
   required `guards` job runs it.
   In a session whose worktree-isolated Bash guard refuses a cargo filter
-  containing `git::`, run the same command with the PowerShell tool.
+  containing `git::`, run the same command with the PowerShell tool. The same
+  guard refuses `for` loops over files and compounds with `$()`: send plain
+  single commands, or use the PowerShell tool.
 - **Full, once, at the end.** Before reporting done, commit-ready, or handing
   a package back: `pnpm test:rust:full` (Rust changed),
   `pnpm test:vitest:full` (frontend changed), `pnpm test:all:full` (both). It
@@ -1171,6 +1173,10 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   carve-out: data-arrival seeds (`[open, thatQuery.data]`) and `onOpenChange`
   seeds stay bare, and each must be idempotent — never stomping a user's pick.
   The `seed-effect-on-open` guard allowlists the recorded ones.
+- Mount a dialog whose success path switches tabs once in `RepositoryView`,
+  outside the tab panels, and open it through the ui store
+  (`CreateLocalPrDialog` is the reference): in a tab panel the switch hides
+  its host, so its close waits until that tab is shown again.
 - A create dialog whose form a reopen can reseed while its create runs holds
   through `useDraftCreateHold` (`src/lib/use-draft-create-hold.ts`): form-core
   keeps ONE `isSubmitting` per form, which a reseed clears and an older draft's
@@ -1405,8 +1411,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one every entry but app zoom is inert, its own included. Precedence is a tier
   per entry: an app-level fallback takes `tier: "fallback"` (AppCreateHotkeys,
   RepositoryView's create-issue pair), a popup's content takes `tier: "popup"`
-  (RepoList), and registration order decides only inside one tier
-  (`scripts/app-create-hotkeys-mount.test.mjs` pins the tiers). A local matcher
+  (RepoList), and an entry without `tier` is a surface. The highest tier among
+  enabled entries answers (popup, then surface, then fallback); registration
+  order decides only inside one tier, where the newest wins: among entries
+  registered in one commit a later sibling, or a parent over its children,
+  and after that whatever registered last (a later mount, a tab shown again,
+  an `enabled` flip) (`scripts/app-create-hotkeys-mount.test.mjs` pins the
+  tiers). A local matcher
   comparing `eventToBinding` against an effective binding swallows only a chord
   its action owns, asked through `useOwnsChord` (the listener's first-holder map,
   from `chordOwners` in binding.ts); the roster in
@@ -1688,7 +1699,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reason.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
-  checkout path; a raw-path key diverges across worktrees of one repo.
+  checkout path; a raw-path key diverges across worktrees of one repo. The
+  GUI and the MCP server share one Rust resolver,
+  `git::repo::repo_identity`. A store file that both TypeScript and Rust
+  write needs a cross-side check of its layout: each side's own tests
+  round-trip only itself.
+- **Per-repo state outside `ui.ts`** — a separate Zustand store either keys
+  its state by repository or clears it itself, in a `useUiStore.subscribe`
+  that fires when `repoPath` changes (`src/lib/stores/confirm.ts`):
+  `CROSS_REPO_RESET` can't reach it, so unkeyed state leaks into the next
+  repo, where remounted views act on it.
 - **My work account isolation** — a route that changes the signed-in forge
   account calls `bumpMyWorkGeneration` (`src/lib/account-change.ts`) once the
   change has succeeded; inbox page and review keys come from the builders in
@@ -2369,6 +2389,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
+- **Read-looking commands can write** — before a paint-time or polled read
+  calls a Tauri command, read its Rust body: a `list` command can prune, sweep
+  or write first. Call its side-effect-free form, or add one
+  (`listUserWorktrees(repo, { prune: false })` is the model).
 - **Missing worktrees** — git counts the branch of a worktree whose folder is
   missing as in use, until its record is pruned. A passive list read never
   prunes, since that forgets a worktree on an unplugged drive for good;
@@ -3098,6 +3122,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   contract value live in `src/features/agent/words/`. The old stores and screens
   of Delegate, Plan and Research are gone: `live/import.rs` reads their files,
   and never writes them.
+- **Notes on the Agent page** — before adding or rewording a note
+  (`src/features/agent`, or a `CapabilityNote` in `src-tauri/src/live`), count
+  what the default form already shows and check the sentence for every runner
+  and permission level. Say what the agent does, not what fails. Tone and
+  truth checks: the Claude project-memory topic `agent-page-copy-tone`.
 - **Ways into the Agent tab** — everything outside `src/features/agent` enters
   through `src/features/agent/store/entry.ts`: `openNewSession(repoPath, seed)`
   shows the new-session box (a seed joins what the user typed there and starts
@@ -3673,6 +3702,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   querying it.
 - **Sync Tauri commands run on the main thread** — take the value under the
   lock, drop the guard, then block; prefer `try_wait`-style non-blocking.
+- **Cancel by id for a spawned child** — cancel creates the entry when absent
+  and calls `notify_one` (a stored permit; never a lookup only, never
+  `notify_waiters`), and schedules a sweep for an entry no run adopts.
+  Register with `entry().or_insert_with` before the first await, with an RAII
+  unregister (`forge/session.rs`). Where an id is reused across runs, register
+  adopts such a tombstone only inside a short window
+  (`TOMBSTONE_ADOPTION_WINDOW`, `state.rs`) and replaces an older one.
+  StrictMode's double mount cancels before the spawn, so verify by counting OS
+  child processes.
 - **A file step in async code goes through `fsops::off_thread`** when it
   answers an `io::Result`: the app's data can be on a slow drive or share,
   which would hold up an async worker. Dropping the future doesn't end a step
@@ -3714,6 +3752,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   values either side. Third-party timestamps validate before formatting —
   `parseableDate` for ISO strings, `validEpochMs` for epoch numbers
   (`src/lib/time.ts`); never raw `new Date(x)` on forge/CLI data.
+- **Neutral forge fields** — a field that one provider fills from server truth
+  is never a confident constant for another: make it `Option`, or, where a
+  placeholder stays (`ExternalReviewItem.is_bot`, always true on GitLab), have
+  every consumer that trusts it branch per provider (`isReviewerFinding`).
+  Before hardcoding one in a mapper, grep its consumers on both sides of the
+  IPC.
+- **MCP tools and third-party prose** — a tool that returns prose other forge
+  or Jira users wrote (titles, bodies, comments) answers through
+  `json_result_untrusted`, and a pull request's raw diff or CI logs through
+  `text_result_untrusted`: both prepend a treat-as-DATA note. Local git reads
+  and the local PR and issue tools need no note. The note is defense in depth
+  only; the real guards are the `--allow-*` flag on every write tool and human
+  review.
 - **Windows spawning:** never pass multi-line argv to `.cmd` shims
   (BatBadBut rejection) — feed multi-line input via stdin. Generated launcher
   scripts build through `agent_sandbox`'s `cmd_script_quoted`/`cmd_script_arg`
@@ -4060,7 +4111,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   guard/dispatch on the common key and carry both id pairs. Write-access
   axes: availability decides what RENDERS; permission decides what's ENABLED
   (disable-with-reason, never hide); triage is its own lower tier — see
-  `src/features/pulls/usePrCapabilities.ts`.
+  `src/features/pulls/usePrCapabilities.ts`. Turning a shared flag on for
+  another provider needs three sweeps on both sides of the IPC: controls that
+  used the flag to mean the old provider (guard those on the provider),
+  placeholder values whose comment cites the old gating, and, when a field
+  goes from constant to computed, logic that never read it and now should. A
+  new prop default on a shared component is the same flip: check every call
+  site.
 - A server-constrained field in a shared PATCH rejects the whole request when
   ineligible — model as `Option` + eligibility check; hide/omit when ineligible.
 - **A Tauri package's two halves move together:** the crate

@@ -6,9 +6,9 @@ paths:
 
 # Frontend quick rules (the most-violated subset)
 
-> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Frontend conventions — read
-> that section in full before substantive frontend work; this file is the tripwire,
-> not the playbook.
+> Excerpted from `.claude/skills/gd-conventions/SKILL.md` §Frontend conventions and §Seam
+> idioms — read the first in full, and the seam entries your change touches, before
+> substantive frontend work; this file is the tripwire, not the playbook.
 
 - Every new selectable list gets arrow-key navigation in the same change
   (`listKeyboardNav`, `src/lib/list-keyboard-nav.ts`) — invariant, not polish.
@@ -36,10 +36,20 @@ paths:
   aria-busy region and its sr-only status beside it rather than inside it.
 - Queries with identity axes beyond the repo use `keepPreviousDataForKeyAxes`; callers
   gate derived UI on `!isPlaceholderData`.
+- Before a paint-time or polled read calls a Tauri command, read its Rust body: a `list`
+  command can prune, sweep or write first. Call its side-effect-free form, or add one
+  (`listUserWorktrees(repo, { prune: false })` is the model).
 - A mutation whose host can unmount mid-flight rides `await mutateAsync` continuations,
   never `.mutate(vars, { onSuccess })` — react-query drops per-call callbacks on unmount.
 - Open-transition resets ride `useSeedOnOpen` — a bare `if (open)` effect re-fires when a
   hidden `<Activity>` tab re-mounts on show.
+- Mount a dialog whose success path switches tabs once in `RepositoryView`, outside the
+  tab panels, and open it through the ui store (`CreateLocalPrDialog`): in a tab panel
+  the switch hides its host, so its close waits until that tab is shown again.
+- Per-repo state in a Zustand store outside `ui.ts` is either keyed by repository or
+  cleared by the store itself, in a `useUiStore.subscribe` that fires when `repoPath`
+  changes (`confirm.ts`): `CROSS_REPO_RESET` can't reach it, so unkeyed state leaks into
+  the next repo, where remounted views act on it.
 - Test scroll and focus rules in WebKit too, at 85%, 90%, 110% and 125% zoom: it cuts scroll
   positions to whole pixels under zoom and has no scroll anchoring, so jsdom and Chromium
   pass code that moves the reader's place on macOS.

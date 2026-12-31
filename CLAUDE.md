@@ -95,6 +95,10 @@ the in-app guide (`src/features/help/content.ts`), and site copy outside the blo
 The in-app guide's back-catalogue predates this rule and gets swept as its own
 change; new or edited guide sections follow it now.
 
+When you report a change, give each changed line of copy its own entry, the
+app's own strings included: the old wording, the new wording and why, never
+inside a bundled item.
+
 ## Everyday commands
 
 ```sh
