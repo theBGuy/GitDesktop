@@ -530,8 +530,9 @@ fn refuse_unread(folder: &Path, stderr: &str, until: Instant) -> AppResult<()> {
         let Some(rest) = line.strip_prefix("warning: could not open directory '") else {
             continue;
         };
-        let itself = rest.starts_with(".': ").then_some(".");
-        let name = itself.or_else(|| Some(rest.rsplit_once("/': ")?.0));
+        // First, since a folder can be named `.': cache`.
+        let whole = rest.rsplit_once("/': ").map(|(name, _)| name);
+        let name = whole.or_else(|| rest.starts_with(".': ").then_some("."));
         let Some(name) = name else {
             let above = rest.rsplit_once('/').map_or("", |(above, _)| above);
             return Err(AppError::Command(format!(
@@ -2667,7 +2668,7 @@ mod tests {
         }
     }
 
-    /// Whichever of the two the folder lists first.
+    /// In whatever order the folder lists them.
     #[tokio::test]
     async fn the_rules_that_git_reads_are_named_beside_another_spelling() {
         let p = place();
@@ -3113,6 +3114,18 @@ mod tests {
         );
         let expected = AppError::Command(expected).to_string();
         assert_eq!(refused.to_string(), expected);
+    }
+
+    /// Its name starts like the warning about the chosen folder. Windows takes no name with a colon.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_named_like_the_chosen_ones_warning_is_named_itself() {
+        let p = place();
+        let name = ".': cache";
+        std::fs::create_dir(p.folder.join(name)).unwrap();
+        let refused = refuse_unread(&p.folder, &unread(name), in_good_time()).unwrap_err();
+        let expected = closed(&p.folder.join(name), false);
+        assert_eq!(refused.to_string(), expected.to_string());
     }
 
     #[test]

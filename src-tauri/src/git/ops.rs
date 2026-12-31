@@ -28268,7 +28268,7 @@ mod tests {
         ("ops.rs", "amend_commit_dates_core", &["commit"]),
         ("worktree.rs", "worktree_squash", &["commit"]),
         ("checkpoint.rs", "commit_all", &["commit"]),
-        ("repo.rs", "set_up_repo", &["commit"]),
+        ("repo.rs", "first_commit", &["commit"]),
     ];
     const HOOKS: &str = "runs the user's hooks, or writes a large tree";
     const QUIT: &str = "`--quit`, on `DEFAULT_TIMEOUT`, clears git's state and commits nothing";
@@ -28500,8 +28500,8 @@ mod tests {
         (
             "repo.rs",
             (
-                "set_up_repo",
-                "run_git_mutating",
+                "first_commit",
+                "run_git_raw_env",
                 None,
                 &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
             ),
