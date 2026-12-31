@@ -485,7 +485,10 @@ impl<H: Host> Actor<H> {
                 self.found(&turn_id, guarded);
                 self.took_before(&turn_id, before)?;
                 match (ready, &mut self.turn) {
-                    (Ok(ready), Some(turn)) => {
+                    (Ok(mut ready), Some(turn)) => {
+                        // The agent can have gone to another one since the job took its copy. A
+                        // model picked meanwhile isn't in `has`: it is for the next turn.
+                        ready.settings.model = turn.has.model().to_string();
                         let (keeps, cwd) = (ready.keeps_memory, ready.settings.cwd.clone());
                         turn.ready = Some(ready);
                         self.bring_memory(&turn_id, keeps, &cwd)?;

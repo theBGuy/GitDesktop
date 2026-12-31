@@ -107,7 +107,8 @@ export const answerOf = ({ items }: Pick<Turn, "items">): string => {
 };
 
 /** `chat` = the conversation that the answer stands in. The title goes to an agent, so it quotes
- *  nothing of a message that is held back from some. */
+ *  nothing of a message that is held back from some. The answer itself does go along, to Claude too:
+ *  the user puts it there with "Add to chat". */
 function answerTitle(
   { prompt, agent, withheld }: Pick<Turn, "prompt" | "agent" | "withheld">,
   chat: SessionSummary | undefined,

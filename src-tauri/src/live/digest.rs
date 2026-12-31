@@ -206,22 +206,26 @@ fn leaves_out(steer: &Item, all: &[Turn], reader: Agent) -> bool {
 }
 
 /// The newest plan or report. Its state says nothing here: going back can leave a replaced
-/// plan as the current one.
+/// plan as the current one. `None` where `reader` isn't told its turn: an older one would pass for
+/// the newest.
 fn newest_artifact(turns: &[&Turn], reader: Agent) -> Option<String> {
-    let told = turns
+    let items = turns
         .iter()
         .rev()
-        .filter(|turn| !tells_nothing(turn, reader));
-    let mut items = told.flat_map(|turn| turn.items.iter().rev());
-    let (kind, title, markdown) = items.find_map(|item| match item {
+        .flat_map(|turn| turn.items.iter().rev().map(move |item| (turn, item)));
+    let mut written = items.filter_map(|(turn, item)| match item {
         Item::Plan {
             title, markdown, ..
-        } => Some(("plan", title, markdown)),
+        } => Some((turn, "plan", title, markdown)),
         Item::Report {
             title, markdown, ..
-        } => Some(("report", title, markdown)),
+        } => Some((turn, "report", title, markdown)),
         _ => None,
-    })?;
+    });
+    let (turn, kind, title, markdown) = written.next()?;
+    if tells_nothing(turn, reader) {
+        return None;
+    }
     let heading = match one_line(title) {
         title if title.is_empty() => format!("## The latest {kind}"),
         title => format!("## The latest {kind}: {title}"),
@@ -589,16 +593,25 @@ fn newest_that_fit(
 
 // ----------------------------------------------------------------- files
 
-/// Each path once with its latest change, newest first.
+/// Each path from the turns that `reader` is told, once with its latest change, newest first. One
+/// that another turn changed after that has no word for it, since the older one can be false by now.
 fn files_touched(turns: &[&Turn], reader: Agent) -> Option<String> {
     let mut seen = HashSet::new();
     let mut files: Vec<(&str, &str)> = Vec::new();
-    // Its line says that it changed some.
-    let told = turns
-        .iter()
-        .rev()
-        .filter(|turn| !tells_nothing(turn, reader));
-    for item in told.flat_map(|turn| turn.items.iter().rev()) {
+    let mut changed_untold = HashSet::new();
+    let mut changes = |path, word, is_told: bool| {
+        if !is_told {
+            changed_untold.insert(path);
+        } else if seen.insert(path) {
+            let is_latest = !changed_untold.contains(path);
+            files.push((path, if is_latest { word } else { "" }));
+        }
+    };
+    let items = turns.iter().rev().flat_map(|turn| {
+        let is_told = !tells_nothing(turn, reader);
+        turn.items.iter().rev().map(move |item| (item, is_told))
+    });
+    for (item, is_told) in items {
         let Item::Tool {
             tool,
             status,
@@ -616,9 +629,7 @@ fn files_touched(turns: &[&Turn], reader: Agent) -> Option<String> {
         }
         let changed = changed.as_deref().unwrap_or_default();
         for file in changed.iter().rev() {
-            if seen.insert(&*file.path) {
-                files.push((&file.path, change_word(file.change)));
-            }
+            changes(&*file.path, change_word(file.change), is_told);
         }
         if !changed.is_empty() {
             continue;
@@ -628,8 +639,8 @@ fn files_touched(turns: &[&Turn], reader: Agent) -> Option<String> {
             ToolKind::Write => " (written)",
             _ => continue,
         };
-        if let Some(path) = target.as_deref().filter(|path| seen.insert(*path)) {
-            files.push((path, word));
+        if let Some(path) = target.as_deref() {
+            changes(path, word, is_told);
         }
     }
     if files.is_empty() {
@@ -921,15 +932,28 @@ mod tests {
             tool("edit", "done", "a.ts", Value::Null),
             plan("Peel", "One. Two.", "superseded"),
         ]);
-        let turns = [
-            turn(0, said("one"), "done", earlier),
-            held("flagged", "failed", "user", &commit),
-        ];
-        let told = body(&turns, None).unwrap();
-        assert!(told.contains("## The latest plan: Peel\n"), "{told}");
-        let end = format!("{flagged}{changed}\n\nFiles touched:\n- a.ts (edited)");
-        assert!(told.ends_with(&end), "{told}");
-        assert!(!told.contains("SECRET"), "{told}");
+        // The older plan only where the flagged turn wrote nothing newer, be it a plan or a report.
+        for (kinds, is_told) in [
+            (&["plan", "report"][..], false),
+            (&["report"], false),
+            (&[], true),
+        ] {
+            let mut flagged_turn = held("flagged", "failed", "user", &commit);
+            flagged_turn.items.retain(|item| match item {
+                Item::Plan { .. } => kinds.contains(&"plan"),
+                Item::Report { .. } => kinds.contains(&"report"),
+                _ => true,
+            });
+            let turns = [turn(0, said("one"), "done", earlier.clone()), flagged_turn];
+            let told = body(&turns, None).unwrap();
+            let newest = "## The latest plan: Peel\n";
+            assert_eq!(told.contains(newest), is_told, "{kinds:?}: {told}");
+            assert_eq!(told.contains("## The latest"), is_told, "{kinds:?}: {told}");
+            assert!(told.contains("(wrote a plan) Peel"), "{told}");
+            let end = format!("{flagged}{changed}\n\nFiles touched:\n- a.ts (edited)");
+            assert!(told.ends_with(&end), "{told}");
+            assert!(!told.contains("SECRET"), "{told}");
+        }
     }
 
     /// Only Claude's own check would stop it again.
@@ -982,13 +1006,76 @@ mod tests {
             plan("Peeling", "One. Two.", "ready"),
             tool("run", "running", "ls", Value::Null),
         ]);
-        let turns = [flagged("user", None, &items)];
+        let older = json!([plan("An older one", "Zero.", "superseded")]);
+        let turns = [
+            turn(0, said("plan"), "done", older),
+            flagged("user", None, &items),
+        ];
         let told = told_to(Agent::Codex, &turns);
         let newest = "## The latest plan: Peeling\n```\nOne. Two.\n";
         assert!(told.contains(newest), "{told}");
         let end = format!("{line}\nAgent: (wrote a plan) Peeling\nRunning now: tool title (ls)");
         assert!(told.ends_with(&end), "{told}");
-        assert!(!told_to(Agent::Claude, &turns).contains("Peel"));
+        let told = told_to(Agent::Claude, &turns);
+        assert!(
+            !told.contains("Peel") && !told.contains("## The latest"),
+            "{told}"
+        );
+    }
+
+    /// A held-back turn's change isn't told, and no older one passes for the latest.
+    #[test]
+    fn a_file_keeps_no_word_that_a_held_back_turn_made_old() {
+        let files = |change: &str| {
+            let files = json!([{ "path": "a.ts", "change": change }]);
+            tool("edit", "done", "", files)
+        };
+        let deletes = || files("delete");
+        let target = || tool("write", "done", "a.ts", Value::Null);
+        let failed = tool("write", "failed", "a.ts", Value::Null);
+        // Each turn's tool, and whether that turn is held back.
+        for (first, second, to_claude, to_codex) in [
+            (
+                (deletes(), false),
+                (files("add"), true),
+                Some(""),
+                " (added)",
+            ),
+            ((deletes(), false), (target(), true), Some(""), " (written)"),
+            ((target(), false), (deletes(), true), Some(""), " (deleted)"),
+            (
+                (deletes(), false),
+                (failed, true),
+                Some(" (deleted)"),
+                " (deleted)",
+            ),
+            (
+                (files("add"), true),
+                (deletes(), false),
+                Some(" (deleted)"),
+                " (deleted)",
+            ),
+            ((answer("ok"), false), (target(), true), None, " (written)"),
+        ] {
+            let case = format!("{first:?} {second:?}");
+            let turns = [first, second].into_iter().enumerate();
+            let turns: Vec<Turn> = turns
+                .map(|(at, (item, is_held))| {
+                    let mut turn = turn(at as u32, said("go"), "done", json!([item]));
+                    turn.withheld = is_held.then_some(Withheld::Flagged);
+                    turn
+                })
+                .collect();
+            let listed = |reader: Agent| {
+                let told = told_to(reader, &turns);
+                let (_, files) = told.split_once("Files touched:\n")?;
+                Some(files.to_string())
+            };
+            let claude = to_claude.map(|word| format!("- a.ts{word}"));
+            assert_eq!(listed(Agent::Claude), claude, "{case}");
+            let codex = Some(format!("- a.ts{to_codex}"));
+            assert_eq!(listed(Agent::Codex), codex, "{case}");
+        }
     }
 
     #[test]

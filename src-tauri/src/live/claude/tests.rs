@@ -1032,6 +1032,14 @@ fn a_message_a_hook_stops_is_marked_and_a_steer_comes_back() {
             vec!["withheld Hook", "Stopped unread None []"],
         ),
         (
+            "an abort nobody asked for behind the hook's answer",
+            vec![life("u1", "started"), hook_says(), aborted(&["u1"])],
+            vec![
+                "withheld Hook",
+                r#"Failed unread Some("Claude Code ended the turn without saying why.") []"#,
+            ],
+        ),
+        (
             "a Stop while the hook still thinks",
             vec![life("u1", "started"), stops(), aborted(&["u1"])],
             vec!["Stopped None []"],
@@ -7278,6 +7286,7 @@ fn a_flagged_message_is_marked_as_soon_as_claude_says_so() {
     for (request, message, expected) in [
         (requesting(), json!("u1"), &["flagged"][..]),
         (requesting(), json!("other"), none),
+        // The CLI never reads it ahead of ours: this only shows that nothing breaks.
         (requesting(), json!("s"), &["steerRead"]),
         (requesting(), Value::Null, none),
         (asking(&["u1"]), json!("s"), &["steerRead", "flagged"]),
@@ -7333,6 +7342,10 @@ fn a_second_attempt_that_breaks_off_leaves_the_mark() {
         fails(limit, 429),
     );
     let other = Some("invalid_request");
+    let broken_off = "nobody's Stop";
+    let words = "It broke off";
+    let mut breaks_off = aborted(&["u1"]);
+    breaks_off["result"] = json!(words);
     for (how, first, second, ends_as, is_limited) in [
         ("the process ends", other, None, None, false),
         ("a Stop", other, None, Some((Outcome::Stopped, None)), false),
@@ -7344,6 +7357,13 @@ fn a_second_attempt_that_breaks_off_leaves_the_mark() {
             false,
         ),
         ("a limit", other, Some(limited), Some(failed(limit)), true),
+        (
+            broken_off,
+            other,
+            Some((begins(), breaks_off)),
+            Some(failed(words)),
+            false,
+        ),
         // The first one's limit says nothing of the second.
         (
             "an error behind a limit",
@@ -7395,7 +7415,10 @@ fn a_second_attempt_that_breaks_off_leaves_the_mark() {
                 .ends()
                 .into_iter()
                 .map(|(outcome, error, _)| (outcome, error));
-            let expected: Vec<_> = ends_as.clone().into_iter().collect();
+            let mut expected: Vec<_> = ends_as.clone().into_iter().collect();
+            if how == broken_off && !is_flagged {
+                expected[0].0 = Outcome::Interrupted;
+            }
             assert_eq!(ends.collect::<Vec<_>>(), expected, "{how}");
             let events = played.events();
             let says_limit = |event: &DriverEvent| matches!(event, DriverEvent::Note { code, .. } if code == "limit");
@@ -7429,6 +7452,35 @@ fn what_was_flagged_before_our_message_was_read_isnt_ours() {
     played.mapper.cut_off();
     assert!(readable.holds(&file));
     assert!(!played.events().iter().any(is_flagged));
+}
+
+/// The Stop takes ours out of the queue while Claude works on another message.
+#[test]
+fn a_stop_takes_back_the_files_of_what_was_flagged_in_front() {
+    for is_flagged in [true, false] {
+        let readable = Readable::default();
+        let setup = Setup {
+            readable: readable.clone(),
+            ..setup()
+        };
+        let mut played = Played::new(setup);
+        played.json(init());
+        played.act(&json!({ "do": "turn", "uuid": "u1" }));
+        played.act(&sends("s"));
+        let (ours, front) = (PathBuf::from("C:/a.zip"), PathBuf::from("C:/b.zip"));
+        played.mapper.allow_read("u1", vec![ours.clone()]);
+        played.mapper.allow_read("s", vec![front.clone()]);
+        played.json(asking(&["s"]));
+        if is_flagged {
+            played.json(refused_by("<synthetic>", ERROR));
+        }
+        assert!(readable.holds(&ours) && readable.holds(&front));
+        interrupts(&mut played);
+        played.json(cancelled(&["u1"]));
+        assert_eq!(played.ends(), [(Outcome::Stopped, None, vec![])]);
+        assert!(!readable.holds(&ours), "nobody read it");
+        assert_eq!(readable.holds(&front), !is_flagged, "{is_flagged}");
+    }
 }
 
 #[test]

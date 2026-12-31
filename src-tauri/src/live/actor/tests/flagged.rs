@@ -475,6 +475,52 @@ async fn a_prepared_message_goes_with_the_model_the_agent_went_to() {
     }
 }
 
+/// The job that prepares it has the model from before, and a pick made meanwhile waits for the
+/// message after it.
+#[tokio::test]
+async fn a_message_being_prepared_goes_with_the_model_the_agent_went_to() {
+    let pick = || json!({ "model": "m2" });
+    for (picks_before, picks_after) in [(false, false), (true, false), (false, true)] {
+        let rig = Rig::working().await;
+        rig.finish(1).await;
+        let gate = Arc::new(Semaphore::new(0));
+        rig.host.world(|world| {
+            world.instructed_for = None;
+            world.prepare_gate = Some(Arc::clone(&gate));
+        });
+        rig.send_and_forget("two");
+        let is_preparing = || {
+            let asked = rig.host.world.lock().unwrap().instructed_for;
+            asked.map(|_| ())
+        };
+        super::until(&rig.host.changed, "the preparation", is_preparing).await;
+        if picks_before {
+            assert_eq!(rig.configure(pick()).await.unwrap().next_turn, ["model"]);
+        }
+        rig.switches("x").await;
+        rig.look().await;
+        if picks_after {
+            assert_eq!(rig.configure(pick()).await.unwrap().next_turn, ["model"]);
+        }
+        gate.add_permits(9);
+        rig.asked(2).await;
+        assert_eq!(rig.told_model(), "x", "{picks_before} {picks_after}");
+        let told = rig.settings_told();
+        assert!(told.iter().all(|told| told.model == "x"), "{told:?}");
+        let next = if picks_before || picks_after {
+            "m2"
+        } else {
+            "x"
+        };
+        // Its record keeps what it began with.
+        assert_eq!(rig.models().await, pair(next, "m"));
+        rig.finish(2).await;
+        rig.started("three").await;
+        assert_eq!(rig.told_model(), next, "{picks_before} {picks_after}");
+        assert_eq!(rig.models().await, pair(next, next));
+    }
+}
+
 #[tokio::test]
 async fn auto_is_unsure_until_the_agent_has_it_with_its_new_model() {
     let rig = Rig::at_auto(Agent::Claude).await;
@@ -2089,6 +2135,33 @@ fn a_flagged_plan_names_no_commit() {
         let flagged = json!({ "items": [plan], "withheld": "flagged" });
         let turns = [turn("a", "A pineapple", flagged), turn("b", go, json!({}))];
         assert_eq!(super::super::goal::subject_of(&turns, "b"), go);
+    }
+
+    // An older one stands in for it nowhere. A report is no plan, so it hides none.
+    let plan = |title: &str| {
+        json!({ "type": "plan", "id": "p", "title": title, "markdown": "m",
+            "state": "ready", "missingPaths": [] })
+    };
+    let report = json!({ "type": "report", "id": "r", "title": "R", "markdown": "m",
+        "sources": [] });
+    for (held_back, subject) in [
+        (json!([plan("Peel a pineapple")]), go),
+        (json!([report]), "Slice an apple"),
+        (json!([]), "Slice an apple"),
+    ] {
+        let flagged = json!({ "items": held_back, "withheld": "flagged" });
+        let turns = [
+            turn(
+                "a",
+                "An apple",
+                json!({ "items": [plan("Slice an apple")] }),
+            ),
+            turn("b", "A pineapple", flagged.clone()),
+            turn("c", go, json!({})),
+        ];
+        assert_eq!(turns[1].items.len(), held_back.as_array().unwrap().len());
+        let named = super::super::goal::subject_of(&turns, "c");
+        assert_eq!(named, subject, "{flagged}");
     }
 }
 

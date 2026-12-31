@@ -96,6 +96,10 @@ impl Has {
         }
     }
 
+    pub(super) fn model(&self) -> &str {
+        &self.model
+    }
+
     pub(super) fn write_to(&self, turn: &mut Turn) {
         turn.agent = self.agent;
         turn.model.clone_from(&self.model);

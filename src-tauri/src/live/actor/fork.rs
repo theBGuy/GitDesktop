@@ -300,12 +300,12 @@ async fn run_blocking<T: Send + 'static>(
 /// A message in `turns` that a turn of `all` read which isn't among them: as far as these go nobody
 /// did, so it is as one that went back to the user.
 fn unread_by_then(turns: &mut [Turn], all: &[Turn]) {
-    let is_kept = |id: &String| turns.iter().any(|turn| turn.id == *id);
-    let left_out = all.iter().map(|turn| &turn.id).filter(|id| !is_kept(id));
-    let left_out: Vec<String> = left_out.cloned().collect();
+    let kept: HashSet<&str> = turns.iter().map(|turn| &*turn.id).collect();
+    let left_out = all.iter().map(|turn| &*turn.id);
+    let left_out: HashSet<&str> = left_out.filter(|id| !kept.contains(id)).collect();
     for item in turns.iter_mut().flat_map(|turn| &mut turn.items) {
         if let Item::Steer { state, read_in, .. } = item {
-            if read_in.take_if(|id| left_out.contains(id)).is_some() {
+            if read_in.take_if(|id| left_out.contains(&**id)).is_some() {
                 *state = SteerState::Returned;
             }
         }

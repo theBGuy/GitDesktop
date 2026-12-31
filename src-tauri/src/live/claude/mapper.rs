@@ -735,6 +735,8 @@ impl Mapper {
     /// this turn before its result would find no mark on it.
     fn mark_flagged(&mut self, out: &mut Mapped) {
         (self.flagged, self.is_refused) = (true, true);
+        // No record says so of a turn in front of ours, and none has to: ours isn't sent while an
+        // earlier message is held, and the CLI lets none pass one that waits (read in 2.1.296).
         let is_anothers = matches!(self.turn, Turn::Ours(_)) && self.answers_ours == Some(false);
         let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
         if is_running && !is_anothers && !std::mem::replace(&mut self.told_flagged, true) {
@@ -1058,9 +1060,16 @@ impl Mapper {
         if flagged {
             self.take_flagged_files_back(uuids.as_deref().unwrap_or_default());
         }
+        let is_ours = matches!(self.turn, Turn::Ours(_));
+        let why = match withheld {
+            _ if flagged => Some(Withheld::Flagged),
+            Some(_) if is_ours => Some(Withheld::Hook),
+            _ => None,
+        };
         let (outcome, error) = if (aborted || is_refused) && self.interrupted {
             (Outcome::Stopped, None)
-        } else if aborted && !is_refused {
+        } else if aborted && why.is_none() {
+            // One whose message was held back has failed: as `Interrupted` it could be continued.
             (Outcome::Interrupted, error())
         } else if self.error_kind.as_deref() == Some("authentication_failed") && is_error {
             let text = "Claude Code isn't signed in. Run `claude` in a terminal and sign in.";
@@ -1091,12 +1100,6 @@ impl Mapper {
             };
             out.note("limit", text);
         }
-        let is_ours = matches!(self.turn, Turn::Ours(_));
-        let why = match withheld {
-            _ if flagged => Some(Withheld::Flagged),
-            Some(_) if is_ours => Some(Withheld::Hook),
-            _ => None,
-        };
         out.events
             .extend(why.map(|why| DriverEvent::Withheld { why }));
         self.end_turn(outcome, error, (usage, cost), out);
@@ -2165,7 +2168,10 @@ impl Mapper {
                 }
             }
             if ours {
-                // What was flagged ran in front of it.
+                // What was flagged ran in front of it, and nothing answers that any more.
+                if self.flagged {
+                    self.take_flagged_files_back(&[]);
+                }
                 self.unmark_flagged(out);
                 // No result follows for a message the CLI never took.
                 self.wind_down(&[], out);
