@@ -106,7 +106,10 @@ import { useListFilter } from "@/lib/stores/list-filters";
 import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  useStashReapplyMarker,
+  withoutDropOffer,
+} from "@/lib/stores/stash-reapply-marker";
 import {
   type ChangesFilterKind,
   type SelectedFile,
@@ -2740,9 +2743,9 @@ export function ChangesPanel({
     };
     if (discardScope.kind === "all") {
       try {
-        await discardAll.mutateAsync(undefined);
-        // The backup can be the only copy left, so nothing may offer to drop it.
-        useStashReapplyMarker.getState().clearFor(discardScope.repo);
+        await withoutDropOffer(discardScope.repo, () =>
+          discardAll.mutateAsync(undefined),
+        );
         toast.success("All changes discarded");
         finish();
       } catch (e) {

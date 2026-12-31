@@ -440,7 +440,7 @@ describe("a row's Open worktree", () => {
     }
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith(
-        "Another repository is at D:/wt/feat now",
+        "Another repository is at D:\\wt\\feat now",
         expect.anything(),
       ),
     );

@@ -983,12 +983,17 @@ describe("a folder that gets no offer", () => {
     expect(errors()).toHaveLength(1);
     const [title, options] = errors()[0] ?? [];
     expect(options?.duration).toBe(10_000);
-    return {
-      said: [title, options?.description],
-      action: options?.action as
-        | { label: string; onClick: () => void }
-        | undefined,
-    };
+    const action = options?.action as
+      | { label: string; onClick: () => void }
+      | undefined;
+    // A button sits under the text, which it would squeeze from beside it.
+    expect(options?.classNames).toEqual(
+      action && {
+        toast: expect.stringMatching(/\bflex-wrap\b/),
+        content: expect.stringMatching(/\bbasis-/),
+      },
+    );
+    return { said: [title, options?.description], action };
   };
   /** What a refusal without a button says. */
   const refusedAs = async (check: FolderCheck, path = FOLDER) => {
@@ -1091,6 +1096,19 @@ describe("a folder that gets no offer", () => {
     worktreeOf: "C:\\code\\shop",
   } as const;
 
+  /** Presses the button over a clipboard that answers as `write` does. */
+  async function copy(
+    action: { onClick: () => void } | undefined,
+    write: () => Promise<void> = () => Promise.resolve(),
+  ) {
+    const writeText = vi.fn<(text: string) => Promise<void>>(write);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    onTestFinished(() => void vi.unstubAllGlobals());
+    await act(async () => action?.onClick());
+    return writeText.mock.calls;
+  }
+  const COMMAND = 'git worktree repair "C:/my files"';
+
   it.each<[string, FolderCheck, string]>([
     [
       "a lost worktree",
@@ -1103,28 +1121,60 @@ describe("a folder that gets no offer", () => {
       "The folder above it, my files, is a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, copy the repair command and run it in its new folder before you open its branch menu or Worktrees…, which can make Git forget that worktree.",
     ],
   ])("%s, with a button for its command", async (_name, check, description) => {
-    const writeText = vi.fn(async () => undefined);
-    vi.stubGlobal("navigator", { clipboard: { writeText } });
-    onTestFinished(() => void vi.unstubAllGlobals());
     const { said, action } = await refusal(check);
     expect(said).toEqual([TITLE, description]);
     expect(action?.label).toBe("Copy command");
-    await act(async () => action?.onClick());
-    expect(writeText.mock.calls).toEqual([
-      ['git worktree repair "C:\\my files"'],
-    ]);
+    expect(await copy(action)).toEqual([[COMMAND]]);
     expect(successes()).toEqual([
       ["Command copied. Run it in the repository's new folder."],
     ]);
+    expect(errors()).toHaveLength(1);
+  });
+
+  it("shows the command when it can't be copied", async () => {
+    const { action } = await refusal(lost);
+    await copy(action, () => Promise.reject(new Error("denied")));
+    expect(errors().slice(1)).toEqual([
+      [
+        "Could not copy to clipboard",
+        {
+          description: COMMAND,
+          ...TEN_SECONDS,
+          classNames: { description: "whitespace-pre-wrap" },
+        },
+      ],
+    ]);
+    expect(successes()).toEqual([]);
   });
 
   it.each([
-    ["characters a shell would run", '/home/me/a$b`c"d', "/home/me/a?b?c?d"],
-    ["a line break", "/home/me/a\nb", "/home/me/a?b"],
-  ])("a lost worktree with %s in its name", async (_name, at, shown) => {
-    expect(await refusedAs({ ...lost, at, worktreeOf: "/code/shop" })).toEqual([
+    ["a share", "\\\\nas\\code\\my feat", "//nas/code/my feat"],
+    ["one %", "C:\\100% done", "C:/100% done"],
+    ["a unix path", "/home/me/my feat", "/home/me/my feat"],
+  ])("copies the command for %s", async (_name, at, sent) => {
+    const { action } = await refusal({ ...lost, at });
+    expect(await copy(action)).toEqual([[`git worktree repair "${sent}"`]]);
+  });
+
+  it.each([
+    ["$", "/home/me/a$b"],
+    ["a backtick", "/home/me/a`b"],
+    ["a quote", '/home/me/a"b'],
+    ["a curly quote", `C:\\a${String.fromCharCode(0x201d)}b`],
+    ["!", "C:\\wow!"],
+    ["a variable of cmd", "C:\\%OS%\\feat"],
+    ["a last backslash on unix", "/home/me/feat\\"],
+    ["a line break", "/home/me/a\nb"],
+  ])("gives no command for a folder's name with %s", async (_name, at) => {
+    const check = { ...lost, at, worktreeOf: "/code/shop" };
+    expect(await refusedAs(check)).toEqual([
       TITLE,
-      `It's a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair "${shown}" in its new folder before you open its branch menu or Worktrees…, which can make Git forget this worktree.`,
+      "It's a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair in its new folder, with the worktree's path, before you open its branch menu or Worktrees…, which can make Git forget this worktree.",
+    ]);
+    vi.mocked(toast.error).mockClear();
+    expect(await refusedAs({ ...check, above: true })).toEqual([
+      TITLE,
+      `The folder above it, ${at}, is a worktree of a repository that is no longer at /code/shop. If that repository moved, run git worktree repair in its new folder, with the worktree's path, before you open its branch menu or Worktrees…, which can make Git forget that worktree.`,
     ]);
   });
 

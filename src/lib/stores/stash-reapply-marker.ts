@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { isAppError } from "@/lib/tauri/invoke";
 import { useUiStore } from "./ui";
 
 /** A reapply that conflicted, recorded so the banner can name its cause and offer
@@ -47,6 +48,34 @@ export const useStashReapplyMarker = create<StashReapplyMarkerState>()(
     },
   }),
 );
+
+/** Runs Discard all changes with `repoPath`'s drop offer taken away first, since the
+ *  backup can be the only copy left from its first file on. Only a discard refused before it
+ *  began (`invalidArgument`, `busy`) brings the offer back. It is taken away again at the
+ *  end, since a reapply that the discard waited for can record one meanwhile. */
+export async function withoutDropOffer<T>(
+  repoPath: string,
+  discard: () => Promise<T>,
+): Promise<T> {
+  const { marker, clearFor, record } = useStashReapplyMarker.getState();
+  clearFor(repoPath);
+  let refused = false;
+  try {
+    return await discard();
+  } catch (e) {
+    refused =
+      isAppError(e) && (e.kind === "invalidArgument" || e.kind === "busy");
+    throw e;
+  } finally {
+    if (!refused) clearFor(repoPath);
+    else if (
+      marker?.repoPath === repoPath &&
+      useUiStore.getState().repoPath === repoPath &&
+      useStashReapplyMarker.getState().marker === null
+    )
+      record(marker);
+  }
+}
 
 // In-memory per-repo state in a separate store: ui.ts's CROSS_REPO_RESET cannot
 // reach it, so it clears itself on any repo change.

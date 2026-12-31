@@ -1,7 +1,7 @@
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { create } from "zustand";
-import { copyText } from "@/lib/clipboard";
+import { COPY_FAILED, writeClipboard } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
 import {
   type FolderCheck,
@@ -84,20 +84,22 @@ const folderName = (path: string) =>
 type CheckOf<K extends FolderCheck["kind"]> = Extract<FolderCheck, { kind: K }>;
 type Refusal = Exclude<FolderCheck, { kind: "repository" }>;
 
-/** `path` for between double quotes in a command that the user pastes into a terminal,
- *  where each of these would end the quotes or start another command. It follows
- *  `in_command` in src-tauri/src/live/names.rs for those characters alone. */
-const inCommand = (path: string) =>
-  path.replace(/["$`\u201c\u201d\u201e\p{Cc}]/gu, "?");
+/** What terminals still read between double quotes: `$`, a backtick, `\` and the history's
+ *  `!` (bash, zsh), `%NAME%` (cmd), a curly quote as the closing one (PowerShell). A control
+ *  character, such as a line break, can run the line. */
+const READ_IN_QUOTES = /["$`!\\\u201c\u201d\u201e\p{Cc}]|%[^%]*%/u;
+/** A path from a drive or a share, which git takes with `/` as well. */
+const WINDOWS_PATH = /^(?:[a-z]:|[\\/]{2})/i;
 
 /** The command that joins a worktree to its moved repository again, for the refusal's
- *  text and its button; null when it isn't the remedy or can't name the folder whole. */
+ *  text and its button; null when it isn't the remedy or can't name the folder. */
 function commandToCopy(check: Refusal): string | null {
   if (check.kind !== "broken" || check.worktreeOf === null || check.ownerThere)
     return null;
-  return inCommand(check.at) === check.at
-    ? `git worktree repair "${check.at}"`
-    : null;
+  const at = WINDOWS_PATH.test(check.at)
+    ? check.at.replaceAll("\\", "/")
+    : check.at;
+  return READ_IN_QUOTES.test(at) ? null : `git worktree repair "${at}"`;
 }
 
 /** Why Git refuses the `.git` it found: in the folder itself, or in one above it. */
@@ -108,12 +110,12 @@ function describeBroken(check: CheckOf<"broken">): string {
       ? `The folder above it, ${at}, was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`
       : `It was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`;
   if (worktreeOf !== null) {
-    const fix =
-      commandToCopy(check) !== null
-        ? "copy the repair command and run it in its new folder"
-        : `run git worktree repair "${inCommand(at)}" in its new folder`;
+    const canCopy = commandToCopy(check) !== null;
+    const fix = canCopy
+      ? "copy the repair command and run it in its new folder"
+      : "run git worktree repair in its new folder, with the worktree's path,";
     return above
-      ? `The folder above it, ${folderName(at)}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, ${fix} before you open its branch menu or Worktrees…, which can make Git forget that worktree.`
+      ? `The folder above it, ${canCopy ? folderName(at) : at}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, ${fix} before you open its branch menu or Worktrees…, which can make Git forget that worktree.`
       : `It's a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, ${fix} before you open its branch menu or Worktrees…, which can make Git forget this worktree.`;
   }
   if (missingTarget !== null)
@@ -188,6 +190,22 @@ function refusalTitle(path: string, kind: Refusal["kind"]): string {
   }
 }
 
+/** The refusal's text doesn't hold the command, so a copy that fails shows it. */
+async function copyCommand(command: string): Promise<void> {
+  try {
+    await writeClipboard(command);
+  } catch {
+    toast.error(COPY_FAILED, {
+      description: command,
+      duration: REFUSAL_TOAST_MS,
+      // Two spaces in the path stay two.
+      classNames: { description: "whitespace-pre-wrap" },
+    });
+    return;
+  }
+  toast.success("Command copied. Run it in the repository's new folder.");
+}
+
 function sayRefused(path: string, check: Refusal): void {
   // The lookup pairs a kind with its own check, which TypeScript can't follow here.
   const describe = REFUSALS[check.kind] as (c: Refusal) => string | undefined;
@@ -198,11 +216,7 @@ function sayRefused(path: string, check: Refusal): void {
     ...(command !== null && {
       action: {
         label: "Copy command",
-        onClick: () =>
-          void copyText(
-            command,
-            "Command copied. Run it in the repository's new folder.",
-          ),
+        onClick: () => void copyCommand(command),
       },
       classNames: BUTTON_BELOW,
     }),

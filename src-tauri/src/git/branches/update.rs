@@ -603,8 +603,8 @@ async fn update_in_holder(
     let now = current_branch_name(holder).await?;
     // After that read, so a folder git can't read keeps git's own error, and before the
     // branch is compared, so another repository is named as one whatever it has checked out.
-    if !crate::git::pr_checkout::same_repository(repo_path, holder).await {
-        let message = another_repository_message(holder, branch);
+    if let Some(place) = crate::git::pr_checkout::another_repository_at(repo_path, holder).await? {
+        let message = another_repository_message(&place, branch);
         return Err(branch_held("replaced", holder, branch, message));
     }
     let still = match now.as_deref() {
@@ -4105,14 +4105,20 @@ mod tests {
         assert_eq!(run(&holder, &["status", "--porcelain"]).await, "");
         assert_eq!(tip(&repo_s, branch).await, ours, "this one's branch");
         let err = updated.expect_err("another repository is never updated");
+        assert_names_another_repository(&err, &porcelain, &porcelain, branch);
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    /// Asserts the refusal of a holder that another repository replaced: the error names the
+    /// folder as git lists it, its message the one at `place`.
+    fn assert_names_another_repository(err: &AppError, listed: &str, place: &str, branch: &str) {
         assert_eq!(
-            expect_branch_held(&err, "replaced", &porcelain, branch),
+            expect_branch_held(err, "replaced", listed, branch),
             format!(
-                "Another repository seems to be at {porcelain} now, where Git still lists a \
+                "Another repository seems to be at {place} now, where Git still lists a \
                  worktree for {branch}, so nothing was updated there. {branch} is unchanged."
             )
         );
-        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -4144,6 +4150,182 @@ mod tests {
     async fn another_repositorys_worktree_in_a_holders_place_is_never_merged_into() {
         let (branch, there) = ("held-foreign-merge", InItsPlace::ClonesWorktree);
         assert_another_repository_is_left_alone(branch, true, there, branch).await;
+    }
+
+    /// A clone's `core.worktree` can name a checkout of this repository, so the root alone
+    /// doesn't tell whose branch the update would move.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_clone_that_works_in_a_checkout_of_ours_is_never_fast_forwarded() {
+        let branch = "held-cloned-elsewhere";
+        let (_guard, repo_s, main, holder, porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, root) = holder_marker_root(&repo_s);
+        let ours = tip(&repo_s, branch).await;
+        let mine = std::path::Path::new(&repo_s).with_file_name("mine");
+        let mine = mine.to_string_lossy();
+        run(
+            &repo_s,
+            &["worktree", "add", "-q", "--detach", &mine, &ours],
+        )
+        .await;
+        commit_file(&repo_s, "base.txt", "base\n").await;
+        std::fs::remove_dir_all(&holder).unwrap();
+        run(&repo_s, &["clone", "-q", &repo_s, &holder]).await;
+        let from = format!("origin/{branch}");
+        run(&holder, &["switch", "-qC", branch, &from]).await;
+        run(&holder, &["config", "core.worktree", &mine]).await;
+        assert_eq!(run(&holder, &["status", "--porcelain"]).await, "", "clean");
+        let listed = worktree_holding_branch(&repo_s, branch).await;
+        assert_eq!(listed.as_ref(), Some(&porcelain), "still listed");
+
+        let state = AppState::default();
+        let updated =
+            update_branch_from(&state, &repo_s, branch, &main, &HashSet::new(), None).await;
+        assert_eq!(tip(&holder, branch).await, ours, "the clone's branch");
+        assert_eq!(run(&mine, &["status", "--porcelain"]).await, "", "ours");
+        assert_eq!(tip(&repo_s, branch).await, ours, "this one's branch");
+        let err = updated.expect_err("another repository is never updated");
+        assert_names_another_repository(&err, &porcelain, &porcelain, branch);
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    /// Named as another repository, not by git's error about a missing work tree.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_bare_clone_in_a_deleted_holders_place_is_named() {
+        let branch = "held-cloned-bare";
+        let (_guard, repo_s, main, holder, porcelain) = held_branch_repo(branch, branch).await;
+        let (_serialized, _override, root) = holder_marker_root(&repo_s);
+        commit_file(&repo_s, "base.txt", "base\n").await;
+        let ours = tip(&repo_s, branch).await;
+        std::fs::remove_dir_all(&holder).unwrap();
+        let bare = format!("{holder}/.git");
+        let clone = ["clone", "-q", "--bare", "-b", branch, &repo_s, &bare];
+        run(&repo_s, &clone).await;
+        let listed = worktree_holding_branch(&repo_s, branch).await;
+        assert_eq!(listed.as_ref(), Some(&porcelain), "still listed");
+
+        let state = AppState::default();
+        let updated =
+            update_branch_from(&state, &repo_s, branch, &main, &HashSet::new(), None).await;
+        assert_eq!(tip(&holder, branch).await, ours, "the clone's branch");
+        assert_eq!(tip(&repo_s, branch).await, ours, "this one's branch");
+        let err = updated.expect_err("another repository is never updated");
+        assert_names_another_repository(&err, &porcelain, &porcelain, branch);
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    /// A submodule with `branch` checked out, and a linked worktree of it on another branch
+    /// that is a commit ahead; with `diverge`, `branch` has a commit of its own as well.
+    /// Returns the temp guard, the linked worktree and its branch, the submodule's folder,
+    /// and the path git lists for that folder, which is the submodule's git folder.
+    async fn held_in_a_submodule(
+        branch: &str,
+        diverge: bool,
+    ) -> (tempfile::TempDir, String, String, String, String) {
+        let (guard, base_dir) = temp_base(branch);
+        let at = |name: &str| base_dir.join(name).to_string_lossy().into_owned();
+        let [source, outer, linked] = ["source", "outer", "linked"].map(at);
+        for (repo, file) in [(&source, "seed.txt"), (&outer, "outer.txt")] {
+            std::fs::create_dir_all(repo).unwrap();
+            init_repo(repo, file).await;
+        }
+        run(&outer, &["submodule", "--quiet", "add", &source, "lib"]).await;
+        let lib = base_dir.join("outer").join("lib");
+        let lib = lib.to_string_lossy().into_owned();
+        run(&lib, &["config", "user.email", "t@t.local"]).await;
+        run(&lib, &["config", "user.name", "T"]).await;
+        run(&lib, &["switch", "-qc", branch]).await;
+        let main = format!("{branch}-base");
+        run(&lib, &["worktree", "add", "-q", "-b", &main, &linked]).await;
+        commit_file(&linked, "base.txt", "base\n").await;
+        if diverge {
+            commit_file(&lib, "feature.txt", "feature\n").await;
+        }
+        let listed = worktree_holding_branch(&linked, branch)
+            .await
+            .expect("the submodule holds the branch");
+        assert!(listed.ends_with("/outer/.git/modules/lib"), "{listed}");
+        (guard, linked, main, lib, listed)
+    }
+
+    /// What a write to the checkout at `dir` would change: HEAD, the index and the files.
+    async fn checkout_state(dir: &str) -> [String; 4] {
+        [
+            run(dir, &["symbolic-ref", "HEAD"]).await,
+            run(dir, &["rev-parse", "HEAD"]).await,
+            run(dir, &["ls-files", "--stage"]).await,
+            run(dir, &["status", "--porcelain", "--ignored"]).await,
+        ]
+    }
+
+    /// Git run in the submodule's git folder writes to whatever stands in the submodule's own
+    /// folder, so only that one tells that a clone took its place.
+    #[allow(clippy::await_holding_lock)]
+    async fn assert_a_clone_in_a_submodules_place_is_left_alone(branch: &str, diverge: bool) {
+        let (_guard, linked, main, lib, listed) = held_in_a_submodule(branch, diverge).await;
+        let (_serialized, _override, root) = holder_marker_root(&linked);
+        let ours = tip(&linked, branch).await;
+        std::fs::remove_dir_all(&lib).unwrap();
+        run(&linked, &["clone", "-q", &linked, &lib]).await;
+        let from = format!("origin/{branch}");
+        run(&lib, &["switch", "-qC", branch, &from]).await;
+        let before = checkout_state(&lib).await;
+        assert_eq!(before[1].trim(), ours, "both at one commit");
+
+        let state = AppState::default();
+        let updated =
+            update_branch_from(&state, &linked, branch, &main, &HashSet::new(), None).await;
+        assert_eq!(checkout_state(&lib).await, before, "the clone");
+        assert_eq!(tip(&linked, branch).await, ours, "this one's branch");
+        let err = updated.expect_err("another repository is never updated");
+        let place = run(&listed, &["rev-parse", "--show-toplevel"]).await;
+        assert_names_another_repository(&err, &listed, place.trim_end(), branch);
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_clone_in_a_submodules_place_is_never_fast_forwarded() {
+        assert_a_clone_in_a_submodules_place_is_left_alone("held-sub-cloned-ff", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_clone_in_a_submodules_place_is_never_merged_into() {
+        assert_a_clone_in_a_submodules_place_is_left_alone("held-sub-cloned-merge", true).await;
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn assert_a_submodule_takes_the_update(branch: &str, diverge: bool) {
+        let (_guard, linked, main, lib, listed) = held_in_a_submodule(branch, diverge).await;
+        let (_serialized, _override, root) = holder_marker_root(&linked);
+        let (ours, theirs) = (tip(&linked, branch).await, tip(&linked, &main).await);
+
+        let state = AppState::default();
+        let outcome = update_branch_from(&state, &linked, branch, &main, &HashSet::new(), None)
+            .await
+            .expect("a submodule of this repository updates");
+        let (did, parents) = match diverge {
+            true => ("merge", format!("{ours} {theirs}")),
+            false => ("fast-forward", ours),
+        };
+        assert_eq!(outcome.outcome, did);
+        assert_eq!(outcome.holder, Some(listed));
+        let of_tip = ["log", "-1", "--format=%P", branch];
+        assert_eq!(run(&linked, &of_tip).await.trim(), parents);
+        let base = std::path::Path::new(&lib).join("base.txt");
+        assert_eq!(std::fs::read_to_string(base).unwrap().trim(), "base");
+        assert_eq!(run(&lib, &["status", "--porcelain"]).await, "");
+        assert_eq!(marker_leftovers(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_submodule_is_fast_forwarded_from_its_linked_worktree() {
+        assert_a_submodule_takes_the_update("held-sub-ff", false).await;
+    }
+
+    #[tokio::test]
+    async fn a_submodule_is_merged_into_from_its_linked_worktree() {
+        assert_a_submodule_takes_the_update("held-sub-merge", true).await;
     }
 
     /// Updates `branch` with the repository at `repo_s` opened as `opened`, and asserts that
@@ -4195,14 +4377,16 @@ mod tests {
     }
 
     /// Git names the shared git folder by the network on one side and by the drive on the
-    /// other.
+    /// other. It can take a network folder for another user's and refuse it, which only a
+    /// `safe.directory` in the global config allows.
     #[cfg(windows)]
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_holder_updates_when_the_repository_is_opened_over_the_network() {
+        use crate::git::runner::TEST_GLOBAL_CONFIG;
         use crate::git::worktree::git_common_dir;
         let branch = "held-network";
-        let (_guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
+        let (guard, repo_s, main, holder, _porcelain) = held_branch_repo(branch, branch).await;
         let (_serialized, _override, _root) = holder_marker_root(&repo_s);
         let local = dunce::canonicalize(&repo_s).unwrap();
         let local = local.to_string_lossy().replace('\\', "/");
@@ -4212,11 +4396,16 @@ mod tests {
             println!("skipped over the network, {opened} doesn't answer: {e}");
             return;
         }
-        let ours = git_common_dir(&opened).await.unwrap();
-        let theirs = git_common_dir(&holder).await.unwrap();
-        assert!(ours.starts_with("//localhost/"), "{ours}");
-        assert!(!theirs.starts_with("//"), "{theirs}");
-        assert_holder_takes_the_update(&opened, &repo_s, branch, &main, &holder).await;
+        let trusting = guard.path().join("trusting.config");
+        std::fs::write(&trusting, "[safe]\n\tdirectory = *\n").unwrap();
+        let update = async {
+            let ours = git_common_dir(&opened).await.unwrap();
+            let theirs = git_common_dir(&holder).await.unwrap();
+            assert!(ours.starts_with("//localhost/"), "{ours}");
+            assert!(!theirs.starts_with("//"), "{theirs}");
+            assert_holder_takes_the_update(&opened, &repo_s, branch, &main, &holder).await;
+        };
+        TEST_GLOBAL_CONFIG.scope(trusting, update).await;
     }
 
     /// A worktree whose repository was moved away isn't called another repository: git's own
@@ -4240,8 +4429,8 @@ mod tests {
         let AppError::Git { code, stderr } = &err else {
             panic!("expected git's own error, got {err:?}");
         };
-        assert_eq!(*code, 128, "{stderr}");
-        assert!(stderr.contains("not a git repository"), "{stderr}");
+        let says_so = crate::git::repo::git_says_not_a_repository(*code, stderr);
+        assert!(says_so, "{code}: {stderr}");
         assert_eq!(tip(&repo_s, branch).await, ours);
         assert_eq!(marker_leftovers(&root), Vec::<String>::new());
     }

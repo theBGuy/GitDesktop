@@ -202,7 +202,10 @@ import {
   refuseIfSwitched,
   repoNameFromPath,
 } from "@/lib/stores/notifications";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  useStashReapplyMarker,
+  withoutDropOffer,
+} from "@/lib/stores/stash-reapply-marker";
 import { type SelectedPr, useUiStore } from "@/lib/stores/ui";
 import {
   isWorktreePromoting,
@@ -2357,9 +2360,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       try {
         if (!discardAllIn) return;
         if (refuseIfSwitched(discardAllIn, "nothing was discarded")) return;
-        await discardAll.mutateAsync(undefined);
-        // The backup can be the only copy left, so nothing may offer to drop it.
-        useStashReapplyMarker.getState().clearFor(discardAllIn);
+        await withoutDropOffer(discardAllIn, () =>
+          discardAll.mutateAsync(undefined),
+        );
         toast.success("All changes discarded");
       } catch (e) {
         onError(e);

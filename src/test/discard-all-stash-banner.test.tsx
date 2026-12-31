@@ -240,35 +240,178 @@ it.each(PLACES)("offers no drop after a discard from %s", async (_, ask) => {
     expect(success).toHaveBeenCalledWith("All changes discarded"),
   );
   await clean();
-  // The strip's text and the live region's.
-  expect(screen.queryAllByText(RESOLVED)).toHaveLength(0);
-  expect(screen.queryByText("Drop backup stash…")).toBeNull();
-  expect(useStashReapplyMarker.getState().marker).toBeNull();
+  expectNoOffer();
   expect(gitDiscardAll).toHaveBeenCalledTimes(1);
 });
 
-it.each(PLACES)(
-  "keeps the banner when a discard from %s fails",
-  async (_, ask) => {
-    vi.mocked(gitDiscardAll).mockRejectedValue(new Error("index.lock exists"));
-    await mount();
-    await ask();
-    await confirm();
-    await waitFor(() => expect(error).toHaveBeenCalled());
-    await settle();
-    expect(useStashReapplyMarker.getState().marker).toEqual(marker);
-    expect(screen.getByText(CONFLICTED)).toBeVisible();
-    expect(success).not.toHaveBeenCalled();
-  },
-);
-
-it("still offers the drop once the resolved changes were committed", async () => {
-  const { client, clean } = await mount();
+/** The conflict is marked resolved, and the status says so. */
+async function resolve({ client, clean }: Awaited<ReturnType<typeof mount>>) {
   entries = [];
   await act(() =>
     client.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
   );
   await clean();
+}
+
+const failing = (failures: [string, unknown][]) =>
+  PLACES.flatMap(([place, ask]) =>
+    failures.map(([name, failure]) => ({ place, ask, name, failure })),
+  );
+const HALF_WAY = {
+  kind: "git",
+  message: "unable to unlink old 'b.ts': Invalid argument",
+  code: 128,
+  stderr: "error: unable to unlink old 'b.ts': Invalid argument",
+};
+const refusal = (kind: string) => ({ kind, message: "Nothing was discarded." });
+
+it.each(
+  failing([
+    ["invalidArgument", refusal("invalidArgument")],
+    ["busy", { ...refusal("busy"), holder: "a rebase" }],
+  ]),
+)(
+  "keeps the offer when a discard from $place is refused ($name)",
+  async ({ ask, failure }) => {
+    vi.mocked(gitDiscardAll).mockRejectedValue(failure);
+    const page = await mount();
+    await ask();
+    await confirm();
+    await waitFor(() => expect(error).toHaveBeenCalled());
+    await settle();
+    expect(screen.getByText(CONFLICTED)).toBeVisible();
+    expect(success).not.toHaveBeenCalled();
+    await resolve(page);
+    expect(
+      screen.getByRole("button", { name: "Drop backup stash…" }),
+    ).toBeVisible();
+    expect(useStashReapplyMarker.getState().marker).toEqual(marker);
+  },
+);
+
+it.each(
+  failing([
+    ["git", HALF_WAY],
+    ["a plain error", new Error("the page lost its backend")],
+  ]),
+)(
+  "offers no drop after a discard from $place that failed half way ($name)",
+  async ({ ask, failure }) => {
+    vi.mocked(gitDiscardAll).mockRejectedValue(failure);
+    const page = await mount();
+    await ask();
+    await confirm();
+    await waitFor(() => expect(error).toHaveBeenCalled());
+    await settle();
+    await resolve(page);
+    expectNoOffer();
+    expect(success).not.toHaveBeenCalled();
+  },
+);
+
+/** Confirms a discard from `ask`'s place that runs until the test settles it. */
+async function discarding(ask: () => Promise<void>) {
+  const run: { done?: () => void; fail?: (failure: unknown) => void } = {};
+  vi.mocked(gitDiscardAll).mockImplementation(
+    () =>
+      new Promise<void>((done, fail) => {
+        Object.assign(run, { done, fail });
+      }),
+  );
+  const page = await mount();
+  await ask();
+  await confirm();
+  await waitFor(() => expect(gitDiscardAll).toHaveBeenCalledTimes(1));
+  await settle();
+  expect(useStashReapplyMarker.getState().marker).toBeNull();
+  return {
+    page,
+    done: async () => {
+      act(() => run.done?.());
+      await settle();
+    },
+    fail: async (failure: unknown) => {
+      act(() => run.fail?.(failure));
+      await waitFor(() => expect(error).toHaveBeenCalled());
+      await settle();
+    },
+  };
+}
+
+function expectNoOffer() {
+  // The strip's text and the live region's.
+  expect(screen.queryAllByText(RESOLVED)).toHaveLength(0);
+  expect(screen.queryByText("Drop backup stash…")).toBeNull();
+  expect(useStashReapplyMarker.getState().marker).toBeNull();
+}
+
+it.each(PLACES)(
+  "offers no drop while a discard from %s runs, nor after it",
+  async (_, ask) => {
+    const { page, done } = await discarding(ask);
+    await resolve(page);
+    expectNoOffer();
+    await done();
+    expect(success).toHaveBeenCalledWith("All changes discarded");
+    expectNoOffer();
+  },
+);
+
+it.each(PLACES)(
+  "offers the drop again once a discard from %s was refused",
+  async (_, ask) => {
+    const { page, fail } = await discarding(ask);
+    await resolve(page);
+    expectNoOffer();
+    await fail(refusal("busy"));
+    expect(
+      screen.getByRole("button", { name: "Drop backup stash…" }),
+    ).toBeVisible();
+    expect(useStashReapplyMarker.getState().marker).toEqual(marker);
+  },
+);
+
+it.each(PLACES)(
+  "brings no offer back to another repository after a discard from %s",
+  async (_, ask) => {
+    const { fail } = await discarding(ask);
+    act(() => useUiStore.setState({ repoPath: "C:/repos/other" }));
+    await fail(refusal("busy"));
+    expect(useStashReapplyMarker.getState().marker).toBeNull();
+  },
+);
+
+it.each(PLACES)(
+  "keeps a newer offer when a discard from %s is refused",
+  async (_, ask) => {
+    const { fail } = await discarding(ask);
+    const newer = { ...marker, stashSha: "c".repeat(40) };
+    act(() => useStashReapplyMarker.getState().record(newer));
+    await fail(refusal("busy"));
+    expect(useStashReapplyMarker.getState().marker).toEqual(newer);
+  },
+);
+
+it.each(
+  PLACES.flatMap(([place, ask]) => [
+    { place, ask, end: "worked", failure: undefined },
+    { place, ask, end: "failed half way", failure: HALF_WAY },
+  ]),
+)(
+  "drops an offer recorded while a discard from $place ran that $end",
+  async ({ ask, failure }) => {
+    const { page, done, fail } = await discarding(ask);
+    const { record } = useStashReapplyMarker.getState();
+    act(() => record({ ...marker, stashSha: "c".repeat(40) }));
+    await (failure ? fail(failure) : done());
+    expect(useStashReapplyMarker.getState().marker).toBeNull();
+    await resolve(page);
+    expectNoOffer();
+  },
+);
+
+it("still offers the drop once the resolved changes were committed", async () => {
+  await resolve(await mount());
   // The strip and its live region.
   expect(screen.getAllByText(RESOLVED)).toHaveLength(2);
   expect(

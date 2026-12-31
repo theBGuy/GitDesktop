@@ -11,11 +11,11 @@ import { normPath } from "@/lib/git/path";
 import { userWorktreesOptions } from "@/lib/git/queries";
 import {
   identityContradictsWithin,
-  peekRepoIdentity,
   repoIdentityStrict,
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RepoInfo } from "@/lib/git/types";
+import { sameCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   findReopenRecord,
@@ -653,42 +653,40 @@ async function resolveRedirectTarget(
   return contradicted ? null : info;
 }
 
-/** `//server/share` of a {@link normPath} network path; "" for a local one. */
+/** `//server/share` of a network path, in one letter case; "" for a local one. */
 const networkShare = (path: string): string =>
-  /^\/\/[^/]+\/[^/]+/.exec(path)?.[0] ?? "";
+  /^\/\/[^/]+\/[^/]+/.exec(normPath(path))?.[0] ?? "";
 
-/** The identity of the repository at `repoPath`, or the last one learned for it; null
- *  when neither names one, as for a folder that is gone, or with a line break: git before
- *  2.31 prints `--path-format` back on a line of its own, so its answers never match. */
+/** The identity of the repository at `repoPath`; null when none can be read, as for a
+ *  folder that is gone, or when it holds a line break: git before 2.31 prints
+ *  `--path-format` back on a line of its own, so its answers never match. */
 async function knownIdentity(repoPath: string): Promise<string | null> {
-  const isNamed = (identity: string | undefined): identity is string =>
-    identity !== undefined &&
-    !identity.includes("\n") &&
-    normPath(identity) !== normPath(repoPath);
-  const resolved = await repoIdentityStrict(repoPath).catch(() => undefined);
-  if (isNamed(resolved)) return resolved;
-  const learned = peekRepoIdentity(repoPath);
-  return isNamed(learned) ? learned : null;
+  const identity = await repoIdentityUnmemoized(repoPath).catch(() => repoPath);
+  return identity.includes("\n") || normPath(identity) === normPath(repoPath)
+    ? null
+    : identity;
 }
 
 /**
  * Whether the checkout at `root` answers another repository identity than
- * `repoPath`. Asked past the memo, which can predate a folder that was replaced. With
- * nothing to compare it says no, since opening the main workspace is the way out of a
- * worktree whose folder is gone. So it does across network shares, where one folder has
- * two spellings. Rejects when git can't answer for `root`.
+ * `repoPath`. Both are asked past the memo, which can predate a folder that was replaced
+ * or a repository that was moved. With nothing to compare it says no, since opening the
+ * main workspace is the way out of a worktree whose folder is gone. So it does across
+ * network shares, where one folder has two spellings. Rejects when git can't answer for
+ * `root`.
  */
 async function isAnotherRepository(
   root: string,
   repoPath: string,
 ): Promise<boolean> {
   const [theirs, ours] = await Promise.all([
-    repoIdentityUnmemoized(root).then(normPath),
+    repoIdentityUnmemoized(root),
     knownIdentity(repoPath),
   ]);
   if (ours === null) return false;
-  const known = normPath(ours);
-  return networkShare(theirs) === networkShare(known) && theirs !== known;
+  return (
+    networkShare(theirs) === networkShare(ours) && !sameCheckout(theirs, ours)
+  );
 }
 
 /**
@@ -751,7 +749,7 @@ export function useOpenWorktree(repoPath: string) {
       try {
         const info = await validateRepo(path);
         if (await isAnotherRepository(info.root, repoPath)) {
-          toast.error(`Another repository is at ${path} now`, {
+          toast.error(`Another repository is at ${info.root} now`, {
             description:
               "Git still lists that folder as a worktree, so it wasn't opened. To open the repository that is there now, use Open repository…",
             duration: 10_000,
