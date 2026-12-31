@@ -1,0 +1,387 @@
+// Pins the file viewer's text arithmetic (src/features/files/): what a selection copies, where a
+// line goes when the file changes, the line number field, a version's words, and the find marks
+// of one drawn line. The imports reach into src/ under Node's type stripping; no install.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { splitLines } from "../src/features/files/file-text.ts";
+import {
+  comparePositions,
+  digitsOf,
+  endOfText,
+  keptLine,
+  movedLine,
+  textBetween,
+  typedLine,
+} from "../src/features/files/line-positions.ts";
+import { hiddenMark, rowSegments } from "../src/features/files/row-segments.ts";
+import {
+  childOfParentRev,
+  versionLabel,
+} from "../src/features/files/version-label.ts";
+import { findInLines } from "../src/features/find/find-text.ts";
+
+const at = (line, column) => ({ line, column });
+const copied = (text, a, b) => textBetween(text, splitLines(text), a, b);
+
+test("a copy keeps the file's own line endings", () => {
+  for (const [text, a, b, want] of [
+    ["ab\ncd\nef\n", at(0, 1), at(2, 1), "b\ncd\ne"],
+    ["ab\r\ncd\r\nef\r\n", at(0, 1), at(2, 1), "b\r\ncd\r\ne"],
+    ["ab\r\ncd\nef", at(0, 1), at(2, 1), "b\r\ncd\ne"],
+    // A CR on its own is a character of its line.
+    ["a\rb\ncd", at(0, 1), at(1, 1), "\rb\nc"],
+    ["ab\ncd", at(1, 0), at(1, 2), "cd"],
+    ["ab\ncd", at(0, 2), at(1, 0), "\n"],
+    ["ab\ncd", at(0, 0), at(0, 1), "a"],
+    ["ab\ncd", at(1, 1), at(1, 2), "d"],
+    ["\n\n", at(0, 0), at(1, 0), "\n\n"],
+  ]) {
+    assert.equal(copied(text, a, b), want, JSON.stringify([text, a, b]));
+    assert.equal(copied(text, b, a), want, "the ends in the other order");
+  }
+});
+
+test("a copy of everything is the text itself, its final newline included", () => {
+  for (const text of ["ab\ncd\n", "ab\r\ncd\r\n", "ab\ncd", "x", "a\n\n"]) {
+    const lines = splitLines(text);
+    const last = endOfText(lines);
+    assert.equal(textBetween(text, lines, at(0, 0), last), text);
+    assert.equal(textBetween(text, lines, last, at(0, 0)), text);
+  }
+  // Short of either end it stops where the selection stops.
+  assert.equal(copied("ab\ncd\n", at(0, 0), at(1, 1)), "ab\nc");
+  assert.equal(copied("ab\ncd\n", at(0, 1), at(1, 2)), "b\ncd");
+});
+
+test("a copy of one place is empty, and a text without lines has no end", () => {
+  assert.equal(copied("\n", at(0, 0), at(0, 0)), "");
+  assert.equal(copied("ab\n", at(0, 1), at(0, 1)), "");
+  assert.equal(endOfText([]), null);
+  assert.deepEqual(endOfText(["ab", "c"]), at(1, 1));
+  assert.ok(comparePositions(at(1, 0), at(0, 9)) > 0);
+});
+
+test("a copy takes a long line whole, past what is drawn of it", () => {
+  const long = "x".repeat(9_000);
+  const text = `a\n${long}\nb\n`;
+  assert.equal(copied(text, at(0, 1), at(1, 9_000)), `\n${long}`);
+  assert.equal(copied(text, at(1, 4_000), at(2, 1)).length, 5_000 + 2);
+});
+
+test("a line is found again after the file changed", () => {
+  const old = ["a", "b", "c", "d", "e"];
+  for (const [name, next, index, want] of [
+    ["unchanged", old, 2, 2],
+    ["lines added above", ["x", "y", ...old], 2, 4],
+    ["lines added below", [...old, "x", "y"], 2, 2],
+    ["the last line, lines added above", ["x", ...old], 4, 5],
+    [
+      "added in the middle, a line above it",
+      ["a", "b", "x", "c", "d", "e"],
+      1,
+      1,
+    ],
+    [
+      "added in the middle, a line below it",
+      ["a", "b", "x", "c", "d", "e"],
+      3,
+      4,
+    ],
+    ["the line itself changed", ["a", "b", "C", "d", "e"], 2, 2],
+    ["the line went", ["a", "b", "d", "e"], 2, 2],
+    ["moved with the next line", ["a", "x", "y", "b", "c", "e"], 1, 3],
+    ["alike, but among other lines", ["a", "x", "c", "b", "y", "e"], 1, 1],
+    ["emptied to one line", ["z"], 3, 0],
+    ["emptied", [], 3, 0],
+    ["the last line went", ["a", "b", "c", "d"], 4, 3],
+  ])
+    assert.equal(keptLine(old, next, index), want, name);
+});
+
+test("blank and repeated lines don't pull a place away", () => {
+  // The blank line at 2 was replaced; another blank line is no reason to move.
+  assert.equal(keptLine(["a", "b", "", "c"], ["a", "", "x", "c"], 2), 2);
+  // Of two brackets under the same line, the nearer one.
+  const old = ["a", "p", "q", "x", "}", "r", "z"];
+  const next = ["b", "x", "}", "1", "x", "}", "2", "3", "z"];
+  assert.equal(keptLine(old, next, 4), 5);
+  // Repeated lines count as the same from the top first.
+  assert.equal(keptLine(["}", "}"], ["}", "}", "}"], 1), 1);
+});
+
+test("a line between two edits keeps its place, blank and repeated ones too", () => {
+  const old = Array.from({ length: 40 }, (_, k) => [
+    `function f${k}() {`,
+    "  if (ready) {",
+    "    run();",
+    "  }",
+    "}",
+    "",
+  ]).flat();
+  const next = [
+    ...["a", "b", "c", "d", "e"].map((name) => `import ${name};`),
+    ...old.slice(0, -1),
+    "// the end",
+  ];
+  for (let i = 0; i < old.length - 1; i++)
+    assert.equal(keptLine(old, next, i), i + 5, `line ${i}`);
+  // Edited itself, a line still has twins in the other functions. The lines above say which is it.
+  for (let i = 12; i < old.length - 1; i++) {
+    const edited = next.with(i + 5, `${old[i]} // now`);
+    assert.equal(keptLine(old, edited, i), i + 5, `line ${i}, edited`);
+  }
+});
+
+test("a line that is gone goes by the nearest one above that is not", () => {
+  const old = ["a", "b", "c", "d", "e", "f"];
+  // "c" and "d" were rewritten, under a new first line.
+  const next = ["new", "a", "b", "C", "D", "e", "F"];
+  assert.equal(keptLine(old, next, 2), 3);
+  assert.equal(keptLine(old, next, 3), 4);
+  // Too far down to go by any: the line with its number.
+  const far = (word, count) =>
+    Array.from({ length: count }, (_, i) => `${word} ${i}`);
+  const from = ["a", "b", ...far("x", 80)];
+  assert.equal(keptLine(from, ["b", ...far("y", 80)], 70), 70);
+  // Held to what is left of the part that changed, and to the file.
+  assert.equal(keptLine([...far("x", 80), "z"], ["y", "z"], 70), 1);
+});
+
+test("a stretch that was only indented keeps its lines", () => {
+  const old = Array.from({ length: 200 }, (_, i) =>
+    i % 5 === 4 ? `${" ".repeat((i % 3) * 2)}}` : `  call(${i});`,
+  );
+  const next = [
+    ...old.slice(0, 50),
+    "if (ready) {",
+    ...old.slice(50, 181).map((line) => `  ${line}`),
+    "}",
+    ...old.slice(181),
+  ];
+  assert.equal(keptLine(old, next, 150), 151);
+  for (let i = 50; i <= 180; i++)
+    assert.equal(keptLine(old, next, i), i + 1, `line ${i}`);
+});
+
+test("a search with nothing to find ends after one look at the file", () => {
+  let reads = 0;
+  const counted = (word, length) =>
+    new Proxy([], {
+      get(_, key) {
+        if (key === "length") return length;
+        reads++;
+        return `${word} ${String(key)}`;
+      },
+    });
+  keptLine(counted("a", 1_000_000), counted("b", 1_000_000), 500_000);
+  assert.ok(reads < 1_100_000, `${reads} lines read`);
+});
+
+test("lines of very many spaces don't slow the search", () => {
+  const spaces = " ".repeat(300_000);
+  const cases = {
+    "one line, against a whole file": [
+      ["before", `${" ".repeat(400_000)}abc`, "after"],
+      Array(20_000).fill("def"),
+      1,
+    ],
+    "many lines, against each other": [
+      Array.from({ length: 51 }, (_, i) =>
+        i % 17 === 0 ? "no" : `${spaces}x`,
+      ),
+      Array(60).fill(`${spaces} x`),
+      50,
+    ],
+  };
+  for (const [name, [old, next, index]] of Object.entries(cases)) {
+    // The best of three, so that one pause of the machine isn't taken for the search.
+    const took = [1, 2, 3].map(() => {
+      const start = performance.now();
+      keptLine(old, next, index);
+      return performance.now() - start;
+    });
+    assert.ok(Math.min(...took) < 500, `${name}: ${took} ms`);
+  }
+});
+
+test("a line whose neighbors all changed goes by its text, if that is there once", () => {
+  const old = ["before", "target", "after"];
+  assert.equal(movedLine(old, ["before", "in", "target", "in", "after"], 1), 2);
+  assert.equal(
+    movedLine(old, ["target", "x", "target", "y", "after"], 1),
+    null,
+  );
+  assert.equal(movedLine(old, ["before", "x", "after"], 1), null);
+  assert.equal(movedLine(old, old, 1), 1);
+  assert.equal(movedLine(old, ["other"], 3), null);
+  // Deleted, with one like it left further down.
+  const braces = ["one", "}", "two", "three", "}", "four"];
+  const left = ["ONE", "TWO", "THREE", "}", "FOUR"];
+  assert.equal(movedLine(braces, left, 1), null);
+});
+
+test("the line field takes digits and stays inside the file", () => {
+  for (const [typed, count, want] of [
+    ["", 235, null],
+    ["0", 235, 1],
+    ["1", 235, 1],
+    ["235", 235, 235],
+    ["236", 235, 235],
+    ["abc", 235, null],
+    ["1a2", 235, 12],
+    ["99999999999999999999", 235, 235],
+    ["007", 235, 7],
+    ["5", 0, null],
+  ])
+    assert.equal(typedLine(typed, count), want, JSON.stringify(typed));
+  assert.equal(digitsOf(" 1,234 lines"), "1234");
+});
+
+test("a version's words", () => {
+  const id = "c3923d40c435babc76e203caa2a2fdc53257f12a";
+  for (const [rev, want] of [
+    [null, "working tree"],
+    [id, "c3923d4"],
+    [id.padEnd(64, "0"), "c3923d4"],
+    [`${id}^{commit}`, "c3923d4"],
+    [`${id}~1`, "c3923d4~1"],
+    [`${id}~2`, `${id}~2`],
+    ["refs/heads/x", "x"],
+    ["refs/heads/feat/x", "feat/x"],
+    ["refs/heads/x^{commit}", "x"],
+    ["refs/remotes/o/x", "o/x"],
+    ["HEAD", "HEAD"],
+    ["refs/tags/v1", "refs/tags/v1"],
+    ["refs/heads/", "refs/heads/"],
+  ])
+    assert.equal(versionLabel(rev), want, String(rev));
+  assert.equal(childOfParentRev(`${id}~1`), id);
+  for (const rev of [id, "HEAD~1", "~1", `${id}~2`])
+    assert.equal(childOfParentRev(rev), null, rev);
+});
+
+const OPTIONS = { matchCase: true, wholeWord: false };
+const drawn = (runs) => runs.map((r) => r.text).join("");
+/** The segments as text, a match in brackets and the current one in braces. */
+const spelled = (segments) =>
+  segments
+    .map(({ text, mark }) =>
+      mark === "current" ? `{${text}}` : mark === "match" ? `[${text}]` : text,
+    )
+    .join("|");
+
+test("a line's runs split where its matches do", () => {
+  const RUNS = [
+    { text: "const ", className: "hljs-keyword" },
+    { text: "total", color: "var(--gd-syn-variable)", italic: true },
+    { text: " = 1;" },
+  ];
+  const text = drawn(RUNS);
+  for (const [query, current, want] of [
+    ["ons", 0, "c|{ons}|t |total| = 1;"],
+    ["t to", 0, "cons|{t }|{to}|tal| = 1;"],
+    ["const", 5, "[const]| |total| = 1;"],
+    ["1;", 0, "const |total| = |{1;}"],
+    [text, 0, "{const }|{total}|{ = 1;}"],
+    ["t", 1, "cons|[t]| |{t}|o|[t]|al| = 1;"],
+    ["zz", -1, "const |total| = 1;"],
+  ]) {
+    const matches = findInLines(["", text, "t"], query, OPTIONS);
+    // `current` counts over the file, and the line above holds no match.
+    const segments = rowSegments(RUNS, text.length, matches, 1, current);
+    assert.equal(spelled(segments), want, query);
+    assert.equal(drawn(segments), text, query);
+  }
+});
+
+test("a marked piece drops its run's colors and keeps its weight and slant", () => {
+  const runs = [
+    {
+      text: "ab",
+      className: "hljs-title",
+      color: "red",
+      italic: true,
+      bold: true,
+    },
+  ];
+  const matches = findInLines(["ab"], "b", OPTIONS);
+  const [plain, marked] = rowSegments(runs, 2, matches, 0, 0);
+  assert.deepEqual(plain, { ...runs[0], text: "a" });
+  assert.deepEqual(marked, {
+    text: "b",
+    italic: true,
+    bold: true,
+    mark: "current",
+  });
+});
+
+test("without matches a line keeps its own runs", () => {
+  const runs = [{ text: "ab" }];
+  assert.equal(rowSegments(runs, 2, null, 0, -1), runs);
+  assert.equal(
+    rowSegments(runs, 2, findInLines(["ab"], "z", OPTIONS), 0, -1),
+    runs,
+  );
+  assert.equal(
+    rowSegments(runs, 2, findInLines(["ab", "z"], "z", OPTIONS), 0, 0),
+    runs,
+  );
+  assert.deepEqual(
+    rowSegments([], 0, findInLines([""], "z", OPTIONS), 0, -1),
+    [],
+  );
+});
+
+test("a match over the cut is drawn up to it, and one past it not at all", () => {
+  const line = "aaaXYZbbbXYZ";
+  const cut = 5;
+  const runs = [{ text: line.slice(0, cut) }];
+  const matches = findInLines([line], "XYZ", OPTIONS);
+  assert.equal(spelled(rowSegments(runs, cut, matches, 0, 0)), "aaa|{XY}");
+  assert.equal(spelled(rowSegments(runs, cut, matches, 0, 1)), "aaa|[XY]");
+  assert.equal(hiddenMark(matches, 0, cut, 0), "current");
+  assert.equal(hiddenMark(matches, 0, cut, 1), "current");
+  assert.equal(hiddenMark(matches, 0, cut, -1), "match");
+  // A match that ends at the cut leaves nothing in the hidden part.
+  const shown = findInLines(["XYZbbb"], "XYZ", OPTIONS);
+  assert.equal(hiddenMark(shown, 0, 3, 0), null);
+  // The current match is drawn, another one is hidden.
+  assert.equal(
+    hiddenMark(findInLines(["XYZbXYZ"], "XYZ", OPTIONS), 0, 4, 0),
+    "match",
+  );
+  assert.equal(hiddenMark(null, 0, 3, 0), null);
+  assert.equal(hiddenMark(matches, 7, cut, 0), null);
+});
+
+test("a mark beside a surrogate pair leaves the pair whole", () => {
+  const face = String.fromCodePoint(0x1f600);
+  const line = `a${face}b${face}`;
+  const matches = findInLines([line], "b", OPTIONS);
+  assert.equal(
+    spelled(rowSegments([{ text: line }], line.length, matches, 0, 0)),
+    `a${face}|{b}|${face}`,
+  );
+});
+
+test("only the drawn matches of a line are read", () => {
+  const line = "a".repeat(1_000_000);
+  const matches = findInLines([line], "a", OPTIONS);
+  assert.equal(matches.count, 1_000_000);
+  let reads = 0;
+  const starts = new Proxy(matches.starts, {
+    get(target, key) {
+      reads++;
+      return target[key];
+    },
+  });
+  const counted = { ...matches, starts };
+  const runs = [{ text: line.slice(0, 4_000) }];
+  const segments = rowSegments(runs, 4_000, counted, 0, 0);
+  assert.equal(segments.length, 4_000);
+  assert.ok(reads <= 4_001, `${reads} reads`);
+  reads = 0;
+  assert.equal(hiddenMark(counted, 0, 4_000, 0), "match");
+  assert.ok(reads <= 2, `${reads} reads`);
+});

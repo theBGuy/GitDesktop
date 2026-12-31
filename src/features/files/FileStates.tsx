@@ -1,0 +1,260 @@
+import { type ReactNode, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { CHECKERBOARD } from "@/features/diff/image-views";
+import { clipTitleFromText } from "@/lib/clip-title";
+import { copyText } from "@/lib/clipboard";
+import { formatBytes } from "@/lib/format-bytes";
+import { CenteredMessage } from "./FileViewerDialog";
+import type { ViewedFile } from "./viewed-file";
+
+/** More lines than this can't be drawn: an element holds 33,554,428 px at most (measured in
+ *  Chromium 161 and WebKit 27.2), 1,864,134 rows, and wrapped lines need some of that room. */
+export const MAX_DRAWN_LINES = 1_500_000;
+
+/** The ways out to the file on disk. */
+export interface FileOpens {
+  /** Null while no editor is set. */
+  editor: { name: string; open: () => void } | null;
+  openDefault: () => void;
+  reveal: () => void;
+}
+
+function OpenButton({
+  onClick,
+  children,
+}: {
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="gap-[1ch]"
+      onClick={onClick}
+    >
+      {children}
+    </Button>
+  );
+}
+
+const EditorButton = ({ editor }: { editor: FileOpens["editor"] }) =>
+  editor ? (
+    <OpenButton onClick={editor.open}>
+      Open in{" "}
+      <span className="max-w-40 truncate" onMouseEnter={clipTitleFromText}>
+        {editor.name}
+      </span>
+    </OpenButton>
+  ) : null;
+
+const DefaultButton = ({ opens }: { opens: FileOpens }) => (
+  <OpenButton onClick={opens.openDefault}>Open with default program</OpenButton>
+);
+
+const RevealButton = ({ opens }: { opens: FileOpens }) => (
+  <OpenButton onClick={opens.reveal}>Show in Explorer</OpenButton>
+);
+
+/** A picture, never larger than its own size, over what its loader could tell about it. */
+function Picture({
+  base64,
+  mime,
+  size,
+  name,
+  onBroken,
+}: {
+  base64: string;
+  mime: string;
+  size: number;
+  name: string;
+  onBroken: () => void;
+}) {
+  // Named by the bytes it is about, so that a picture replaced in place starts over.
+  const [loaded, setLoaded] = useState<{
+    base64: string;
+    width: number;
+    height: number;
+  } | null>(null);
+  const known =
+    loaded?.base64 === base64 && loaded.width > 0 && loaded.height > 0
+      ? `${loaded.width} × ${loaded.height}, `
+      : "";
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center gap-2.5 p-4">
+      <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+        <img
+          src={`data:${mime};base64,${base64}`}
+          alt={name}
+          className="max-h-full max-w-full object-contain"
+          style={CHECKERBOARD}
+          onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) =>
+            setLoaded({ base64, width: naturalWidth, height: naturalHeight })
+          }
+          onError={onBroken}
+        />
+      </div>
+      <p className="shrink-0 text-muted-foreground">
+        {known}
+        {formatBytes(size)}
+      </p>
+    </div>
+  );
+}
+
+/** What is shown of a file that isn't drawn as rows. */
+export type FileState =
+  | { kind: "empty" }
+  | { kind: "tooManyLines"; lineCount: number }
+  /** A picture whose bytes the browser refused. */
+  | { kind: "undrawable"; size: number }
+  | Exclude<ViewedFile, { kind: "text" | "lfsPointer" }>;
+
+/** A state's words, on screen and in the status line alike. */
+export interface StateWords {
+  title: string;
+  detail?: string;
+}
+
+export function stateWords(
+  state: FileState,
+  /** The version asked for, in words: "in your working tree" or "in c3923d4". */
+  askedFor: string,
+  /** The forge has the bytes alone, and can't tell a submodule from nothing. */
+  onForge: boolean,
+): StateWords {
+  switch (state.kind) {
+    case "empty":
+      return { title: "This file is empty." };
+    case "tooManyLines":
+      return {
+        title: `This file has ${state.lineCount.toLocaleString()} lines`,
+        detail: `GitDesktop shows files up to ${MAX_DRAWN_LINES.toLocaleString()} lines.`,
+      };
+    case "image":
+      return { title: `Picture, ${formatBytes(state.size)}` };
+    case "undrawable":
+      return {
+        title: "This picture can't be drawn",
+        detail: formatBytes(state.size),
+      };
+    case "binary":
+      return { title: `Binary file, ${formatBytes(state.size)}` };
+    case "tooLarge":
+      // Without a size it can be a small picture with too many pixels.
+      return state.size === null
+        ? { title: "This file is too large to show" }
+        : {
+            title: `This file is ${formatBytes(state.size)}`,
+            // The cap is 20,000,000 bytes, 19.1 of the MB that the size is counted in.
+            detail: "GitDesktop shows files up to 19 MB.",
+          };
+    case "link":
+      return {
+        title:
+          state.target === null ? "This is a link" : `Link to ${state.target}`,
+        detail: "GitDesktop shows where a link points and doesn't follow it.",
+      };
+    case "behindLink":
+      return {
+        title: "This path is inside a linked folder",
+        detail: "GitDesktop doesn't follow links, so it doesn't open the file.",
+      };
+    case "submodule":
+      return {
+        title: "This is a submodule",
+        detail:
+          "It is a repository of its own, so there is no text to show here.",
+      };
+    case "folder":
+      return { title: "This is a folder", detail: "There is no text to show." };
+    case "absent":
+      return {
+        title: `Nothing at this path ${askedFor}`,
+        detail: onForge
+          ? "It may have been renamed or deleted, or be a submodule."
+          : "It may have been renamed or deleted.",
+      };
+    default:
+      return state satisfies never;
+  }
+}
+
+export function FileStateBody({
+  state,
+  words: { title, detail },
+  name,
+  opens,
+  onBroken,
+}: {
+  state: FileState;
+  words: StateWords;
+  name: string;
+  /** Null while the file on screen isn't the one on disk. */
+  opens: FileOpens | null;
+  /** The picture on screen can't be drawn. */
+  onBroken: () => void;
+}) {
+  switch (state.kind) {
+    case "image":
+      return (
+        <Picture
+          base64={state.base64}
+          mime={state.mime}
+          size={state.size}
+          name={name}
+          onBroken={onBroken}
+        />
+      );
+    case "undrawable":
+    case "binary":
+      return (
+        <CenteredMessage title={title} detail={detail}>
+          {opens ? (
+            <>
+              <DefaultButton opens={opens} />
+              <RevealButton opens={opens} />
+            </>
+          ) : null}
+        </CenteredMessage>
+      );
+    case "tooManyLines":
+    case "tooLarge":
+      return (
+        <CenteredMessage title={title} detail={detail}>
+          {opens ? (
+            <>
+              <EditorButton editor={opens.editor} />
+              <RevealButton opens={opens} />
+            </>
+          ) : null}
+        </CenteredMessage>
+      );
+    case "link": {
+      const { target } = state;
+      if (target === null)
+        return <CenteredMessage title={title} detail={detail} />;
+      return (
+        <CenteredMessage
+          title={
+            <span
+              dir="ltr"
+              title={target}
+              className="line-clamp-3 max-w-md break-all"
+            >
+              {title}
+            </span>
+          }
+          detail={detail}
+        >
+          <OpenButton onClick={() => void copyText(target, "Target copied")}>
+            Copy target
+          </OpenButton>
+        </CenteredMessage>
+      );
+    }
+    default:
+      return <CenteredMessage title={title} detail={detail} />;
+  }
+}

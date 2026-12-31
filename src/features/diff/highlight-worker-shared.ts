@@ -1,8 +1,7 @@
 // Shared between the worker entry (`highlight-worker.ts`) and the main thread
-// (`use-worker-highlight.ts`, `DiffSurface.tsx`), so the worker implementation
-// never enters a main-thread chunk: the main thread imports `djb2` and these
-// types from here, and references the worker only via `new Worker(new
-// URL("./highlight-worker.ts", ...))`.
+// (diffs and the file viewer), so the worker implementation never enters a
+// main-thread chunk: it is referenced only via `new Worker(new URL(...))`.
+// A diff's messages have no `kind`; every other request and reply carries one.
 import type { DiffAST } from "@git-diff-view/core";
 
 /** djb2 over a full string — O(n) at ~1ms/MB, negligible next to tokenize. The
@@ -26,8 +25,9 @@ export interface WorkerAsts {
   sides: HighlightAst[];
 }
 
-/** Work posted from the main thread. The worker is Shiki-only, so there's no
- *  engine flag — the call site only requests when the file routes to Shiki. */
+/** A diff's work, posted from the main thread. The worker is Shiki-only, so
+ *  there's no engine flag — the call site only requests when the file routes to
+ *  Shiki. */
 export interface HighlightWorkRequest {
   id: number;
   filePath: string;
@@ -44,4 +44,45 @@ export interface HighlightWorkRequest {
 export interface HighlightWorkResponse {
   id: number;
   result: WorkerAsts | null;
+}
+
+export interface TokenStyle {
+  className?: string;
+  color?: string;
+  italic?: boolean;
+  bold?: boolean;
+}
+
+/** A whole file's tokens by offset; the text stays on the main thread. */
+export interface FileTokens {
+  /** Where each line's tokens start in `ends` and `styles`; one more entry
+   *  closes the last line. */
+  lineStarts: Uint32Array<ArrayBuffer>;
+  /** Each token's end column in its line (a drawn line fits 16 bits). */
+  ends: Uint16Array<ArrayBuffer>;
+  /** Each token's index in `palette`. */
+  styles: Uint16Array<ArrayBuffer>;
+  palette: TokenStyle[];
+}
+
+/** Asks for a whole file's tokens; `text` is its drawn lines joined by "\n". */
+export interface FileWorkRequest {
+  kind: "file";
+  id: number;
+  lang: string;
+  text: string;
+  tmGrammar: object | null;
+}
+
+/** Stops a file request at its next chunk; it gets no reply. */
+export interface FileWorkCancel {
+  kind: "cancelFile";
+  id: number;
+}
+
+/** `result: null`: couldn't colour it. */
+export interface FileWorkResponse {
+  kind: "file";
+  id: number;
+  result: FileTokens | null;
 }

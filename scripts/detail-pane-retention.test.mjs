@@ -28,6 +28,31 @@ const squash = (s) => s.replace(/\s+/g, "");
 
 const SITES = [
   {
+    file: "src/features/files/FileViewerDialog.tsx",
+    component: "FileViewerDialog",
+    // The working tree's read polls, so a failure is held through each refetch
+    // and the ladder pends only on a first read.
+    inputs: {
+      pending: "view.isPending && !failed",
+      error: "failed",
+      hasData: "view.data !== undefined",
+      paused: "view.isPaused",
+      fetching: "false",
+    },
+    failed: { name: "failed", init: "failedSinceLastSuccess(view)" },
+    rescue: 'pane === "error" && failed && !refused',
+    retry: {
+      name: "retry",
+      body: "{ setRetried(target); void view.refetch().then(() => setRetried(null)); }",
+    },
+    noticeRetry: "() => void view.refetch()",
+    noun: "file",
+    noticeNoun: "this file",
+    stale: "false",
+    identity: ["target"],
+    shell: "notice",
+  },
+  {
     file: "src/features/agent/panel/ChangesPane.tsx",
     component: "RangePane",
     // The list keeps polling after a failure, so the failure is held through

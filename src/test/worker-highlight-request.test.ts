@@ -1,6 +1,9 @@
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import type { HighlightWorkRequest } from "@/features/diff/highlight-worker-shared";
+import type {
+  FileTokens,
+  HighlightWorkRequest,
+} from "@/features/diff/highlight-worker-shared";
 import { useWorkerHighlight } from "@/features/diff/use-worker-highlight";
 
 // The hook's module keeps ONE worker for the process, so every test reads the
@@ -52,5 +55,114 @@ describe("the highlight worker's request", () => {
     renderHook(() => useWorkerHighlight(args(text)));
     expect(posted).toHaveLength(1);
     expect(posted[0].hunkText).toBe(text);
+  });
+
+  it("holds these fields and no others", () => {
+    posted.length = 0;
+    renderHook(() => useWorkerHighlight(args("@@ -1 +1 @@\n-x\n+y\n")));
+    expect(Object.keys(posted[0])).toEqual([
+      "id",
+      "filePath",
+      "lang",
+      "hunkText",
+      "content",
+      "tmGrammar",
+    ]);
+  });
+});
+
+describe("a whole-file request beside a diff's", () => {
+  const patch = "@@ -1 +1 @@\n-x\n+y\n";
+  const asts = { sides: [] };
+  const file = { lang: "rust", text: "fn a() {}", tmGrammar: null };
+  const tokens: FileTokens = {
+    lineStarts: new Uint32Array([0, 0]),
+    ends: new Uint16Array(),
+    styles: new Uint16Array(),
+    palette: [],
+  };
+
+  /** Modules of their own, as a crash ends the worker for the whole module. */
+  async function fresh() {
+    const sent: { kind?: string; id: number }[] = [];
+    const workers: FakeWorker[] = [];
+    class RecordingWorker extends FakeWorker {
+      constructor() {
+        super();
+        workers.push(this);
+      }
+      postMessage(message: { kind?: string; id: number }) {
+        sent.push(message);
+      }
+    }
+    vi.stubGlobal("Worker", RecordingWorker);
+    vi.resetModules();
+    const module = await import("@/features/diff/use-worker-highlight");
+    const settle = vi.fn();
+    return {
+      sent,
+      settle,
+      mountDiff: () => renderHook(() => module.useWorkerHighlight(args(patch))),
+      ask: (to = settle) => module.requestFileTokens(file, to),
+      reply: (data: object) =>
+        act(() => workers[0].onmessage?.({ data } as MessageEvent)),
+      crash: () => act(() => workers[0].onerror?.(new Error("gone"))),
+    };
+  }
+
+  it("settles each with its own reply, whichever lands first", async () => {
+    const { sent, settle, mountDiff, ask, reply } = await fresh();
+    const diff = mountDiff();
+    ask();
+    const [diffId, fileId] = sent.map((m) => m.id);
+    expect(sent[1]).toEqual({ kind: "file", id: fileId, ...file });
+    expect(fileId).not.toBe(diffId);
+
+    reply({ kind: "file", id: fileId, result: tokens });
+    expect(settle.mock.calls).toEqual([[tokens]]);
+    expect(diff.result.current).toBeNull();
+    reply({ id: diffId, result: asts });
+    expect(diff.result.current).toBe(asts);
+    // A second reply finds no one waiting.
+    reply({ kind: "file", id: fileId, result: tokens });
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a cancelled one, tells the worker once and leaves the diff's open", async () => {
+    const { sent, settle, mountDiff, ask, reply } = await fresh();
+    const diff = mountDiff();
+    const cancel = ask();
+    const [diffId, fileId] = sent.map((m) => m.id);
+    cancel();
+    cancel();
+    expect(sent.slice(2)).toEqual([{ kind: "cancelFile", id: fileId }]);
+    reply({ kind: "file", id: fileId, result: tokens });
+    expect(settle).not.toHaveBeenCalled();
+    reply({ id: diffId, result: asts });
+    expect(diff.result.current).toBe(asts);
+  });
+
+  it("sends no cancel once the reply has landed", async () => {
+    const { sent, ask, reply } = await fresh();
+    const cancel = ask();
+    reply({ kind: "file", id: sent[0].id, result: tokens });
+    cancel();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("settles with null in a crash, and at once when no worker is left", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { sent, settle, mountDiff, ask, crash } = await fresh();
+    const diff = mountDiff();
+    const cancel = ask();
+    crash();
+    expect(settle.mock.calls).toEqual([[null]]);
+    expect(diff.result.current).toBeNull();
+    cancel();
+
+    const later = vi.fn();
+    ask(later);
+    expect(later.mock.calls).toEqual([[null]]);
+    expect(sent).toHaveLength(2);
   });
 });

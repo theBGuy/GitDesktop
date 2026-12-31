@@ -1,5 +1,6 @@
 // Which diffs offer the working-tree items on their file rows: only a diff of
-// the checked-out branch, and only once the rows are that diff's own.
+// the checked-out branch, and only once the rows are that diff's own. And which
+// version of the file each of them opens.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -12,6 +13,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFileFilterStore } from "@/components/use-file-list-filter";
 import { BranchDiffView } from "@/features/compare/BranchDiffView";
+import type { FileVersion } from "@/features/files/view-offer";
 import { CommitDetailView } from "@/features/history/CommitDetailView";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
@@ -108,6 +110,20 @@ vi.mock("@/lib/branch-rules/store", async (importOriginal) => {
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, 900],
 }));
+// Prints what it was opened with.
+vi.mock("@/features/files/FileViewerDialog", () => ({
+  FileViewerDialog: ({
+    path,
+    version,
+  }: {
+    path: string;
+    version: FileVersion;
+  }) => (
+    <div role="dialog" aria-label={`View ${path}`}>
+      {JSON.stringify(version)}
+    </div>
+  ),
+}));
 vi.mock("@/features/diff/DiffSurfaceLazy", () => {
   const Pane = () => null;
   return { DiffSurface: Pane, DiffContent: Pane };
@@ -189,6 +205,16 @@ const hasGroup = () =>
 const hasBlame = () =>
   screen.queryByRole("menuitem", { name: "Blame…" }) !== null;
 
+/** The View file item's label; undefined when there is none. */
+const viewLabel = () =>
+  screen.queryByRole("menuitem", { name: /^View file(?: [(].*[)])?$/ })
+    ?.textContent;
+async function expectOpens(path: string, version: FileVersion) {
+  fireEvent.click(screen.getByRole("menuitem", { name: "View file" }));
+  const dialog = await screen.findByRole("dialog", { name: `View ${path}` });
+  expect(JSON.parse(dialog.textContent ?? "")).toEqual(version);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   unmockedCommands.length = 0;
@@ -246,6 +272,55 @@ describe("a branch comparison", () => {
     expect(hasGroup()).toBe(false);
     await openMenuOn("two.ts");
     expect(hasGroup()).toBe(true);
+  });
+
+  it("views a file at the compared side the backend resolved, over the fork point", async () => {
+    vi.mocked(gitMergeBase).mockResolvedValue({
+      mergeBase: B,
+      compareRev: "refs/heads/feature",
+    });
+    mount(compare("one"));
+    await row("one.ts");
+    await settle();
+    await openMenuOn("one.ts");
+    await expectOpens("one.ts", {
+      rev: "refs/heads/feature",
+      olderRev: B,
+      source: "local",
+      deletedIn: "changes",
+    });
+  });
+
+  it("holds View file while the fork point loads, and says when it can't be read", async () => {
+    const sides = deferred<{ mergeBase: string; compareRev: string }>();
+    vi.mocked(gitMergeBase).mockReturnValue(sides.promise);
+    const { show } = mount(compare("one"));
+    await openMenuOn("one.ts");
+    expect(viewLabel()).toBe("View file (still loading)");
+    await act(async () => sides.resolve({ mergeBase: B, compareRev: HEAD }));
+    await waitFor(() => expect(viewLabel()).toBe("View file"));
+
+    vi.mocked(gitMergeBase).mockRejectedValue(new Error("no merge base"));
+    show(compare("two"));
+    await row("two.ts");
+    await settle();
+    await openMenuOn("two.ts");
+    expect(viewLabel()).toBe("View file (version not known)");
+  });
+
+  it("offers no View file over the previous comparison's rows", async () => {
+    vi.mocked(gitBranchDiffFiles).mockImplementation((_r, base) =>
+      base === "two"
+        ? new Promise(() => undefined)
+        : Promise.resolve([entry(`${base}.ts`)]),
+    );
+    const { show } = mount(compare("one"));
+    await openMenuOn("one.ts");
+    expect(viewLabel()).toBe("View file");
+    show(compare("two"));
+    await settle();
+    await openMenuOn("one.ts");
+    expect(viewLabel()).toBeUndefined();
   });
 });
 
@@ -336,6 +411,26 @@ describe("a commit", () => {
     expect(hasGroup()).toBe(true);
     expect(hasBlame()).toBe(true);
   });
+
+  it("views a file at its rows' commit, over its first parent, never at the next one's", async () => {
+    vi.mocked(gitCommitFiles).mockImplementation((_r, hash) =>
+      hash === B
+        ? new Promise(() => undefined)
+        : Promise.resolve([entry("a.ts")]),
+    );
+    const { show } = mount(commit(A));
+    await openMenuOn("a.ts");
+    await expectOpens("a.ts", {
+      rev: A,
+      olderRev: `${A}~1`,
+      source: "local",
+      deletedIn: "commit",
+    });
+    show(commit(B));
+    await settle();
+    await openMenuOn("a.ts");
+    expect(viewLabel()).toBeUndefined();
+  });
 });
 
 describe("a local pull request", () => {
@@ -354,6 +449,14 @@ describe("a local pull request", () => {
       fireEvent.click(await screen.findByRole("button", { name: /^Files/ }));
       await openMenuOn("l.ts");
       expect(hasGroup()).toBe(shown);
+      // The branch's file, whichever branch is checked out.
+      await waitFor(() => expect(viewLabel()).toBe("View file"));
+      await expectOpens("l.ts", {
+        rev: HEAD,
+        olderRev: A,
+        source: "local",
+        deletedIn: "changes",
+      });
     },
   );
 

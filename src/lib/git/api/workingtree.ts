@@ -99,6 +99,19 @@ export const gitFileBase64 = (
     probeSize,
   });
 
+/** What sits at a path, at a rev or in the working tree (null rev). Null: nothing does. */
+export interface PathAtRev {
+  kind: "file" | "link" | "submodule" | "folder" | "behindLink";
+  /** A link's target as stored; null for every other kind, or when it isn't valid text. */
+  target: string | null;
+}
+
+export const gitPathAtRev = (
+  repoPath: string,
+  rev: string | null,
+  filePath: string,
+) => invoke<PathAtRev | null>("git_path_at_rev", { repoPath, rev, filePath });
+
 /** Sizes of a binary diff's sides by their `index` ids (null id = side absent).
  *  `worktreeFile` reads the new side from disk instead of `newOid`. `anchorCommit`
  *  is the full 40|64-hex commit a PR surface shows (the PR head on Files, the
@@ -125,12 +138,17 @@ export const githubBlobSizes = (
   lens: RemoteLens,
 ) => invoke<BlobSizes>("github_blob_sizes", { repoPath, oldOid, newOid, lens });
 
-/** Decode base64 file bytes (from git_file_base64) to a UTF-8 string. */
-export function decodeBase64Utf8(b64: string): string {
+/** Decode base64 file bytes (from git_file_base64) to the bytes themselves. */
+export function decodeBase64Bytes(b64: string): Uint8Array {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
+  return bytes;
+}
+
+/** Decode base64 file bytes (from git_file_base64) to a UTF-8 string. */
+export function decodeBase64Utf8(b64: string): string {
+  return new TextDecoder().decode(decodeBase64Bytes(b64));
 }
 
 export const gitApplyPatch = (

@@ -42,6 +42,7 @@ import {
 import {
   repoReplacedFile,
   submoduleDiscardBlocked,
+  submoduleFileOnDisk,
   submoduleStageBlocked,
 } from "./submodule-row";
 
@@ -97,6 +98,9 @@ export interface ChangesMenuActions {
   resolveWithAi: (path: string) => void;
   discardFile: (entry: FileEntry) => void;
   stashFile: (entry: FileEntry, staged: boolean) => void;
+  /** Opens the working tree's file; `hasHistory` is false for a new file,
+   *  which no commit holds yet. */
+  viewFile: (path: string, hasHistory: boolean) => void;
   viewHistory: (path: string) => void;
   blame: (path: string) => void;
   // The three below take what git gets and, separately, what the user reads: a
@@ -426,6 +430,10 @@ export function ChangesContextMenuItems({
   // A staged deletion has no index entry to untrack, but HEAD still holds its
   // history.
   const hasHistory = untrackable || entry.staged === "deleted";
+  // A folder (`sub/`) or a submodule has no text; a file in a submodule's place does.
+  const viewable =
+    !entry.path.endsWith("/") &&
+    (entry.submodule === undefined || submoduleFileOnDisk(entry));
   // Only staging reads the working-tree file, so only it hits the device.
   // A reserved name outranks the submodule reason, as on the row.
   let stageHint = "";
@@ -501,9 +509,16 @@ export function ChangesContextMenuItems({
         Stash change…
         {stashHint}
       </ContextMenuItem>
+      {(viewable || hasHistory) && <ContextMenuSeparator />}
+      {viewable && (
+        <ContextMenuItem
+          onClick={() => actions.viewFile(entry.path, hasHistory)}
+        >
+          View file
+        </ContextMenuItem>
+      )}
       {hasHistory && (
         <>
-          <ContextMenuSeparator />
           <ContextMenuItem onClick={() => actions.viewHistory(entry.path)}>
             View file history…
           </ContextMenuItem>

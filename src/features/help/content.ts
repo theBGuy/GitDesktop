@@ -918,7 +918,8 @@ the last list up, with a line above it saying it couldn't refresh.
   **Open changed file** opens the file you're viewing. A file's {{secondaryclick}} menu
   marks the item a double-click runs, and leaves its Open items out for a deletion you
   haven't staged yet. A submodule opens as its own repository instead, and an untracked
-  folder shows in your file manager.
+  folder shows in your file manager. To read a file here in the app, choose **View file**
+  in the same menu (see *Exploring a file's past* in *History & git operations*).
 
 ### Submodule rows
 
@@ -1544,12 +1545,55 @@ whether the commit is on the remote, it says so and offers **Retry**.
 - **Blame** — line-by-line, which commit last changed each line. Hover (or
   keyboard-focus) a line's commit in the gutter to preview it; click or press
   Enter to jump straight to that commit in **History**.
+- **View file** — read the whole file, as it is now or as it was in a commit.
 
-{{Secondaryclick}} any file row to reach both: in the **Changes** list, in the file list
+### Read a whole file
+
+**View file** opens a file in a large dialog, with line numbers and syntax colors. The
+title names the version you're reading after an **@**: *working tree*, a commit's short id,
+a branch or *HEAD* (the last commit).
+
+- In **Changes**, the file in your working tree, whichever side its row is on. It follows
+  your edits: a file under 1 MB is read again every few seconds, a larger one when you
+  come back to GitDesktop.
+- In a commit, the file as it was in that commit; in several commits read as one diff, as
+  it was in the newest of them.
+- In **Compare** or a local pull request, the file on the branch being compared; on a
+  pull request's **Files** tab, at its latest commit.
+
+A deleted file opens at the version from before that commit or those changes (in
+**Changes**, the last committed version, if there is one), and a line above it says so.
+When a pull request's earlier version can't be found, the dialog says **Nothing at this
+path** instead. A file deleted while you're reading it stays on screen, with a line saying
+it was deleted. While the app can't tell which version to open (it's still loading, you're
+offline, or the version isn't known), the menu item is held and says why.
+
+Press {{kbd:focus-filter}} or {{kbd:find-in-page}} to search the file, type a number into
+**Line** and press {{key:enter}} to go to that line, or click a line's number to mark it;
+click it again, or empty **Line** and press {{key:enter}}, to remove the mark. A search
+starts at the line you're reading and, past the end of the file, goes on from the top.
+Drag to select text, or use {{key:shift+up}} and {{key:shift+down}} to select whole lines
+from the marked one on, and {{key:mod+a}} for all of it. Then copy as usual: the copy is
+the file's own text, without the line numbers. **Blame…** and **File history…** open on
+top, so closing them brings you back to the same line. **More actions** copies the whole
+file or its path.
+
+An SVG opens on **Preview**, its picture, and **Raw** shows its source, where find, go to
+line and copying work. Most other picture files show as the picture. A link shows where it
+points. A binary file, a submodule or a file over 19 MB has no text here, and the dialog
+says so. **View file** is for reading only: to change a file from **Changes**, use **Open
+in _your editor_** (once you've set one in **Settings**), or **Open with default program**
+under **More actions**.
+
+### Use a file's menu
+
+{{Secondaryclick}} any file row to reach all three: in the **Changes** list, in the file list
 of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one
 diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
 historical surfaces **Blame** is pinned at that commit or branch (the newest commit, when
-there are several) — you see the file *as of* that revision, not your working copy.
+there are several) — you see the file *as of* that revision, not your working copy. In
+**Changes**, a new file has no history or blame yet, and a submodule can't be opened with
+**View file**.
 
 In **History**, **Compare** or a pull request, the same menu copies the file's path, as
 **Copy file path** (the full path in the folder you have open) or **Copy relative file
@@ -3400,10 +3444,10 @@ and **Bitbucket** commit comments anchor to a single line, and the composer says
 line you expanded into view isn't in the commit's diff, so it can't take a comment; on
 **GitLab**, both ends of a range have to be in that diff.
 
-{{Secondaryclick}} a file here or on the **Files** tab to see its history or blame, to
-copy its path and, while the pull request's branch is checked out here, to show the file
-in your file manager or open it in your editor or its default program (see *Exploring a
-file's past* in *History & git operations*).
+{{Secondaryclick}} a file here or on the **Files** tab to read all of it, to see its
+history or blame, to copy its path and, while the pull request's branch is checked out
+here, to show the file in your file manager or open it in your editor or its default
+program (see *Exploring a file's past* in *History & git operations*).
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so
@@ -6408,7 +6452,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   comments listed under a commit, a project's status update history, a README in
   **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
   finding{{ai}}, the AI review you run on a pull request, the conversation of an agent
-  session{{/ai}} or the guide section you're reading. It also searches text you're
+  session{{/ai}}, the guide section you're reading or a file opened with **View file**
+  (every line of it, the ones off screen included). It also searches text you're
   writing: the description in the merge dialog, and the notes in the dialogs that create
   and edit a release, in **Write** or **Preview** (titles are not searched).
   In a diff, find searches a Markdown file's **Preview**, the review threads
@@ -6449,8 +6494,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   search. When the history is folded, the shortcut does nothing. With the sidebar
   collapsed on any tab but **Compare**, {{kbd:focus-filter}} opens find outside file
   lists and **Raw** diffs if there's text to search. A dialog with no filter of its own
-  (**File history**, the merge dialog, and the dialogs that create and edit a release)
-  does the same from anywhere in it but a **Raw** diff; with no text to search, the
+  (**View file**, **File history**, the merge dialog, and the dialogs that create and edit
+  a release) does the same from anywhere in it but a **Raw** diff; with no text to search, the
   shortcut does nothing there. When a file filter is on screen, pressing
   {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter. On
   **Compare**, this applies across the tab while it lists files, except in a Markdown
@@ -6473,8 +6518,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   capitals. **Match whole word** skips a match where a letter, digit or underscore at
   its start or end runs on into another one, so \`foo\` finds \`foo-bar\` but not
   \`food\` or \`foo_bar\`. Your search and both toggles are remembered until the app
-  closes. On an older system web view find can't show matches, and it shows a notice
-  naming what to update instead.
+  closes. On an older system web view find can't show matches anywhere but in **View file**,
+  and it shows a notice naming what to update instead.
 
 ### Repository tab shortcuts
 

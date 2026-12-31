@@ -568,6 +568,11 @@ export function useMarkConflictResolved(repo: string) {
  *  rev names never change, unlike HEAD, the index (`:0`) or a branch name. */
 const IMMUTABLE_REV = /^(?:[0-9a-f]{40}|[0-9a-f]{64})(?:[~^]\d*)*$/;
 
+/** Whether what `rev` names can never change (IMMUTABLE_REV). */
+export function isImmutableRev(rev: string): boolean {
+  return IMMUTABLE_REV.test(rev);
+}
+
 /** The working tree, HEAD and the index keep the keys that the lists of what a write
  *  changes name, and an immutable rev needs no refresh. Any other rev is a name that can
  *  move, whose text belongs with the comparisons. */

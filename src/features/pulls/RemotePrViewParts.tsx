@@ -4,6 +4,7 @@ import {
   type ReactNode,
   type Ref,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { DetailRail, DetailRailRow } from "@/components/detail-rail";
@@ -49,7 +50,13 @@ import {
   type ForgeWhitespaceRevs,
   useForgeWhitespaceDiff,
 } from "@/features/diff/use-forge-whitespace-diff";
+import type {
+  DeletedIn,
+  FileVersion,
+  ViewOffer,
+} from "@/features/files/view-offer";
 import { FileRowActions } from "@/features/history/FileRowActions";
+import { useFileRowDialogs } from "@/features/history/use-file-row-dialogs";
 import {
   SectionReadLine,
   sectionReadFailed,
@@ -57,6 +64,7 @@ import {
 import { TimeTrackingControls } from "@/features/issues/RemoteIssueViewParts";
 import type { PrContentRevs } from "@/lib/git/api";
 import { sectionIsBinary, sectionOldPath } from "@/lib/git/diff-split";
+import { FULL_OID_RE } from "@/lib/git/oid";
 import {
   type PendingThreadWrites,
   useAddMrSpentTime,
@@ -241,6 +249,45 @@ export function prFilesEntity(
   return `${lens ?? ""}#${number ?? ""}`;
 }
 
+/** What a pull request's file rows open at `oid`. With no `version` (the pair
+ *  of commits isn't known), the commit alone still opens once the pair can't come:
+ *  from this clone when it is here, offline too, else from the forge by its full id. */
+export function prViewOffer({
+  version,
+  oid,
+  present,
+  pairUnavailable,
+  pairPaused,
+  lens,
+  deletedIn,
+}: {
+  version: FileVersion | undefined;
+  oid: string;
+  /** Whether this clone holds `oid`. */
+  present: { data?: boolean; isError: boolean; isFetching: boolean };
+  /** No pair comes until something re-reads it. */
+  pairUnavailable: boolean;
+  /** The read the pair waits on is parked offline. */
+  pairPaused: boolean;
+  lens: RemoteLens | undefined;
+  deletedIn: DeletedIn;
+}): ViewOffer {
+  if (version) return { kind: "ready", version };
+  const alone = (source: DiffContentSource): ViewOffer => ({
+    kind: "ready",
+    version: { rev: oid, olderRev: null, source, deletedIn },
+  });
+  const full = FULL_OID_RE.test(oid);
+  if (present.data === true && (pairUnavailable || pairPaused))
+    return alone("local");
+  if (pairPaused) return { kind: "held", why: "offline" };
+  if (present.data === false && pairUnavailable && full && lens !== undefined)
+    return alone({ lens });
+  const presenceFailed =
+    present.isError && !present.isFetching && present.data === undefined;
+  return { kind: "held", why: !full || presenceFailed ? "unknown" : "loading" };
+}
+
 /** The "Files" sub-tab: a file list down the left, the selected file's diff on
  *  the right. Presentational — the parent owns the selection + diff query
  *  and the file filter.
@@ -322,7 +369,8 @@ export function PrFilesPane({
   /** The inline line-comment composer, passed straight to the diff. Absent =
    *  a read-only diff (unchanged). */
   lineWidget?: LineWidget;
-  /** PR head sha — pins the file-row Blame at the PR's tip. Omit to hide Blame. */
+  /** PR head sha — pins the file-row Blame at the PR's tip. Omit while it isn't known: Blame is
+   *  hidden and View file held. */
   blameRev?: string;
   /** The diff's branch is the one checked out here (see `FileRowActions`). */
   workingTree?: boolean;
@@ -365,6 +413,27 @@ export function PrFilesPane({
       pairPresent.isError &&
       !pairPresent.isFetching &&
       pairPresent.data === undefined);
+  // Over another head's diff the host withholds the pair and its state, so the
+  // diff read says whether this head's own pair can still come.
+  const view = filter.rail.settled
+    ? prViewOffer({
+        version: content && {
+          rev: content.revs.newSha,
+          olderRev: content.revs.oldSha,
+          source: content.source,
+          deletedIn: "changes",
+        },
+        oid: blameRev ?? "",
+        present: headPresent,
+        pairUnavailable:
+          pairUnavailable ||
+          (dataIsPlaceholder === true && isError && !isFetching),
+        pairPaused:
+          revsPaused || (dataIsPlaceholder === true && isPaused === true),
+        lens,
+        deletedIn: "changes",
+      })
+    : undefined;
   // Rows still showing another pull request's files pick nothing.
   const pickRow = (path: string) => {
     if (filter.rail.settled) onSelectPath(path);
@@ -422,6 +491,12 @@ export function PrFilesPane({
     />
   );
 
+  // Drawn beside the rail, which drops its own children when the row is narrow.
+  const diffRegion = useRef<HTMLElement>(null);
+  const fileDialogs = useFileRowDialogs(
+    repoPath ?? "",
+    () => diffRegion.current?.parentElement ?? null,
+  );
   return (
     <DetailRailRow>
       <DetailRail ariaLabel="Changed files" filter={tree.rail}>
@@ -431,6 +506,8 @@ export function PrFilesPane({
           {repoPath !== undefined ? (
             <FileRowActions
               repoPath={repoPath}
+              openDialog={fileDialogs.open}
+              view={view}
               blameRev={blameRev}
               workingTree={workingTree}
               rowsOf={filter.rail.settled ? diffEntity : undefined}
@@ -443,7 +520,7 @@ export function PrFilesPane({
           )}
         </ScrollArea>
       </DetailRail>
-      <main className="min-w-0 flex-1">
+      <main ref={diffRegion} className="min-w-0 flex-1">
         {failedShown ? (
           <PrDiffFailedNotice onRetry={onRetry} retryRef={failedRetryRef} />
         ) : (
@@ -496,6 +573,7 @@ export function PrFilesPane({
           </FileSlots>
         )}
       </main>
+      {fileDialogs.drawn}
     </DetailRailRow>
   );
 }

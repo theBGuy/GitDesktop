@@ -10,7 +10,9 @@ import {
 import type { ComponentProps } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FileVersion, ViewOffer } from "@/features/files/view-offer";
 import { FileRowActions } from "@/features/history/FileRowActions";
+import { useFileRowDialogs } from "@/features/history/use-file-row-dialogs";
 import { copyText } from "@/lib/clipboard";
 import {
   committedPathKind,
@@ -51,6 +53,19 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   openNearestFolder: vi.fn(async () => undefined),
 }));
 // The dialogs' own reads are not under test; each names itself.
+vi.mock("@/features/files/FileViewerDialog", () => ({
+  FileViewerDialog: ({
+    path,
+    version,
+  }: {
+    path: string;
+    version: FileVersion;
+  }) => (
+    <div role="dialog" aria-label={`View ${path}`}>
+      {JSON.stringify(version)}
+    </div>
+  ),
+}));
 vi.mock("@/features/history/FileHistoryDialog", () => ({
   FileHistoryDialog: ({ path }: { path: string }) => (
     <div role="dialog" aria-label={`History ${path}`} />
@@ -77,8 +92,19 @@ const GROUP = [
 const COPIES = ["Copy file path", "Copy relative file path"];
 const HISTORY = ["View file history…", "Blame…"];
 
+const VERSION: FileVersion = {
+  rev: "abc",
+  olderRev: "abc~1",
+  source: "local",
+  deletedIn: "commit",
+};
+const ready = (version = VERSION): ViewOffer => ({ kind: "ready", version });
+const LOADING: ViewOffer = { kind: "held", why: "loading" };
+
 type CommittedKind = Awaited<ReturnType<typeof committedPathKind>>;
-type Props = Partial<Omit<ComponentProps<typeof FileRowActions>, "children">>;
+type Props = Partial<
+  Omit<ComponentProps<typeof FileRowActions>, "children" | "openDialog">
+>;
 
 function deferred<T>() {
   let resolve!: (v: T) => void;
@@ -88,13 +114,26 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+/** The list inside a view that draws its dialogs. */
+function Rows(
+  props: Omit<ComponentProps<typeof FileRowActions>, "openDialog">,
+) {
+  const dialogs = useFileRowDialogs(props.repoPath, () => document.body);
+  return (
+    <>
+      <FileRowActions {...props} openDialog={dialogs.open} />
+      {dialogs.drawn}
+    </>
+  );
+}
+
 function mount(props: Props = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const ui = (over: Props) => (
     <QueryClientProvider client={client}>
-      <FileRowActions
+      <Rows
         repoPath={REPO}
         blameRev="abc"
         workingTree
@@ -108,7 +147,7 @@ function mount(props: Props = {}) {
         <button type="button" data-path="other.ts">
           second row
         </button>
-      </FileRowActions>
+      </Rows>
     </QueryClientProvider>
   );
   const view = render(ui({}));
@@ -222,6 +261,91 @@ describe("FileRowActions menu", () => {
       "Open with default program",
     ]);
   });
+});
+
+describe("View file", () => {
+  it("leads the menu, and opens the clicked row at the list's version", async () => {
+    mount({ view: ready() });
+    const menu = await openMenu("second row");
+    expect(layout(menu).slice(0, 4)).toEqual(["View file", ...HISTORY, "--"]);
+    fireEvent.click(item("View file"));
+    expect(
+      await screen.findByRole("dialog", { name: "View other.ts" }),
+    ).toHaveTextContent(JSON.stringify(VERSION));
+  });
+
+  it("is absent without an offer, and one that lands late waits for the next opening", async () => {
+    const { update } = mount();
+    await openMenu();
+    expect(items()).not.toContain("View file");
+    update({ view: ready() });
+    expect(items()).not.toContain("View file");
+    await openMenu();
+    expect(items()[0]).toBe("View file");
+  });
+
+  it.each([
+    ["loading", "View file (still loading)"],
+    ["offline", "View file (you're offline)"],
+    ["unknown", "View file (version not known)"],
+  ] as const)("held while %s, its label says why", async (why, label) => {
+    mount({ view: { kind: "held", why } });
+    await openMenu();
+    expect(items()[0]).toBe(label);
+    expect(item(label)).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(item(label));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a held one turns live in the open menu once the same rows have a version", async () => {
+    const { update } = mount({ view: LOADING });
+    await openMenu();
+    update({ view: { kind: "held", why: "offline" } });
+    expect(items()[0]).toBe("View file (you're offline)");
+    update({ view: ready() });
+    expect(item("View file")).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(item("View file"));
+    expect(
+      await screen.findByRole("dialog", { name: `View ${PATH}` }),
+    ).toHaveTextContent(JSON.stringify(VERSION));
+  });
+
+  it.each([
+    ["another diff's", "one", "two"],
+    ["another diff's, still loading", "one", undefined],
+    ["unnamed at the click", undefined, undefined],
+  ])("a held one stays held when the rows are %s", async (_name, at, now) => {
+    const { update } = mount({ view: LOADING, rowsOf: at });
+    await openMenu();
+    update({ view: ready(), rowsOf: now });
+    await settle();
+    expect(items()[0]).toBe("View file (still loading)");
+    expect(item("View file (still loading)")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it.each([
+    ["offers another version", ready({ ...VERSION, rev: "later" })],
+    ["is loading", LOADING],
+    ["offers none", undefined],
+  ])(
+    "a ready one opens the version clicked though the list now %s",
+    async (_name, view) => {
+      const { update } = mount({ view: ready() });
+      await openMenu();
+      update({ view, rowsOf: "two" });
+      fireEvent.click(item("View file"));
+      const dialog = await screen.findByRole("dialog", {
+        name: `View ${PATH}`,
+      });
+      expect(dialog).toHaveTextContent(JSON.stringify(VERSION));
+      update({ view: ready({ ...VERSION, rev: "last" }) });
+      expect(dialog).toHaveTextContent(JSON.stringify(VERSION));
+    },
+  );
 });
 
 describe("the check on open", () => {
@@ -462,10 +586,11 @@ describe("a menu that outlives its rows", () => {
   });
 
   it.each([
+    ["View file", `View ${PATH}`],
     ["View file history…", `History ${PATH}`],
     ["Blame…", `Blame ${PATH}`],
   ])("a switch closes the dialog %s opened, for good", async (name, dialog) => {
-    const { update } = mount();
+    const { update } = mount({ view: ready() });
     await openMenu();
     fireEvent.click(item(name));
     await screen.findByRole("dialog", { name: dialog });
@@ -477,12 +602,18 @@ describe("a menu that outlives its rows", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("a switch away and back between two renders still closes the dialog", async () => {
-    mount();
-    await openMenu();
-    fireEvent.click(item("Blame…"));
-    await screen.findByRole("dialog", { name: `Blame ${PATH}` });
-    act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 2 })));
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
+  it.each([
+    ["View file", `View ${PATH}`],
+    ["Blame…", `Blame ${PATH}`],
+  ])(
+    "a switch away and back between two renders still closes the dialog %s opened",
+    async (name, dialog) => {
+      mount({ view: ready() });
+      await openMenu();
+      fireEvent.click(item(name));
+      await screen.findByRole("dialog", { name: dialog });
+      act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 2 })));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
 });

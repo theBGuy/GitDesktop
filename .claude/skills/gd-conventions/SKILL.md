@@ -2026,17 +2026,44 @@ one grep away on the named symbol. Grows via Conventions-sync.
   branch can share a fork head's name), and `rowsOf`, the name of the diff
   the rows list, undefined while they are still another's (a placeholder). A
   commit and a comparison leave `blameRev` undefined then too; a pull request
-  always passes it, since its rows and head come from one read, and so do several
-  commits, whose view never draws another range's rows. For those, both
-  `workingTree` and `blameRev` go by the newest commit. The path comes from
-  someone's commit, so every click checks it on disk again with
-  `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
-  reached through a linked folder), and a failed check opens nothing: both
+  passes it whenever its head is known, since its rows and head come from one
+  read, and several commits always do, since their view never draws another
+  range's rows. For those, both `workingTree` and `blameRev` go by the newest
+  commit. The path comes from someone's commit, so every click checks it on disk
+  again with `committed_path_kind` (fsops.rs; it follows no link, and errs for a
+  place reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
   through it. For a folder, such as a submodule, or a link, the group has only
   **Show in Explorer**; a link's shows the folder it is in (`openNearestFolder`),
   since `revealInExplorer` follows links.
   The Changes list keeps `path_kind`, whose failure still opens.
+  **View file** opens the version its host names in `view` (a `ViewOffer`,
+  `src/features/files/view-offer.ts`): the pair of revisions the rows' own diff
+  reads, never a branch's bare name, and undefined while the rows are another
+  diff's. A host that has rows but no version yet passes a held offer with its
+  reason (`loading`, `offline`, `unknown`). The offer of the right-click counts;
+  only a held one follows the list, and only while `rowsOf` still names the
+  clicked diff. A pull request and a comparison are named by number and by
+  branches, so a held offer there opens at the head the list has by then. Both
+  pull request hosts decide theirs in `prViewOffer`
+  (`src/features/pulls/RemotePrViewParts.tsx`): once the pair can't come, the
+  commit alone opens, from this clone when it is here (offline too), else from
+  the forge by its full id. Changes always opens the working tree over `HEAD`.
+  The dialogs of its first three items belong to the view: a host calls
+  `useFileRowDialogs` (`src/features/history/use-file-row-dialogs.tsx`), hands
+  its `open` to the menu and draws its `drawn` at the view's root in every arm,
+  since `DetailRail` drops its children in a narrow row, an open dialog with
+  them.
+- **File viewer** — `FileViewerDialog` (`src/features/files/`) shows a whole file
+  at one version, read-only. A viewer's whole-file read goes through
+  `useViewedFile`, and "what sits at this path" through `gitPathAtRev`: null means
+  nothing is there, and only a read that answered so gives it. A whole file's
+  colors come from `useFileColors`, and new work for the highlight worker goes
+  through a `kind` of its request. A list whose browser selection must outlive
+  its rows keeps the rows of both ends mounted, reads the ends before a repaint
+  and puts them back after it, and copies from the text, never from the DOM. An
+  element taller than 33,554,428 px can't be scrolled to its end (measured,
+  Chromium 161 and WebKit 27.2), so a list of fixed-height rows caps its count.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -3528,6 +3555,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+
+  A pane whose text is not all in the DOM passes `source`, a `FindSource` over
+  the text it holds: the store then never walks or observes its DOM, opens
+  where the CSS Custom Highlight API is missing, and tells the source which
+  match is current: after a search the first one, or, where the source has
+  `start`, the one it answers (in the file viewer the first from where the
+  reader is). The host searches with `findInLines` (`find-text.ts`, the
+  scan `findMatches` runs), draws its own marks in `FIND_MARK_CLASS` /
+  `FIND_MARK_CURRENT_CLASS` (`highlight-registry.ts`), and calls the hook's
+  `recount` when its text changes. `watchProse` and `landOnMatch` do nothing
+  beside a source.
 
   Text being written is searched only through `SearchableTextarea`
   (`src/features/find/SearchableTextarea.tsx`): a mirror marked

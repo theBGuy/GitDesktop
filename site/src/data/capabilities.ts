@@ -247,6 +247,11 @@ export const capabilities: Capability[] = [
     label:
       "Copy a file's path from a commit, comparison or pull request, or, with that branch checked out, open the file in your editor or its default program, or show it in Explorer",
   },
+  {
+    group: "Branches & history",
+    label:
+      "Read a changed file whole, as it is in your working tree or as it was in a commit, comparison or pull request, with find, go to line and syntax colors",
+  },
   { group: "Branches & history", label: "Commit-author avatars in history" },
   { group: "Branches & history", label: "Unpushed commits flagged in history" },
 

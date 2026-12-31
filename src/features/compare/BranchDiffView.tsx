@@ -44,7 +44,9 @@ import {
   useFileSlots,
   useSlotRead,
 } from "@/features/diff/file-slot";
+import type { ViewOffer } from "@/features/files/view-offer";
 import { FileRowActions } from "@/features/history/FileRowActions";
+import { useFileRowDialogs } from "@/features/history/use-file-row-dialogs";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import {
@@ -151,6 +153,23 @@ export function BranchDiffView({
     mergeBase.data !== undefined && !mergeBase.isPlaceholderData
       ? mergeBase.data
       : null;
+  // What the file rows open: the pair their diffs read, and nothing while the
+  // rows are the previous comparison's.
+  const view = ((): ViewOffer | undefined => {
+    if (files.isPlaceholderData) return undefined;
+    if (sides)
+      return {
+        kind: "ready",
+        version: {
+          rev: sides.compareRev,
+          olderRev: sides.mergeBase,
+          source: "local",
+          deletedIn: "changes",
+        },
+      };
+    const sidesFailed = mergeBase.isError && !mergeBase.isFetching;
+    return { kind: "held", why: sidesFailed ? "unknown" : "loading" };
+  })();
 
   // A failed refresh keeps the loaded comparison under a notice; only a read
   // with nothing loaded replaces the pane.
@@ -195,6 +214,8 @@ export function BranchDiffView({
     pane !== "offline" &&
     !(files.isPlaceholderData && files.data?.length === 0) &&
     (pane === "error" || !files.data);
+  // Drawn at the view's root, which outlives the rail its rows are in.
+  const fileDialogs = useFileRowDialogs(repoPath, () => focusHost.current);
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -208,6 +229,7 @@ export function BranchDiffView({
       {/* Outside the content's aria-busy wrapper, in every arm. */}
       <DetailRailFilterStatus filter={filter.rail} blank={errorArm} />
       {content}
+      {fileDialogs.drawn}
     </div>
   );
 
@@ -343,6 +365,8 @@ export function BranchDiffView({
           <ScrollArea className="min-h-0 flex-1 overflow-hidden">
             <FileRowActions
               repoPath={repoPath}
+              openDialog={fileDialogs.open}
+              view={view}
               // The fork point can answer before the files do.
               blameRev={files.isPlaceholderData ? undefined : sides?.compareRev}
               workingTree={workingTree}

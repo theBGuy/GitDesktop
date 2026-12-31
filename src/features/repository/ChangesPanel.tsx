@@ -46,6 +46,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { restingDiffMessage } from "@/features/diff/diff-resting-message";
 import { SnapshotMark } from "@/features/diff/snapshot-mark";
+import { FileViewerDialog } from "@/features/files/FileViewerDialog";
+import type { FileVersion } from "@/features/files/view-offer";
 import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { FileHistoryDialog } from "@/features/history/FileHistoryDialog";
@@ -390,6 +392,15 @@ function waitingFocus(): WaitingFocus {
  *  before it closes, so a frame-rate poll would only burn work. */
 const DIALOG_HOLD_POLL_MS = 100;
 
+/** What View file opens on a row, staged or not: the file on disk, or the last
+ *  committed one when it is deleted. */
+const WORKING_VERSION: FileVersion = {
+  rev: null,
+  olderRev: "HEAD",
+  source: "local",
+  deletedIn: "workingTree",
+};
+
 /** Whether focus sits in a popup that is still open; Base UI marks a closing
  *  popup `data-closed` for its exit animation, and the claim bound starts then. */
 function focusInOpenPopup(): boolean {
@@ -708,6 +719,10 @@ export function ChangesPanel({
   const patchListFilters = useUiStore((s) => s.patchListFilters);
   const toggleListFilterValue = useUiStore((s) => s.toggleListFilterValue);
   const [stashesOpen, setStashesOpen] = useState(false);
+  const [viewing, setViewing] = useState<{
+    path: string;
+    hasHistory: boolean;
+  } | null>(null);
   const [historyPath, setHistoryPath] = useState<string | null>(null);
   const [blamePath, setBlamePath] = useState<string | null>(null);
   // The one shared context menu acts on whatever was right-clicked.
@@ -1746,14 +1761,17 @@ export function ChangesPanel({
     shownSeen.current = selectedFile;
     followShownFile(prev, selectedFile);
   }, [selectedFile]);
-  // Collapse state and the folder cursor name directories of the visit they were
-  // made in, so they clear in the render that first sees a new visit; an
+  // Collapse state, the folder cursor and the file dialogs name paths of the visit
+  // they were made in, so they clear in the render that first sees a new visit; an
   // <Activity> replay of the same visit does nothing.
   const visitKey = useRepoVisitKey(repoPath);
   useRepoVisitReset(repoPath, () => {
     setCollapsedFolders(new Set());
     setCollapsedSections(new Set());
     setActiveFolderKey(null);
+    setViewing(null);
+    setHistoryPath(null);
+    setBlamePath(null);
   });
   // The re-keyed folder row the backstop lands focus on once a closing dialog
   // hands focus back, and the stale key it replaced; null = no wait running.
@@ -3451,6 +3469,8 @@ export function ChangesPanel({
                         ).splitPaths.length > 0,
                     });
                   },
+                  viewFile: (path, hasHistory) =>
+                    setViewing({ path, hasHistory }),
                   viewHistory: setHistoryPath,
                   blame: setBlamePath,
                   ignore: (pattern, label) => void ignoreOne(pattern, label),
@@ -3487,6 +3507,18 @@ export function ChangesPanel({
           onOpenChange={setStashesOpen}
         />
 
+        {viewing && (
+          <FileViewerDialog
+            repoPath={repoPath}
+            path={viewing.path}
+            version={WORKING_VERSION}
+            hasHistory={viewing.hasHistory}
+            open
+            onOpenChange={(o) => {
+              if (!o) setViewing(null);
+            }}
+          />
+        )}
         {historyPath && (
           <FileHistoryDialog
             repoPath={repoPath}

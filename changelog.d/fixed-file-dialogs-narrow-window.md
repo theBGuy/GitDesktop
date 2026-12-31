@@ -1,0 +1,1 @@
+- **Blame** and **View file history** stay open when you make the window narrower.

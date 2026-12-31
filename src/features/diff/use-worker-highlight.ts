@@ -2,6 +2,10 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { withBlankContextSpaces } from "@/lib/git/diff-split";
 import {
   djb2,
+  type FileTokens,
+  type FileWorkCancel,
+  type FileWorkRequest,
+  type FileWorkResponse,
   type HighlightWorkRequest,
   type HighlightWorkResponse,
   type WorkerAsts,
@@ -9,10 +13,10 @@ import {
 
 export type { WorkerAsts } from "./highlight-worker-shared";
 
-// One worker shared by every mounted diff on the main thread. Created lazily on
-// the first enabled request; if construction throws (a headless/webview quirk
-// where module workers aren't available) it's marked permanently unavailable
-// and every future request fails open to the interim paint.
+// One worker shared by every mounted diff and open file on the main thread.
+// Created lazily on the first request; if construction throws (a webview without
+// module workers) it's marked permanently unavailable and every future request
+// fails open.
 let worker: Worker | null = null;
 let workerUnavailable = false;
 let nextId = 1;
@@ -28,6 +32,8 @@ function mintRequestId(): number {
 // dispatches each response to (and removes) its handler. A response with no
 // registered handler (the requester unmounted) is simply dropped.
 const handlers = new Map<number, (res: HighlightWorkResponse) => void>();
+// The same for whole-file requests; their ids come from the one sequence.
+const fileHandlers = new Map<number, (tokens: FileTokens | null) => void>();
 
 function getWorker(): Worker | null {
   if (worker) return worker;
@@ -36,7 +42,15 @@ function getWorker(): Worker | null {
     worker = new Worker(new URL("./highlight-worker.ts", import.meta.url), {
       type: "module",
     });
-    worker.onmessage = (e: MessageEvent<HighlightWorkResponse>) => {
+    worker.onmessage = (
+      e: MessageEvent<HighlightWorkResponse | FileWorkResponse>,
+    ) => {
+      if ("kind" in e.data) {
+        const settle = fileHandlers.get(e.data.id);
+        fileHandlers.delete(e.data.id);
+        settle?.(e.data.result);
+        return;
+      }
       const handler = handlers.get(e.data.id);
       if (handler) {
         handlers.delete(e.data.id);
@@ -44,20 +58,21 @@ function getWorker(): Worker | null {
       }
     };
     // A worker that dies at module-init (bad import, OOM) or on a malformed
-    // message would otherwise leave `worker` non-null and every future request
-    // posting into a corpse — interim paint forever, no signal. Mark it
-    // unavailable and drain the pending handlers fail-open (result: null keeps
-    // each requester on its interim paint, matching the behavior matrix).
+    // message would leave every future request posting into a corpse. Mark it
+    // unavailable and drain both maps with null, so each requester falls back.
     const fail = (kind: string) => (err: unknown) => {
       workerUnavailable = true;
       worker = null;
       console.warn(
-        `[diff] highlight worker ${kind}; large Shiki diffs keep their interim paint`,
+        `[diff] highlight worker ${kind}; Shiki-coloured text keeps its interim colours`,
         err,
       );
       const pending = [...handlers.values()];
       handlers.clear();
       for (const handler of pending) handler({ id: -1, result: null });
+      const pendingFiles = [...fileHandlers.values()];
+      fileHandlers.clear();
+      for (const settle of pendingFiles) settle(null);
     };
     worker.onerror = fail("crashed");
     worker.onmessageerror = fail("message failed to deserialize");
@@ -65,11 +80,37 @@ function getWorker(): Worker | null {
   } catch (err) {
     workerUnavailable = true;
     console.warn(
-      "[diff] highlight worker unavailable; large diffs stay plain",
+      "[diff] highlight worker unavailable; Shiki-coloured text keeps its interim colours",
       err,
     );
     return null;
   }
+}
+
+/** The most characters a whole-file request may carry. Time is the limit, not
+ *  payload: one pass over this much took 1 to 6 s in Node, by grammar. */
+export const FILE_WORKER_MAX_CHARS = 3_000_000;
+
+/** Asks the shared worker for a whole file's tokens. `settle` runs at most once,
+ *  with null when it can't answer; never after the returned cancel. */
+export function requestFileTokens(
+  req: Omit<FileWorkRequest, "kind" | "id">,
+  settle: (tokens: FileTokens | null) => void,
+): () => void {
+  const w = getWorker();
+  if (!w) {
+    settle(null);
+    return () => undefined;
+  }
+  const id = mintRequestId();
+  fileHandlers.set(id, settle);
+  const message: FileWorkRequest = { kind: "file", id, ...req };
+  w.postMessage(message);
+  return () => {
+    if (!fileHandlers.delete(id)) return;
+    const cancel: FileWorkCancel = { kind: "cancelFile", id };
+    w.postMessage(cancel);
+  };
 }
 
 interface WorkerHighlightArgs {
