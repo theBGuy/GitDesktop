@@ -37,9 +37,12 @@ function withTextName(lang: CustomLanguage): CustomLanguage {
 /** Gives a language an id of its own where it has none or a later one has it too: a
  *  change goes by the id, and would take both. The last one keeps it, as in
  *  {@link mergeSyntax}, since mappings name it so. A new id comes from the config alone,
- *  so that each read makes the same one, and starts with "custom", which no built-in
- *  language does. */
-export function withOwnIds(config: SyntaxConfig): SyntaxConfig {
+ *  so that each read makes the same one. No built-in language starts with `prefix`, and
+ *  each scope has its own, so that the ids made in one never hide those of the other. */
+export function withOwnIds(
+  config: SyntaxConfig,
+  prefix: "custom" | "personal",
+): SyntaxConfig {
   const { syntaxMap, customLanguages } = config;
   const last = new Map(customLanguages.map((lang) => [lang.id, lang]));
   const taken = new Set([...last.keys(), ...Object.values(syntaxMap)]);
@@ -47,7 +50,7 @@ export function withOwnIds(config: SyntaxConfig): SyntaxConfig {
     ...config,
     customLanguages: customLanguages.map((lang) => {
       if (lang.id && last.get(lang.id) === lang) return lang;
-      const root = `custom ${lang.id || lang.name || ""}`
+      const root = `${prefix} ${lang.id || lang.name || ""}`
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, "-")
         .replace(/-$/, "");
@@ -91,10 +94,13 @@ function parseSyntax(raw: string | null): {
     const mappings = isMap ? Object.entries(syntaxMap) : [];
     const languages = isList ? customLanguages : [];
     const kept = mappings.filter(([, lang]) => isMapping(lang));
-    const config = withOwnIds({
-      syntaxMap: Object.fromEntries(kept),
-      customLanguages: languages.filter(isLanguage).map(withTextName),
-    });
+    const config = withOwnIds(
+      {
+        syntaxMap: Object.fromEntries(kept),
+        customLanguages: languages.filter(isLanguage).map(withTextName),
+      },
+      "custom",
+    );
     return {
       file,
       config,

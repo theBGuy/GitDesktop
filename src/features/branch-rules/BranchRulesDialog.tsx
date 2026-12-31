@@ -28,7 +28,10 @@ import {
   useSaveSharedBranchRules,
   useSharedBranchRules,
 } from "@/lib/branch-rules/queries";
-import { SharedBranchRulesError } from "@/lib/branch-rules/store";
+import {
+  type SharedBranchRules,
+  SharedBranchRulesError,
+} from "@/lib/branch-rules/store";
 import {
   ALL_MERGE_METHODS,
   type BranchRulesConfig,
@@ -46,6 +49,10 @@ import { toastComposedError, toastError } from "@/lib/toast";
 import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
+
+/** The rules as text, without what a read said about their file. */
+const rulesText = (rules: SharedBranchRules | undefined) =>
+  JSON.stringify({ ...rules, invalid: undefined });
 
 export function BranchRulesDialog({
   repoPath,
@@ -85,15 +92,13 @@ export function BranchRulesDialog({
   const promotionRefs = useRef<(HTMLInputElement | null)[]>([]);
   const addPromotionRef = useRef<HTMLButtonElement>(null);
 
-  // Nobody has edited the draft, or every edit was taken back.
-  const untouched = JSON.stringify(draft) === JSON.stringify(shown);
   const active = scope === "shared" ? shared : personal;
   // react-query keeps the error status while it reads again over data, so this holds
   // until the file reads, but for the moment a save's own rules stand in the cache.
   const readFailed = isUnread(active) || (scope === "shared" && shared.isError);
   // Rules read before that may no longer be the file's, so of a form over them only
   // one that somebody edited still shows, under the message.
-  const unread = readFailed && (isUnread(active) || untouched);
+  const unread = readFailed && (isUnread(active) || draft === shown);
   const invalid = scope === "shared" ? shared.data?.invalid : undefined;
   const notice = readFailed
     ? "Couldn't load branch rules."
@@ -109,15 +114,15 @@ export function BranchRulesDialog({
   }, [open, scope, repoPath, queryClient]);
 
   // Seed the editable draft when the dialog opens, and once the rules of another
-  // scope or repository are there (which discards unsaved edits). An untouched draft
-  // follows the data. During render, so no frame paints another scope's or
-  // repository's draft.
+  // scope or repository are there (which discards unsaved edits). A draft nobody has
+  // edited is still the object it was seeded with, and follows the data. During
+  // render, so no frame paints another scope's or repository's draft.
   const seedFor = `${scope}:${repoPath}`;
   const [seededFor, setSeededFor] = useState<string | null>(null);
   if (
     open &&
     active.data &&
-    (seededFor !== seedFor || (untouched && shown !== active.data))
+    (seededFor !== seedFor || (draft === shown && shown !== active.data))
   ) {
     setSeededFor(seedFor);
     setDraft(active.data);
@@ -152,7 +157,7 @@ export function BranchRulesDialog({
     return { stillThere, stillShown };
   }
 
-  const dirty = JSON.stringify(draft) !== JSON.stringify(active.data ?? null);
+  const dirty = rulesText(draft) !== rulesText(active.data);
 
   function setNaming(patch: Partial<BranchRulesConfig["naming"]>) {
     setDraft((d) => ({ ...d, naming: { ...d.naming, ...patch } }));

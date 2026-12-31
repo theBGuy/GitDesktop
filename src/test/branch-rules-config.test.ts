@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   allowedMergeMethods,
+  isDeletionBlocked,
   mergeBranchRules,
   mergeDeleteStartsTicked,
 } from "@/lib/branch-rules/match";
@@ -300,6 +301,15 @@ describe("saveSharedBranchRules over the file as it is now", () => {
       { naming: { enabled: false, pattern: "", hint: null } },
       { naming: { enabled: false, pattern: "", hint: "" } },
     ],
+    [
+      "merge methods out of order and twice, as each once",
+      {
+        protections: [
+          { ...rule, allowedMergeMethods: ["squash", "merge", "squash"] },
+        ],
+      },
+      { protections: [{ ...rule, allowedMergeMethods: ["merge", "squash"] }] },
+    ],
   ])("still loads and saves over %s", async (_label, change, healed) => {
     vi.mocked(readRepoBranchRules).mockResolvedValue(
       JSON.stringify({ ...RULES, ...change }),
@@ -308,6 +318,42 @@ describe("saveSharedBranchRules over the file as it is now", () => {
     expect(loaded).toEqual({ ...shown, ...healed });
     await saveSharedBranchRules("C:/repo", NEXT, loaded);
     expect(writeRepoBranchRules).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a flag that is only truthy through a save, and in force", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({
+        ...RULES,
+        protections: [{ ...rule, blockDeletion: "yes" }],
+      }),
+    );
+    const loaded = await loadSharedBranchRules("C:/repo");
+    expect(isDeletionBlocked(loaded, "main")).toBe(true);
+    const next = { ...loaded, promotionBranches: ["qa"] };
+    await saveSharedBranchRules("C:/repo", next, loaded);
+    expect(written().protections[0].blockDeletion).toBe("yes");
+  });
+
+  it("gives protections without an id the same ones at every read", async () => {
+    const { id: _id, ...bare } = rule;
+    const taken = { ...rule, id: "main-1", pattern: "x" };
+    const read = async (...protections: unknown[]) => {
+      vi.mocked(readRepoBranchRules).mockResolvedValue(
+        JSON.stringify({ protections }),
+      );
+      const rules = await loadSharedBranchRules("C:/repo");
+      return rules.protections.map((p) => p.id);
+    };
+    const ids = ["main-2", "main-3", "rule-1", "main-1"];
+    const nameless = { ...bare, pattern: "" };
+    expect(await read(bare, bare, nameless, taken)).toEqual(ids);
+    expect(await read(bare, bare, nameless, taken)).toEqual(ids);
+    // A broken neighbour, and its repair, leave them alone.
+    expect(await read(bare, null)).toEqual(["main-1"]);
+    expect(await read(bare, { ...bare, pattern: "dev" })).toEqual([
+      "main-1",
+      "dev-1",
+    ]);
   });
 
   it.each([
@@ -587,6 +633,84 @@ describe("what a newer GitDesktop wrote into the shared file", () => {
       ]);
     },
   );
+
+  const one = { ...main, label: "one" };
+  const two = { ...main, pattern: "dev", label: "two" };
+  const three = { ...main, id: "c", label: "three" };
+  it.each([
+    [
+      "gives two different ones each other's id",
+      [{ ...one, id: "a" }, { ...two, id: "b" }, three],
+      [{ ...one, id: "b" }, { ...two, id: "a" }, three],
+    ],
+    [
+      "swaps two equal ones around another without an id",
+      [one, two, three],
+      [three, two, one],
+    ],
+    [
+      "gives one of two with the same id another",
+      [{ ...one, id: "a" }, { ...two, id: "a" }, three],
+      [{ ...one, id: "m" }, { ...two, id: "a" }, three],
+    ],
+    [
+      "takes the id from one of two with the same",
+      [{ ...one, id: "a" }, { ...two, id: "a" }, three],
+      [one, { ...two, id: "a" }, three],
+    ],
+  ])("stays with its own rule when a pull %s", async (_, before, after) => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: before }),
+    );
+    const shown = await loadSharedBranchRules("C:/repo");
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: after }),
+    );
+    await saveSharedBranchRules("C:/repo", shown, shown);
+    const saved: { id: string }[] = written().protections;
+    expect(saved).toMatchObject([
+      { pattern: "main", label: "one" },
+      { pattern: "dev", label: "two" },
+      { pattern: "main", label: "three" },
+    ]);
+    expect(new Set(saved.map((p) => p.id)).size).toBe(3);
+  });
+
+  it("never lifts a restriction with a list that a colleague took out", async () => {
+    const twice = ["merge", "merge", "squash", "rebase"];
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({
+        protections: [{ ...main, allowedMergeMethods: twice }],
+      }),
+    );
+    const shown = await loadSharedBranchRules("C:/repo");
+    const { allowedMergeMethods: _list, ...open } = main;
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({ protections: [open] }),
+    );
+    // What the dialog makes of the list when Rebase is unticked.
+    const [rule] = shown.protections;
+    const chosen = rule.allowedMergeMethods.filter((m) => m !== "rebase");
+    const next = {
+      ...shown,
+      protections: [{ ...rule, allowedMergeMethods: chosen }],
+    };
+    await saveSharedBranchRules("C:/repo", next, shown);
+    expect(written().protections[0].allowedMergeMethods).toEqual([
+      "merge",
+      "squash",
+    ]);
+  });
+
+  it("allows nothing when a list names only methods it doesn't know", async () => {
+    vi.mocked(readRepoBranchRules).mockResolvedValue(
+      JSON.stringify({
+        protections: [{ ...main, allowedMergeMethods: ["queue"] }],
+      }),
+    );
+    const rules = await loadSharedBranchRules("C:/repo");
+    expect(allowedMergeMethods(rules, "main")).toEqual([]);
+  });
 
   it("is the file's id for a rule that had none when the draft was started", async () => {
     vi.mocked(readRepoBranchRules).mockResolvedValue(

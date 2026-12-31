@@ -373,6 +373,37 @@ describe("the rules a dialog shows", () => {
     expect(promotions()).toEqual(["staging"]);
   });
 
+  it("have the file's ids after a pull that changed nothing else", async () => {
+    const withIds = (first: string, second: string) =>
+      JSON.stringify({
+        protections: [
+          { ...protection("main", first), note: "main's" },
+          { ...protection("dev", second), note: "dev's" },
+        ],
+      });
+    disk = withIds("a", "b");
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main", "dev"]));
+    disk = withIds("b", "a");
+    await reread();
+    // Two rules that do the same now, so that their ids tell them apart.
+    const [, second] = screen.getAllByPlaceholderText("main");
+    await user.clear(second);
+    await user.type(second, "main");
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await reopen(user);
+    await waitFor(() => expect(patterns()).toEqual(["main", "main"]));
+    await user.click(screen.getAllByRole("button", { name: "Remove" })[1]);
+    await save(user);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onDisk().protections).toEqual([
+      expect.objectContaining({ note: "main's" }),
+    ]);
+  });
+
   it("follow the personal rules too while nobody has edited them", async () => {
     mount();
     await screen.findByText(/^No protected branches/);
@@ -543,7 +574,7 @@ describe("saves that overlap, from two mounts", () => {
     expect(disk).toBe(MARKERS);
   });
 
-  it("fall back to rules that were read while the first ran", async () => {
+  it("give way to rules that a pull brought meanwhile, once both are refused", async () => {
     const user = userEvent.setup();
     const first = await saveFromNewMount(user, "staging", ["main"]);
     const release = holdNextRead();
@@ -551,18 +582,18 @@ describe("saves that overlap, from two mounts", () => {
     first.page.unmount();
     disk = REPAIRED;
     await reread();
-    const second = await saveFromNewMount(user, "qa", ["main", "release/*"]);
+    expect(inForce()).toEqual({ patterns: ["main"], promotions: ["staging"] });
+    const second = await saveFromNewMount(user, "qa", ["main"]);
     await second.press();
 
-    disk = MARKERS;
     await release();
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(2));
     await idle();
-    expect(sharedStatus()).toBe("error");
     expect(inForce()).toEqual({
       patterns: ["main", "release/*"],
       promotions: [],
     });
+    expect(disk).toBe(REPAIRED);
   });
 
   it("fall back to the first one's rules when only the second is refused", async () => {
@@ -683,6 +714,56 @@ describe("the note over a value that isn't valid", () => {
     expect(held()).toBe(true);
   });
 
+  it("keeps the row and its focus when the repair brings another rule", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await showNote(user);
+    const row = screen.getByPlaceholderText("main");
+    await user.click(row);
+    disk = fileWith(protection("main"), protection("dev"));
+    await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
+    await waitFor(() => expect(patterns()).toEqual(["main", "dev"]));
+    expect(screen.getAllByPlaceholderText("main")[0]).toBe(row);
+    expect(row).toHaveFocus();
+  });
+
+  it("lets nothing read the old file while a save writes the new one", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await showNote(user);
+    await promote(user, "staging");
+    // Repaired, but not read again yet.
+    disk = WHOLE;
+    let land: () => void = nothing;
+    vi.mocked(writeRepoBranchRules).mockImplementationOnce(
+      (_repo, contents) =>
+        new Promise((resolve) => {
+          land = () => {
+            disk = contents;
+            resolve();
+          };
+        }),
+    );
+    await save(user);
+    await waitFor(() => expect(writeRepoBranchRules).toHaveBeenCalledTimes(1));
+    const reads = vi.mocked(readRepoBranchRules).mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(3 * REREAD_MS));
+    await user.click(retry());
+    // What warms the shell of a repository that comes back on screen.
+    await act(() =>
+      client.prefetchQuery({ ...sharedBranchRulesOptions(REPO), staleTime: 0 }),
+    );
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(readRepoBranchRules).toHaveBeenCalledTimes(reads);
+    const inForce = () => effectiveBranchRulesNow(client, REPO).config;
+    expect(inForce().promotionBranches).toEqual(["staging"]);
+
+    await act(async () => land());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(readRepoBranchRules).toHaveBeenCalledTimes(reads + 1);
+    expect(inForce().promotionBranches).toEqual(["staging"]);
+  });
+
   it("is no edit of its own: a draft put back as it was has nothing to save", async () => {
     const user = userEvent.setup();
     await showNote(user);
@@ -713,18 +794,6 @@ describe("the note over a value that isn't valid", () => {
     const reads = vi.mocked(readRepoBranchRules).mock.calls.length;
     await act(() => vi.advanceTimersByTimeAsync(3 * REREAD_MS));
     expect(readRepoBranchRules).toHaveBeenCalledTimes(reads);
-  });
-
-  it("gives way to the repaired rules when an edit was taken back", async () => {
-    const user = userEvent.setup();
-    await showNote(user);
-    const box = screen.getByRole("checkbox", { name: "Require pull request" });
-    await user.click(box);
-    await user.click(box);
-    disk = fileWith(protection("dev"), protection("main"));
-    await user.click(retry());
-    await waitFor(() => expect(patterns()).toEqual(["dev", "main"]));
-    expect(held()).toBe(true);
   });
 
   it.each([
@@ -758,6 +827,65 @@ describe("the note over a value that isn't valid", () => {
     expect(note()).toBe(noteOf(WHERE));
     expect(retry()).toBe(before);
     expect(disk).toBe(BROKEN);
+  });
+
+  it("isn't taken for repaired by a file that is empty for a moment", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await showNote(user);
+    disk = "";
+    await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
+    disk = fileWith(protection("main"), protection("dev"));
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    await waitFor(() => expect(note()).toBeNull());
+    expect(patterns()).toEqual(["main", "dev"]);
+
+    // One that stays away holds no rules.
+    disk = null;
+    await act(async () => {
+      void client.invalidateQueries({
+        queryKey: sharedBranchRulesOptions(REPO).queryKey,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await waitFor(() => expect(cached()).toEqual([]));
+    const reads = vi.mocked(readRepoBranchRules).mock.calls.length;
+    await reread();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(readRepoBranchRules).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it("keeps an edit in its row though its text is the old one for a moment", async () => {
+    const list = (...promotionBranches: unknown[]) =>
+      JSON.stringify({ promotionBranches });
+    disk = list(null, "qa");
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(promotions()).toEqual(["qa"]));
+    const field = screen.getByPlaceholderText("staging");
+    await user.type(field, "{Backspace}");
+    disk = list("rc", "qa");
+    await user.click(retry());
+    await waitFor(() => expect(note()).toBeNull());
+    await user.type(field, "a-2");
+    expect(promotions()).toEqual(["qa-2"]);
+    await save(user);
+    await expectRefused(1, MISMATCH);
+  });
+
+  it("still goes by itself after a save that was refused", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    await showNote(user);
+    await promote(user, "staging");
+    await save(user);
+    await expectRefused(1, notValid(WHERE));
+    expect(note()).toBe(noteOf(WHERE));
+    disk = WHOLE;
+    await act(() => vi.advanceTimersByTimeAsync(REREAD_MS + 100));
+    await waitFor(() => expect(note()).toBeNull());
+    expect(promotions()).toEqual(["staging"]);
   });
 
   it("isn't on the Personal tab", async () => {
@@ -904,6 +1032,37 @@ describe("an edit made while a save runs", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["Shared with repository", "Save to repository"],
+    ["Personal", "Save changes"],
+  ])("on %s stays when it undoes what is being saved", async (tab, name) => {
+    vi.mocked(loadBranchRules).mockResolvedValue({
+      ...EMPTY_BRANCH_RULES,
+      protections: [
+        { ...protection("main"), id: "a", allowedMergeMethods: ["squash"] },
+      ],
+    });
+    const user = userEvent.setup();
+    mount();
+    await user.click(screen.getByRole("button", { name: tab }));
+    const box = await screen.findByRole("checkbox", { name: "Block deletion" });
+    expect(box).toBeChecked();
+    const field = screen.getAllByPlaceholderText("main")[0];
+    await user.type(field, "{Backspace}");
+    await user.click(box);
+    await user.click(screen.getByRole("button", { name }));
+    await waitFor(() => expect(land).toHaveLength(1));
+    await user.click(box);
+    await user.type(field, "n-2");
+    expect(field).toHaveValue("main-2");
+    await act(async () => land[0]());
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(screen.getByRole("dialog")).toBeVisible();
+    expect(field).toHaveValue("main-2");
+    expect(box).toBeChecked();
+  });
+
   it("that was taken back lets the dialog close", async () => {
     const user = userEvent.setup();
     mount();
@@ -916,6 +1075,19 @@ describe("an edit made while a save runs", () => {
     await act(async () => land[0]());
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+});
+
+it("a merge method ticked back is no edit, whatever order the file lists them in", async () => {
+  const listed = ["rebase", "merge", "squash"];
+  disk = fileWith({ ...protection("main", "a"), allowedMergeMethods: listed });
+  const user = userEvent.setup();
+  mount();
+  await showShared(user);
+  const box = await screen.findByRole("checkbox", { name: "Squash" });
+  await user.click(box);
+  expect(held()).toBe(false);
+  await user.click(box);
+  expect(held()).toBe(true);
 });
 
 it("a refused personal save falls back to the rules of one that landed before it", async () => {
@@ -1529,6 +1701,21 @@ describe("a shared file that can't be read as rules", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(field).toHaveFocus();
     expectForm();
+  });
+
+  it("leaves a form alone whose text is the file's for a moment", async () => {
+    const user = userEvent.setup();
+    mount();
+    await showShared(user);
+    await waitFor(() => expect(patterns()).toEqual(["main"]));
+    const field = screen.getByPlaceholderText("main");
+    await user.type(field, "{Backspace}");
+    disk = MARKERS;
+    await reread();
+    await screen.findByText("Couldn't load branch rules.");
+    await user.type(field, "n-2");
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("main-2");
   });
 
   it("hands the focus of a Retry above an edited draft to the dialog", async () => {

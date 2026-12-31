@@ -2976,15 +2976,22 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the file, at each level, since a colleague's newer version may have written
   it. A save of a whole draft also compares the file with what the draft was
   started from, since a pull or a repair may have changed it; a save of one
-  entry writes only the fields that were edited. Where an edit finds an entry
-  by its id, reading gives an entry without one, or with one that another entry
-  has too, its own. A file with a broken value is read again every few seconds,
-  like one that can't be read, so that a repair counts by itself. Models:
-  `parseSharedBranchRules` (`invalid`) and `saveSharedBranchRules` in
-  `src/lib/branch-rules/store.ts`, `parseSyntax` (`whole`) and `withOwnIds` in
-  `src/lib/syntax/store.ts`. To prove a change to the reading, compare each
-  reader's answer with the last release's, one reader at a time; to prove a
-  save, check that what nobody edited is still there.
+  entry writes only the fields that were edited. An entry is found by what it
+  holds before its id, since a pull or a merge can give the id to another one;
+  the id decides among several that hold the same, and for a language that a
+  colleague changed. Reading gives an entry without an id, or with one that
+  another entry has too, its own, the same at every read. A form that names a
+  broken value, as Branch rules does, reads the file again every few seconds,
+  so that a repair counts by itself. Where a save counts before it is written,
+  as there, every read answers with what is being saved until then, since the
+  old file would replace it (`rulesBeingSaved` in
+  `src/lib/branch-rules/queries.ts`). Models: `parseSharedBranchRules`
+  (`invalid`) and `saveSharedBranchRules` in `src/lib/branch-rules/store.ts`,
+  `parseSyntax` (`whole`) and `withOwnIds` in `src/lib/syntax/store.ts`,
+  `findShown` in `src/features/settings/SyntaxSection.tsx`. To prove a change
+  to the reading, compare each reader's answer with the last release's, one
+  reader at a time; to prove a save, check that what nobody edited is still
+  there.
 - **A local pull request's approval is for one commit** — it counts only while
   `approved` is exactly `true`, `approvedCommit` is a full object id, and the
   head branch is on that commit. `src/lib/pulls/approval.ts` and

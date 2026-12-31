@@ -4,6 +4,7 @@ import {
   UploadSimpleIcon,
   XIcon,
 } from "@phosphor-icons/react";
+import { hashKey } from "@tanstack/react-query";
 import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useRef, useState } from "react";
@@ -64,14 +65,28 @@ const EMPTY_LANG: CustomLanguage = {
   caseInsensitive: false,
 };
 
-/** One opening of the language dialog. Its identity tells two openings apart, so
- *  a save that answers late closes only the dialog it was started from. */
-type LanguageEdit = { lang: CustomLanguage | null };
+/** One opening of the language dialog, over the languages that the page showed then. Its
+ *  identity tells two openings apart, so a save that answers late closes only the dialog
+ *  it was started from. */
+type LanguageEdit = { lang: CustomLanguage | null; page: CustomLanguage[] };
 
-/** What a language is called on the page: its id where it has no name. The personal
- *  list comes unchecked, so a name there can be of another type. */
-const nameOf = ({ name, id }: CustomLanguage) =>
-  (typeof name === "string" && name.trim()) || id;
+/** A language's name, empty where it has none: a shared file may leave it out, and the
+ *  personal list comes unchecked, so there it can be of another type. */
+const textName = ({ name }: CustomLanguage) =>
+  typeof name === "string" ? name : "";
+
+/** What a language is called on the page: its id where it has no name. */
+const nameOf = (lang: CustomLanguage) => textName(lang).trim() || lang.id;
+
+/** The personal config from the Settings draft. */
+const personalSyntax = (
+  syntaxMap: SyntaxConfig["syntaxMap"] | undefined,
+  customLanguages: CustomLanguage[] | undefined,
+) =>
+  withOwnIds(
+    { syntaxMap: syntaxMap ?? {}, customLanguages: customLanguages ?? [] },
+    "personal",
+  );
 
 function uniqueId(base: string, taken: string[]): string {
   const root = base || "lang";
@@ -105,23 +120,30 @@ const mappingRemoved =
     return { ...current, syntaxMap };
   };
 
-/** The language that the page showed as `shown`. By what it holds before its id: once a
- *  merge brings another one with that id, the two don't keep the ids they had. */
-function findShown(languages: CustomLanguage[], shown: CustomLanguage) {
-  const held = (lang: CustomLanguage) => JSON.stringify({ ...lang, id: "" });
-  const text = held(shown);
-  const same = languages.filter((lang) => held(lang) === text);
-  const byId = (lang: CustomLanguage) => lang.id === shown.id;
-  return same.find(byId) ?? same[0] ?? languages.find(byId);
+/** The same for two languages that differ in nothing but the id or the order of keys. */
+const holds = ({ id: _id, ...fields }: CustomLanguage) => hashKey([fields]);
+
+/** The language that the `page` showed as `shown`. By what it holds before its id: once a
+ *  merge brings another one with that id, the two don't keep the ids they had. Where two
+ *  on the page held the same, only the id tells which it was. */
+function findShown(
+  languages: CustomLanguage[],
+  shown: CustomLanguage,
+  page: CustomLanguage[],
+) {
+  const same = (lang: CustomLanguage) => holds(lang) === holds(shown);
+  const byId = languages.find((lang) => lang.id === shown.id);
+  if ((byId && same(byId)) || page.filter(same).length > 1) return byId;
+  return languages.find(same) ?? byId;
 }
 
 /** Of the language that the dialog `opened` with, only the fields change that were
  *  edited. A new one gets a free id here. */
 const languageSaved =
-  (lang: CustomLanguage, opened: CustomLanguage | null): SyntaxChange =>
+  (lang: CustomLanguage, { lang: opened, page }: LanguageEdit): SyntaxChange =>
   (current) => {
     const { customLanguages } = current;
-    const old = opened && findShown(customLanguages, opened);
+    const old = opened && findShown(customLanguages, opened, page);
     if (old) {
       const before = new Map(Object.entries(opened));
       const edits = Object.fromEntries(
@@ -144,9 +166,9 @@ const languageSaved =
 
 /** Takes the mappings to the language with it. */
 const languageRemoved =
-  (shown: CustomLanguage): SyntaxChange =>
+  (shown: CustomLanguage, page: CustomLanguage[]): SyntaxChange =>
   ({ syntaxMap, customLanguages }) => {
-    const id = findShown(customLanguages, shown)?.id ?? shown.id;
+    const id = findShown(customLanguages, shown, page)?.id ?? shown.id;
     return {
       syntaxMap: Object.fromEntries(
         Object.entries(syntaxMap).filter(([, v]) => v !== id),
@@ -211,9 +233,8 @@ function CustomLanguageDialog({
   onSave: (lang: CustomLanguage) => void;
   onClose: () => void;
 }) {
-  // A shared file may hold a language without a name.
   const [draft, setDraft] = useState<CustomLanguage>(
-    initial ? { ...initial, name: initial.name ?? "" } : EMPTY_LANG,
+    initial ? { ...initial, name: textName(initial) } : EMPTY_LANG,
   );
   const savingNow = useLatestRef(saving);
   // Filenames imported into each slot, for inline confirmation.
@@ -267,7 +288,9 @@ function CustomLanguageDialog({
   }
 
   function save() {
-    if (name) onSave({ ...draft, name });
+    // A name nobody edited stays as it is, spaces around it included.
+    const edited = draft.name !== initial?.name;
+    if (name) onSave({ ...draft, name: edited ? name : draft.name });
   }
 
   return (
@@ -520,10 +543,7 @@ export const SyntaxSection = withForm({
     // the previous row's (never another Remove), else the new-extension field.
     const swapFocus = useConfirmSwapFocus();
 
-    const personal = withOwnIds({
-      syntaxMap: globalMap ?? {},
-      customLanguages: globalLangs ?? [],
-    });
+    const personal = personalSyntax(globalMap, globalLangs);
     const config: SyntaxConfig =
       activeScope === "repo" ? (sharedSyntax.data ?? EMPTY_SYNTAX) : personal;
     const { syntaxMap, customLanguages } = config;
@@ -549,12 +569,7 @@ export const SyntaxSection = withForm({
         if (repoPath) void saveShared.mutateAsync(change).catch(toastError);
       } else {
         const { syntaxMap, customLanguages } = form.state.values;
-        const next = change(
-          withOwnIds({
-            syntaxMap: syntaxMap ?? {},
-            customLanguages: customLanguages ?? [],
-          }),
-        );
+        const next = change(personalSyntax(syntaxMap, customLanguages));
         form.setFieldValue("syntaxMap", next.syntaxMap);
         form.setFieldValue("customLanguages", next.customLanguages);
       }
@@ -617,7 +632,7 @@ export const SyntaxSection = withForm({
     }
 
     function saveLang(from: LanguageEdit, lang: CustomLanguage) {
-      void saveTyped(from, languageSaved(lang, from.lang), () =>
+      void saveTyped(from, languageSaved(lang, from), () =>
         setEditing((open) => (open === from ? null : open)),
       );
     }
@@ -764,7 +779,7 @@ export const SyntaxSection = withForm({
               variant="outline"
               size="sm"
               onKeyDown={ignoreHeldEnter}
-              onClick={() => setEditing({ lang: null })}
+              onClick={() => setEditing({ lang: null, page: customLanguages })}
             >
               <PlusIcon /> Add custom language
             </Button>
@@ -791,7 +806,9 @@ export const SyntaxSection = withForm({
                       size="icon-sm"
                       aria-label={`Edit ${nameOf(cl)}`}
                       onKeyDown={ignoreHeldEnter}
-                      onClick={() => setEditing({ lang: cl })}
+                      onClick={() =>
+                        setEditing({ lang: cl, page: customLanguages })
+                      }
                     >
                       <PencilSimpleIcon />
                     </Button>
@@ -799,7 +816,9 @@ export const SyntaxSection = withForm({
                       variant="ghost"
                       size="icon-sm"
                       aria-label={`Remove ${nameOf(cl)}`}
-                      onClick={() => update(languageRemoved(cl))}
+                      onClick={() =>
+                        update(languageRemoved(cl, customLanguages))
+                      }
                     >
                       <XIcon />
                     </Button>

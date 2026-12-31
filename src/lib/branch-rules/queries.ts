@@ -1,6 +1,5 @@
 import {
   type QueryClient,
-  replaceEqualDeep,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -55,6 +54,8 @@ interface RulesPatch {
    *  a waiting save's cached rules are another save's patch, which may be refused. */
   baseline: { rules: SharedBranchRules | undefined };
   optimistic: BranchRulesConfig | undefined;
+  /** The save has answered, though it still counts as running while it settles. */
+  settled?: boolean;
 }
 
 /** The baseline of the saves of `key` still in flight, else a new one. Rules that
@@ -118,15 +119,12 @@ function saveQueued(queryClient: QueryClient, key: readonly unknown[]) {
 }
 
 /** Reads the shared file again, for a dialog that comes to show it: a pull or a
- *  checkout changes the file without a word to its query. Not under a running save,
- *  whose patch the old file would replace; that save's settle reads it again. */
+ *  checkout changes the file without a word to its query. */
 export function rereadSharedBranchRules(
   queryClient: QueryClient,
   repo: string,
 ) {
-  const queryKey = sharedBranchRulesKey(repo);
-  if (queryClient.isMutating({ mutationKey: saveKey(queryKey) }) > 0) return;
-  void queryClient.invalidateQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey: sharedBranchRulesKey(repo) });
 }
 
 export function useSaveBranchRules(repo: string) {
@@ -151,26 +149,44 @@ export function useSaveBranchRules(repo: string) {
 
 // ── Shared scope (committed `.gitdesktop/branch-rules.json`) ─────────────────
 
-/** Keeps the cached rules when a re-read brings the same ones: a protection written
- *  by hand has no id, and the new one each read mints would remount its row. What the
- *  read says about the file moves on by itself. */
-function shareRules(old: unknown, next: unknown) {
-  const before = old as SharedBranchRules | undefined;
-  const after = next as SharedBranchRules;
-  if (!before || comparableRules(before) !== comparableRules(after))
-    return replaceEqualDeep(before, after);
-  return before.invalid === after.invalid
-    ? before
-    : { ...before, invalid: after.invalid };
+/** The rules in the cache while a save of them runs, whoever asks: the old file would
+ *  replace the save's patch, and with it a protection that is about to be written. The
+ *  last save's settle reads the file. */
+function rulesBeingSaved(queryClient: QueryClient, repo: string) {
+  const queryKey = sharedBranchRulesKey(repo);
+  const runs = queryClient
+    .getMutationCache()
+    .findAll({ mutationKey: saveKey(queryKey), status: "pending" })
+    .some((save) => !(save.state.context as RulesPatch | undefined)?.settled);
+  return runs ? queryClient.getQueryData<SharedBranchRules>(queryKey) : null;
+}
+
+const SECOND_LOOK_MS = 500;
+
+/** The file's rules. One that held something at the last read, or couldn't be read, and
+ *  is missing or blank now is looked at twice: editors and Git empty or remove a file
+ *  before they write it, and "no rules" would end the re-reads that wait for a repair. */
+async function readSharedBranchRules(client: QueryClient, repo: string) {
+  const rules = await loadSharedBranchRules(repo);
+  const last = client.getQueryState<SharedBranchRules>(
+    sharedBranchRulesKey(repo),
+  );
+  const heldSomething = last?.data
+    ? last.data.invalid ||
+      comparableRules(last.data) !== comparableRules(EMPTY_BRANCH_RULES)
+    : last?.errorUpdateCount;
+  if (rules !== EMPTY_BRANCH_RULES || !heldSomething) return rules;
+  await new Promise((resolve) => setTimeout(resolve, SECOND_LOOK_MS));
+  return loadSharedBranchRules(repo);
 }
 
 export function sharedBranchRulesOptions(repo: string) {
   return {
     queryKey: sharedBranchRulesKey(repo),
-    queryFn: () => loadSharedBranchRules(repo),
-    structuralSharing: shareRules,
-    // The file can change out from under us (pull, branch switch), so let it
-    // refetch on focus rather than caching forever.
+    queryFn: ({ client }: { client: QueryClient }) =>
+      rulesBeingSaved(client, repo) ?? readSharedBranchRules(client, repo),
+    // The file can change out from under us (pull, branch switch), so the next reader
+    // that mounts reads it again rather than caching it forever.
     staleTime: 30_000,
     // Local read — see branchRulesOptions: "online" mode would park it offline.
     networkMode: "always" as const,
@@ -218,10 +234,12 @@ export function useSaveSharedBranchRules(repo: string) {
     onError: (_e, _save, ctx) => rollBackRules(queryClient, ctx),
     // This checkout's key only, unlike the personal save: the file lives in each
     // working tree, so no other checkout's read changed.
-    onSettled: (_d, _e, _save, ctx) =>
-      ctx &&
-      !saveQueued(queryClient, ctx.key) &&
-      queryClient.invalidateQueries({ queryKey: ctx.key }),
+    onSettled: (_d, _e, _save, ctx) => {
+      if (!ctx) return;
+      ctx.settled = true;
+      if (!saveQueued(queryClient, ctx.key))
+        return queryClient.invalidateQueries({ queryKey: ctx.key });
+    },
   });
 }
 

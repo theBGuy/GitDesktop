@@ -17,7 +17,8 @@ import {
 
 /**
  * Heals a hand-edited `allowedMergeMethods`: absent = unrestricted (the documented
- * default), an array keeps only real methods, and ANY other shape allows NONE. Junk
+ * default), an array keeps only real methods, each once and in one order, so that the
+ * same choice compares equal, and ANY other shape allows NONE. Junk
  * fails CLOSED because a protection must never heal toward permissiveness — a bare
  * string like `"squash"` restricted by accident before this normalizer ran (the
  * matcher's `includes` was reading it as a substring test), so widening it to all
@@ -26,10 +27,7 @@ import {
 function healMergeMethods(value: unknown): MergeMethod[] {
   if (value == null) return [...ALL_MERGE_METHODS];
   if (!Array.isArray(value)) return [];
-  const known: readonly string[] = ALL_MERGE_METHODS;
-  return value.filter(
-    (m): m is MergeMethod => typeof m === "string" && known.includes(m),
-  );
+  return ALL_MERGE_METHODS.filter((m) => value.includes(m));
 }
 
 /**
@@ -141,19 +139,27 @@ export class SharedBranchRulesError extends Error {
   }
 }
 
-/** Gives a protection a new id when its own isn't text or an earlier one has it, as in
- *  a rule copied by hand: an edit goes by the id and would change both. */
-function withOwnIds(protections: BranchProtection[]): BranchProtection[] {
-  const taken = new Set<string>();
+type JsonObject = Record<string, unknown>;
+
+/** Gives a protection an id when it has none in text or an earlier one has it, as in a
+ *  rule copied by hand: an edit goes by the id and would change both. Made from the file
+ *  alone, so that a re-read keeps the rows of the form. */
+function withOwnIds(protections: JsonObject[]): JsonObject[] {
+  const taken = new Set(protections.map((p) => p.id));
+  const kept = new Set<unknown>();
   return protections.map((p) => {
-    const id =
-      typeof p.id === "string" && !taken.has(p.id) ? p.id : crypto.randomUUID();
+    if (isText(p.id) && !kept.has(p.id)) {
+      kept.add(p.id);
+      return p;
+    }
+    const root = asText(p.pattern) || "rule";
+    let n = 1;
+    while (taken.has(`${root}-${n}`)) n += 1;
+    const id = `${root}-${n}`;
     taken.add(id);
     return { ...p, id };
   });
 }
-
-type JsonObject = Record<string, unknown>;
 
 /** The committed rules. `invalid` says where the file first holds a value of a wrong
  *  type, as in "protections[0].pattern isn't text": the rules leave that value out, so
@@ -232,7 +238,7 @@ function parseSharedBranchRules(raw: string | null): {
   const read = normalizeBranchRules({
     ...file,
     naming: isPlainObject(file.naming) ? file.naming : {},
-    protections: entries.filter(isPlainObject),
+    protections: withOwnIds(entries.filter(isPlainObject)),
   });
   const { naming } = read;
   const rules = {
@@ -244,9 +250,10 @@ function parseSharedBranchRules(raw: string | null): {
       pattern: asText(naming.pattern),
       hint: asText(naming.hint),
     },
-    protections: withOwnIds(
-      read.protections.map((p) => ({ ...p, pattern: asText(p.pattern) })),
-    ),
+    protections: read.protections.map((p) => ({
+      ...p,
+      pattern: asText(p.pattern),
+    })),
     // The delete-after-merge start is personal only, so a hand-edited shared
     // value never reaches the Shared draft.
     deleteHeadAfterMerge: false,
@@ -255,21 +262,19 @@ function parseSharedBranchRules(raw: string | null): {
   return { rules, file };
 }
 
+/** Equal for two normalized protections that do the same. */
+const comparableRule = ({ id: _id, ...rule }: BranchProtection) =>
+  JSON.stringify(rule);
+
 /** Equal for two configs with the same shared rules. Without the ids: a protection
- *  written by hand has none, so each read mints another. Normalized, so the order of
- *  a config's keys doesn't count. Nor does that of its merge methods: a save keeps the
- *  file's order, which the draft doesn't know. */
+ *  written by hand has none until somebody's save gives it one. Normalized, so the
+ *  order of a config's keys and of its merge methods doesn't count. */
 export function comparableRules(config: BranchRulesConfig): string {
   const { naming, protections, promotionBranches } =
     normalizeBranchRules(config);
   return JSON.stringify({
     naming,
-    protections: protections.map(({ id: _id, ...rule }) => ({
-      ...rule,
-      allowedMergeMethods: ALL_MERGE_METHODS.filter((m) =>
-        rule.allowedMergeMethods.includes(m),
-      ),
-    })),
+    protections: protections.map(comparableRule),
     promotionBranches,
   });
 }
@@ -287,7 +292,9 @@ export async function loadSharedBranchRules(
  *  without a list allows those too, so it gets none while every method is chosen. */
 function writtenMethods(listed: unknown, chosen: MergeMethod[]) {
   if (!Array.isArray(listed))
-    return chosen.length < ALL_MERGE_METHODS.length ? chosen : undefined;
+    return ALL_MERGE_METHODS.every((m) => chosen.includes(m))
+      ? undefined
+      : chosen;
   const dropped = healMergeMethods(listed).filter((m) => !chosen.includes(m));
   return [
     ...listed.filter((m) => !dropped.includes(m)),
@@ -317,21 +324,25 @@ export async function saveSharedBranchRules(
       `${SHARED_FILE} doesn't match the rules you started from`,
       "GitDesktop left the file as it is. Open Branch rules again to make your changes to its current rules.",
     );
-  // The file holds `shown`'s protections one for one. By id where it has the same one,
-  // since a pull can swap two equal rules, and the others in order: an entry written by
-  // hand has none.
+  // The file holds `shown`'s protections one for one, so each has an entry that does the
+  // same. Of several, the one with its id, since a pull can swap two, else the first
+  // left. Never by the id alone: a pull can give that to another rule.
   const entries = (file.protections ?? []) as JsonObject[];
-  const ids = current.protections.map((p) => p.id);
-  const known = new Set(shown.protections.map((p) => p.id));
-  const others = [...ids.keys()].filter((i) => !known.has(ids[i]));
-  const inFile = new Map(
-    shown.protections.map((p) => {
-      const at = ids.includes(p.id)
-        ? ids.indexOf(p.id)
-        : Number(others.shift());
-      return [p.id, { entry: entries[at], id: ids[at] }];
-    }),
-  );
+  const left = current.protections.map((rule, i) => ({
+    does: comparableRule(rule),
+    id: rule.id,
+    entry: entries[i],
+  }));
+  const does = left.map((e) => e.does);
+  const inFile = new Map<string, (typeof left)[number]>();
+  for (const byId of [true, false])
+    for (const [i, { id }] of shown.protections.entries()) {
+      if (inFile.has(id)) continue;
+      const at = left.findIndex(
+        (e) => e.does === does[i] && (!byId || e.id === id),
+      );
+      if (at >= 0) inFile.set(id, left.splice(at, 1)[0]);
+    }
   // The delete-after-merge start is personal only and never goes into this file.
   const { deleteHeadAfterMerge: _personal, ...kept } = file;
   const next = {
@@ -344,8 +355,8 @@ export async function saveSharedBranchRules(
       return {
         ...entry,
         ...p,
-        // The file's, where it has one: a colleague's may be newer than the draft's.
-        id: isText(entry.id) ? id : p.id,
+        // The file's: a colleague's may be newer than the draft's.
+        id,
         allowedMergeMethods: writtenMethods(
           entry.allowedMergeMethods,
           p.allowedMergeMethods,
