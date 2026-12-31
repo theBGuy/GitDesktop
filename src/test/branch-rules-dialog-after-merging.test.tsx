@@ -13,7 +13,11 @@ import {
   type BranchRulesConfig,
   EMPTY_BRANCH_RULES,
 } from "@/lib/branch-rules/types";
-import { forgeStatus, writeRepoBranchRules } from "@/lib/git/api";
+import {
+  forgeStatus,
+  readRepoBranchRules,
+  writeRepoBranchRules,
+} from "@/lib/git/api";
 import type { ForgeStatus } from "@/lib/git/types/forge";
 
 vi.mock("sonner", () => ({
@@ -28,6 +32,7 @@ vi.mock("sonner", () => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeStatus: vi.fn(),
+  readRepoBranchRules: vi.fn(),
   writeRepoBranchRules: vi.fn(),
 }));
 
@@ -53,6 +58,8 @@ beforeEach(() => {
   vi.mocked(saveBranchRules).mockImplementation(async (_repo, config) => {
     savedPersonal = config;
   });
+  // The shared save reads the file again before it replaces it.
+  vi.mocked(readRepoBranchRules).mockReset().mockResolvedValue(null);
   vi.mocked(writeRepoBranchRules).mockReset().mockResolvedValue(undefined);
   vi.mocked(forgeStatus)
     .mockReset()

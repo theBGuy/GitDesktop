@@ -14,6 +14,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::{refuse_linked_file, refuse_off_thread};
 
 /// Normalize a relative report directory, rejecting anything that could escape
 /// the repo (absolute paths, a `..` component). Empty falls back to
@@ -81,6 +82,7 @@ pub async fn research_save_report(
     content: String,
 ) -> AppResult<String> {
     let rel = safe_subdir(&dir)?.join(format!("{}.md", safe_slug(&slug)?));
+    refuse_off_thread(refuse_linked_file, &repo_path, &rel).await?;
     let target = Path::new(&repo_path).join(&rel);
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -145,5 +147,46 @@ mod tests {
         assert!(safe_subdir(r"C:\Windows").is_err());
         #[cfg(not(windows))]
         assert!(safe_subdir("/etc").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_report_lands_in_the_repository_or_is_refused() {
+        use crate::fsops::link_cases::{self, nothing_more, LinkedFile, Site};
+        let site = Site {
+            name: "research_save_report",
+            file: ".gitdesktop/research/a.md",
+            holds: "old",
+            prepare: nothing_more,
+            act: |repo| {
+                Box::pin(async {
+                    research_save_report(repo, "".into(), "a".into(), "new".into())
+                        .await
+                        .map(drop)
+                })
+            },
+            linked_file: LinkedFile::Refused,
+        };
+        // The report lies two folders below this one.
+        let above = link_cases::wrong_through(&site, ".gitdesktop").await;
+        link_cases::assert_all_right(&above);
+        link_cases::check(&[site]).await;
+    }
+
+    /// Windows opens `notes` for `notes.`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_report_folder_that_windows_cuts_is_judged_as_windows_opens_it() {
+        use crate::fsops::link_cases::{assert_all_right, link, slashed, Room};
+        let room = Room::empty();
+        let (repo, notes) = (room.base.join("repo"), room.base.join("repo/notes"));
+        let save =
+            || research_save_report(slashed(&repo), "notes.".into(), "a".into(), "new".into());
+        std::fs::create_dir(&notes).unwrap();
+        save().await.unwrap();
+        assert_eq!(std::fs::read(notes.join("a.md")).unwrap(), b"new");
+        std::fs::remove_dir_all(&notes).unwrap();
+        link(&notes, &room.base.join("repo-other"));
+        let answer = async { save().await.map(drop) };
+        assert_all_right(&room.wrong_refusal("notes.", "notes./a.md", answer).await);
     }
 }

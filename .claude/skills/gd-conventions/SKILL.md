@@ -3970,6 +3970,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`gd-resolve-*`, `gd-pr-resolve-*`, `gd-update-*`) none once a container has
   worked for that repository. A new hidden checkout takes its name from that
   module's list.
+- **The app's own writes don't follow a link out:** an ordinary write follows
+  one, and a folder that a container can write to may hold one. A file the app
+  writes into such a folder (a session's home) goes through
+  `fsops::write_owner_only`, which replaces the link. A repository file the app
+  writes itself (`.gitignore`, `.gitdesktop`, `.github`, a report) is checked
+  first with `fsops::refuse_linked_file`, or `refuse_linked_folder` where the
+  entry itself is removed or replaced, before anything is written, a folder
+  included, and off the async thread (`refuse_off_thread`). `git/conflict.rs`,
+  the discard of lines and the move to the recycle bin have stricter checks of
+  their own (`refuse_linked_path`, `linked_component`, `refuse_linked`), and
+  `replace_file_lines` has a check of its own and this one. A hooks folder
+  or an ignore file that a Git setting names goes through the same check with
+  its path as it stands, absolute or with a `..`: the check walks the path as the
+  system opens it, so never sort such a path into "ours" or "the user's" first.
+  A link that stays in the repository and out of its Git folder is fine, a link
+  that lies outside the working tree or in `.git` is the user's own, and what
+  can't be told in the working tree is refused or an error.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of
