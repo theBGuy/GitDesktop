@@ -7,8 +7,9 @@ use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
 use crate::forge::session::{classify_gh_failure, GhFailure};
-use crate::github::repo_meta::invalidate_repo_meta_after;
+use crate::forge::LandedWrite;
 use crate::github::runner::{run_gh, run_gh_input, run_gh_raw, GhOutput, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 
 #[derive(Serialize, Default)]
@@ -101,25 +102,24 @@ pub async fn gh_pages_enable(
             }
         })
     };
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/pages"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/pages"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -154,38 +154,40 @@ pub async fn gh_pages_update(
     if let Some(h) = https_enforced {
         body.insert("https_enforced".into(), json!(h));
     }
-    run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PUT",
-            &format!("repos/{slug}/pages"),
-            "--input",
-            "-",
-        ],
-        &Value::Object(body).to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PUT",
+                &format!("repos/{slug}/pages"),
+                "--input",
+                "-",
+            ],
+            &Value::Object(body).to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn gh_pages_disable(repo_path: String) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let result = run_gh(
-        Some(&repo_path),
-        &["api", "--method", "DELETE", &format!("repos/{slug}/pages")],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["api", "--method", "DELETE", &format!("repos/{slug}/pages")],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
