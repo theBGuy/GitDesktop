@@ -28470,13 +28470,14 @@ mod tests {
         ("ops.rs", "amend_commit_dates_core", &["commit"]),
         ("worktree.rs", "worktree_squash", &["commit"]),
         ("checkpoint.rs", "commit_all", &["commit"]),
-        ("repo.rs", "set_up_repo", &["commit"]),
+        ("repo.rs", "first_commit", &["commit"]),
     ];
     const HOOKS: &str = "runs the user's hooks, or writes a large tree";
     const QUIT: &str = "`--quit`, on `DEFAULT_TIMEOUT`, clears git's state and commits nothing";
     const HOOKLESS: &str = "GitDesktop's own commit of a session's turn, with every hook off";
     const ROLLBACK: &str = "reads and the first switch, then the funnel that undoes a pick";
-    const READS: &str = "the run on `DEFAULT_TIMEOUT` is a read or an `add`, no commit";
+    const READS: &str =
+        "the run on `DEFAULT_TIMEOUT` is a read, an `add` or an `update-index`, no commit";
 
     /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
     /// in its fn, so reads and merges that share the runner hold their places too.
@@ -28702,8 +28703,8 @@ mod tests {
         (
             "repo.rs",
             (
-                "set_up_repo",
-                "run_git_mutating",
+                "first_commit",
+                "run_git_raw_env",
                 None,
                 &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
             ),
