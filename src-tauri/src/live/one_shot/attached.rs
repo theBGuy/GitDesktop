@@ -205,12 +205,12 @@ fn clear(folder: &Path, held: &[String]) -> std::io::Result<bool> {
     Ok(left)
 }
 
-/// Always a copy: an agent that may edit can write in its folder, and a second name of the stored
-/// file would let it change what the page shows and a fork copies. Nothing is ever written into a
-/// file that is there, which an agent can have made a second name of another one.
+/// Always a new copy: an agent that may edit can write in its folder, so what is there can have been
+/// changed, and a second name of the stored file would let it change what the page shows and a fork
+/// copies. Nothing is ever written into a file that is there, which an agent can have made a second
+/// name of another one.
 fn put(from: &Path, to: &Path) -> std::io::Result<()> {
     match to.symlink_metadata() {
-        Ok(there) if there.len() == from.metadata()?.len() => return Ok(()),
         Ok(_) => remove_entry(to)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -627,8 +627,8 @@ mod tests {
         assert_eq!(shown.files(), want);
     }
 
-    /// An agent that may edit can write into its file, and at the same length it isn't copied
-    /// again.
+    /// An agent that may edit can write into its file, also without a change of its length. When the
+    /// file is due again, it goes out as it was sent.
     #[test]
     fn what_an_agent_does_to_its_file_never_reaches_the_stored_one() {
         let room = Room::new();
@@ -640,6 +640,9 @@ mod tests {
         std::io::Write::write_all(&mut own, b"changed").unwrap();
         drop(own);
         assert_eq!(std::fs::read(here).unwrap(), b"changedes");
+        assert_eq!(std::fs::read(&file).unwrap(), b"the bytes");
+        room.show(AgentKind::Claude, std::slice::from_ref(&file));
+        assert_eq!(std::fs::read(here).unwrap(), b"the bytes");
         assert_eq!(std::fs::read(file).unwrap(), b"the bytes");
     }
 

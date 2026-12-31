@@ -4350,7 +4350,7 @@ fn run_dir(container: bool, worktree_path: &str) -> &str {
 /// the worktree's git isolation is the hard guarantee. Multi-turn is
 /// deterministic: `--session-id <uuid>` then `--resume <uuid>`.
 #[allow(clippy::too_many_arguments)]
-fn copilot_session_args(
+pub(crate) fn copilot_session_args(
     model: &str,
     session_id: &str,
     resume: bool,
@@ -4409,6 +4409,12 @@ fn copilot_session_args(
         args.push(e.into());
     }
     args
+}
+
+/// Whether a session's turn of `kind` takes its prompt as an argument, so that the prompt counts
+/// toward the length of a command line. The others read theirs on standard input.
+pub(crate) fn prompt_is_an_argument(kind: AgentKind) -> bool {
+    kind == AgentKind::Copilot
 }
 
 /// App effort level → Codex `model_reasoning_effort` config value. "" / unknown =
@@ -23800,6 +23806,8 @@ mod session_core_tests {
         }
     }
 
+    const PROMPT: &str = "the turn's prompt";
+
     /// The arguments `kind`'s own builder gives a first turn in a container.
     fn in_a_container(kind: AgentKind, read_only: bool, temp: &Path) -> Vec<String> {
         let dir = run_dir(true, "unused");
@@ -23809,7 +23817,7 @@ mod session_core_tests {
             }
             AgentKind::Codex => codex_session_args("m", false, true, None, "", read_only, false),
             AgentKind::Copilot => {
-                copilot_session_args("m", "id", false, dir, "p", "", read_only, false, None)
+                copilot_session_args("m", "id", false, dir, PROMPT, "", read_only, false, None)
             }
             AgentKind::Opencode => opencode_session_args("m", "", false, "", read_only, false, dir),
             // It never runs in one, so these are its arguments here.
@@ -23822,6 +23830,54 @@ mod session_core_tests {
                 let run = crate::agy::agy_prepare_run(temp, access, worktree, probe).unwrap();
                 crate::agy::agy_args(&run, "m", None).unwrap()
             }
+        }
+    }
+
+    /// Each builder but Copilot's leaves the prompt to standard input, and `agent_session` hands it
+    /// to no other one.
+    #[test]
+    fn only_the_agent_whose_arguments_hold_the_prompt_is_said_to_take_it_there() {
+        const HANDED: &str = "the prompt in Copilot's arguments alone";
+        let temp = tempfile::tempdir().unwrap();
+        for kind in EVERY_KIND {
+            for read_only in [false, true] {
+                let args = in_a_container(kind, read_only, temp.path());
+                let holds = args.iter().any(|arg| arg.contains(PROMPT));
+                assert_eq!(holds, prompt_is_an_argument(kind), "{kind:?}: {args:?}");
+            }
+        }
+        let check = |scan: &Scan| {
+            let takes = |builder: &str| {
+                let calls = scan.calls(builder);
+                assert_eq!(calls.len(), 1, "{builder}");
+                let args = calls.expect_one().args();
+                let mut args = args.iter().map(|arg| arg.text());
+                args.any(|arg| arg.contains("prompt") && !arg.contains("system_prompt"))
+            };
+            first_failing(&[(
+                takes("copilot_session_args")
+                    && !takes("claude_session_args")
+                    && !takes("codex_session_args")
+                    && !takes("opencode_session_args"),
+                HANDED,
+            )])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for (call, at, with) in [
+            ("copilot_session_args", 4, "\"\""),
+            ("codex_session_args", 0, "&user_prompt"),
+            ("claude_session_args", 0, "&prompt"),
+            ("opencode_session_args", 0, "&prompt"),
+        ] {
+            let arg = scan
+                .calls(call)
+                .expect_one()
+                .arg(at)
+                .expect("argument")
+                .at();
+            flips(&check, &scan, &spliced(&open, arg, with), call, HANDED);
         }
     }
 
@@ -23900,17 +23956,24 @@ mod session_core_tests {
         }
     }
 
-    /// The flag asks the same function (`codex_session_args`), so the two can't come apart.
+    /// The flag asks the same function (`codex_session_args`) with the same values, so the two can't
+    /// come apart.
     #[test]
     fn a_containers_folder_is_mounted_as_its_run_is_held() {
         const ASKED: &str = "one answer, for this agent, place and level";
         const MOUNTED: &str = "the answer in the mount, ahead of the argv";
+        const FLAGGED: &str = "the same place and level for Codex's flag";
         const ASK: &str = "let held = is_held_by_the_mount(kind, container, read_only);";
         const MOUNT: &str = "let workspace = workspace.mounted_read_only(held);";
         let check = |scan: &Scan| {
             let lets = |code: &str| scan.nodes().kind(Kind::Local).filter(|at| at.is(code));
             let (asked, mount) = (lets(ASK), lets(MOUNT));
             let argv = scan.reach("build_run_args");
+            let flag = scan.calls("codex_session_args");
+            let given = |at: usize, code: &str| {
+                let arg = flag.first().and_then(|call| call.arg(at));
+                arg.is_some_and(|arg| arg.is(code))
+            };
             first_failing(&[
                 (
                     asked.len() == 1 && scan.calls("is_held_by_the_mount").len() == 1,
@@ -23925,6 +23988,10 @@ mod session_core_tests {
                             .is_some_and(|at| at.is(MOUNT))
                         && scan.ordered(&[&mount, &argv]),
                     MOUNTED,
+                ),
+                (
+                    flag.len() == 1 && given(2, "container") && given(5, "read_only"),
+                    FLAGGED,
                 ),
             ])
         };
@@ -23947,6 +24014,11 @@ mod session_core_tests {
         let both = text.replacen(ASK, "", 1).replacen(MOUNT, "", 1);
         let late = both.replacen(&argv, &format!("{argv}\n{ASK}\n{MOUNT}"), 1);
         flips(&check, &scan, &late, "mounted late", MOUNTED);
+        for (at, what) in [(2, "another place"), (5, "another level")] {
+            let call = scan.calls("codex_session_args").expect_one();
+            let arg = call.arg(at).expect("argument").at();
+            flips(&check, &scan, &spliced(&text, arg, "false"), what, FLAGGED);
+        }
     }
 
     /// The read-back's own arguments are `opencode2_compose`'s, which a test runs.

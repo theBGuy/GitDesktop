@@ -152,7 +152,8 @@ is. The page says what is missing when a container can't start, with a way to
 - It can't read a message while it works, so what you send waits for the next turn.
 - It can read the files you attached in its conversation, but it can't change them, and
   it sees nothing else of the folders they came from.
-- After going back or forking it starts from a summary of the conversation.
+- After going back or forking it starts from a summary of the conversation, without the
+  files you attached before. Attach one again if it's needed.
 - Settings, skills and commands it leaves for itself outside the session's folder are
   gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
 - When you switch it to Research or Plan it can only read, but Codex's commands can use

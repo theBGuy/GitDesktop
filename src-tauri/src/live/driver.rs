@@ -169,9 +169,8 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
-    /// The running turn's message is held back. `Hook` comes right before its `TurnDone`.
-    /// `Flagged` comes as soon as it is known, however the turn goes on from there, and once more
-    /// before that end.
+    /// The running turn's message is held back. Comes as soon as that is known, however the turn
+    /// goes on from there, and can come once more before its `TurnDone`.
     Withheld {
         why: Withheld,
     },

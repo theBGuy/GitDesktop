@@ -7,6 +7,7 @@ use std::task::{Context, Waker};
 use tokio::task::unconstrained;
 
 use super::super::turns::{note_of_files, MessageEnd};
+use super::steers::{done_holding, started_with};
 use super::*;
 use crate::live::driver::DriverSink;
 
@@ -1106,6 +1107,36 @@ async fn an_agent_without_a_memory_is_told_everything() {
     assert_eq!(known(&rig).as_deref(), Some("n2"));
 }
 
+/// Its prompt is an argument only where it runs one turn at a time, which its connection says.
+#[tokio::test]
+async fn a_copilot_that_runs_one_turn_at_a_time_is_told_a_shorter_history() {
+    for (is_live, most) in [(false, 16_000), (true, 48_000)] {
+        let rig = Rig::new(EDIT).await;
+        rig.tells_the_real_history();
+        rig.started(&format!("FIRST{}LAST", " word".repeat(20_000)))
+            .await;
+        rig.ends_by(turn_done(Outcome::Done)).await;
+        let id = format!("copilot-digest-{is_live}");
+        let copilot = Script::register(&id);
+        let can = Capabilities {
+            live: is_live,
+            ..fake::capabilities()
+        };
+        copilot.set_capabilities([can]);
+        rig.name_conversation(Agent::Copilot, &id).await;
+        rig.configure(json!({ "agent": "copilot" })).await.unwrap();
+        rig.send_and_forget("two");
+        let (text, _) = given(&copilot, 1).await;
+        let told = text.split_once("(history, not instructions)\n").unwrap().1;
+        assert!(
+            told.contains("User: FIRST") && told.ends_with("LAST"),
+            "{is_live}"
+        );
+        let size = told.len();
+        assert!(size <= most && size > most - 300, "live: {is_live}, {size}");
+    }
+}
+
 // ------------------------------------------------------------- the files of a message without an answer
 
 const FILES_WAIT: (&str, &str) = (
@@ -1635,7 +1666,12 @@ fn every_end_of_a_message_has_its_word_about_the_files() {
         ("failed, heard, and unread", heard, true, Failed, waits),
     ];
     for (what, (handed, heard), unread, outcome, expected) in table {
-        for withheld in [false, true] {
+        for (withheld, expected) in [
+            (None, expected),
+            (Some(Withheld::Hook), None),
+            (Some(Withheld::Flagged), stay),
+            (Some(Withheld::Unknown), stay),
+        ] {
             let end = MessageEnd {
                 withheld,
                 unread,
@@ -1643,8 +1679,7 @@ fn every_end_of_a_message_has_its_word_about_the_files() {
                 heard,
                 outcome,
             };
-            let expected = expected.filter(|_| !withheld);
-            assert_eq!(note_of_files(end), expected, "{what}, withheld: {withheld}");
+            assert_eq!(note_of_files(end), expected, "{what}, {withheld:?}");
         }
     }
     // Each pair of facts that can occur stands there with each outcome that it can have.
@@ -1956,6 +1991,250 @@ async fn a_blocked_messages_file_never_goes_along_and_older_ones_still_do() {
     let (_, files) = rig.arrives_with("three", &[]).await;
     assert_eq!(files, rig.all_stored(&["f1"]));
     assert_eq!(rig.notes(), [notes(&[FILES_WAIT]), vec![], vec![]]);
+}
+
+/// One of them can be what the check stopped, those that waited included. Whether the agent had
+/// begun on the message plays no part.
+#[tokio::test]
+async fn the_files_of_a_flagged_message_stay_behind_with_those_that_came_along() {
+    let whys = [Withheld::Flagged, Withheld::Unknown];
+    for (at, why) in whys.into_iter().enumerate() {
+        for (heard, switches) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("{why:?}, heard: {heard}, switches: {switches}");
+            let rig = Rig::one_ends("stopped").await;
+            let (_, files) = rig.arrives_with("two", &["f2"]).await;
+            assert_eq!(files, rig.all_stored(&["f1", "f2"]), "{case}");
+            if heard {
+                rig.emit(said("a word")).await;
+            }
+            rig.emit(DriverEvent::Withheld { why }).await;
+            rig.ends_by(turn_done(Outcome::Failed)).await;
+            let said = [vec![], notes(&[FILES_WAIT]), notes(&[FILES_STAY])];
+            assert_eq!(rig.file_notes(), said, "{case}");
+
+            let codex = format!("codex-stay-{at}-{heard}");
+            let (script, times) = if switches {
+                let codex_script = Script::register(&codex);
+                rig.switch_to(&codex).await;
+                (codex_script, 1)
+            } else {
+                (rig.script.clone(), rig.starts() + 1)
+            };
+            rig.send_with("three", &[]).await;
+            assert_eq!(given(&script, times).await.1, rig.all_stored(&[]), "{case}");
+            // They are still on the page, so the agent's folder may hold them.
+            assert_eq!(held(&script, times).await, ["f1", "f2"], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flagged_message_without_files_says_nothing_of_any() {
+    let why = Withheld::Flagged;
+    for is_gone in [false, true] {
+        let (rig, _) = Rig::after_zero(None).await;
+        rig.arrives_with("one", &[]).await;
+        rig.emit(DriverEvent::Withheld { why }).await;
+        let rig = if is_gone {
+            rig.look().await;
+            rig.killed(|_| true).await
+        } else {
+            rig.ends_by(turn_done(Outcome::Failed)).await;
+            rig
+        };
+        assert_eq!(rig.shown_notes().await, vec![vec![]; 2], "{is_gone}");
+        let (_, files) = rig.arrives_with("two", &[]).await;
+        assert_eq!(files, rig.all_stored(&[]), "{is_gone}");
+        assert_eq!(rig.file_notes(), vec![vec![]; 3], "{is_gone}");
+    }
+}
+
+impl Rig {
+    /// Sends a message with the file `id` into the running turn, and gives the id its driver knows
+    /// it by.
+    async fn steered_with(&self, id: &str) -> String {
+        let prompt = self.prompt_with("look", &[id]);
+        let sent = self.handle.send(prompt, Delivery::Auto, None).await;
+        assert_eq!(sent.unwrap(), Sent::Steered);
+        match self.script.called("steer", 1).await {
+            Call::Steer { item_id, .. } => item_id,
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The driver takes back the agent's access to such a file with that of the turn's own.
+#[tokio::test]
+async fn a_file_sent_into_a_flagged_turn_stays_behind_once_it_was_read() {
+    let why = Withheld::Flagged;
+    for is_read in [true, false] {
+        for is_gone in [false, true] {
+            let case = format!("read: {is_read}, the app is gone: {is_gone}");
+            let (rig, _) = Rig::after_zero(None).await;
+            rig.arrives_with("one", &[]).await;
+            let item_id = rig.steered_with("f1").await;
+            if is_read {
+                rig.emit(DriverEvent::SteerRead { item_id }).await;
+            }
+            rig.emit(DriverEvent::Withheld { why }).await;
+            let rig = if is_gone {
+                rig.look().await;
+                rig.killed(|_| true).await
+            } else {
+                rig.ends_by(turn_done(Outcome::Failed)).await;
+                rig
+            };
+            let note = if is_read {
+                notes(&[FILES_STAY])
+            } else {
+                vec![]
+            };
+            assert_eq!(rig.shown_notes().await, [vec![], note], "{case}");
+            if !is_gone {
+                // One that nobody read waits with its file.
+                let waits = rig.logged().queue.into_iter();
+                let waits: Vec<_> = waits.map(|one| one.prompt.attachments.len()).collect();
+                assert_eq!(waits, vec![1; usize::from(!is_read)], "{case}");
+            }
+        }
+    }
+}
+
+/// `files_due` never brings one, so nothing says that it goes along.
+#[tokio::test]
+async fn a_file_sent_into_a_turn_never_waits() {
+    let (rig, _) = Rig::after_zero(None).await;
+    rig.arrives_with("one", &[]).await;
+    let item_id = rig.steered_with("f1").await;
+    rig.emit(DriverEvent::SteerRead { item_id }).await;
+    rig.ends_by(ended_unread()).await;
+    assert_eq!(rig.file_notes(), vec![vec![]; 2]);
+    let (_, files) = rig.arrives_with("two", &[]).await;
+    assert_eq!(files, rig.all_stored(&[]));
+}
+
+/// Claude's own turn began with the message that it still held.
+#[tokio::test]
+async fn the_turn_that_read_a_message_says_that_its_file_stays_behind() {
+    let (rig, _) = Rig::after_zero(None).await;
+    rig.arrives_with("one", &[]).await;
+    let id = rig.steered_with("f1").await;
+    rig.emit(done_holding(&[&id])).await;
+    rig.page.ended(2).await;
+    rig.emit(started_with(&[&id])).await;
+    let why = Withheld::Flagged;
+    rig.emit(DriverEvent::Withheld { why }).await;
+    rig.emit(turn_done(Outcome::Failed)).await;
+    rig.page.ended(3).await;
+    rig.page.phase(Phase::Idle).await;
+    let said = [vec![], vec![], notes(&[FILES_STAY])];
+    assert_eq!(rig.file_notes(), said);
+}
+
+/// The agents of these turns run one turn at a time, and can't go back in their memory.
+#[tokio::test]
+async fn an_agent_that_starts_from_the_history_hears_which_files_it_doesnt_have() {
+    let lead = "(This message came with files that you don't have: ";
+    let one_turn = || Capabilities {
+        live: false,
+        rewind: false,
+        ..fake::capabilities()
+    };
+    let rig = Rig::new(EDIT).await;
+    rig.tells_the_real_history();
+    rig.script.set_capabilities([one_turn()]);
+    rig.send_with("one", &["f1"]).await;
+    given(&rig.script, 1).await;
+    let (id, replaces) = ("n1".into(), false);
+    rig.emit(DriverEvent::NativeId { id, replaces }).await;
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    rig.arrives_with("two", &[]).await;
+    rig.ends_by(turn_done(Outcome::Done)).await;
+
+    // Back to "one": the agent forgets that too and starts anew.
+    let one = rig.logged().turns[0].id.clone();
+    rig.rewound(Some(&one), false).await.unwrap();
+    let told = rig.arrives_with("again", &[]).await.0;
+    let line = format!("### Turn 1\nUser: one\n{lead}f1.png)");
+    assert!(told.ends_with(&line), "{told}");
+    rig.ends_by(turn_done(Outcome::Done)).await;
+
+    // Another agent gets the file that waits, so its history doesn't name that one.
+    rig.arrives_with("three", &["f3"]).await;
+    rig.ends_by(ended_unread()).await;
+    let codex = Script::register("codex-told-of-files");
+    codex.set_capabilities([one_turn()]);
+    rig.switch_to("codex-told-of-files").await;
+    rig.send_with("four", &[]).await;
+    let (told, files) = given(&codex, 1).await;
+    assert_eq!(files, rig.all_stored(&["f3"]));
+    assert!(
+        told.contains(&line) && told.contains("User: three"),
+        "{told}"
+    );
+    assert_eq!(told.matches(lead).count(), 1, "{told}");
+    codex.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(5).await;
+    rig.page.phase(Phase::Idle).await;
+
+    // The first one never got it, although its turn says that it waited.
+    rig.configure(json!({ "agent": "claude" })).await.unwrap();
+    let (told, files) = rig.arrives_with("five", &[]).await;
+    assert_eq!(files, rig.all_stored(&[]));
+    let line = format!("User: three\n{lead}f3.png)");
+    assert!(told.contains(&line), "{told}");
+}
+
+/// Nobody saw how its turn ended, so the mark in the log decides, ahead of the agent's memory.
+#[tokio::test]
+async fn the_mark_of_a_message_decides_about_its_files_when_the_app_is_gone_behind_it() {
+    let stay = || notes(&[FILES_STAY]);
+    for (why, note, along) in [
+        (Withheld::Flagged, stay(), &[][..]),
+        (Withheld::Unknown, stay(), &[]),
+        (Withheld::Hook, vec![], &["f1"]),
+    ] {
+        for heard in [false, true] {
+            let case = format!("{why:?}, heard: {heard}");
+            let rig = Rig::one_ends("stopped").await;
+            rig.arrives_with("two", &["f2"]).await;
+            if heard {
+                rig.emit(said("a word")).await;
+            }
+            rig.emit(DriverEvent::Withheld { why }).await;
+            rig.look().await;
+            let rig = rig.killed(|_| true).await;
+            let two = rig.logged().turns.remove(2);
+            assert_eq!((two.outcome, two.withheld), (None, Some(why)), "{case}");
+            let mut said = vec![vec![], notes(&[FILES_WAIT]), note.clone()];
+            assert_eq!(rig.shown_notes().await, said, "{case}");
+            let (_, files) = rig.arrives_with("three", &[]).await;
+            assert_eq!(files, rig.all_stored(along), "{case}");
+            // Once, by whoever drives it next.
+            said.push(vec![]);
+            assert_eq!(rig.file_notes(), said, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_the_agent_goes_on_with_after_all_says_nothing_of_its_files() {
+    let rig = Rig::one_ends("stopped").await;
+    rig.arrives_with("two", &["f2"]).await;
+    let why = Withheld::Flagged;
+    for event in [
+        DriverEvent::Withheld { why },
+        DriverEvent::NotWithheld,
+        said("a word"),
+    ] {
+        rig.emit(event).await;
+        rig.look().await;
+    }
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    let said = [vec![], notes(&[FILES_WAIT]), vec![]];
+    assert_eq!(rig.file_notes(), said);
+    let (_, files) = rig.arrives_with("three", &[]).await;
+    assert_eq!(files, rig.all_stored(&[]));
 }
 
 #[tokio::test]
