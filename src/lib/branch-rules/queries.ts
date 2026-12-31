@@ -1,17 +1,18 @@
 import {
   type QueryClient,
-  replaceEqualDeep,
+  type QueryState,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import { useMutation } from "@/lib/started-mutation";
-import { isFirstRead, rereadWhileUnread } from "@/lib/unread-store";
+import { isFirstRead, isUnread, rereadWhileUnread } from "@/lib/unread-store";
 import { mergeBranchRules } from "./match";
 import {
   comparableRules,
   loadBranchRules,
   loadSharedBranchRules,
+  type SharedBranchRules,
   saveBranchRules,
   saveSharedBranchRules,
 } from "./store";
@@ -52,8 +53,10 @@ interface RulesPatch {
   key: readonly unknown[];
   /** The rules a rollback restores. One object for all saves of a key that overlap:
    *  a waiting save's cached rules are another save's patch, which may be refused. */
-  baseline: { rules: BranchRulesConfig | undefined };
+  baseline: { rules: SharedBranchRules | undefined };
   optimistic: BranchRulesConfig | undefined;
+  /** The save has answered, though it still counts as running while it settles. */
+  settled?: boolean;
 }
 
 /** The baseline of the saves of `key` still in flight, else a new one. Rules that
@@ -75,7 +78,8 @@ function sharedBaseline(
   return baseline;
 }
 
-/** Patches `key` to `config`, returning what a failed save's rollback needs. */
+/** Patches `key` to `config`, returning what a failed save's rollback needs. What the
+ *  last read said about the file stays: the draft's copy of it may be older. */
 async function patchRules(
   queryClient: QueryClient,
   key: readonly unknown[],
@@ -83,7 +87,8 @@ async function patchRules(
 ): Promise<RulesPatch> {
   await queryClient.cancelQueries({ queryKey: key });
   const baseline = sharedBaseline(queryClient, key);
-  queryClient.setQueryData<BranchRulesConfig>(key, config);
+  const invalid = queryClient.getQueryData<SharedBranchRules>(key)?.invalid;
+  queryClient.setQueryData<SharedBranchRules>(key, { ...config, invalid });
   return {
     key,
     baseline,
@@ -97,9 +102,10 @@ function rollBackRules(queryClient: QueryClient, ctx: RulesPatch | undefined) {
     queryClient.setQueryData(ctx.key, ctx.baseline.rules);
 }
 
-/** A landed save's rules are what a later one that is refused falls back to. */
+/** A landed save's rules are what a later one that is refused falls back to. Its file
+ *  held nothing invalid, or it would have been refused itself. */
 function landRules(ctx: RulesPatch, config: BranchRulesConfig) {
-  ctx.baseline.rules = config;
+  ctx.baseline.rules = { ...config, invalid: undefined };
 }
 
 /** A save's mutation key: its cache key under "save", so a settle can count the
@@ -114,15 +120,12 @@ function saveQueued(queryClient: QueryClient, key: readonly unknown[]) {
 }
 
 /** Reads the shared file again, for a dialog that comes to show it: a pull or a
- *  checkout changes the file without a word to its query. Not under a running save,
- *  whose patch the old file would replace; that save's settle reads it again. */
+ *  checkout changes the file without a word to its query. */
 export function rereadSharedBranchRules(
   queryClient: QueryClient,
   repo: string,
 ) {
-  const queryKey = sharedBranchRulesKey(repo);
-  if (queryClient.isMutating({ mutationKey: saveKey(queryKey) }) > 0) return;
-  void queryClient.invalidateQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey: sharedBranchRulesKey(repo) });
 }
 
 export function useSaveBranchRules(repo: string) {
@@ -147,23 +150,54 @@ export function useSaveBranchRules(repo: string) {
 
 // ── Shared scope (committed `.gitdesktop/branch-rules.json`) ─────────────────
 
-/** Keeps the cached rules when a re-read brings the same ones: a protection written
- *  by hand has no id, and the new one each read mints would remount its row. */
-function shareRules(old: unknown, next: unknown) {
-  const before = old as BranchRulesConfig | undefined;
-  return before &&
-    comparableRules(before) === comparableRules(next as BranchRulesConfig)
-    ? before
-    : replaceEqualDeep(before, next);
+/** The rules in the cache while a save of them runs, whoever asks: the old file would
+ *  replace the save's patch, and with it a protection that is about to be written. The
+ *  last save's settle reads the file. */
+function rulesBeingSaved(queryClient: QueryClient, repo: string) {
+  const queryKey = sharedBranchRulesKey(repo);
+  const runs = queryClient
+    .getMutationCache()
+    .findAll({ mutationKey: saveKey(queryKey), status: "pending" })
+    .some((save) => !(save.state.context as RulesPatch | undefined)?.settled);
+  return runs ? queryClient.getQueryData<SharedBranchRules>(queryKey) : null;
+}
+
+const SECOND_LOOK_MS = 500;
+
+/** Whether the file held rules or a broken value at the last try, or couldn't be read
+ *  then. That can be a try of the same read, which starts again by itself. */
+function heldSomething(state: QueryState<SharedBranchRules>) {
+  const { data, status, fetchFailureCount } = state;
+  if (status === "error" || fetchFailureCount > 0 || isUnread(state))
+    return true;
+  return (
+    data !== undefined &&
+    (data.invalid !== undefined ||
+      comparableRules(data) !== comparableRules(EMPTY_BRANCH_RULES))
+  );
+}
+
+/** The file's rules. One that held something, and is missing or blank now, is looked at
+ *  twice: editors and Git empty or remove a file before they write it, and "no rules"
+ *  would end the re-reads that wait for a repair. */
+async function readSharedBranchRules(client: QueryClient, repo: string) {
+  const rules = await loadSharedBranchRules(repo);
+  const last = client.getQueryState<SharedBranchRules>(
+    sharedBranchRulesKey(repo),
+  );
+  if (rules !== EMPTY_BRANCH_RULES || !last || !heldSomething(last))
+    return rules;
+  await new Promise((resolve) => setTimeout(resolve, SECOND_LOOK_MS));
+  return loadSharedBranchRules(repo);
 }
 
 export function sharedBranchRulesOptions(repo: string) {
   return {
     queryKey: sharedBranchRulesKey(repo),
-    queryFn: () => loadSharedBranchRules(repo),
-    structuralSharing: shareRules,
-    // The file can change out from under us (pull, branch switch), so let it
-    // refetch on focus rather than caching forever.
+    queryFn: ({ client }: { client: QueryClient }) =>
+      rulesBeingSaved(client, repo) ?? readSharedBranchRules(client, repo),
+    // The file can change out from under us (pull, branch switch), so the next reader
+    // that mounts reads it again rather than caching it forever.
     staleTime: 30_000,
     // Local read — see branchRulesOptions: "online" mode would park it offline.
     networkMode: "always" as const,
@@ -171,9 +205,18 @@ export function sharedBranchRulesOptions(repo: string) {
   };
 }
 
-/** This checkout's shared rules; the read is {@link sharedBranchRulesOptions}. */
+/** This checkout's shared rules; the read is {@link sharedBranchRulesOptions}. A file
+ *  with a value that isn't valid is read again like one that can't be read, so that a
+ *  repair counts without a visit to the dialog. */
 export function useSharedBranchRules(repo: string) {
-  return useQuery({ ...sharedBranchRulesOptions(repo), ...rereadWhileUnread });
+  return useQuery({
+    ...sharedBranchRulesOptions(repo),
+    ...rereadWhileUnread,
+    refetchInterval: ({ state }) =>
+      rereadWhileUnread.refetchInterval({
+        state: state.data?.invalid ? { status: "error" } : state,
+      }),
+  });
 }
 
 /** A shared save: the new rules, and the rules on screen they were edited from. */
@@ -202,10 +245,12 @@ export function useSaveSharedBranchRules(repo: string) {
     onError: (_e, _save, ctx) => rollBackRules(queryClient, ctx),
     // This checkout's key only, unlike the personal save: the file lives in each
     // working tree, so no other checkout's read changed.
-    onSettled: (_d, _e, _save, ctx) =>
-      ctx &&
-      !saveQueued(queryClient, ctx.key) &&
-      queryClient.invalidateQueries({ queryKey: ctx.key }),
+    onSettled: (_d, _e, _save, ctx) => {
+      if (!ctx) return;
+      ctx.settled = true;
+      if (!saveQueued(queryClient, ctx.key))
+        return queryClient.invalidateQueries({ queryKey: ctx.key });
+    },
   });
 }
 

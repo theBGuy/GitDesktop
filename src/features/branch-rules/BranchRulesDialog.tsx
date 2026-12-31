@@ -28,7 +28,10 @@ import {
   useSaveSharedBranchRules,
   useSharedBranchRules,
 } from "@/lib/branch-rules/queries";
-import { SharedBranchRulesError } from "@/lib/branch-rules/store";
+import {
+  type SharedBranchRules,
+  SharedBranchRulesError,
+} from "@/lib/branch-rules/store";
 import {
   ALL_MERGE_METHODS,
   type BranchRulesConfig,
@@ -46,6 +49,10 @@ import { toastComposedError, toastError } from "@/lib/toast";
 import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
+
+/** The rules as text, without what a read said about their file. */
+const rulesText = (rules: SharedBranchRules | undefined) =>
+  JSON.stringify({ ...rules, invalid: undefined });
 
 export function BranchRulesDialog({
   repoPath,
@@ -92,7 +99,12 @@ export function BranchRulesDialog({
   // Rules read before that may no longer be the file's, so of a form over them only
   // one that somebody edited still shows, under the message.
   const unread = readFailed && (isUnread(active) || draft === shown);
-  const { hostRef, retryRef } = useRetryFocusRescue(open && readFailed);
+  const invalid = scope === "shared" ? shared.data?.invalid : undefined;
+  const notice = readFailed
+    ? "Couldn't load branch rules."
+    : invalid &&
+      `Fix .gitdesktop/branch-rules.json before you save here: ${invalid}.`;
+  const { hostRef, retryRef } = useRetryFocusRescue(open && Boolean(notice));
   const saving = scope === "shared" ? saveShared : savePersonal;
 
   const queryClient = useQueryClient();
@@ -145,7 +157,7 @@ export function BranchRulesDialog({
     return { stillThere, stillShown };
   }
 
-  const dirty = JSON.stringify(draft) !== JSON.stringify(active.data ?? null);
+  const dirty = rulesText(draft) !== rulesText(active.data);
 
   function setNaming(patch: Partial<BranchRulesConfig["naming"]>) {
     setDraft((d) => ({ ...d, naming: { ...d.naming, ...patch } }));
@@ -260,9 +272,19 @@ export function BranchRulesDialog({
         return;
       }
       setDraft((d) => {
-        const byPattern = new Map(d.protections.map((p) => [p.pattern, p]));
-        for (const m of mapped) byPattern.set(m.pattern, m);
-        return { ...d, protections: [...byPattern.values()] };
+        const found = new Map(mapped.map((m) => [m.pattern, m]));
+        const old = new Set(d.protections.map((p) => p.pattern));
+        return {
+          ...d,
+          protections: [
+            // Under the old rule's id, so the save keeps what else the file says there.
+            ...d.protections.map((p) => ({
+              ...(found.get(p.pattern) ?? p),
+              id: p.id,
+            })),
+            ...[...found.values()].filter((m) => !old.has(m.pattern)),
+          ],
+        };
       });
       toast.success(
         `Imported ${mapped.length} rule${mapped.length === 1 ? "" : "s"} from GitHub — review and save`,
@@ -379,9 +401,9 @@ export function BranchRulesDialog({
             </p>
           </div>
 
-          {readFailed ? (
+          {notice ? (
             <LoadFailed
-              message="Couldn't load branch rules."
+              message={notice}
               onRetry={() => void active.refetch()}
               retryRef={retryRef}
             />
