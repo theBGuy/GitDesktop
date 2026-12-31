@@ -60,7 +60,9 @@ const IMAGE_MIME: Record<string, string> = {
 export function imageMime(filePath: string): string | null {
   const dot = filePath.lastIndexOf(".");
   if (dot === -1) return null;
-  return IMAGE_MIME[filePath.slice(dot + 1).toLowerCase()] ?? null;
+  const ext = filePath.slice(dot + 1).toLowerCase();
+  // Own entries only: "a.constructor" must not read an inherited member.
+  return Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : null;
 }
 
 /** Where to read each side of an image diff: a rev, or null = working tree. */

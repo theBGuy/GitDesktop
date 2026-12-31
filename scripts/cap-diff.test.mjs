@@ -10,9 +10,12 @@ import {
   capDiffText,
   DIFF_LINE_CAP,
   HIGHLIGHT_MAX_LINES,
+  hasLineLongerThan,
   highlightCostLength,
   realLineCount,
   STAGING_DIFF_LINE_CAP,
+  shortenLine,
+  shortenLongLines,
   stagingContentMaxLines,
 } from "../src/features/diff/cap-diff.ts";
 import { parseHunks } from "../src/lib/git/hunks.ts";
@@ -210,4 +213,64 @@ test("highlightCostLength counts both whole files in content mode", () => {
     700,
   );
   assert.equal(highlightCostLength(10, { old: null, new: "b".repeat(30) }), 30);
+});
+
+test("shortenLine cuts only past the cap and counts what it left out", () => {
+  assert.deepEqual(shortenLine("", 4), { text: "", hidden: 0 });
+  assert.deepEqual(shortenLine("abcd", 4), { text: "abcd", hidden: 0 });
+  assert.deepEqual(shortenLine("abcde", 4), { text: "abcd", hidden: 1 });
+});
+
+test("shortenLine never leaves half an emoji at the cut", () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  // Across the cut: the whole emoji goes, and both its units count.
+  assert.deepEqual(shortenLine(`abc${emoji}d`, 4), { text: "abc", hidden: 3 });
+  // Ending at the cut: it stays whole.
+  assert.deepEqual(shortenLine(`ab${emoji}d`, 4), {
+    text: `ab${emoji}`,
+    hidden: 1,
+  });
+});
+
+test("shortenLongLines cuts each long line and keeps the line count", () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  assert.deepEqual(shortenLongLines(`+ab\n+abcd\n+ab${emoji}\n`, 4), {
+    text: "+ab\n+abc\n+ab\n",
+    shortened: 2,
+  });
+  assert.deepEqual(shortenLongLines("+ab\n", 4), {
+    text: "+ab\n",
+    shortened: 0,
+  });
+});
+
+test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {
+  const at = "a".repeat(4000);
+  const rows = [
+    ["", false],
+    ["\n", false],
+    ["\r\n", false],
+    [at, false],
+    [`${at}a`, true],
+    [`${at}\n`, false],
+    [`${at}a\n`, true],
+    [`${at}\r\n`, false],
+    [`${at}a\r\n`, true],
+    [`b\r\n${at}\r\nb`, false],
+    [`b\r\n${at}a\r\nb`, true],
+    // No final newline.
+    [`b\r\n${at}`, false],
+    [`b\r\n${at}a`, true],
+    // A lone CR counts: at the end, in the middle, and one more before a CRLF.
+    [`${at}\r`, true],
+    [`${at.slice(1)}\rb\n`, true],
+    [`${at}\r\r\n`, true],
+  ];
+  for (const [text, longer] of rows)
+    assert.equal(
+      hasLineLongerThan(text, 4000),
+      longer,
+      JSON.stringify(text).replace(at, "<4000>"),
+    );
+  assert.equal(hasLineLongerThan("\r\n", 0), false);
 });

@@ -24,6 +24,7 @@ import { ButtonGroup } from "@/components/ui/button-group";
 import { Spinner } from "@/components/ui/spinner";
 import { GitDiffView } from "@/features/diff/DiffSurfaceLazy";
 import { HighlightedCode } from "@/features/diff/HighlightedCode";
+import { HIGHLIGHT_MAX_CHARS_HLJS } from "@/features/diff/highlight-budget";
 import { SPLIT_MIN_CONTAINER_PX } from "@/features/diff/split-threshold";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { CONFLICT_HOSTED_BODY_CLASS } from "@/features/pulls/conflict-layout";
@@ -646,6 +647,7 @@ export function ConflictResolveView({
     { key: "theirs", label: "Theirs", body: sides?.theirs ?? null },
     { key: "base", label: "Base", body: sides?.base ?? null },
   ];
+  const shownBody = sideViews.find((v) => v.key === view)?.body ?? "";
 
   return (
     <div
@@ -773,7 +775,9 @@ export function ConflictResolveView({
           ) : (
             <HighlightedCode
               path={path}
-              content={sideViews.find((v) => v.key === view)?.body ?? ""}
+              content={shownBody}
+              // Plain past the diff viewer's whole-buffer hljs budget.
+              plain={shownBody.length > HIGHLIGHT_MAX_CHARS_HLJS}
             />
           )
         ) : (

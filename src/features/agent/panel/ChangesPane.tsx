@@ -1122,7 +1122,7 @@ function RangePane({
                       <RangeFileSlot
                         view={dir === folder ? view : source}
                         source={source}
-                        frozen={frozen?.texts[slot.file]}
+                        frozen={frozen && heldText(frozen, slot.file)}
                         path={slot.file}
                         oldPath={oldPathOf(list, slot.file)}
                         onRead={(diff) => {
@@ -1240,6 +1240,11 @@ function ReportLines({
  *  counts tell whether it changed. */
 const hasText = (patch: string) => /^(?:index |@@ )/m.test(patch);
 
+/** The text a frozen view holds of `path`. Own entries only: a file named
+ *  "constructor" must not read an inherited member. */
+const heldText = ({ texts }: FrozenView, path: string) =>
+  Object.hasOwn(texts, path) ? texts[path] : undefined;
+
 /** Says that the frozen view is behind, and lets it go on. */
 function NewerChanges({
   frozen,
@@ -1259,7 +1264,7 @@ function NewerChanges({
   path: string | null;
   onShow: () => void;
 }) {
-  const text = path === null ? undefined : frozen.texts[path];
+  const text = path === null ? undefined : heldText(frozen, path);
   const { dir, from, to } = newest.kind === "range" ? newest : frozen.view;
   const isListed = files?.some((file) => file.path === path) ?? false;
   // The slot's own read polls; this one only looks at its answer.
