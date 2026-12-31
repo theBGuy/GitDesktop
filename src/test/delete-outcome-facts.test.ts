@@ -113,6 +113,23 @@ describe("removeWorktree's outcome facts", () => {
     ]);
   });
 
+  it("sends the worktree the user was shown only when it is given", async () => {
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      branchCleanup: "notRequested",
+      branchTip: null,
+      branchKeptLocal: null,
+      branchUpstream: null,
+      tipMoved: null,
+    });
+    const shown = { branch: "my/feat", head: TIP };
+    await removeWorktree(REPO, "C:/wt", null, true, undefined, false, shown);
+    const args = { repoPath: REPO, path: "C:/wt", branch: null, force: true };
+    expect(vi.mocked(invoke).mock.calls).toStrictEqual([
+      ["git_worktree_remove", { ...args, shown }],
+    ]);
+  });
+
   it("carries no mark for a branch it spared", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       branchCleanup: "sparedMoved",

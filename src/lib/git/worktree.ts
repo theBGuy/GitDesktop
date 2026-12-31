@@ -118,14 +118,24 @@ export interface WorktreeRemoveOutcome {
   tipMoved: { expected: string; actual: string } | null;
 }
 
+/** The worktree a user saw when they chose to remove it: `branch` is "" for a detached
+ *  one, which `head` then tells apart. Mirrors `ShownWorktree` in
+ *  `src-tauri/src/git/worktree.rs`. */
+export interface ShownWorktree {
+  branch: string;
+  head: string;
+}
+
 /** Removes a session worktree and (when given) deletes its branch, unless the
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
  *  string, so a caller without a pin sends no `expectedBranchTip`. `secondTry`
- *  finishes a removal whose first try a file in use stopped: the backend then asks
- *  nothing over what is left of an unlisted folder. The deleted branch's Keep local
- *  mark is normalized like a plain delete's. */
+ *  finishes a removal whose first try a file in use stopped: over an unlisted folder
+ *  the backend then asks only when something is there that the first try didn't leave.
+ *  With `shown`, another worktree that is at `path` by now stays, forced or not, and the
+ *  call rejects with `invalidArgument`. The deleted branch's Keep local mark is
+ *  normalized like a plain delete's. */
 export const removeWorktree = async (
   repoPath: string,
   path: string,
@@ -133,6 +143,7 @@ export const removeWorktree = async (
   force: boolean,
   expectedBranchTip?: string | null,
   secondTry = false,
+  shown?: ShownWorktree,
 ): Promise<WorktreeRemoveOutcome> => {
   const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
     repoPath,
@@ -141,6 +152,7 @@ export const removeWorktree = async (
     force,
     ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
     ...(secondTry ? { secondTry } : {}),
+    ...(shown ? { shown } : {}),
   });
   const facts = deleteFactsOf({
     keptLocal: out.branchKeptLocal,

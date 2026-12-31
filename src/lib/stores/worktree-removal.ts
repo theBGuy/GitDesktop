@@ -33,6 +33,7 @@ import {
   listWorktrees,
   pruneWorktrees,
   removeWorktree,
+  type ShownWorktree,
   touchPromoteWindow,
   type UserWorktree,
   type WorktreeRemoveOutcome,
@@ -97,6 +98,8 @@ interface WorktreeRemovalState {
     name: string;
     /** The removed worktree's branch; see {@link WorktreeRemoval.branch}. */
     branch: string | null;
+    /** The commit it was on when the user chose it; see {@link ShownWorktree}. */
+    head: string;
     /** Archive `branch` when the removal succeeds. */
     archiveWhenDone: boolean;
     force: boolean;
@@ -249,6 +252,7 @@ export const useWorktreeRemovalStore = create<WorktreeRemovalState>()(
       path,
       name,
       branch,
+      head,
       archiveWhenDone,
       force,
     }) => {
@@ -259,7 +263,8 @@ export const useWorktreeRemovalStore = create<WorktreeRemovalState>()(
       if (promotingWorktrees.has(normPath(path)))
         return WORKTREE_PROMOTING_MESSAGE;
       markRemoval({ repoPath, path, name, branch, archiveWhenDone });
-      void run({ repoPath, path, force, branch, archiveWhenDone });
+      const shown = { branch: branch ?? "", head };
+      void run({ repoPath, path, force, shown, branch, archiveWhenDone });
       return null;
     },
 
@@ -522,12 +527,14 @@ async function run({
   repoPath,
   path,
   force,
+  shown,
   branch,
   archiveWhenDone,
 }: {
   repoPath: string;
   path: string;
   force: boolean;
+  shown: ShownWorktree;
   branch: string | null;
   archiveWhenDone: boolean;
 }) {
@@ -553,7 +560,17 @@ async function run({
     try {
       // branch=null: removing a worktree leaves its branch intact (deleting a
       // user's branch is a separate, more destructive action).
-      await removeWorktree(repoPath, path, null, force);
+      // The backend first checks that the worktree there is still the one the user
+      // chose: git deletes a clean one's ignored files, and with force asks nothing.
+      await removeWorktree(
+        repoPath,
+        path,
+        null,
+        force,
+        undefined,
+        false,
+        shown,
+      );
       await release.forget();
       // Best-effort cleanup; a clean remove already drops its own admin entry.
       await pruneWorktrees(repoPath).catch(() => undefined);
@@ -633,7 +650,8 @@ async function removeWorktreeFreeingBranch(
   } catch (e) {
     // Every `invalidArgument` rethrows: the remove path raises that kind only for
     // its own checks (a malformed or branchless pin, another worktree inside the
-    // folder, another checkout in its place), which a retry repeats.
+    // folder, another checkout or a bare repository in its place), which a retry
+    // repeats.
     // git's Windows "Invalid argument" delete failure is a transient folder hold
     // that arrives as kind `git`, so the message match below still retries it.
     if (isAppError(e) && e.kind === "invalidArgument") throw e;
@@ -641,8 +659,9 @@ async function removeWorktreeFreeingBranch(
     if (/close any program|in use|being used|invalid argument/i.test(msg)) {
       await new Promise((resolve) => setTimeout(resolve, 300));
       // The delete's own failure ends in this advice, after the backend's look at the
-      // folder's files. A container session's folder can end in it before that look,
-      // but its second try meets git's own check. Any other failure gets the look.
+      // folder's files. Its second try goes on unasked only over what that delete
+      // left; otherwise it refuses in git's words for uncommitted files, as any try
+      // over a folder with files that git doesn't list.
       const wasDeleting =
         /close any program using that folder.* and try again[.]$/i.test(msg);
       return await forgetIfRemoved(
@@ -653,6 +672,25 @@ async function removeWorktreeFreeingBranch(
   } finally {
     release.done();
   }
+}
+
+/** Why a promote of `branch` can't remove the worktree at `path` by now, in the words
+ *  of the backend's `refuse_another`: another one is there. Null when it is the same,
+ *  or git lists none. Rejects when the list can't be read. */
+async function anotherWorktreeRefusal(
+  mainPath: string,
+  path: string,
+  branch: string,
+): Promise<AppError | null> {
+  const worktrees = await listUserWorktrees(mainPath, { prune: false });
+  const target = normPath(path);
+  const entry = worktrees.find((w) => normPath(w.path) === target);
+  if (!entry || entry.branch === branch) return null;
+  const now = entry.branch || `commit ${entry.head.slice(0, 7)}`;
+  return {
+    kind: "invalidArgument",
+    message: `Nothing was removed: the worktree at ${path} is on ${now} now, and you chose the one on ${branch}.`,
+  };
 }
 
 /**
@@ -721,6 +759,14 @@ async function runPromote(
     // fire time, and a certain one answers in its own words, stopping nothing.
     const refusal = await certainRemoveRefusal(mainPath, worktreePath);
     if (refusal) throw refusal;
+    // Asked here, not by `shown`: the removal's second try goes by the list of files
+    // that only a plain first try leaves.
+    const another = await anotherWorktreeRefusal(
+      mainPath,
+      worktreePath,
+      branch,
+    );
+    if (another) throw another;
     await removeWorktreeFreeingBranch(mainPath, worktreePath, null);
     removed = true;
     // The removal can run for minutes; restart the window's expiry so the

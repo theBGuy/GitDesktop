@@ -1972,10 +1972,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   registered worktree (an unreadable list counts as one); for a path git doesn't
   list, or lists only as prunable, `remove_worktree`'s fallback deletes the
   folder itself once git refuses, unless the folder holds a checkout of its own
-  (`holds_checkout`): then it refuses too. So does a plain unforced call while
-  the unlisted folder holds files. Not the second try (`secondTry`) after a
-  delete that a file in use stopped, nor a session's own removal (`Answered`),
-  which looks at the files itself. A forced removal always releases
+  or is a bare repository (`holds_checkout`): then it refuses too. So does an
+  unforced call while the unlisted folder holds files. The second try
+  (`secondTry`) after a delete that a file in use stopped goes on unasked only
+  while all in the folder is what that delete left (`keep_left_entries`). A
+  session's own removal (`Answered`) looks at the files itself. The dialog's
+  Remove and Force send the worktree it showed (`shown`), and another one that
+  git lists at that path by then stays. A forced removal always releases
   first, except over another worktree, forced or not: for a worktree
   `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
   elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
@@ -3976,6 +3979,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
   scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
   link as one.
+- **Git runs in a folder of our own only once it is proven ours:** a user can put
+  a checkout, or a link to one, where the app keeps its own. The proof for the
+  review folder (git/compare.rs) is `REVIEW_MARK`, the file that the app puts in
+  git's record of it before it fills the folder; no mark, or an error, is no yes.
+  `is_own_review_checkout` asks before git writes in it, `may_rebuild_review_at`
+  before a rebuild deletes anything, and a no there gives the review a temporary
+  checkout.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,

@@ -6150,23 +6150,27 @@ async fn has_no_usable_git(worktree_path: &str) -> AppResult<bool> {
 }
 
 /// Deletes a leaf that lost its `.git`, which git doesn't remove; when git doesn't list it either,
-/// no sweep finds it again. Any other may hold a resolution that was never committed, and one
-/// with another worktree in it stays too. The caller has checked that the path is a minted one.
+/// no sweep finds it again. Any other may hold a resolution that was never committed. One with
+/// another worktree in it stays too, and so does a bare repository, which has no `.git` to lose.
+/// The caller has checked that the path is a minted one.
 async fn delete_lost_leaf(repo_path: &str, worktree_path: &str) {
     if !has_lost_its_git(worktree_path) {
         return;
     }
     let nested = crate::git::nested_worktree::refuse_nested(repo_path, worktree_path);
-    if Box::pin(nested).await.is_ok() && has_lost_its_git(worktree_path) {
-        let leaf = std::path::PathBuf::from(worktree_path);
+    let leaf = std::path::PathBuf::from(worktree_path);
+    if Box::pin(nested).await.is_ok()
+        && has_lost_its_git(worktree_path)
+        && !crate::git::worktree::holds_checkout(&leaf)
+    {
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(leaf)).await;
     }
 }
 
 /// Deletes a leaf that git doesn't list. An `Err` when another worktree is in it or that can't be
-/// ruled out. Where another checkout stands at its path, or may, the leaf is gone already: that one
-/// is left alone, and it is no error. The caller has checked that the path is a minted one of this
-/// repository.
+/// ruled out. Where another checkout or a bare repository stands at its path, or may, the leaf is
+/// gone already: that one is left alone, and it is no error. The caller has checked that the path
+/// is a minted one of this repository.
 async fn delete_unlisted_leaf(repo_path: &str, worktree_path: &str) -> AppResult<()> {
     if crate::git::container_worktree::is_gone(Path::new(worktree_path)) {
         return Ok(());
@@ -39943,6 +39947,52 @@ mod tests {
             .await
             .unwrap();
         assert!(!Path::new(&leaf).exists(), "control: alone it goes");
+    }
+
+    /// Another Git client can make a bare repository where a leaf was.
+    #[tokio::test]
+    async fn a_bare_repository_in_a_leafs_place_stays() {
+        let (_dir, repo) = setup_repo("leaf-bare").await;
+        let root = tempfile::tempdir().expect("create temp dir");
+        let mut wrong = Vec::new();
+        for is_lost in [true, false] {
+            let leaf = root.path().join("gd-resolve-0123456789ab");
+            let leaf_s = leaf.to_string_lossy().into_owned();
+            let delete = || async {
+                match is_lost {
+                    true => delete_lost_leaf(&repo, &leaf_s).await,
+                    false => delete_unlisted_leaf(&repo, &leaf_s).await.unwrap(),
+                }
+            };
+            std::fs::create_dir(&leaf).unwrap();
+            std::fs::write(leaf.join("a.txt"), "ours\n").unwrap();
+            delete().await;
+            assert!(!leaf.exists(), "control, lost: {is_lost}");
+
+            git(&repo, &["init", "-q", "--bare", &leaf_s]).await;
+            git(&repo, &["push", "-q", &leaf_s, "HEAD:refs/heads/kept"]).await;
+            let before = files_below(&leaf);
+            assert!(before.len() > 3, "the premise");
+            delete().await;
+            if !leaf.exists() || files_below(&leaf) != before {
+                wrong.push(format!("lost: {is_lost}, there: {}", leaf.exists()));
+            }
+            let _ = std::fs::remove_dir_all(&leaf);
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    fn files_below(folder: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => found.extend(files_below(&path)),
+                false => found.push((path.clone(), std::fs::read(&path).unwrap())),
+            }
+        }
+        found.sort();
+        found
     }
 
     /// Takes the leaf at `wt` off git's list and leaves its `.git`, then adds a user's worktree

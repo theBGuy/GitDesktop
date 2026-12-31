@@ -863,6 +863,7 @@ describe("the delete dialog's archive toasts over the shared archive step", () =
         path,
         name: BRANCH,
         branch: BRANCH,
+        head: HEAD_TIP,
         archiveWhenDone: true,
         force: false,
       }),
@@ -871,7 +872,10 @@ describe("the delete dialog's archive toasts over the shared archive step", () =
     await waitFor(() => expect(toast[last[0]]).toHaveBeenCalledWith(last[1]));
     for (const [method, text] of toasts)
       expect(toast[method]).toHaveBeenCalledWith(text);
-    expect(removeWorktree).toHaveBeenCalledWith(REPO, path, null, false);
+    const shown = { branch: BRANCH, head: HEAD_TIP };
+    expect(vi.mocked(removeWorktree).mock.calls).toEqual([
+      [REPO, path, null, false, undefined, false, shown],
+    ]);
   });
 
   it("toasts a refused archive with the branch-menu recovery", async () => {
@@ -883,6 +887,7 @@ describe("the delete dialog's archive toasts over the shared archive step", () =
       path: "C:/repos/wt/dialog-archive-fails",
       name: BRANCH,
       branch: BRANCH,
+      head: HEAD_TIP,
       archiveWhenDone: true,
       force: false,
     });
@@ -901,6 +906,7 @@ describe("the delete dialog's archive toasts over the shared archive step", () =
       path: "C:/repos/wt/dialog-default-unreadable",
       name: BRANCH,
       branch: BRANCH,
+      head: HEAD_TIP,
       archiveWhenDone: true,
       force: false,
     });
@@ -1234,6 +1240,7 @@ describe("a removal marked under another viewer's repo key", () => {
         path: respelled,
         name: BRANCH,
         branch: BRANCH,
+        head: HEAD_TIP,
         archiveWhenDone: false,
         force: false,
       }),
@@ -1397,6 +1404,7 @@ describe("the archive step leaves a branch checked out again unarchived", () => 
         path: "C:/repos/wt/dialog-in-use",
         name: BRANCH,
         branch: BRANCH,
+        head: HEAD_TIP,
         archiveWhenDone: true,
         force: false,
       });
@@ -1585,6 +1593,35 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
   });
 });
 
+describe("a promote over another worktree at the chosen path", () => {
+  it("finds it in the list's own spelling and removes nothing", async () => {
+    const mainPath = "C:/repos/main-for-another";
+    const path = "C:\\Repos\\wt\\promoted-another";
+    vi.mocked(validateRepo).mockResolvedValueOnce({
+      root: mainPath,
+    } as Awaited<ReturnType<typeof validateRepo>>);
+    vi.mocked(beginPromoteWindow).mockResolvedValueOnce(null);
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      worktree("C:/repos/wt/promoted-another", "other"),
+    ]);
+    expect(
+      useWorktreeRemovalStore.getState().startPromote({
+        mainPath,
+        worktreePath: path,
+        branch: BRANCH,
+        willStash: false,
+      }),
+    ).toBeNull();
+    await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
+    expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual([
+      `Nothing was removed: the worktree at ${path} is on other now, and you chose the one on ${BRANCH}.`,
+    ]);
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
+});
+
 describe("a removal releases its folder first and forgets it only once deleted", () => {
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
   const listen = (path: string) => {
@@ -1598,6 +1635,7 @@ describe("a removal releases its folder first and forgets it only once deleted",
       path,
       name: BRANCH,
       branch: BRANCH,
+      head: HEAD_TIP,
       archiveWhenDone: false,
       force: false,
     });
@@ -1632,7 +1670,15 @@ describe("a removal releases its folder first and forgets it only once deleted",
     expect(removeWorktree).not.toHaveBeenCalled();
     release.resolve(releaseHandle(path));
     await waitFor(() =>
-      expect(removeWorktree).toHaveBeenCalledWith(REPO, path, null, false),
+      expect(removeWorktree).toHaveBeenCalledWith(
+        REPO,
+        path,
+        null,
+        false,
+        undefined,
+        false,
+        { branch: BRANCH, head: HEAD_TIP },
+      ),
     );
     await settle();
     // (ii) the delete is pending: nothing is forgotten yet.
@@ -1910,6 +1956,7 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       path,
       name: BRANCH,
       branch: BRANCH,
+      head: HEAD_TIP,
       archiveWhenDone: false,
       force,
     });
@@ -2061,6 +2108,84 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       listener.unregister();
     },
   );
+
+  it("sends the worktree the user chose, forced or not", async () => {
+    const path = "C:/repos/wt/chosen";
+    const listener = listen(path);
+    expect(startRemoval(path, false)).toBeNull();
+    await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(1));
+    expect(startRemoval(path, true)).toBeNull();
+    await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(2));
+    expect(
+      useWorktreeRemovalStore.getState().startRemoval({
+        repoPath: REPO,
+        path,
+        name: "chosen",
+        branch: null,
+        head: HEAD_TIP,
+        archiveWhenDone: false,
+        force: true,
+      }),
+    ).toBeNull();
+    await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(3));
+    const sent = (force: boolean, branch: string) => {
+      const shown = { branch, head: HEAD_TIP };
+      return [REPO, path, null, force, undefined, false, shown];
+    };
+    expect(vi.mocked(removeWorktree).mock.calls).toStrictEqual([
+      sent(false, BRANCH),
+      sent(true, BRANCH),
+      sent(true, ""),
+    ]);
+    listener.unregister();
+  });
+
+  /** A file in use stopped the first try, and the folder holds something new since. */
+  const refuseSecondTry = (path: string) =>
+    vi
+      .mocked(removeWorktree)
+      .mockRejectedValueOnce(
+        new Error(
+          `Couldn't remove the worktree at ${path}: The process cannot access the file. (os error 32). Close any program using that folder (editor, terminal, file watcher) and try again.`,
+        ),
+      )
+      .mockRejectedValueOnce(gitRefusal(DIRTY_TEXT(path)));
+
+  it("a cleanup names uncommitted changes when its second try asks", async () => {
+    const path = "C:/repos/wt/second-asks";
+    refuseSecondTry(path);
+    expect(await cleanup(path)).toEqual({
+      ok: false,
+      reason: "the worktree has uncommitted changes",
+    });
+    expect(removeWorktree).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(removeWorktree).mock.calls[1][5]).toBe(true);
+  });
+
+  it("a promote toasts git's words when its second try asks, and checks nothing out", async () => {
+    const mainPath = "C:/repos/main-for-second";
+    const path = "C:/repos/wt/promoted-second-asks";
+    vi.mocked(validateRepo).mockResolvedValueOnce({
+      root: mainPath,
+    } as Awaited<ReturnType<typeof validateRepo>>);
+    vi.mocked(beginPromoteWindow).mockResolvedValueOnce(null);
+    refuseSecondTry(path);
+    expect(
+      useWorktreeRemovalStore.getState().startPromote({
+        mainPath,
+        worktreePath: path,
+        branch: BRANCH,
+        willStash: false,
+      }),
+    ).toBeNull();
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
+    expect(JSON.stringify(vi.mocked(toast.error).mock.calls[0])).toContain(
+      "contains modified or untracked files",
+    );
+    expect(removeWorktree).toHaveBeenCalledTimes(2);
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
 
   it("a forced removal reads no refusal and releases before the delete", async () => {
     const path = "C:/repos/wt/forced";

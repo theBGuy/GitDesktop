@@ -3049,10 +3049,10 @@ mod tests {
             .expect_err("no .git to say what is unsaved");
         assert!(refused.to_string().contains(words), "{refused}");
         assert!(host.file("unsaved.txt").is_file());
-        let (state, second) = (AppState::default(), Caller::SecondTry);
-        let gone = remove_worktree_after(&state, &host.repo, &host.wt, None, false, None, second);
+        let (state, plain) = (AppState::default(), Caller::Plain);
+        let gone = remove_worktree_after(&state, &host.repo, &host.wt, None, true, None, plain);
         let gone = gone.await.map(|_| "removed");
-        println!("control, without the repair: {gone:?}");
+        println!("control, by force: {gone:?}");
         assert!(!host.file("unsaved.txt").exists(), "control");
     }
 
