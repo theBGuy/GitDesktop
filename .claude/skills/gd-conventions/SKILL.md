@@ -2943,8 +2943,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
   merge of any record and the unfinished update of an open one, under whatever
   key (`listEveryLocalPr`), since a refused move leaves the open repository's
-  records under its old key. Before the hook discards the update of a record that
-  left the open list, it looks there too. The automatic fast-forward and the
+  records under its old key. A missing name is no permission, since the file can be
+  damaged or lost: the command takes an unnamed checkout only once `is_done_with`
+  (git/ops.rs) finds nothing in progress in it, no changed or new file that git
+  shows, and no commit its HEAD is or was at that no branch, tag or remote has, and a
+  read that fails keeps it. A new way for such a checkout to hold unfinished work
+  joins that function. Before the hook discards the update of a record that left the
+  open list, it looks under every key too. The automatic fast-forward and the
   rename dialog ask first whether a move to the repository is still open
   (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
   local pull request does the same.

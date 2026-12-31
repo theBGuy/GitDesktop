@@ -98,9 +98,10 @@ function namedIn(pending: unknown, key: "worktreePath" | "opId"): string[] {
 /** Keeps what any record's paused merge and any open one's update name, whichever
  *  repository it is stored under: a relocate whose move was refused leaves the open one's
  *  records under its old location, and what other repositories' records name isn't
- *  registered here. False when `current` turned false before an IPC: a start began, or the
- *  repository switched, during the reads, so the keep-lists are stale and the rest of the
- *  pass is left undone. Rejects when the records can't be read. */
+ *  registered here. What no record names, the commands judge by the worktree itself.
+ *  False when `current` turned false before an IPC: a start began, or the repository
+ *  switched, during the reads, so the keep-lists are stale and the rest of the pass is
+ *  left undone. Rejects when the records can't be read. */
 async function sweepResolveWorktrees(
   queryClient: QueryClient,
   repoPath: string,
@@ -142,19 +143,22 @@ async function sweepResolveWorktrees(
  * - ONCE per repo open, the worktree sweep. The command removes every hidden
  *   `gd-resolve-*` worktree outside the keep-list (each paused merge's worktree plus
  *   each open PR's unfinished update worktree, whichever repository the record is
- *   stored under) and, keep-list free, every remote `gd-pr-resolve-*` worktree
- *   holding nothing; then the journal closer ends this checkout's unfinished update
- *   entries whose op id no open record keeps, and its paused merge entries whose op id
- *   no record keeps, of any repository. The keep-list comes ONLY from the read of every
- *   record that follows a store reload and a list read this hook requested, once the
- *   repo opened and after the last moment a local-PR update or into-base merge start
- *   was in flight in this window, under any checkout key: a cached list, a read from
- *   before a start wrote its record, or the store's copy from before the reload would
- *   sweep a live worktree.
+ *   stored under) that has nothing unfinished in it, since a damaged or lost list names
+ *   none, and, keep-list free, every remote `gd-pr-resolve-*` worktree holding nothing;
+ *   then the journal closer ends this checkout's unfinished update entries whose op id no
+ *   open record keeps, and its paused merge entries whose op id no record keeps, of any
+ *   repository, unless a worktree that is still there can be theirs. The keep-list comes
+ *   ONLY from the read of every record that follows a store reload and a list read this
+ *   hook requested, once the repo opened and after the last moment a local-PR update or
+ *   into-base merge start was in flight in this window, under any checkout key: a cached
+ *   list, a read from before a start wrote its record, or the store's copy from before
+ *   the reload would leave out a live worktree.
  *   A start in this window waits out a pass in flight, and a pass that sees a start
  *   begin abandons before its next IPC and asks again. A failed reload or read skips
- *   the sweep for this open (an empty keep-list would remove live worktrees).
- *   Residual: a second window's in-flight start is invisible here.
+ *   the sweep for this open (an empty keep-list spares only what shows unfinished work).
+ *   Residual: a second window's in-flight start is invisible here. Its worktree goes only
+ *   if the command looked before the merge wrote anything there (the removal can then wait
+ *   for the worktree lock); the cost is a failed start, never resolved work.
  * - On EVERY loaded list, a PR that stopped being open with its update still on
  *   record (closed or merged by a route outside the view) has that update discarded,
  *   and an open update whose PR left the list (deleted) is discarded with no record

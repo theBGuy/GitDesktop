@@ -188,7 +188,8 @@ export const gitDiscardLocalPrUpdate = (
   });
 
 /** Closes this checkout's unfinished update and paused merge journal entries whose
- *  id is not kept; resolves to how many it closed. */
+ *  id is not kept, but for one whose resolve worktree may still be there: its finish
+ *  needs the entry open. Resolves to how many it closed. */
 export const gitCloseAbandonedLocalPrUpdates = (
   repoPath: string,
   keepOpIds: string[],
