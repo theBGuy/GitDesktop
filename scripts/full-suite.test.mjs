@@ -54,6 +54,7 @@ import {
   readSidecar,
   realGitBinDir,
   renameOver,
+  renameOverAsync,
   runUnderLock,
   rustStepEnv,
   sidecarPath,
@@ -2529,9 +2530,19 @@ test("B71 a rename win32 keeps refusing ends within its bound: one line, no temp
       }),
     (err) => err === refusals.at(-1) && refusals.length === waits.length + 1,
   );
+  const awaited = [];
+  await assert.rejects(
+    renameOverAsync("from", "to", {
+      platform: "win32",
+      rename: () => failWith("EPERM"),
+      sleep: async (ms) => awaited.push(ms),
+    }),
+    { code: "EPERM" },
+  );
+  assert.deepEqual(awaited, waits);
   const bound = waits.reduce((sum, ms) => sum + ms, 0);
-  // Quick to try again, long enough for the refusals measured beside
-  // RENAME_WAITS_MS, and short enough to block a run's start unnoticed.
+  // Quick to try again, longer than any refusal measured with one reader (see
+  // RENAME_WAITS_MS), and short enough to block a run's start unnoticed.
   assert.ok(
     waits[0] <= 20 && bound >= 500 && bound <= 1000,
     `waits ${waits.join(", ")}`,

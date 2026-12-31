@@ -5083,6 +5083,59 @@ test("R17 a stop during the sync writes no cache and never starts cargo", async 
   assert.equal(s.lock.released, 1);
 });
 
+test("R17 a stop just behind a long call's exit, or in a cache write that waits, starts nothing more", async () => {
+  for (const [at, call] of [
+    ["behind its exit", "sync"],
+    ["behind its failure", "sync"],
+    ["in its cache write", "sync"],
+    ["in its cache write", "pull"],
+  ]) {
+    const label = `${call}: ${at}`;
+    const s = scenario({ pulledToday: call !== "pull" });
+    // A failed daily pull falls back to the local image, whose rustc version
+    // then has to be asked for in a container.
+    s.fake.state.pullCode = 1;
+    s.fake.state.rust1 = { ...RUST1, Config: { Env: ["PATH=/usr/bin"] } };
+    let stops = 0;
+    const stop = () => {
+      stops += 1;
+      s.signals.emit("SIGINT");
+    };
+    let writes = 0;
+    const { code, lines } = await s.run(["test"], {
+      platform: "win32",
+      docker: async (args, options) => {
+        const result = await s.fake.docker(args, options);
+        if (kindOf(args) !== call) return result;
+        if (at !== "in its cache write") setImmediate(stop);
+        return at === "behind its failure" ? fail(130) : result;
+      },
+      fs: {
+        rename: (from, to) => {
+          writes += 1;
+          if (at === "in its cache write" && writes === 1) {
+            // Only a wait that doesn't block lets this run before the retry.
+            setTimeout(stop, 0);
+            throw Object.assign(new Error("refused"), { code: "EPERM" });
+          }
+          renameSync(from, to);
+        },
+      },
+    });
+    assert.equal(stops, 1, label);
+    assert.equal(code, 1, `${label}\n${lines.join("\n")}`);
+    assert.equal(writes > 0, at === "in its cache write", label);
+    const kinds = s.kinds();
+    assert.deepEqual(kinds.slice(kinds.indexOf(call)), [call], label);
+    assert.equal(
+      lines.some((line) => line.includes("sync failed")),
+      false,
+      label,
+    );
+    assert.equal(s.lock.released, 1, label);
+  }
+});
+
 test("R17 a stop after cargo failed keeps cargo's code", async () => {
   const s = scenario();
   s.fake.state.cargoCode = 101;

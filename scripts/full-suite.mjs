@@ -733,27 +733,51 @@ const waitSync = (ms) => {
 };
 
 /**
- * Renames `from` over `to`. Win32 refuses that while another process has `to`
- * open, even only to read it, so there a refusal is tried again after each of
+ * One try at renaming `from` over `to`: null once it is done, else the ms to
+ * wait before the next try. Win32 refuses while another process has `to` open,
+ * even only to read it, so there a refusal is tried again after each of
  * RENAME_WAITS_MS and the last one is thrown. Every other error, and any error
- * on another platform, is thrown at once. It blocks instead of awaiting, so a
- * release never overtakes a record write that is still being retried.
+ * on another platform, is thrown at once.
  */
-export function renameOver(
+function tryRename(
   from,
   to,
-  { platform = process.platform, rename = renameSync, wait = waitSync } = {},
+  tried,
+  { platform = process.platform, rename = renameSync },
 ) {
-  for (const ms of platform === "win32" ? RENAME_WAITS_MS : []) {
-    try {
-      rename(from, to);
-      return;
-    } catch (err) {
-      if (!RENAME_REFUSED.has(err?.code)) throw err;
-    }
+  try {
+    rename(from, to);
+    return null;
+  } catch (err) {
+    const refused = platform === "win32" && RENAME_REFUSED.has(err?.code);
+    if (!refused || tried === RENAME_WAITS_MS.length) throw err;
+    return RENAME_WAITS_MS[tried];
+  }
+}
+
+/**
+ * Renames `from` over `to` by tryRename's rule. It blocks instead of awaiting,
+ * so a release never overtakes a record write that is still being retried.
+ */
+export function renameOver(from, to, { wait = waitSync, ...options } = {}) {
+  for (let tried = 0; ; tried += 1) {
+    const ms = tryRename(from, to, tried, options);
+    if (ms === null) return;
     wait(ms);
   }
-  rename(from, to);
+}
+
+/** renameOver for async callers: a stop that arrives during a wait is handled. */
+export async function renameOverAsync(
+  from,
+  to,
+  { sleep = defaultSleep, ...options } = {},
+) {
+  for (let tried = 0; ; tried += 1) {
+    const ms = tryRename(from, to, tried, options);
+    if (ms === null) return;
+    await sleep(ms);
+  }
 }
 
 // Whole record to a temp file, then a rename over the sidecar, so a holder

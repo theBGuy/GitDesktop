@@ -267,8 +267,8 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   on-disk cache keys on plugin names, not their code, so with it on a control can
   silently rerun the previous one's code. Print how many files the swap hit.
 - Never wait by role over a long list: in jsdom one `getByRole` over 200 rows
-  can take a second, which is all a wait has. Wait for the element itself, and
-  check it by role once, where the page is small.
+  can take a second, which is all a wait has by default. Wait for the element
+  itself, and check it by role once, where the page is small.
 
 ## Frontend conventions
 
