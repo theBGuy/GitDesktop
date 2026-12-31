@@ -54,6 +54,7 @@ import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => ({
+  isWindows: true,
   // The removal's refusal read: nothing certain unless a case says so.
   refusal: vi.fn(
     async (
@@ -82,11 +83,11 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
   };
 });
 // `isWindows` is read once at import, and jsdom's empty platform reads as
-// neither: these cases spell Windows folders with backslashes.
+// neither: these cases spell Windows folders with backslashes, unless one sets it.
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
-    return true;
+    return h.isWindows;
   },
 }));
 // The api modules are the seam; everything else in them stays real.
@@ -261,6 +262,7 @@ const NO_REFUSAL: WorktreeRemoveRefusal = {
 beforeEach(() => {
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   unmockedCommands.length = 0;
+  h.isWindows = true;
   // A queued answer a failing case left unspent never reaches the next case.
   h.refusal.mockReset();
   h.refusal.mockResolvedValue(NO_REFUSAL);
@@ -1101,6 +1103,29 @@ describe("removeWorktreeForCleanup fire-time re-check", () => {
     expect(removeWorktree).toHaveBeenCalledWith(REPO, path, BRANCH, false);
   });
 
+  it("tells two worktrees apart whose paths differ in case, where the system does", async () => {
+    h.isWindows = false;
+    const twins = (upper: string, lower: string) =>
+      vi
+        .mocked(listUserWorktrees)
+        .mockResolvedValueOnce([
+          worktree("/repos/WT", upper),
+          worktree("/repos/wt", lower),
+        ]);
+    twins(BRANCH, "other");
+    expect(await cleanup("/repos/wt")).toEqual({
+      ok: false,
+      reason: "the worktree no longer has this branch checked out",
+    });
+    expect(removeWorktree).not.toHaveBeenCalled();
+    twins("other", BRANCH);
+    expect(await cleanup("/repos/wt")).toEqual({
+      ok: true,
+      branch: "deleted",
+      deleted: null,
+    });
+  });
+
   it.each([
     ["merging", "merge"],
     ["rebasing", "rebase"],
@@ -1601,6 +1626,8 @@ describe("a promote over another worktree at the chosen path", () => {
       root: mainPath,
     } as Awaited<ReturnType<typeof validateRepo>>);
     vi.mocked(beginPromoteWindow).mockResolvedValueOnce(null);
+    // The user didn't choose that one, so its files aren't what is named.
+    h.refusal.mockResolvedValue({ ...NO_REFUSAL, dirty: true });
     vi.mocked(listUserWorktrees).mockResolvedValue([
       worktree("C:/repos/wt/promoted-another", "other"),
     ]);
@@ -1617,6 +1644,34 @@ describe("a promote over another worktree at the chosen path", () => {
       `Nothing was removed: the worktree at ${path} is on other now, and you chose the one on ${BRANCH}.`,
     ]);
     expect(releaseFolder).not.toHaveBeenCalled();
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
+
+  it("isn't misled by its own worktree at a path of another case", async () => {
+    h.isWindows = false;
+    const mainPath = "/repos/main-for-case";
+    const path = "/repos/wt";
+    vi.mocked(validateRepo).mockResolvedValueOnce({
+      root: mainPath,
+    } as Awaited<ReturnType<typeof validateRepo>>);
+    vi.mocked(beginPromoteWindow).mockResolvedValueOnce(null);
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      worktree("/repos/WT", BRANCH),
+      worktree(path, "other"),
+    ]);
+    expect(
+      useWorktreeRemovalStore.getState().startPromote({
+        mainPath,
+        worktreePath: path,
+        branch: BRANCH,
+        willStash: false,
+      }),
+    ).toBeNull();
+    await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
+    expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual([
+      `Nothing was removed: the worktree at ${path} is on other now, and you chose the one on ${BRANCH}.`,
+    ]);
     expect(removeWorktree).not.toHaveBeenCalled();
     expect(gitCheckoutBranch).not.toHaveBeenCalled();
   });
@@ -2112,10 +2167,16 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
   it("sends the worktree the user chose, forced or not", async () => {
     const path = "C:/repos/wt/chosen";
     const listener = listen(path);
+    const listOn = (branch: string) =>
+      vi
+        .mocked(listUserWorktrees)
+        .mockResolvedValue([{ ...worktree(path, branch), head: HEAD_TIP }]);
+    listOn(BRANCH);
     expect(startRemoval(path, false)).toBeNull();
     await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(1));
     expect(startRemoval(path, true)).toBeNull();
     await waitFor(() => expect(listener.onSuccess).toHaveBeenCalledTimes(2));
+    listOn("");
     expect(
       useWorktreeRemovalStore.getState().startRemoval({
         repoPath: REPO,
@@ -2137,32 +2198,54 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       sent(true, BRANCH),
       sent(true, ""),
     ]);
+    expect(releaseFolder).toHaveBeenCalledTimes(3);
     listener.unregister();
   });
+
+  it.each([false, true])(
+    "removes and stops nothing while the list can't be read (forced: %s)",
+    async (force) => {
+      const path = "C:/repos/wt/no-list";
+      const failed = new Error("git worktree list failed");
+      vi.mocked(listUserWorktrees).mockRejectedValue(failed);
+      const listener = listen(path);
+      expect(startRemoval(path, force)).toBeNull();
+      await waitFor(() => expect(Object.keys(removals())).toEqual([]));
+      expect(listener.onError.mock.calls).toEqual([[failed, force]]);
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      listener.unregister();
+    },
+  );
+
+  const IN_USE = (path: string) =>
+    `Couldn't remove the worktree at ${path}: The process cannot access the file. (os error 32). Close any program using that folder (editor, terminal, file watcher) and try again`;
 
   /** A file in use stopped the first try, and the folder holds something new since. */
   const refuseSecondTry = (path: string) =>
     vi
       .mocked(removeWorktree)
-      .mockRejectedValueOnce(
-        new Error(
-          `Couldn't remove the worktree at ${path}: The process cannot access the file. (os error 32). Close any program using that folder (editor, terminal, file watcher) and try again.`,
-        ),
-      )
+      .mockRejectedValueOnce(new Error(`${IN_USE(path)}.`))
       .mockRejectedValueOnce(gitRefusal(DIRTY_TEXT(path)));
 
-  it("a cleanup names uncommitted changes when its second try asks", async () => {
+  it("a cleanup names what stopped its first try when the second one asks", async () => {
     const path = "C:/repos/wt/second-asks";
     refuseSecondTry(path);
-    expect(await cleanup(path)).toEqual({
-      ok: false,
-      reason: "the worktree has uncommitted changes",
-    });
+    expect(await cleanup(path)).toEqual({ ok: false, reason: IN_USE(path) });
     expect(removeWorktree).toHaveBeenCalledTimes(2);
     expect(vi.mocked(removeWorktree).mock.calls[1][5]).toBe(true);
   });
 
-  it("a promote toasts git's words when its second try asks, and checks nothing out", async () => {
+  it("a cleanup names any other failure of its second try", async () => {
+    const path = "C:/repos/wt/second-fails";
+    vi.mocked(removeWorktree)
+      .mockRejectedValueOnce(new Error(`${IN_USE(path)}.`))
+      .mockRejectedValueOnce(new Error("Another one."));
+    expect(await cleanup(path)).toEqual({ ok: false, reason: "Another one" });
+    expect(removeWorktree).toHaveBeenCalledTimes(2);
+  });
+
+  it("a promote toasts what stopped its first try when the second one asks, and checks nothing out", async () => {
     const mainPath = "C:/repos/main-for-second";
     const path = "C:/repos/wt/promoted-second-asks";
     vi.mocked(validateRepo).mockResolvedValueOnce({
@@ -2180,9 +2263,9 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
     ).toBeNull();
     await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
     await waitFor(() => expect(isWorktreePromoting(path)).toBe(false));
-    expect(JSON.stringify(vi.mocked(toast.error).mock.calls[0])).toContain(
-      "contains modified or untracked files",
-    );
+    const toasted = JSON.stringify(vi.mocked(toast.error).mock.calls[0]);
+    expect(toasted).toContain(IN_USE(path));
+    expect(toasted).not.toContain("modified or untracked files");
     expect(removeWorktree).toHaveBeenCalledTimes(2);
     expect(gitCheckoutBranch).not.toHaveBeenCalled();
   });

@@ -132,7 +132,7 @@ export interface ShownWorktree {
  *  non-null `branch`) pins the delete; the key is sent only when it is a
  *  string, so a caller without a pin sends no `expectedBranchTip`. `secondTry`
  *  finishes a removal whose first try a file in use stopped: over an unlisted folder
- *  the backend then asks only when something is there that the first try didn't leave.
+ *  with files the backend then asks unless it knows all of it as what the first try left.
  *  With `shown`, another worktree that is at `path` by now stays, forced or not, and the
  *  call rejects with `invalidArgument`. The deleted branch's Keep local mark is
  *  normalized like a plain delete's. */

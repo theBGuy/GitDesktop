@@ -1975,11 +1975,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   or is a bare repository (`holds_checkout`): then it refuses too. So does an
   unforced call while the unlisted folder holds files. The second try
   (`secondTry`) after a delete that a file in use stopped goes on unasked only
-  while all in the folder is what that delete left (`keep_left_entries`). A
-  session's own removal (`Answered`) looks at the files itself. The dialog's
-  Remove and Force send the worktree it showed (`shown`), and another one that
-  git lists at that path by then stays. A forced removal always releases
-  first, except over another worktree, forced or not: for a worktree
+  while all in the folder is what that delete left (`keep_left_entries`), or
+  while it holds no file. A session's own removal (`Answered`) looks at the
+  files itself. The dialog's Remove and Force send the worktree it showed
+  (`shown`), and another one listed there by then stays. A forced removal always
+  releases first, except over another worktree, forced or not: for a worktree
   `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
   elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
   inside the folder). The worktree dialog offers Force only for the refusals its
@@ -3979,13 +3979,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
   scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
   link as one.
-- **Git runs in a folder of our own only once it is proven ours:** a user can put
-  a checkout, or a link to one, where the app keeps its own. The proof for the
-  review folder (git/compare.rs) is `REVIEW_MARK`, the file that the app puts in
-  git's record of it before it fills the folder; no mark, or an error, is no yes.
-  `is_own_review_checkout` asks before git writes in it, `may_rebuild_review_at`
-  before a rebuild deletes anything, and a no there gives the review a temporary
-  checkout.
+- **The kept review folder is written to or deleted only once it is proven
+  ours:** a user can put a checkout, or a link to one, where the app keeps that
+  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts
+  in git's record of it before it fills the folder; no mark, or an error, is no
+  yes. `is_own_review_checkout` asks before git writes in it,
+  `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
+  the review a temporary checkout. The one exception is the sweep at the app's
+  start, which goes by name and age.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,

@@ -39970,6 +39970,9 @@ mod tests {
             assert!(!leaf.exists(), "control, lost: {is_lost}");
 
             git(&repo, &["init", "-q", "--bare", &leaf_s]).await;
+            // A push starts it there, and it goes on changing files after the push.
+            git(&leaf_s, &["config", "maintenance.auto", "false"]).await;
+            git(&leaf_s, &["config", "gc.auto", "0"]).await;
             git(&repo, &["push", "-q", &leaf_s, "HEAD:refs/heads/kept"]).await;
             let before = files_below(&leaf);
             assert!(before.len() > 3, "the premise");

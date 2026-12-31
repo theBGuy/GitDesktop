@@ -29,6 +29,7 @@ import type { RepoOp, RepoOpState } from "@/lib/git/types";
 import {
   beginPromoteWindow,
   endPromoteWindow,
+  isUncommittedRefusal,
   listUserWorktrees,
   listWorktrees,
   pruneWorktrees,
@@ -42,6 +43,7 @@ import {
   worktreeRemoveRefusal,
   worktreeRemoveRefusalError,
 } from "@/lib/git/worktree";
+import { rowAtPath } from "@/lib/git/worktree-default-path";
 import { queryClient } from "@/lib/query-client";
 import { type AppError, isAppError } from "@/lib/tauri/invoke";
 import { toastComposedError, toastError } from "@/lib/toast";
@@ -540,15 +542,22 @@ async function run({
 }) {
   // A removal that is certain to be refused never runs and stops nothing: the
   // refusal answers it, so a wrong read costs a prompt, never a deletion while
-  // something runs inside. Force overrides git's refusals, not the one over
-  // another worktree inside. On doubt what runs inside is stopped first, and the
-  // backend decides. A failed release never reaches the listener: its classifier
-  // reads git's refusal text.
-  const refusal = force
-    ? await nestedWorktreeRefusal(repoPath, path)
-    : await certainRemoveRefusal(repoPath, path);
-  let failure: { error: unknown } | null = refusal && { error: refusal };
-  if (!refusal) {
+  // something runs inside. Who is there comes first: a refusal over another
+  // worktree's files would offer force for one the user didn't choose. Force
+  // overrides git's refusals, not the ones over another worktree, there or inside.
+  // On doubt what runs inside is stopped first, and the backend decides. A failed
+  // release never reaches the listener: its classifier reads git's refusal text.
+  let failure: { error: unknown } | null = null;
+  try {
+    const certain = force ? nestedWorktreeRefusal : certainRemoveRefusal;
+    const refusal =
+      (await anotherWorktreeRefusal(repoPath, path, shown)) ??
+      (await certain(repoPath, path));
+    if (refusal) failure = { error: refusal };
+  } catch (error) {
+    failure = { error };
+  }
+  if (!failure) {
     let release: FolderRelease;
     try {
       release = await releaseFolder(path);
@@ -560,8 +569,9 @@ async function run({
     try {
       // branch=null: removing a worktree leaves its branch intact (deleting a
       // user's branch is a separate, more destructive action).
-      // The backend first checks that the worktree there is still the one the user
-      // chose: git deletes a clean one's ignored files, and with force asks nothing.
+      // The backend asks again right before git runs whether the worktree there is
+      // still the one the user chose: git deletes a clean one's ignored files, and
+      // with force asks nothing.
       await removeWorktree(
         repoPath,
         path,
@@ -660,13 +670,17 @@ async function removeWorktreeFreeingBranch(
       await new Promise((resolve) => setTimeout(resolve, 300));
       // The delete's own failure ends in this advice, after the backend's look at the
       // folder's files. Its second try goes on unasked only over what that delete
-      // left; otherwise it refuses in git's words for uncommitted files, as any try
-      // over a folder with files that git doesn't list.
+      // left, or while the folder holds no file; otherwise it refuses in git's words
+      // for uncommitted files. The first error is thrown then: it names what stopped
+      // the removal and the way out, while git finds no changes in that folder.
       const wasDeleting =
         /close any program using that folder.* and try again[.]$/i.test(msg);
-      return await forgetIfRemoved(
-        wasDeleting ? await attempt(true) : await attempt(),
-      );
+      if (!wasDeleting) return await forgetIfRemoved(await attempt());
+      try {
+        return await forgetIfRemoved(await attempt(true));
+      } catch (second) {
+        throw isAppError(second) && isUncommittedRefusal(second) ? e : second;
+      }
     }
     throw e;
   } finally {
@@ -674,22 +688,26 @@ async function removeWorktreeFreeingBranch(
   }
 }
 
-/** Why a promote of `branch` can't remove the worktree at `path` by now, in the words
- *  of the backend's `refuse_another`: another one is there. Null when it is the same,
- *  or git lists none. Rejects when the list can't be read. */
+/** Why the `shown` worktree can't be removed from `path` by now, by the rule and in the
+ *  words of the backend's `refuse_another`: another one is there, on another branch or,
+ *  without one, on another commit. Null when it is the same, or the user's list has none
+ *  there. Rejects when the list can't be read. */
 async function anotherWorktreeRefusal(
-  mainPath: string,
+  repoPath: string,
   path: string,
-  branch: string,
+  shown: ShownWorktree,
 ): Promise<AppError | null> {
-  const worktrees = await listUserWorktrees(mainPath, { prune: false });
-  const target = normPath(path);
-  const entry = worktrees.find((w) => normPath(w.path) === target);
-  if (!entry || entry.branch === branch) return null;
-  const now = entry.branch || `commit ${entry.head.slice(0, 7)}`;
+  const worktrees = await listUserWorktrees(repoPath, { prune: false });
+  const there = rowAtPath(worktrees, path);
+  const isShown =
+    there?.branch === shown.branch &&
+    (shown.branch !== "" || there.head === shown.head);
+  if (!there || isShown) return null;
+  const placeOf = ({ branch, head }: ShownWorktree) =>
+    branch || `commit ${head.slice(0, 7)}`;
   return {
     kind: "invalidArgument",
-    message: `Nothing was removed: the worktree at ${path} is on ${now} now, and you chose the one on ${branch}.`,
+    message: `Nothing was removed: the worktree at ${path} is on ${placeOf(there)} now, and you chose the one on ${placeOf(shown)}.`,
   };
 }
 
@@ -753,20 +771,20 @@ async function runPromote(
       promotePhase: "removing",
     });
     markedKey = activeKey;
+    // Who is there comes first, since a refusal over another worktree's files would
+    // send the user to those. The removal itself carries no `shown`: its second try
+    // goes by the list of files that only a plain first try leaves.
+    const another = await anotherWorktreeRefusal(mainPath, worktreePath, {
+      branch,
+      head: "",
+    });
+    if (another) throw another;
     // Free the branch: remove the worktree but KEEP the branch (null) — we
     // check it out in main next. force=false: the dialog refused a dirty or
     // locked worktree when it opened, but the refusal is read again here, at
     // fire time, and a certain one answers in its own words, stopping nothing.
     const refusal = await certainRemoveRefusal(mainPath, worktreePath);
     if (refusal) throw refusal;
-    // Asked here, not by `shown`: the removal's second try goes by the list of files
-    // that only a plain first try leaves.
-    const another = await anotherWorktreeRefusal(
-      mainPath,
-      worktreePath,
-      branch,
-    );
-    if (another) throw another;
     await removeWorktreeFreeingBranch(mainPath, worktreePath, null);
     removed = true;
     // The removal can run for minutes; restart the window's expiry so the
@@ -926,8 +944,7 @@ async function fireTimeWorktreeRefusal(
   } catch {
     return { reason: CLEANUP_LIST_UNREADABLE_REASON };
   }
-  const target = normPath(path);
-  const entry = worktrees.find((w) => normPath(w.path) === target);
+  const entry = rowAtPath(worktrees, path);
   if (!entry) return { reason: CLEANUP_WORKTREE_GONE_REASON };
   if (entry.isDetached || entry.branch !== branch)
     return { reason: CLEANUP_BRANCH_CHANGED_REASON };

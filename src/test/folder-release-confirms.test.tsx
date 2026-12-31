@@ -558,6 +558,64 @@ describe("DeleteWorktreeDialog over another worktree inside the folder", () => {
 describe("DeleteWorktreeDialog over another worktree at the path by now", () => {
   const shown = { ...worktree(WT), branch: "my/feat", head: "c".repeat(40) };
   const message = `invalid argument: Nothing was removed: the worktree at ${WT} is on locked/force now, and you chose the one on my/feat.`;
+  beforeEach(() => {
+    h.refusal.mockReset();
+    // The other one comes after the page's own look, unless a case says so.
+    vi.mocked(listUserWorktrees).mockResolvedValue([shown]);
+  });
+
+  const other = { ...shown, branch: "locked/force", head: "d".repeat(40) };
+  const detached = { branch: "", isDetached: true };
+  it.each<[string, UserWorktree, UserWorktree, string, string]>([
+    ["another branch", shown, other, "locked/force", "my/feat"],
+    [
+      "another commit without a branch",
+      { ...shown, ...detached },
+      { ...other, ...detached },
+      "commit ddddddd",
+      "commit ccccccc",
+    ],
+    [
+      "a branch in a detached one's place",
+      { ...shown, ...detached },
+      shown,
+      "my/feat",
+      "commit ccccccc",
+    ],
+  ])(
+    "names %s before its files, stops nothing and offers no force",
+    async (_name, chosen, there, now, was) => {
+      vi.mocked(listUserWorktrees).mockResolvedValue([there]);
+      h.refusal.mockResolvedValue({
+        locked: false,
+        lockReason: null,
+        dirty: true,
+        submodules: false,
+      });
+      for (const isLocked of [false, true]) {
+        const user = userEvent.setup();
+        renderWithClient(
+          <DeleteWorktreeDialog
+            repoPath={MAIN}
+            worktree={{ ...chosen, isLocked }}
+            onClose={vi.fn()}
+          />,
+        );
+        const name = isLocked ? "Force remove" : "Remove";
+        await user.click(await screen.findByRole("button", { name }));
+        await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+        expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(
+          `Nothing was removed: the worktree at ${WT} is on ${now} now, and you chose the one on ${was}.`,
+        );
+        expect(screen.getByRole("button", { name })).toBeEnabled();
+        cleanup();
+        vi.mocked(toast.error).mockClear();
+      }
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+    },
+  );
 
   it("toasts the refusal of an unforced removal, and offers no force", async () => {
     const user = userEvent.setup();

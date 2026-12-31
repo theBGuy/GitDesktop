@@ -1459,7 +1459,7 @@ pub async fn git_branch_tips(
 const PERSISTENT_REVIEW_DIR: &str = "gd-review-kept";
 
 /// The basename that released versions gave it. Those left no [`REVIEW_MARK`], so nothing tells
-/// that checkout from a user's, and only the weekly sweep goes there.
+/// that checkout from a user's, and only the startup sweep goes there.
 const UNMARKED_REVIEW_DIR: &str = "gd-review-persistent";
 
 /// The empty file in git's record of the review worktree that says the app made it. Git keeps it
@@ -1689,8 +1689,8 @@ async fn is_own_review_record(
     };
     let (base, path) = (PathBuf::from(repo_path), path.to_path_buf());
     let looking = tokio::task::spawn_blocking(move || {
-        // As far as each is there. Letter case counts, as it does for the system. Not every drive
-        // can resolve a path.
+        // As far as each is there, in the letter case that it has there. In the rest of a path
+        // case counts. Not every drive can resolve a path.
         let resolved = |path: PathBuf| resolve_lenient(&path).unwrap_or(path);
         let records = resolved(common.join("worktrees"));
         let is_here = resolved(record.clone()).parent() == Some(&records);
@@ -1780,23 +1780,30 @@ async fn may_rebuild_review_at(repo_path: &str, path: &std::path::Path) -> bool 
             return false;
         }
     }
-    if crate::git::container_worktree::is_gone(path) {
-        return true;
-    }
-    if !is_real_folder(path) || crate::git::worktree::is_bare_repository(path) {
-        return false;
-    }
-    match place_of_git(path) {
-        Ok(Some(record)) => is_own_review_record(repo_path, record, path, true).await,
-        Ok(None) => !found.records().is_empty() && !found.is_in_doubt,
+    let at = path.to_path_buf();
+    // `None` while nothing is there. A link or a bare repository there is somebody's.
+    let look = crate::fsops::off_thread(move || {
+        if crate::git::container_worktree::is_gone(&at) {
+            return Ok(None);
+        }
+        if !is_real_folder(&at) || crate::git::init_folder::is_bare_repository(&at)? {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        place_of_git(&at).map(Some)
+    });
+    match look.await {
+        Ok(None) => true,
+        Ok(Some(Some(record))) => is_own_review_record(repo_path, record, path, true).await,
+        Ok(Some(None)) => !found.records().is_empty() && !found.is_in_doubt,
         Err(_) => false,
     }
 }
 
 /// Re-points an existing persistent review worktree at `sha`, and fills a new one. `false` when
 /// it is absent, isn't our own checkout by its record and by git's answer
-/// ([`is_own_review_checkout`]), holds a junction that leads out of it, had a submodule set up
-/// in it, the forcing checkout failed, or the tree could not be cleaned.
+/// ([`is_own_review_checkout`]), holds a junction that leads out of it, the forcing checkout
+/// failed, the tree could not be cleaned, a submodule's folder holds something, or a folder below
+/// the top has a `.git`.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1805,7 +1812,6 @@ async fn may_rebuild_review_at(repo_path: &str, path: &std::path::Path) -> bool 
 /// the branch that somebody put this checkout on, while a detaching checkout cannot
 /// move a ref.
 async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: &str) -> bool {
-    use crate::git::container_worktree::is_gone;
     let path = std::path::Path::new(path_str);
     if !is_real_folder(path) {
         return false;
@@ -1818,11 +1824,6 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
     // Last, since that look can take seconds: in any other checkout the forcing checkout and the
     // clean below would destroy the user's files.
     if !is_own_review_checkout(repo_path, path).await {
-        return false;
-    }
-    // Git keeps a submodule that was set up here in `modules`. Neither command below goes into
-    // one, so another commit's files, or an agent's, would stay in it.
-    if !matches!(place_of_git(path), Ok(Some(record)) if is_gone(&record.join("modules"))) {
         return false;
     }
     // With `submodule.recurse` git would go into the submodules too, and fail, since none is
@@ -1851,7 +1852,44 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
         WORKTREE_OP_TIMEOUT,
     )
     .await;
-    matches!(&cleaned, Ok(out) if out.code == 0)
+    if !matches!(&cleaned, Ok(out) if out.code == 0) {
+        return false;
+    }
+    // Neither command goes into a submodule's folder or takes a `.git` out of a folder with
+    // tracked files, so another commit's files, or an agent's, stay there. After both, since the
+    // checkout can make a folder that was filled a submodule's.
+    let Ok(submodules) = crate::git::submodule::gitlink_paths(path_str).await else {
+        return false;
+    };
+    let top = path.to_path_buf();
+    let look = move || {
+        let is_clear = submodules.iter().all(|at| holds_nothing(&top.join(at)));
+        Ok(is_clear && holds_no_git_below(&top))
+    };
+    crate::fsops::off_thread(look).await.unwrap_or(false)
+}
+
+/// Whether `folder` is an empty folder or isn't there. A link, or what can't be read, is no yes.
+fn holds_nothing(folder: &std::path::Path) -> bool {
+    crate::git::container_worktree::is_gone(folder)
+        || is_real_folder(folder)
+            && std::fs::read_dir(folder).is_ok_and(|mut held| held.next().is_none())
+}
+
+/// Whether no folder below `top` has a `.git`, in any letter case: git run there would answer from
+/// another repository. A folder that can't be listed isn't seen. Nor is what else git's checkout and
+/// clean leave: a changed file that the index was told to pass over (skip-worktree, a sparse
+/// checkout) or whose times were put back by hand, and a name in another letter case.
+fn holds_no_git_below(top: &std::path::Path) -> bool {
+    use crate::git::nested_git::{walk, Next};
+    walk(top, None, &|folder, one| match one.file_type() {
+        // The top's own is git's pointer to the record.
+        _ if one.file_name().eq_ignore_ascii_case(".git") && folder == top => Next::Pass,
+        _ if one.file_name().eq_ignore_ascii_case(".git") => Next::Stop,
+        Ok(kind) if kind.is_dir() => Next::Enter,
+        Ok(_) => Next::Pass,
+        Err(_) => Next::Stop,
+    })
 }
 
 /// Deletes this repo's persistent review worktree, which the caller has checked may go
@@ -2215,7 +2253,7 @@ fn sweep_review_husks_in(dir: &std::path::Path) -> std::io::Result<usize> {
 
 /// How long a persistent review worktree may sit untouched before the startup sweep
 /// reclaims its disk. Generous on purpose: a repo reviewed weekly keeps its warm
-/// checkout, and the cost of being wrong is one slow review, not lost work.
+/// checkout, and for a checkout of ours the cost of being wrong is one slow review, not lost work.
 const PERSISTENT_REVIEW_MAX_IDLE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Reclaim persistent review worktrees that no review has touched in a week — the
@@ -4284,10 +4322,13 @@ mod tests {
         let (sha1, sha2) = (seeded.sha1.as_str(), seeded.sha2.as_str());
         let is_long = kind.ends_with("under a long path");
         let name = match is_long {
-            // Git on Windows takes no `--git-dir` of more than 220 characters, so the review's
-            // record is longer. A temporary checkout's is longer still, and git makes none whose
-            // record has 254 (measured, 2.51.1).
-            true => "r".repeat(195 - text(at.path()).len() - 1),
+            // Git on Windows takes no `--git-dir` of more than 220 characters, and the review's
+            // record has 222. A temporary checkout's has 246, and git makes none whose record has
+            // 250 (measured, 2.51.1). By the full spelling, since the system can give a short one.
+            true => {
+                let full = dunce::canonicalize(at.path()).unwrap();
+                "r".repeat(192 - text(&full).len() - 1)
+            }
             false => "repo".to_string(),
         };
         let (repo, outer) = (at.path().join(name), at.path().join("outer"));
@@ -4939,7 +4980,8 @@ mod tests {
     }
 
     /// A repository with the submodule `mid`, checked out past two commits that each name another
-    /// commit of it: `([the submodule's own repository, its folder], repo, sha1, sha2)`.
+    /// commit of it: `([temp folders of the submodule's repository and of this one], repo, sha1,
+    /// sha2)`.
     async fn seed_submodule_repo() -> ([tempfile::TempDir; 2], String, String, String) {
         let (lib_base, lib) = seed_repo("review-submodule").await;
         commit_file(&lib, "l.txt", "one\n", "one").await;
@@ -4994,11 +5036,14 @@ mod tests {
         assert_ne!(named[0], named[1], "control: another submodule commit");
     }
 
-    /// No checkout or clean of the review's goes into it, so an agent's edits would stay there.
+    /// No checkout or clean of the review's goes into it, so what an agent put there would stay.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_submodule_set_up_in_the_review_checkout_is_gone_from_the_next_review() {
-        let ([_lib, base], repo, sha1, sha2) = seed_submodule_repo().await;
+        let ([lib, base], repo, sha1, sha2) = seed_submodule_repo().await;
+        let lib = lib.path().join("repo").to_string_lossy().into_owned();
+        let before = run(&repo, &["rev-parse", "HEAD~3"]).await;
+        let before = before.trim().to_string();
         let root = base.path().join("worktrees");
         std::fs::create_dir_all(&root).unwrap();
         let _serialized = test_root_lock();
@@ -5016,7 +5061,11 @@ mod tests {
             assert_eq!(std::path::Path::new(&made), kept);
             assert_eq!(run(&made, &["rev-parse", "HEAD"]).await.trim(), sha);
             assert_eq!(run(&made, &["status", "--porcelain"]).await, "");
-            assert!(std::fs::read_dir(&mid).unwrap().next().is_none(), "empty");
+            let is_empty = |mut held: std::fs::ReadDir| held.next().is_none();
+            match sha == &before {
+                true => assert!(!is_there(&mid), "no submodule"),
+                false => assert!(std::fs::read_dir(&mid).is_ok_and(is_empty), "empty"),
+            }
             assert!(record.join(REVIEW_MARK).is_file());
             let_go(&state, &repo, &made).await;
             made
@@ -5033,9 +5082,88 @@ mod tests {
             review(&sha2).await;
             assert!(!witness.exists(), "rebuilt, {recurses}");
             std::fs::write(&witness, "").unwrap();
-            review(&sha1).await;
+            let made = review(&sha1).await;
             assert!(witness.is_file(), "only re-pointed, {recurses}");
+
+            std::fs::write(mid.join("loose.txt"), "an agent's\n").unwrap();
+            review(&sha2).await;
+            assert!(!witness.exists(), "rebuilt over a loose file, {recurses}");
+            std::fs::write(&witness, "").unwrap();
+            let mid_s = mid.to_string_lossy();
+            run(&made, &["clone", "-q", &lib, &mid_s]).await;
+            assert!(!is_there(&record.join("modules")), "the premise");
+            review(&sha1).await;
+            assert!(!witness.exists(), "rebuilt over a clone, {recurses}");
+
+            // Where it is no submodule's folder, the clean takes it.
+            std::fs::write(&witness, "").unwrap();
+            run(&made, &["clone", "-q", &lib, &mid_s]).await;
+            review(&before).await;
+            assert!(witness.is_file(), "without submodules, {recurses}");
+            // And one that an agent filled becomes a submodule's.
+            std::fs::create_dir(&mid).unwrap();
+            std::fs::write(mid.join("loose.txt"), "an agent's\n").unwrap();
+            review(&sha1).await;
+            assert!(
+                !witness.exists(),
+                "rebuilt over a new submodule, {recurses}"
+            );
         }
+    }
+
+    /// Neither git's checkout nor its clean takes a `.git` out of a folder with tracked files, and
+    /// git run there would answer from that repository.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn another_repository_in_a_tracked_folder_is_gone_from_the_next_review() {
+        let ([lib, base], repo, sha1, _) = seed_submodule_repo().await;
+        let lib = lib.path().join("repo").to_string_lossy().into_owned();
+        run(&repo, &["rm", "-rqf", "mid"]).await;
+        std::fs::create_dir_all(std::path::Path::new(&repo).join("mid")).unwrap();
+        let files = commit_file(&repo, "mid/own.txt", "ours", "files").await;
+        // A review of the commit that is checked out takes no other checkout.
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]).await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let kept = root.join(PERSISTENT_REVIEW_DIR);
+        let mid = kept.join("mid");
+        let mid_s = mid.to_string_lossy().into_owned();
+        let records = std::path::Path::new(&repo).join(".git/worktrees");
+        // A new record comes without this.
+        let witness = records.join(PERSISTENT_REVIEW_DIR).join("witness");
+        // Whether the review used the checkout that was there.
+        let review = async |sha: &String| {
+            let made = git_review_worktree_core(&state, repo.clone(), sha.clone()).await;
+            let made = made.unwrap().unwrap();
+            assert_eq!(std::path::Path::new(&made), kept);
+            assert_eq!(run(&made, &["rev-parse", "HEAD"]).await.trim(), sha);
+            assert_eq!(run(&made, &["status", "--porcelain"]).await, "");
+            let_go(&state, &repo, &made).await;
+            let is_reused = witness.exists();
+            std::fs::write(&witness, "").unwrap();
+            is_reused
+        };
+        let top_at_mid = async || {
+            let top = run(&mid_s, &["rev-parse", "--show-toplevel"]).await;
+            dunce::canonicalize(top.trim()).unwrap()
+        };
+        let resolved = |at: &std::path::Path| dunce::canonicalize(at).unwrap();
+
+        review(&sha1).await;
+        run(&repo, &["clone", "-q", &lib, &mid_s]).await;
+        assert_eq!(top_at_mid().await, resolved(&mid), "the premise");
+        assert!(!review(&files).await, "rebuilt over a clone");
+        assert_eq!(top_at_mid().await, resolved(&kept));
+
+        assert!(review(&files).await, "only re-pointed");
+        run(&mid_s, &["init", "-q"]).await;
+        assert_eq!(top_at_mid().await, resolved(&mid), "the premise");
+        assert!(!review(&files).await, "rebuilt over a new repository");
+        assert_eq!(top_at_mid().await, resolved(&kept));
+        assert!(mid.join("own.txt").is_file());
     }
 
     /// Only git's record says that what such a delete leaves is ours.
@@ -5274,8 +5402,9 @@ mod tests {
         assert_eq!(review(&sha1).await, (first, 0), "used again");
     }
 
-    /// The link in it can't be taken out for git, and the app deletes the folder itself. A
-    /// registration left behind would fail the next `worktree add` there.
+    /// Git is never asked to remove a checkout with a link out of it: it is rebuilt, and the app
+    /// deletes the folder, also when the link can't be changed. A registration left behind would
+    /// fail the next `worktree add` there.
     #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
