@@ -921,8 +921,9 @@ impl Mapper {
         texts.flatten().map(emptied).collect()
     }
 
-    /// The whole refused reply, for a turn in which nothing more comes. What it had only streamed goes
-    /// too, unless the block was finished and is named.
+    /// All the words of the refused reply, for a turn in which nothing more comes; its thoughts and
+    /// tool rows stay. What it had only streamed goes too, unless the block was finished and is
+    /// named.
     fn take_reply_back(&mut self, retracted: &[String]) -> Vec<DriverEvent> {
         let mut events = self.take_words_back(retracted);
         if let Some(open) = self.block.take_if(|block| block.text && block.shown) {
@@ -1221,7 +1222,10 @@ impl Mapper {
             (Outcome::Failed, Some(text.to_string()))
         } else if is_error || blocked || flagged {
             let text = error().or_else(|| {
-                let text = "Claude Code ended the turn without saying why.";
+                let text = match flagged {
+                    true => FLAGGED,
+                    false => "Claude Code ended the turn without saying why.",
+                };
                 Some(text.to_string())
             });
             (Outcome::Failed, text)

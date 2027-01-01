@@ -1040,7 +1040,10 @@ pub fn about_flagged(id: &str, switch: &str, gives_back: Flagged, at: i64) -> Qu
     let detail = "Claude answers with it and stays on it until you pick another model.";
     let mut options = vec![option(switch, detail)];
     if gives_back != Flagged::default() {
-        options.push(option(EDIT_MESSAGE, "Your words go back into the box."));
+        options.push(option(
+            EDIT_MESSAGE,
+            "You get your words back to change them.",
+        ));
     }
     Question {
         id: id.to_string(),

@@ -5,7 +5,6 @@ import {
   WarningIcon,
 } from "@phosphor-icons/react";
 import { memo } from "react";
-import { landFocus } from "@/components/confirm-swap-focus";
 import { editInBox } from "@/features/agent/composer/pending";
 import type { Access, Item, Prompt } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
@@ -21,7 +20,6 @@ import {
 } from "@/features/agent/words/timeline";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useUiStore } from "@/lib/stores/ui";
-import { boxBeside } from "../boxes";
 import { useStepScope } from "../context";
 import { PlanCard, ReportCard, TasksBox } from "./Artifacts";
 import { Bubble } from "./Bubble";
@@ -163,11 +161,9 @@ export function PutInBox({
   });
   return isOver ? null : (
     <RowAction
-      onClick={({ currentTarget }) => {
-        const row = rowOfReturned(sessionId, turnId, item);
-        if (row) editInBox(sessionId, row);
-        else landFocus(boxBeside(currentTarget));
-      }}
+      onClick={() =>
+        editInBox(sessionId, rowOfReturned(sessionId, turnId, item))
+      }
     >
       Put it in the box
     </RowAction>

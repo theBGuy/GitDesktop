@@ -977,6 +977,46 @@ async fn a_steer_from_before_a_restart_comes_back_to_the_user() {
     assert_eq!((logged.turns.len(), logged.queue.len()), (1, 0));
 }
 
+/// A page that only watched leaves its draft alone until the session is free.
+#[tokio::test]
+async fn a_page_hears_that_the_session_is_free_before_what_comes_back() {
+    for is_another_picked in [false, true] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("go").await;
+        rig.steered("quick").await;
+        if is_another_picked {
+            rig.configure(json!({ "agent": "codex" })).await.unwrap();
+        }
+        // As a crash leaves it, and another window has it as the page opens.
+        let log = std::fs::read(rig.root.path().join("s1/log.jsonl")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("s1");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("log.jsonl"), log).unwrap();
+        let held = DriverLock::acquire(&dir).await.unwrap().unwrap();
+        let rig = Rig::over(root, rig.script.clone()).await;
+        drop(held);
+        rig.let_go().await;
+        assert_eq!(steers_of(&rig.logged()), [SteerState::Sent]);
+
+        rig.configure(json!({ "pinned": true })).await.unwrap();
+        let events = rig.page.events();
+        let at = |is: &dyn Fn(&SessionEvent) -> bool| events.iter().position(|(_, e)| is(e));
+        let free = at(&|event| match event {
+            SessionEvent::ConnectionChanged { held_elsewhere, .. } => !held_elsewhere,
+            _ => false,
+        });
+        let returned = at(&|event| match event {
+            SessionEvent::ItemUpserted {
+                item: Item::Steer { state, .. },
+                ..
+            } => *state == SteerState::Returned,
+            _ => false,
+        });
+        assert!(free.is_some() && free < returned, "{free:?} {returned:?}");
+    }
+}
+
 /// It has gone back to the user, and then its agent says that it has it after all.
 #[tokio::test]
 async fn a_steer_that_is_read_after_it_came_back_was_read() {

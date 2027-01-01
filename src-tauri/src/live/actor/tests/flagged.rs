@@ -1308,9 +1308,11 @@ async fn wrong_after(second: SecondCall, counts: impl Fn(&[Step]) -> bool) -> Ve
     wrong
 }
 
-/// Whenever the switch is heard, everything names the model that the driver has in the end.
+/// Whenever the switch is heard, everything names the model that the driver has in the end. Only
+/// when the agent switches after its driver took the pick and before that one answers does the pick
+/// stay the session's, and waits for the next message.
 #[tokio::test]
-async fn a_switch_and_a_pick_end_with_one_model_in_every_order() {
+async fn a_switch_and_a_pick_end_as_they_should_in_every_order() {
     let mut wrong = Vec::new();
     for second in [
         SecondCall::None,
@@ -1363,9 +1365,55 @@ async fn a_pick_outlives_a_connection_that_ends_in_a_later_call() {
     }
 }
 
+/// The driver says no to the pick or hears nothing of it, and nobody here knows yet of the switch
+/// from before. After no answer it can want a new connection for the next message.
+#[tokio::test]
+async fn a_pick_that_fails_ahead_of_a_switch_goes_with_the_next_message() {
+    for (how, then) in [("refused", Applied::Now), ("no answer", Applied::Reopen)] {
+        let rig = Rig::new(PLAN).await;
+        rig.started("one").await;
+        let gate = rig.reads_a_plan().await;
+        rig.emit(cli_turn(None)).await;
+        rig.switches("x").await;
+        rig.script.set_model("x");
+        rig.script.hold("configure");
+        rig.script.fail("configure", how);
+        let pick = rig.change(json!({ "model": "m2" }));
+        assert_eq!(rig.configured(1).await.model, "m2", "{how}");
+        rig.script.release("configure");
+        assert_eq!(pick.await.unwrap().next_turn, ["model"], "{how}");
+        assert_eq!(rig.logged().record.model, "m2", "{how}");
+
+        gate.add_permits(9);
+        rig.page.ended(1).await;
+        let found = rig.look().await;
+        assert_eq!(found.record.model, "m2", "{how}");
+        assert_eq!(found.next_turn, ["model"], "{how}");
+        // The next turn of the agent's own has the model that its driver has.
+        rig.finish(2).await;
+        rig.emit(cli_turn(None)).await;
+        assert_eq!(rig.models().await, pair("m2", "x"), "{how}");
+        rig.finish(3).await;
+
+        rig.script.mend("configure");
+        rig.script.set_applied(then);
+        rig.send_and_forget("two");
+        assert_eq!(rig.configured(2).await.model, "m2", "{how}");
+        rig.script.set_model("m2");
+        rig.script.release("configure");
+        rig.asked(2).await;
+        assert_eq!(rig.told_model(), "m2", "{how}");
+        let names = rig.script.names();
+        let opened = names.iter().filter(|name| **name == "open").count();
+        assert_eq!(opened, if then == Applied::Now { 1 } else { 2 });
+        rig.heard().await;
+        assert_eq!(rig.models().await, pair("m2", "m2"), "{how}");
+    }
+}
+
 /// The same where every event is heard at once, and no other call follows.
 #[tokio::test]
-async fn a_switch_heard_at_once_and_a_pick_end_with_one_model() {
+async fn a_switch_heard_at_once_and_a_pick_end_as_they_should() {
     let is_heard_at_once = |order: &[Step]| order[0] == Step::Read;
     let wrong = wrong_after(SecondCall::None, is_heard_at_once).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

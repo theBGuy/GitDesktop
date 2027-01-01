@@ -320,6 +320,8 @@ impl<H: Host> Actor<H> {
 
     /// What the last owner left unfinished, as whoever drives the session now logs it.
     async fn settle_as_owner(&mut self) -> AppResult<()> {
+        // This process has the lock, so a page that only watched may take what is given back below.
+        self.set_elsewhere(false);
         // Nothing of an earlier run starts by itself.
         self.ahead.clear();
         self.save_refused = false;
@@ -367,7 +369,6 @@ impl<H: Host> Actor<H> {
             self.pause(Paused::Restart)?;
         }
         self.find_folder().await;
-        self.set_elsewhere(false);
         Ok(())
     }
 

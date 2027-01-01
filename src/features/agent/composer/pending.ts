@@ -124,8 +124,8 @@ export function endAim(key: DraftKey, requestId: string) {
 interface Takes {
   /** The text for a request that is picked on its card. */
   answer: (requestId: string) => void;
-  /** An unsent text, by its row. */
-  row: (rowId: string) => void;
+  /** An unsent text, by its row. Null = the one that is in the box already. */
+  row: (rowId: string | null) => void;
 }
 const boxes = new Map<DraftKey, Takes>();
 
@@ -140,7 +140,7 @@ export function takeFromOutside(key: DraftKey, take: Takes): () => void {
 export const answerBelow = (key: DraftKey, requestId: string) =>
   boxes.get(key)?.answer(requestId);
 
-export const editInBox = (key: DraftKey, rowId: string) =>
+export const editInBox = (key: DraftKey, rowId: string | null) =>
   boxes.get(key)?.row(rowId);
 
 type Kind = "files" | "references";

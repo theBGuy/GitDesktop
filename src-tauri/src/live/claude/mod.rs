@@ -805,8 +805,8 @@ impl Live {
         Ok(())
     }
 
-    /// The message matters more than this choice, so whatever comes of it holds nothing up. The
-    /// next message tells what didn't get through.
+    /// The message matters more than this choice, so a refusal or a missing answer never fails it.
+    /// The next message tells what didn't get through.
     async fn tell_when_flagged(&mut self, choice: WhenFlagged) {
         if self.when_flagged == Some(choice) {
             return;

@@ -854,6 +854,39 @@ describe("a flagged message that the user took back", () => {
     expect(page.isJustFilled("a")).toBe(false);
   });
 
+  it("holds a press back only while the box has what was put there", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    for (const change of [
+      { text: `${BACK.text} ` },
+      { attachments: [attachment("shot")] },
+      { comments: [] },
+    ]) {
+      const page = await opened();
+      end();
+      expect(page.isJustFilled("a")).toBe(true);
+      page.get().setDraft("a", change);
+      expect(page.isJustFilled("a")).toBe(false);
+      page.get().setDraft("a", EMPTY);
+    }
+  });
+
+  it("finds the row of one that was in the box since, which has no id any more", async () => {
+    const page = await opened(turnOf({ outcome: "failed", takenBack: true }));
+    const other = { ...EMPTY, id: page.draftIdOf("a"), text: "Another" };
+    page.returnDraft("a", other, { why: "failed" });
+    page.editUnsent("a", page.rowOfReturned("a", "t1") ?? "");
+    page.editUnsent("a", rowId(page, "a"));
+    expect(draft(page).text).toBe("Another");
+    expect(rows(page)).toEqual([["replaced", BACK.text, undefined]]);
+    expect(draft(page).unsent?.[0]).toMatchObject(BACK);
+    const row = page.rowOfReturned("a", "t1");
+    expect(row).toBe(rowId(page, "a"));
+    expect(rows(page)).toHaveLength(1);
+    page.editUnsent("a", row ?? "");
+    expect(draft(page)).toMatchObject(BACK);
+    expect(rows(page)).toEqual([["replaced", "Another", undefined]]);
+  });
+
   it("has a row again when it is asked for, and only one", async () => {
     const page = await opened(turnOf({ outcome: "failed", takenBack: true }));
     page.get().setDraft("a", { text: "Typed meanwhile" });
@@ -996,6 +1029,146 @@ describe("a flagged message that the user took back", () => {
       end({});
       expect(draft(page).text).toBe("Words of t1/m1");
       expect(rows(page)).toBeUndefined();
+    });
+  });
+
+  describe("in a window that only watches", () => {
+    const ENTRY = "gd-agent-draft:a";
+    const stored = () => localStorage.getItem(ENTRY);
+    const typedThere = JSON.stringify({
+      at: Date.now(),
+      draft: { ...EMPTY, id: "d", text: "Typed there" },
+    });
+    const watches = async (...turns: Turn[]) => {
+      const page = await loadList([summary("a", { heldElsewhere: true })]);
+      await openOn(page, "a", {
+        phase: "running",
+        heldElsewhere: true,
+        turns,
+      });
+      return page;
+    };
+    const takesBack = () => {
+      tell(steerOf("t1/m1", "read"), steerOf("t1/m1", "takenBack"));
+      end();
+      // Writes what waits to be stored.
+      window.dispatchEvent(new Event("pagehide"));
+    };
+    const ENDED = turnOf({ outcome: "failed", takenBack: true }, [
+      steerOf("t1/m1", "takenBack"),
+    ]);
+
+    it.each([
+      ["nothing", null],
+      ["what was typed there", typedThere],
+    ])(
+      "changes no draft when the turn ends, with %s stored",
+      async (_, entry) => {
+        const page = await watches(turnOf());
+        // The window that drives wrote it since.
+        if (entry) localStorage.setItem(ENTRY, entry);
+        takesBack();
+        expect(draft(page)).toBeUndefined();
+        expect(stored()).toBe(entry);
+        expect((await boxes()).boxAt("a").notice).toBeNull();
+        expect(page.isJustFilled("a")).toBe(false);
+      },
+    );
+
+    it("leaves a draft that it has read alone, too", async () => {
+      localStorage.setItem(ENTRY, typedThere);
+      const page = await watches(turnOf());
+      const before = draft(page);
+      expect(before.text).toBe("Typed there");
+      takesBack();
+      expect(draft(page)).toBe(before);
+      expect(stored()).toBe(typedThere);
+    });
+
+    it.each([
+      ["nothing", null],
+      ["what was typed there", typedThere],
+    ])(
+      "changes no draft when a message comes back unread, with %s stored",
+      async (_, entry) => {
+        const page = await watches(turnOf());
+        if (entry) localStorage.setItem(ENTRY, entry);
+        tell(steerOf("t1/m1", "returned"));
+        window.dispatchEvent(new Event("pagehide"));
+        expect(draft(page)).toBeUndefined();
+        expect(stored()).toBe(entry);
+      },
+    );
+
+    it("keeps the row of one that was read after all", async () => {
+      const row = {
+        ...EMPTY,
+        id: "r",
+        draftId: "d",
+        text: "Words of t1/m1",
+        why: "unread",
+        steer: { id: "t1/m1", agent: "claude" },
+      };
+      const entry = JSON.stringify({
+        at: Date.now(),
+        draft: { ...EMPTY, id: "d", text: "Typed there", unsent: [row] },
+      });
+      localStorage.setItem(ENTRY, entry);
+      const page = await watches(turnOf());
+      const before = draft(page);
+      expect(rows(page)).toEqual([steerRow("t1/m1", "unread")]);
+      tell(steerOf("t1/m1", "read"));
+      window.dispatchEvent(new Event("pagehide"));
+      expect(draft(page)).toBe(before);
+      expect(stored()).toBe(entry);
+    });
+
+    it("puts what comes back above the other one's words as it takes over", async () => {
+      const page = await watches(turnOf({ outcome: "done" }));
+      localStorage.setItem(ENTRY, typedThere);
+      const { capabilities } = page.get().open.a;
+      channelOf("a").emit({
+        kind: "connectionChanged",
+        capabilities,
+        heldElsewhere: false,
+      });
+      tell(steerOf("t1/m1", "returned"));
+      // The list hears of it last.
+      emit({ kind: "upserted", summary: summary("a") });
+      window.dispatchEvent(new Event("pagehide"));
+      expect(draft(page).text).toBe("Typed there");
+      expect(rows(page)).toEqual([steerRow("t1/m1", "unread")]);
+      expect(stored()).toContain("Typed there");
+      expect(stored()).toContain("Words of t1/m1");
+    });
+
+    it("has it from the other one's draft once it takes over", async () => {
+      const page = await watches(turnOf());
+      takesBack();
+      const filled = { ...EMPTY, id: "d", text: BACK.text };
+      localStorage.setItem(
+        ENTRY,
+        JSON.stringify({ at: Date.now(), draft: filled }),
+      );
+      emit({ kind: "upserted", summary: summary("a") });
+      await settle();
+      await channelOf("a").open({ turns: [ENDED] });
+      expect(draft(page).text).toBe(BACK.text);
+      expect(rows(page)).toBeUndefined();
+    });
+
+    it("can get it back in the conversation once it takes over", async () => {
+      const page = await watches(turnOf());
+      takesBack();
+      emit({ kind: "upserted", summary: summary("a") });
+      await settle();
+      await channelOf("a").open({ turns: [ENDED] });
+      expect(draft(page)).toBeUndefined();
+      const [item] = ENDED.items;
+      if (item.type !== "steer") throw new Error("no message");
+      expect(page.rowOfReturned("a", "t1", item)).not.toBeNull();
+      expect(page.rowOfReturned("a", "t1")).not.toBeNull();
+      expect(rows(page)).toEqual([steerRow("t1/m1"), OWN_ROW]);
     });
   });
 

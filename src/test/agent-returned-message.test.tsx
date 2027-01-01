@@ -248,7 +248,7 @@ describe("a flagged message that the user took back", () => {
           },
           {
             label: EDIT,
-            detail: "Your words go back into the box.",
+            detail: "You get your words back to change them.",
             recommended: false,
           },
         ],
@@ -350,9 +350,20 @@ describe("a flagged message that the user took back", () => {
     expect(box()).toHaveValue(OWN.text);
     expect(notice()).toContain(WHY);
     later();
+    // Still the same key, however long it is held.
+    await goesNowhere(() => key({ repeat: true }));
     await key();
     expect(sent("sendToSession")).toMatchObject([
       ["a", { text: OWN.text }, "auto", expect.any(String)],
+    ]);
+  });
+
+  it("goes at once when the user has changed it", async () => {
+    await edited();
+    fireEvent.change(box(), { target: { value: "Only the averages" } });
+    await key();
+    expect(sent("sendToSession")).toMatchObject([
+      ["a", { text: "Only the averages" }, "auto", expect.any(String)],
     ]);
   });
 
@@ -405,6 +416,53 @@ describe("a flagged message that the user took back", () => {
     await user.type(box(), "!");
     expect(box()).toHaveValue(`${OWN.text}!`);
     expect(notice()).not.toContain(WHY);
+  });
+
+  describe("under an earlier message that the user went up to", () => {
+    const EARLIER = "Count the pineapples";
+    const wentUp = async () => {
+      const view = await asked({
+        requests: [],
+        turns: [
+          turn("t0", { prompt: { ...PROMPT, text: EARLIER } }),
+          { ...running("t1"), index: 1, prompt: OWN },
+        ],
+      });
+      await happens("a", ...ended("t1"));
+      await view.user.type(box(), "{ArrowUp}{ArrowUp}");
+      expect(box()).toHaveValue(EARLIER);
+      return view;
+    };
+
+    it("shows again when it is asked for in the conversation", async () => {
+      const view = await wentUp();
+      await press(view);
+      expect(box()).toHaveValue(OWN.text);
+      expect(box()).toHaveFocus();
+      expect(unsent()).toEqual([]);
+    });
+
+    it("holds back no press that is meant for the earlier one", async () => {
+      await wentUp();
+      await key();
+      expect(sent("sendToSession")).toMatchObject([
+        ["a", { text: EARLIER }, "auto", expect.any(String)],
+      ]);
+    });
+
+    it("is the same message one step up, which goes once and leaves no copy", async () => {
+      const { user } = await edited();
+      await user.type(box(), "{ArrowUp}");
+      expect(box()).toHaveValue(OWN.text);
+      await key();
+      expect(sent("sendToSession")).toEqual([]);
+      later();
+      await key();
+      expect(sent("sendToSession")).toMatchObject([
+        ["a", { text: OWN.text }, "auto", expect.any(String)],
+      ]);
+      expect(unsent()).toEqual([]);
+    });
   });
 
   it("says why until the box shows another message", async () => {
@@ -562,18 +620,30 @@ describe("a flagged message that the user took back", () => {
     const queue = [queued("one"), queued("two")];
     const ordinary: Question = { ...ASK, id: "other", flagged: undefined };
 
+    /** Presses it. What reaches the engine is the same in every state. */
+    const sends = async (
+      { user }: Awaited<ReturnType<typeof asked>>,
+      label: string,
+    ) => {
+      const before = sent("changeQueue");
+      await pressButton(user, label);
+      const op = ["a", { op: "sendNow", id: "two" }];
+      expect(sent("changeQueue")).toEqual([...before, op]);
+      await answer("changeQueue");
+    };
+
     it("sends a queued message next, and into the turn again after it", async () => {
-      await asked({ queue });
-      button("Send next: Message two");
+      const view = await asked({ queue });
+      await sends(view, "Send next: Message two");
       expect(noButton(/^Send now/)).toBe(true);
       await happens("a", CLOSED);
-      button("Send now: Message two");
+      await sends(view, "Send now: Message two");
       await happens("a", { kind: "requestOpened", request: ordinary });
-      button("Send now: Message two");
+      await sends(view, "Send now: Message two");
     });
 
     it("sends it next until the turn ends, once the message is taken back", async () => {
-      await asked({ queue });
+      const view = await asked({ queue });
       await happens("a", {
         ...CLOSED,
         reply: {
@@ -581,13 +651,13 @@ describe("a flagged message that the user took back", () => {
           answers: [{ questionId: "0", labels: [EDIT] }],
         },
       });
-      button("Send next: Message two");
+      await sends(view, "Send next: Message two");
       expect(noButton(/^Send now/)).toBe(true);
       await happens("a", ended("t1")[0], {
         kind: "turnStarted",
         turn: { ...running("t2"), index: 1 },
       });
-      button("Send now: Message two");
+      await sends(view, "Send now: Message two");
     });
 
     it("takes the files of the next message's agent, not the asking one's", async () => {

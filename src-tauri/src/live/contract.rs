@@ -960,7 +960,7 @@ pub enum PlanState {
 }
 
 /// `Returned` = never read, so it went back to the queue or the composer. `TakenBack` = an agent had
-/// read it, and the user took it back to edit it: this never changes again.
+/// read it, and the user took it back to edit it: this never changes again in its session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SteerState {
@@ -1226,7 +1226,8 @@ pub struct Question {
 /// it by this label, and the engine knows the answer by it.
 pub const EDIT_MESSAGE: &str = "Edit the message";
 
-/// What the question about a flagged message asks, and why its turn failed where nothing else says.
+/// What the question about a flagged message asks, and why its turn failed when Claude Code ends it
+/// after `EDIT_MESSAGE`, or where nothing else says.
 pub const FLAGGED: &str = "Claude's safety check flagged this message.";
 
 /// What `EDIT_MESSAGE` gives back.

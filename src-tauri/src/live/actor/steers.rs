@@ -147,7 +147,8 @@ impl<H: Host> Actor<H> {
     }
 
     /// `turn` is over, and what its agent had read of `edits` goes back to the user. Gives whether
-    /// that is all the turn was asked with.
+    /// the turn's own message went back or, in a turn of the CLI's own, every message that turn had
+    /// read.
     pub(super) fn take_back(&mut self, turn: &Running, edits: &Flagged) -> AppResult<bool> {
         let mut has_taken = false;
         for id in &edits.steers {
@@ -234,6 +235,16 @@ impl<H: Host> Actor<H> {
             self.take_from_asks(id);
         }
         Ok(())
+    }
+
+    /// The user is asked about a flagged message, and the CLI drops that question as soon as
+    /// anything new comes in. So what still waits for another call goes back to the queue.
+    pub(super) fn withdraw_steers(&mut self) -> AppResult<()> {
+        let waiting = self.asks.iter().filter_map(|ask| match ask {
+            Ask::Steer { id, .. } => Some(id.clone()),
+            _ => None,
+        });
+        self.give_back(waiting.collect(), true)
     }
 
     /// One its driver hasn't got yet must not reach it now.

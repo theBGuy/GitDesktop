@@ -314,8 +314,8 @@ export interface AppSettings {
    *  this key itself, by the same rule. */
   letAgentsAskAgents: boolean;
   /** What Claude does in a session when its safety check flags a message. The backend reads
-   *  this key itself, before each message: anything but "ask" or "switch" is "claude",
-   *  which leaves it to Claude Code's own setting. */
+   *  this key itself, before each turn of Claude's that it starts: anything but "ask" or
+   *  "switch" is "claude", which leaves it to Claude Code's own setting. */
   agentFlaggedMessage: (typeof FLAGGED_CHOICES)[number];
   /** Days without news after which the list shows a finished session under "Earlier";
    *  0 = never. Only the page reads it. */

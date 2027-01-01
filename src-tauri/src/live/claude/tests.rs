@@ -7607,6 +7607,30 @@ fn a_flagged_message_that_names_a_limit_is_no_limit() {
     }
 }
 
+/// Claude Code's own words come first.
+#[test]
+fn a_flagged_turn_without_words_says_what_happened() {
+    let ours = "Claude's safety check flagged this message.";
+    let nobody_knows = "Claude Code ended the turn without saying why.";
+    for (words, if_flagged, if_not) in [
+        (Value::Null, ours, nobody_knows),
+        (json!("No pineapple"), "No pineapple", "No pineapple"),
+    ] {
+        for (is_flagged, expected) in [(true, if_flagged), (false, if_not)] {
+            let mut played = started();
+            if is_flagged {
+                played.json(refused_by("<synthetic>", ERROR));
+            }
+            let events = played.json(ends_declined(json!({ "result": words })));
+            let is_marked = events.iter().any(|event| event["kind"] == "withheld");
+            assert_eq!(is_marked, is_flagged, "{events:?}");
+            let (outcome, error, _) = played.ends().remove(0);
+            let found = (outcome, error.as_deref());
+            assert_eq!(found, (Outcome::Failed, Some(expected)), "{is_flagged}");
+        }
+    }
+}
+
 /// A steer that waits behind our turn, which brought `file`. That turn is over, or a Stop took our
 /// message back while Claude worked on another one.
 fn with_a_steer_left(file: &Path, is_stopped: bool) -> (Played, Readable) {
@@ -8025,7 +8049,7 @@ fn a_flagged_message_brings_one_question() {
         { "label": "Switch to Opus 4.8", "recommended": false,
             "detail": "Claude answers with it and stays on it until you pick another model." },
         { "label": "Edit the message", "recommended": false,
-            "detail": "Your words go back into the box." }]);
+            "detail": "You get your words back to change them." }]);
     let request = json!({ "type": "question", "id": "d", "turnId": "", "at": NOW, "blocking": true,
         "questions": [{ "id": "0", "text": "Claude's safety check flagged this message.",
             "multi": false, "allowText": false, "options": options }],
@@ -8867,8 +8891,12 @@ async fn a_new_process_is_told_the_choice_again_and_a_fork_leaves_it() {
     let no = flags(&[json!(false)]);
     let mut fake = Fake::open("cli", Permission::AskAll, None).await;
     assert_eq!(fake.flags_told(WhenFlagged::Ask).await, no);
+    // More than a new process is told, so that neither can pass for the other.
+    fake.flags_told(WhenFlagged::Switch).await;
+    let all = flags(&[json!(false), json!(true), json!(false)]);
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, all);
     assert!(fake.claude.fork(Some("last")).await.unwrap().is_some());
-    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, no, "a fork");
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, all, "a fork");
     assert!(fake.claude.rewind(Some("last")).await.unwrap());
     // The new process has heard nothing of the old one's.
     assert_eq!(fake.flags_told(WhenFlagged::Ask).await, no, "a new process");

@@ -315,7 +315,8 @@ export type FileChange = Stored<"add" | "edit" | "delete" | "rename">;
 export type TaskStatus = Stored<"todo" | "doing" | "done">;
 export type PlanState = Stored<"draft" | "ready" | "superseded">;
 /** "returned" = never read, so it went back to the queue or the composer. "takenBack" = an
- *  agent had read it, and the user took it back to edit it: this never changes again. */
+ *  agent had read it, and the user took it back to edit it: this never changes again in its
+ *  session. */
 export type SteerState = Stored<"sent" | "read" | "returned" | "takenBack">;
 /** "stopped" = by the user, or with the connection it ran on. */
 export type SubagentStatus = Stored<"running" | "done" | "failed" | "stopped">;

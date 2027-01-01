@@ -512,6 +512,9 @@ impl<H: Host> Actor<H> {
         turn_id.clone_from(&owner);
         self.offer_the_users_own(&mut request, &owner);
         self.explain(&mut request, &owner);
+        if flagged_in(&request).is_some() {
+            self.withdraw_steers()?;
+        }
         if is_current {
             self.hear()?;
         }
@@ -526,8 +529,8 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// The driver names what Claude hasn't answered yet. Only what the user wrote goes back to them,
-    /// and only the running turn can still give it back.
+    /// The driver names what Claude hasn't answered yet, or else the last message it read. Only
+    /// what the user wrote goes back to them, and only the running turn can still give it back.
     fn offer_the_users_own(&self, request: &mut Request, owner: &str) {
         let Request::Question(question) = request else {
             return;

@@ -50,7 +50,8 @@ const noteOf = ({ why, lost, steer }: Unsent, isStored: boolean): string =>
     .join(" ");
 
 /** The texts the app gives back, the newest beside the box. None of them goes out by
- *  itself, or into the box, except after the user chose to edit a flagged message. */
+ *  itself. None goes into the box by itself either, except a flagged message that the user
+ *  chose to edit. */
 export function UnsentRows({
   draftKey,
   inputRef,

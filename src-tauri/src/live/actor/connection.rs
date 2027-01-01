@@ -744,6 +744,9 @@ impl<H: Host> Actor<H> {
                 if let Some(answer) = answer {
                     let _ = answer.send(Err(e));
                 }
+                if flagged_in(&request).is_some() {
+                    self.withdraw_steers()?;
+                }
                 self.record(SessionEvent::RequestOpened { request })
             }
         }

@@ -6,7 +6,8 @@ use crate::live::contract::{Flagged, Question, EDIT_MESSAGE};
 const OURS: &str = "Claude's safety check flagged this message.";
 const SWITCH: &str = "Switch to X";
 
-/// Names what Claude hasn't answered yet by the driver's own ids.
+/// Names what Claude hasn't answered yet, or else the last message it read, by the driver's own
+/// ids.
 fn asks_about(own: bool, steers: &[&str]) -> DriverEvent {
     let options =
         [SWITCH, EDIT_MESSAGE].map(|label| json!({ "label": label, "recommended": false }));
@@ -768,6 +769,246 @@ async fn more_than_one_message_can_be_put_off() {
     rig.handle.queue(QueueOp::Remove { id }).await.unwrap();
     rig.look().await;
     rig.rests_with(&["two"], 1, "the other").await;
+}
+
+/// A message that waits behind another call, as whoever sent it has it.
+type Sending = tokio::task::JoinHandle<AppResult<Sent>>;
+
+impl Rig {
+    /// The turn "a pineapple" runs, with a change of the effort on its way. With `is_paused`,
+    /// "rest" waits since the turn before, which failed.
+    async fn that_changes(
+        is_paused: bool,
+    ) -> (Self, String, tokio::task::JoinHandle<ConfigureResult>) {
+        let rig = Self::that_goes_back().await;
+        rig.started("one").await;
+        if is_paused {
+            assert_eq!(rig.later("rest").await, Sent::Queued);
+        }
+        let outcome = if is_paused {
+            Outcome::Failed
+        } else {
+            Outcome::Done
+        };
+        rig.ends_after(1, [turn_done(outcome)]).await;
+        let paused = is_paused.then_some(Paused::Failed);
+        assert_eq!(rig.logged().paused, paused);
+        let turn = rig.started("a pineapple").await;
+        rig.script.hold("configure");
+        let change = rig.change(json!({ "effort": "low" }));
+        rig.configured(1).await;
+        (rig, turn, change)
+    }
+
+    /// Sends `prompt` into the turn, where it waits for the call that is under way.
+    async fn sends_behind_it(&self, prompt: Prompt, draft_id: Option<&str>) -> Sending {
+        let (handle, sent) = (self.handle.clone(), prompt.clone());
+        let draft_id = draft_id.map(str::to_string);
+        let sending =
+            tokio::spawn(async move { handle.send(sent, Delivery::Steer, draft_id).await });
+        let is_it = |event: &SessionEvent| match event {
+            SessionEvent::ItemUpserted {
+                item: Item::Steer { prompt: of, .. },
+                ..
+            } => (*of == prompt).then_some(()),
+            _ => None,
+        };
+        self.page.see("the message", 1, is_it).await;
+        sending
+    }
+
+    async fn is_open(&self, question: &Question) -> bool {
+        let open = self.look().await.requests;
+        open.iter()
+            .any(|request| request.id() == Some(&*question.id))
+    }
+}
+
+/// Once the call ahead of it is over it would go out, and end the question.
+#[tokio::test]
+async fn a_message_that_waits_for_a_call_goes_back_when_the_question_comes() {
+    for is_paused in [false, true] {
+        for how in ["edited", "skipped", "switched"] {
+            let case = format!("{how}, paused: {is_paused}");
+            let (rig, _, change) = Rig::that_changes(is_paused).await;
+            let sending = rig.sends_behind_it(plain_prompt("more"), None).await;
+            let question = rig.is_asked(true, &[]).await;
+            let rest: &[&str] = if is_paused { &["rest"] } else { &[] };
+            let waiting = [&["more"], rest].concat();
+            assert_eq!(rig.waiting_texts(), waiting, "{case}");
+            let returned = [(SteerState::Returned, None)];
+            assert_eq!(rig.steer_states(), returned, "{case}");
+            let sent = tokio::time::timeout(HANG_GUARD, sending).await;
+            let sent = sent.expect("the message is answered").unwrap();
+            assert_eq!(sent.unwrap(), Sent::Queued, "{case}");
+
+            // The call that was ahead of it ends as ever, and nothing follows it.
+            rig.script.release("configure");
+            assert_eq!(change.await.unwrap().now, ["effort"], "{case}");
+            assert!(rig.is_open(&question).await, "{case}");
+            assert_eq!(rig.steer_calls(), 0, "{case}");
+
+            let reply = match how {
+                "edited" => edit(),
+                "skipped" => Reply::Skip,
+                _ => picked(SWITCH),
+            };
+            rig.picks(&question, reply).await.unwrap();
+            if how == "switched" {
+                rig.emit(DriverEvent::NotWithheld).await;
+                rig.emit(turn_done(Outcome::Done)).await;
+                let (text, _) = rig.history(3).await;
+                assert_eq!(text.lines().next(), Some("more"), "{case}");
+                assert_eq!(rig.waiting_texts(), rest, "{case}");
+                let last = rig.logged().turns.pop().unwrap();
+                assert_eq!(last.trigger, Trigger::Queue, "{case}");
+            } else {
+                let end = if how == "edited" {
+                    edited()
+                } else {
+                    declined()
+                };
+                rig.ends_after(2, end).await;
+                rig.rests_with(&waiting, 2, &case).await;
+            }
+            assert_eq!(rig.steer_calls(), 0, "{case}");
+        }
+    }
+}
+
+/// With the other calls where they were. In the queue before it is marked, and that before the
+/// question is there.
+#[tokio::test]
+async fn messages_that_go_back_when_the_question_comes_keep_their_order() {
+    let (rig, turn, change) = Rig::that_changes(true).await;
+    rig.emit(tool("t", "running")).await;
+    rig.emit(approval("r", None)).await;
+    rig.look().await;
+    let first = rig.sends_behind_it(plain_prompt("first"), None).await;
+    let (handle, id) = (rig.handle.clone(), format!("{turn}/t"));
+    let stopping = tokio::spawn(async move { handle.stop_item(id).await });
+    let second = rig.sends_behind_it(plain_prompt("second"), None).await;
+    let (handle, id) = (rig.handle.clone(), format!("{turn}/r"));
+    let yes = Reply::Approve {
+        option_id: "yes".into(),
+    };
+    let replying = tokio::spawn(async move { handle.reply(id, yes).await });
+    rig.look().await;
+    let question = rig.is_asked(true, &[]).await;
+    assert_eq!(rig.waiting_texts(), ["first", "second", "rest"]);
+    for sending in [first, second] {
+        assert_eq!(sending.await.unwrap().unwrap(), Sent::Queued);
+    }
+    let lines = rig.lines();
+    let at = |is: &dyn Fn(&Value) -> bool| lines.iter().rposition(is).unwrap();
+    let queue = at(&|line| line["kind"] == "queueChanged");
+    let is_returned = |line: &Value| line["item"]["state"] == "returned";
+    let marked = lines.iter().position(is_returned).unwrap();
+    let asked = at(&|line| line["kind"] == "requestOpened");
+    assert!(queue < marked && at(&is_returned) < asked, "{lines:?}");
+    // Right behind the queue, before either is marked.
+    let after = rig.crashed(queue + 1).await;
+    after.configure(json!({ "pinned": true })).await.unwrap();
+    assert_eq!(after.waiting_texts(), ["first", "second", "rest"]);
+
+    rig.script.release("configure");
+    change.await.unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(replying.await.unwrap().unwrap(), Replied::Sent);
+    assert!(rig.is_open(&question).await);
+    let names = rig.script.names();
+    let from = names.iter().position(|name| *name == "configure").unwrap();
+    assert_eq!(names[from..], ["configure", "stopItem", "reply"]);
+}
+
+/// The queue would give it to an agent it wasn't for.
+#[tokio::test]
+async fn a_message_goes_back_to_its_sender_when_another_agent_is_picked() {
+    let (rig, _, _change) = Rig::that_changes(false).await;
+    with_draft(&rig);
+    let mut prompt = plain_prompt("more");
+    let file = json!({ "id": "f1", "name": "a.png", "mime": "image/png", "bytes": 4 });
+    prompt.attachments = vec![serde_json::from_value(file).unwrap()];
+    let sending = rig.sends_behind_it(prompt, Some("d1")).await;
+    assert!(!rig.root.path().join("drafts/d1/f1").exists());
+    // Its answer can wait for the change that is under way.
+    let codex = rig.change(json!({ "agent": "codex" }));
+    rig.changed(1, |patch| patch.agent).await;
+    let question = rig.is_asked(true, &[]).await;
+    let sent = tokio::time::timeout(HANG_GUARD, sending).await;
+    let sent = sent.expect("the message is answered").unwrap();
+    assert_eq!(
+        sent.unwrap_err().to_string(),
+        "Claude didn't read this, so it came back to you."
+    );
+    assert!(rig.root.path().join("drafts/d1/f1").exists());
+    assert_eq!(rig.steer_states(), [(SteerState::Returned, None)]);
+    rig.script.release("configure");
+    codex.await.unwrap();
+    assert!(rig.is_open(&question).await);
+    assert_eq!(rig.waiting_texts(), Vec::<String>::new());
+    assert_eq!(rig.steer_calls(), 0);
+}
+
+/// The answer didn't reach the driver. Once "Switch" or Skip is on its way a message goes into the
+/// turn again, behind it; once "Edit the message" is, it waits in the queue from the start.
+#[tokio::test]
+async fn a_message_behind_an_answer_goes_back_when_the_question_opens_again() {
+    for (how, reply) in [
+        ("switched", picked(SWITCH)),
+        ("skipped", Reply::Skip),
+        ("edited", edit()),
+    ] {
+        let (rig, _) = Rig::after_one_with("a pineapple").await;
+        let question = rig.is_asked(true, &[]).await;
+        rig.script.hold("reply");
+        let (handle, id) = (rig.handle.clone(), question.id.clone());
+        let replying = tokio::spawn(async move { handle.reply(id, reply).await });
+        rig.script.called("reply", 1).await;
+        let sending = if how == "edited" {
+            assert_eq!(rig.send("more").await, Sent::Queued);
+            None
+        } else {
+            Some(rig.sends_behind_it(plain_prompt("more"), None).await)
+        };
+        rig.script.fail("reply", "no pipe");
+        rig.script.release("reply");
+        assert!(replying.await.unwrap().is_err(), "{how}");
+        assert!(rig.is_open(&question).await, "{how}");
+        assert_eq!(rig.steer_calls(), 0, "{how}");
+        assert_eq!(rig.waiting_texts(), ["more"], "{how}");
+        if let Some(sending) = sending {
+            assert_eq!(sending.await.unwrap().unwrap(), Sent::Queued, "{how}");
+            let returned = [(SteerState::Returned, None)];
+            assert_eq!(rig.steer_states(), returned, "{how}");
+        }
+
+        rig.script.mend("reply");
+        rig.script.release("reply");
+        rig.picks(&question, edit()).await.unwrap();
+        rig.ends_after(2, edited()).await;
+        rig.rests_with(&["more"], 2, how).await;
+        assert_eq!(rig.steer_calls(), 0, "{how}");
+    }
+}
+
+/// What its driver has is Claude Code's by then.
+#[tokio::test]
+async fn a_message_on_its_way_stays_when_the_question_comes() {
+    let (rig, _) = Rig::after_one_with("a pineapple").await;
+    rig.script.hold("steer");
+    let first = rig.sends_behind_it(plain_prompt("first"), None).await;
+    rig.script.called("steer", 1).await;
+    let second = rig.sends_behind_it(plain_prompt("second"), None).await;
+    rig.is_asked(true, &[]).await;
+    let states = [(SteerState::Sent, None), (SteerState::Returned, None)];
+    assert_eq!(rig.steer_states(), states);
+    assert_eq!(rig.waiting_texts(), ["second"]);
+    rig.script.release("steer");
+    assert_eq!(first.await.unwrap().unwrap(), Sent::Steered);
+    assert_eq!(second.await.unwrap().unwrap(), Sent::Queued);
+    rig.look().await;
+    assert_eq!(rig.steer_calls(), 1);
 }
 
 /// Claude Code takes the question back as soon as anything new comes in.

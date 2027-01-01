@@ -81,8 +81,9 @@ words and choices. Your schedules are listed under the box, where you can **Run 
 - A schedule takes words only, works with one agent, starts from a branch rather than a
   pull request, and never edits your current checkout. A goal can't be scheduled.
 - Nobody may be there to answer. When the agent asks, its session waits under **Needs
-  you**, and that schedule starts nothing new until you answer. **Never asks** has to be
-  picked again for each schedule.
+  you**, and that schedule starts nothing new until you answer. A question about a flagged
+  message runs out after a few minutes, and that run then counts as failed. **Never asks**
+  has to be picked again for each schedule.
 - At most three scheduled sessions work at the same time. A schedule stops starting new
   ones while five of its sessions wait for you to read them or to keep or discard their
   worktree. **Run now** starts one all the same, unless the schedule's last session still
@@ -372,8 +373,8 @@ Claude can also ask you first, on a card. **Switch to …** lets the other model
 your words with their files and comments, so you can change them. A message you send
 meanwhile waits in the queue. **When Claude flags a message** under **Settings → AI**
 decides for GitDesktop alone whether Claude asks or switches. It starts as **Same as in
-Claude Code**. Neither the card nor this choice works in a container or with an older
-Claude Code.
+Claude Code**, and a change counts from Claude's next turn. Neither the card nor this
+choice works in a container or with an older Claude Code.
 
 A message stays unanswered if you skip the question, if nobody answers it within a few
 minutes, or if Claude can't switch to another model. GitDesktop doesn't repeat its words
