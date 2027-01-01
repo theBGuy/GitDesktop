@@ -381,16 +381,17 @@ fn outside_fences(text: &str) -> Vec<&str> {
 // ----------------------------------------------------------------- what v0.18.1 stored
 
 /// `words_before`, for a plan or report that v0.18.1 stored, which read answers another way: as one
-/// text with all that the agent had said before in the turn, `earlier`, an empty line after each
-/// piece. Nothing stays of `final_text` when what was stored begins ahead of it.
+/// text with all that the agent had said before in the turn, `earlier`. Nothing stays of
+/// `final_text` when what was stored begins ahead of it.
 pub(crate) fn words_before_stored(item: &Item, earlier: &str, final_text: &str) -> Option<String> {
     let text = trim(final_text);
     let (Item::Plan { markdown, .. } | Item::Report { markdown, .. }) = item else {
         return None;
     };
     let is_plan = matches!(item, Item::Plan { .. });
-    let start = stored_start(&format!("{earlier}{text}"), trim(markdown), is_plan)?;
-    let Some(start) = start.checked_sub(earlier.len()) else {
+    let all = format!("{earlier}{}", final_text.trim_end_matches(is_space));
+    let start = stored_start(&all, trim(markdown), is_plan)?;
+    let Some(start) = start.checked_sub(all.len() - text.len()) else {
         return Some(String::new());
     };
     let words = if is_plan {
@@ -496,7 +497,7 @@ struct Fence<'a> {
 
 impl Fence<'_> {
     /// A shorter one, one of the other mark, or one four columns further in is text in the block of
-    /// `opener`.
+    /// `opener`. Markdown counts the columns from the list item around it, which isn't known here.
     fn counts_in(&self, opener: &Fence) -> bool {
         let is_near = self.column < opener.column + 4;
         self.mark == opener.mark && self.length >= opener.length && is_near
@@ -2593,9 +2594,13 @@ mod tests {
                 Some(""),
             ),
             ("I look.\n\n", "So:\n# r\nx", "# r\nx", Some("So:")),
+            // With the empty line in the last piece, as v0.18.1 kept it.
+            ("I look.", "\n\nSo:\n# r\nx\n", "# r\nx", Some("So:")),
+            ("# r", "\n\n    ls\nx", "# r\n\n    ls\nx", Some("")),
             // The last words of another text, and of one that it doesn't go on from.
             ("", "safe.", "# a\nunsafe.", None),
             ("", "safe.", "# a\n\nsafe.", None),
+            ("I look.", "\n\nsafe.", "# a\n\nsafe.", None),
             ("I look.\n\n", "x", "# a\n\nx", None),
             ("", "Look.", "", None),
             ("", "", "", None),

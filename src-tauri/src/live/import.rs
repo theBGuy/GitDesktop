@@ -890,18 +890,25 @@ fn add_transcript(turn: &mut Turn, segments: &Value, prose: &Value) {
 
 /// Adds the plan or report that was made of the turn's answer, and takes its words out of there:
 /// they would stand twice. An answer it can't be found in stays as it is, and so does what was
-/// said earlier in the turn, also when the plan or report begins there.
-fn add_artifact(turn: &mut Turn, artifact: Item) {
-    let mut earlier = String::new();
-    for item in &mut turn.items {
-        let Item::Text { text, r#final, .. } = item else {
-            continue;
-        };
-        if !*r#final {
-            earlier.push_str(text);
-            earlier.push_str("\n\n");
-        } else if let Some(before) = words_before_stored(&artifact, &earlier, text) {
-            *text = before;
+/// said earlier in the turn, also when the plan or report begins there. `segments` has every piece
+/// of what was said as it was stored, with any empty line above it, also those without words.
+fn add_artifact(turn: &mut Turn, artifact: Item, segments: &Value) {
+    let texts = list(segments).iter().filter(|part| part["type"] == "text");
+    let said: Vec<&Value> = texts.map(|part| &part["text"]).collect();
+    let last = said.iter().rposition(|text| filled(text).is_some());
+    let earlier = said[..last.unwrap_or_default()].iter();
+    let earlier: String = earlier.filter_map(|text| text.as_str()).collect();
+    let answer = turn.items.iter_mut().find_map(|item| match item {
+        Item::Text {
+            text,
+            r#final: true,
+            ..
+        } => Some(text),
+        _ => None,
+    });
+    if let Some(answer) = answer {
+        if let Some(before) = words_before_stored(&artifact, &earlier, answer) {
+            *answer = before;
         }
     }
     turn.items.push(artifact);
@@ -1194,7 +1201,7 @@ fn plan(entry: &Value, mut record: SessionRecord) -> Option<Built> {
             state: PlanState::Ready,
             missing_paths: strings(&draft["unverified"]),
         };
-        add_artifact(&mut turn, plan);
+        add_artifact(&mut turn, plan, &entry["segments"]);
     }
     let turns = vec![turn];
     remember_stage(&mut record, &turns, entry);
@@ -1295,7 +1302,7 @@ fn research_run(entry: &Value, mut record: SessionRecord) -> Option<Built> {
                 title: owned(&report["title"]),
                 markdown: owned(&report["report"]),
             };
-            add_artifact(&mut turn, made);
+            add_artifact(&mut turn, made, &old["segments"]);
         }
         turns.push(turn);
     }
@@ -1549,7 +1556,7 @@ mod tests {
             "segments": [
                 { "type": "text", "text": "Looked." },
                 { "type": "tool", "tool": "read", "target": "a.rs" },
-                { "type": "text", "text": "# Fast" },
+                { "type": "text", "text": "\n\n# Fast" },
             ],
             "draft": { "title": "Fast", "body": "# Fast", "unverified": ["gone.rs"] },
             "costUsd": 0.25, "implementedSessionId": "s1", "error": null,
@@ -2875,28 +2882,42 @@ mod tests {
     fn a_report_said_in_pieces_leaves_no_second_copy_of_its_end() {
         let app = data();
         let piece = |text: &str| json!({ "type": "text", "text": text });
-        let run = |id: &str, pieces: [&str; 2], report: &str| {
-            let tool = json!({ "type": "tool", "tool": "read", "target": "a.rs" });
+        let tool = || json!({ "type": "tool", "tool": "read", "target": "a.rs" });
+        let run = |id: &str, pieces: &[&str], report: &str| {
+            let segments = pieces.iter().flat_map(|text| [piece(text), tool()]);
             json!({
                 "id": id, "repoPath": "/r", "text": pieces.concat(),
-                "segments": [piece(pieces[0]), tool, piece(pieces[1])],
+                "segments": segments.collect::<Vec<_>>(),
                 "report": { "title": "Fast", "report": report },
             })
         };
         let begun = ["I read.\n\n# Fast\n\nIt is", "\n\nunsafe."];
+        let three = ["# Fast", "\n\nFirst.", "\n\nDone."];
+        let blank = ["# Fast", "\n\n\n", "\n\nDone.", "\n\n "];
         let runs = [
-            run("r1", begun, "# Fast\n\nIt is\n\nunsafe."),
-            run("r2", ["I read.", "\n\nSo:\n\n# Fast\nx"], "# Fast\nx"),
-            run("r3", ["I read.", "\n\nsafe."], "# Fast\n\nIt is unsafe."),
-            run("r4", ["I read.", "\n\nsafe."], "# Fast\n\nsafe."),
+            run("r1", &begun, "# Fast\n\nIt is\n\nunsafe."),
+            run("r2", &["I read.", "\n\nSo:\n\n# Fast\nx"], "# Fast\nx"),
+            run("r3", &["I read.", "\n\nsafe."], "# Fast\n\nIt is unsafe."),
+            run("r4", &["I read.", "\n\nsafe."], "# Fast\n\nsafe."),
+            run("r5", &three, "# Fast\n\nFirst.\n\nDone."),
+            run("r6", &["# Fast", "\n\n    ls\nx"], "# Fast\n\n    ls\nx"),
+            run("r7", &blank, "# Fast\n\n\n\n\nDone."),
         ];
         write_research(app.path(), &runs);
-        run_clean(app.path(), 4);
+        let steps = ["Title: Fast\n\nFirst.", "\n\nSecond.", "\n\nDone."];
+        let mut plan = run("p1", &steps, "");
+        plan["draft"] = json!({ "title": "Fast", "body": "First.\n\nSecond.\n\nDone." });
+        write_plans(app.path(), &[plan]);
+        run_clean(app.path(), 8);
         for (id, said) in [
-            ("r1", [begun[0], ""]),
-            ("r2", ["I read.", "So:"]),
-            ("r3", ["I read.", "\n\nsafe."]),
-            ("r4", ["I read.", "\n\nsafe."]),
+            ("r1", &[begun[0], ""][..]),
+            ("r2", &["I read.", "So:"]),
+            ("r3", &["I read.", "\n\nsafe."]),
+            ("r4", &["I read.", "\n\nsafe."]),
+            ("r5", &["# Fast", "\n\nFirst.", ""]),
+            ("r6", &["# Fast", ""]),
+            ("r7", &["# Fast", ""]),
+            ("p1", &[steps[0], steps[1], ""]),
         ] {
             let session = loaded(app.path(), id);
             let items = session.turns[0].items.iter();

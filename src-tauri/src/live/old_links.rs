@@ -996,6 +996,8 @@ mod tests {
             "]".repeat(50_000)
         );
         assert!(!without_local_file_links(&text).is_empty());
+        let text = "[a".repeat(20_000) + &"](file:///C:/a)".repeat(20_000);
+        assert_eq!(without_local_file_links(&text), "a".repeat(20_000));
         let many = |part: fn(usize) -> String| (0..10_000).map(part).collect::<String>();
         let links = many(|n| format!("[a{n}][r{n}]"));
         let text = links + &many(|n| format!("\n[r{n}]: file:///C:/a{n}.md"));
