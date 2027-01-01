@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::artifacts::words_before;
+use super::artifacts::words_before_stored;
 use super::contract::{
     Access, Agent, Checkpoint, ContextBlock, Conversation, ImportStore, ImportedFrom, Isolation,
     Item, Link, Outcome, PageEvent, Permission, PlanState, Prompt, ResearchStyle, SessionEvent,
@@ -891,10 +891,16 @@ fn add_transcript(turn: &mut Turn, segments: &Value, prose: &Value) {
 }
 
 /// Adds the plan or report that was made of the turn's answer, and takes its words out of there:
-/// they would stand twice. An answer it can't be found in stays as it is.
-fn add_artifact(turn: &mut Turn, artifact: Item) {
-    let mut latest_first = turn.items.iter_mut().rev();
-    let answer = latest_first.find_map(|item| match item {
+/// they would stand twice. An answer it can't be found in stays as it is, and so does what was
+/// said earlier in the turn, also when the plan or report begins there. `segments` has every piece
+/// of what was said as it was stored, with any empty line above it, also those without words.
+fn add_artifact(turn: &mut Turn, artifact: Item, segments: &Value) {
+    let texts = list(segments).iter().filter(|part| part["type"] == "text");
+    let said: Vec<&Value> = texts.map(|part| &part["text"]).collect();
+    let last = said.iter().rposition(|text| filled(text).is_some());
+    let earlier = said[..last.unwrap_or_default()].iter();
+    let earlier: String = earlier.filter_map(|text| text.as_str()).collect();
+    let answer = turn.items.iter_mut().find_map(|item| match item {
         Item::Text {
             text,
             r#final: true,
@@ -903,7 +909,7 @@ fn add_artifact(turn: &mut Turn, artifact: Item) {
         _ => None,
     });
     if let Some(answer) = answer {
-        if let Some(before) = words_before(&artifact, answer) {
+        if let Some(before) = words_before_stored(&artifact, &earlier, answer) {
             *answer = before;
         }
     }
@@ -1197,7 +1203,7 @@ fn plan(entry: &Value, mut record: SessionRecord) -> Option<Built> {
             state: PlanState::Ready,
             missing_paths: strings(&draft["unverified"]),
         };
-        add_artifact(&mut turn, plan);
+        add_artifact(&mut turn, plan, &entry["segments"]);
     }
     let turns = vec![turn];
     remember_stage(&mut record, &turns, entry);
@@ -1298,7 +1304,7 @@ fn research_run(entry: &Value, mut record: SessionRecord) -> Option<Built> {
                 title: owned(&report["title"]),
                 markdown: owned(&report["report"]),
             };
-            add_artifact(&mut turn, made);
+            add_artifact(&mut turn, made, &old["segments"]);
         }
         turns.push(turn);
     }
@@ -1552,7 +1558,7 @@ mod tests {
             "segments": [
                 { "type": "text", "text": "Looked." },
                 { "type": "tool", "tool": "read", "target": "a.rs" },
-                { "type": "text", "text": "# Fast" },
+                { "type": "text", "text": "\n\n# Fast" },
             ],
             "draft": { "title": "Fast", "body": "# Fast", "unverified": ["gone.rs"] },
             "costUsd": 0.25, "implementedSessionId": "s1", "error": null,
@@ -2837,6 +2843,14 @@ mod tests {
         for entry in &mut plans {
             entry["draft"] = json!({ "title": "Fast", "body": body });
         }
+        // The older version took off the fence that a plan ended in.
+        let code = "## Steps\n```\nls".to_owned();
+        let mut plans = Vec::from(plans);
+        plans.push(entry(
+            "p3",
+            &format!("I looked.\n\nTitle: Fast\n\n{code}\n```"),
+        ));
+        plans[2]["draft"] = json!({ "title": "Fast", "body": code });
         let mut run = entry("r1", report);
         run["report"] = json!({ "title": "Fast", "report": found });
         write_plans(app.path(), &plans);
@@ -2844,12 +2858,13 @@ mod tests {
         let mut whole = entry("r2", report);
         whole["report"] = json!({ "title": "Fast", "report": report });
         write_research(app.path(), &[run, whole]);
-        run_clean(app.path(), 4);
+        run_clean(app.path(), 5);
         let report = report.to_owned();
         for (id, said, made) in [
             ("r2", "", &report),
             ("p1", "I looked.", &body),
             ("p2", "Something else.", &body),
+            ("p3", "I looked.", &code),
             ("r1", "I read.", &found),
         ] {
             let session = loaded(app.path(), id);
@@ -2860,6 +2875,63 @@ mod tests {
                 other => panic!("{other:?}"),
             };
             assert_eq!(markdown, made, "{id}");
+        }
+    }
+
+    /// The older version read all that was said in a turn as one text, so what it stored can begin
+    /// ahead of the last piece. Words that only look like its end stay.
+    #[test]
+    fn a_report_said_in_pieces_leaves_no_second_copy_of_its_end() {
+        let app = data();
+        let piece = |text: &str| json!({ "type": "text", "text": text });
+        let tool = || json!({ "type": "tool", "tool": "read", "target": "a.rs" });
+        let run = |id: &str, pieces: &[&str], report: &str| {
+            let segments = pieces.iter().flat_map(|text| [piece(text), tool()]);
+            json!({
+                "id": id, "repoPath": "/r", "text": pieces.concat(),
+                "segments": segments.collect::<Vec<_>>(),
+                "report": { "title": "Fast", "report": report },
+            })
+        };
+        let begun = ["I read.\n\n# Fast\n\nIt is", "\n\nunsafe."];
+        let three = ["# Fast", "\n\nFirst.", "\n\nDone."];
+        let blank = ["# Fast", "\n\n\n", "\n\nDone.", "\n\n "];
+        let runs = [
+            run("r1", &begun, "# Fast\n\nIt is\n\nunsafe."),
+            run("r2", &["I read.", "\n\nSo:\n\n# Fast\nx"], "# Fast\nx"),
+            run("r3", &["I read.", "\n\nsafe."], "# Fast\n\nIt is unsafe."),
+            run("r4", &["I read.", "\n\nsafe."], "# Fast\n\nsafe."),
+            run("r5", &three, "# Fast\n\nFirst.\n\nDone."),
+            run("r6", &["# Fast", "\n\n    ls\nx"], "# Fast\n\n    ls\nx"),
+            run("r7", &blank, "# Fast\n\n\n\n\nDone."),
+        ];
+        write_research(app.path(), &runs);
+        let steps = ["Title: Fast\n\nFirst.", "\n\nSecond.", "\n\nDone."];
+        let mut plan = run("p1", &steps, "");
+        plan["draft"] = json!({ "title": "Fast", "body": "First.\n\nSecond.\n\nDone." });
+        let cut = ["Look.\nTitle: Add", " caching\n\n## Steps\nx"];
+        let mut other = run("p2", &cut, "");
+        other["draft"] = json!({ "title": "Add caching", "body": "## Steps\nx" });
+        write_plans(app.path(), &[plan, other]);
+        run_clean(app.path(), 9);
+        for (id, said) in [
+            ("r1", &[begun[0], ""][..]),
+            ("r2", &["I read.", "So:"]),
+            ("r3", &["I read.", "\n\nsafe."]),
+            ("r4", &["I read.", "\n\nsafe."]),
+            ("r5", &["# Fast", "\n\nFirst.", ""]),
+            ("r6", &["# Fast", ""]),
+            ("r7", &["# Fast", ""]),
+            ("p1", &[steps[0], steps[1], ""]),
+            ("p2", &[cut[0], ""]),
+        ] {
+            let session = loaded(app.path(), id);
+            let items = session.turns[0].items.iter();
+            let texts = items.filter_map(|item| match item {
+                Item::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(texts.collect::<Vec<_>>(), said, "{id}");
         }
     }
 
