@@ -545,8 +545,9 @@ async function run({
   // something runs inside. Who is there comes first: a refusal over another
   // worktree's files would offer force for one the user didn't choose. Force
   // overrides git's refusals, not the ones over another worktree, there or inside.
-  // On doubt what runs inside is stopped first, and the backend decides. A failed
-  // release never reaches the listener: its classifier reads git's refusal text.
+  // On doubt what runs inside is stopped first, and the backend decides. A look
+  // here or a release that fails never reaches the listener: its classifier reads
+  // git's refusal text, and an error's can hold any word, as in the path of a file.
   let failure: { error: unknown } | null = null;
   try {
     const certain = force ? nestedWorktreeRefusal : certainRemoveRefusal;
@@ -555,7 +556,9 @@ async function run({
       (await certain(repoPath, path));
     if (refusal) failure = { error: refusal };
   } catch (error) {
-    failure = { error };
+    settleRemoval(repoPath, path);
+    toastError(error);
+    return;
   }
   if (!failure) {
     let release: FolderRelease;

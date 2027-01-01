@@ -1260,6 +1260,16 @@ thread_local! {
     static LAST_LEFT: std::cell::RefCell<LastLeft> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called once a removal has walked through the folder, before it asks git about it.
+    static WALKED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Called after the check for changes that a removal over links makes first.
+    static CHECKED_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn with_last_left<T>(then: impl FnOnce(&mut LastLeft) -> T) -> T {
     #[cfg(not(test))]
     return then(&mut LAST_LEFT.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1722,23 +1732,32 @@ pub(crate) async fn remove_worktree_after<'a>(
     let start = SystemTime::now();
     // Only such a call has a second try after it, and a list costs a look at every file.
     let leaves_list = is_plain && !force;
-    // Under the lock and before git runs, since git takes a worktree off its list even when its
-    // delete fails. A list that can't be read is no yes.
+    let removal = Removal::of_worktree(repo_path, path).await?;
+    #[cfg(test)]
+    WALKED_HOOK.with_borrow(|hook| hook.iter().for_each(|hook| hook()));
+    // This look and the next come under the lock, whose wait can take minutes, and after that walk
+    // through the folder, which can take seconds: another program can put something else here
+    // meanwhile. And before git runs, since git takes a worktree off its list even when its delete
+    // fails. A list that can't be read is no yes.
     let asks_over_files = !is_answered && !force && {
         let records = list_worktree_records(repo_path).await;
         !records.is_ok_and(|records| lists_live(&records, path))
     };
-    let removal = Removal::of_worktree(repo_path, path).await?;
-    // Under the lock, whose wait can take minutes, and after that walk through the folder, which
-    // can take seconds: another Git client can move a worktree here meanwhile.
-    if let Some(shown) = shown {
-        refuse_another(repo_path, path, &shown).await?;
+    if let Some(shown) = &shown {
+        refuse_another(repo_path, path, shown).await?;
     }
     let is_asked = !force && removal.has_links();
     let check = match is_asked {
         true => check_before_removal(repo_path, path).await,
         false => Check::Unknown,
     };
+    #[cfg(test)]
+    CHECKED_HOOK.with_borrow(|hook| hook.iter().for_each(|hook| hook()));
+    // Again, since that check can take longer than the walk. Before its answer is given: changes
+    // in another worktree that came meanwhile would offer force for one the user didn't choose.
+    if let Some(shown) = shown.as_ref().filter(|_| is_asked) {
+        refuse_another(repo_path, path, shown).await?;
+    }
     // Never on to the fallback below, which is for a git that ran and failed.
     if let Check::Refuses(stderr) = check {
         return Err(AppError::Git {
@@ -1794,11 +1813,12 @@ pub(crate) async fn remove_worktree_after<'a>(
             let folder = Path::new(&target);
             // Another checkout can stand at the old path of a worktree that was moved or removed.
             if !is_answered && holds_checkout(folder) {
-                let why = match is_bare_repository(folder).unwrap_or(true) {
-                    true => "is a bare Git repository now.",
-                    false => {
+                let why = match is_bare_repository(folder) {
+                    Ok(true) => "is a bare Git repository now.",
+                    Ok(false) => {
                         "now holds a Git checkout that this repository doesn't list as a worktree."
                     }
+                    Err(_) => "couldn't be checked for a Git repository.",
                 };
                 return Err(AppError::InvalidArgument(format!(
                     "Nothing was removed: {target} {why}"
@@ -7460,6 +7480,50 @@ detached
             (out, asked.load(std::sync::atomic::Ordering::SeqCst))
         }
 
+        /// Git's own look lets a clean worktree go with its ignored files.
+        #[tokio::test]
+        async fn another_worktree_put_there_during_the_check_stays() {
+            use crate::git::runner::TestGitEnv;
+            let f = Fixture::new("away\nignored.txt\n").await;
+            f.link("away", &f.away);
+            let shown = ShownWorktree {
+                branch: "linked".into(),
+                head: String::new(),
+            };
+            let (gone, repo, there) = (
+                f.base.path().join("gone"),
+                f.repo.clone(),
+                PathBuf::from(&f.wt),
+            );
+            CHECKED_HOOK.set(Some(Box::new(move || {
+                std::fs::rename(&there, &gone).unwrap();
+                let there_s = there.to_string_lossy();
+                let add = ["worktree", "add", "-q", "-b", "other", &there_s];
+                for args in [&["worktree", "prune"][..], &add] {
+                    let mut git = std::process::Command::new("git");
+                    git.args(["-C", &repo]).args(args).test_git_env();
+                    assert!(git.status().unwrap().success(), "{args:?}");
+                }
+                std::fs::write(there.join("ignored.txt"), "theirs\n").unwrap();
+            })));
+            let (state, caller) = (AppState::default(), Caller::Shown(shown));
+            let removed =
+                remove_worktree_after(&state, &f.repo, &f.wt, None, false, None, caller).await;
+            CHECKED_HOOK.set(None);
+            let words = format!(
+                "Nothing was removed: the worktree at {} is on other now, and you chose the one \
+                 on linked.",
+                f.wt
+            );
+            let is_told =
+                matches!(&removed, Err(AppError::InvalidArgument(said)) if *said == words);
+            assert!(is_told, "{removed:?}");
+            let ignored = std::fs::read_to_string(f.at("ignored.txt"));
+            assert_eq!(ignored.unwrap(), "theirs\n");
+            assert!(worktree_is_registered(&f.repo, &f.wt).await);
+            assert_whole(&f.away);
+        }
+
         /// A change can show only behind the link, which is a folder while git looks.
         #[tokio::test]
         async fn a_live_worktree_that_nobody_could_check_stays() {
@@ -7671,9 +7735,9 @@ detached
                 // These find git's own data for the worktree, to look for another worktree in it
                 // and for links. No flag: a git before 2.31 prints it back as a line of its own.
                 vec!["rev-parse", "--git-common-dir"],
-                // Whether git lists it, before git can take it off.
-                TEST_Z_LISTING_ARGV.to_vec(),
                 vec!["rev-parse", "--git-common-dir"],
+                // Whether git lists it, after the walk and before git can take it off.
+                TEST_Z_LISTING_ARGV.to_vec(),
                 vec![flag, setting, "worktree", "remove", &f.wt],
             ];
             assert_eq!(gits, expected);
@@ -11861,6 +11925,22 @@ detached
         assert!(Path::new(&wt).join("a.txt").exists());
     }
 
+    /// The walk through a large folder takes seconds, and another folder can be there after it.
+    #[tokio::test]
+    async fn a_removal_asks_over_a_folder_put_there_during_its_walk() {
+        let (base, repo, wt) = refusal_fixture("walked").await;
+        let away = base.path().join("away");
+        let (records, there) = (Path::new(&repo).join(".git/worktrees"), PathBuf::from(&wt));
+        WALKED_HOOK.set(Some(Box::new(move || {
+            std::fs::rename(&there, &away).unwrap();
+            std::fs::remove_dir_all(&records).unwrap();
+            std::fs::create_dir(&there).unwrap();
+            std::fs::write(there.join("notes.txt"), "somebody's\n").unwrap();
+        })));
+        assert_asks(&repo, &wt, "notes.txt").await;
+        WALKED_HOOK.set(None);
+    }
+
     /// Git has the last word on a worktree it lists, so a second try is no force.
     #[tokio::test]
     async fn a_second_try_keeps_a_listed_worktrees_changes() {
@@ -12270,6 +12350,34 @@ detached
                 matches!(&removed, Err(AppError::InvalidArgument(said)) if *said == words);
             assert!(is_told, "force: {force}, {removed:?}");
             assert_eq!(names_in(Path::new(&wt)), before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_keeps_a_folder_it_cant_check_for_a_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root reads it all the same.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_base, repo, wt) = refusal_fixture("closed").await;
+        run(&repo, &["worktree", "remove", &wt]).await;
+        std::fs::create_dir(&wt).unwrap();
+        let file = Path::new(&wt).join("notes.txt");
+        std::fs::write(&file, "somebody's\n").unwrap();
+        let set = |mode| std::fs::set_permissions(&wt, PermissionsExt::from_mode(mode)).unwrap();
+        let words = format!("Nothing was removed: {wt} couldn't be checked for a Git repository.");
+        for force in [false, true] {
+            set(0o000);
+            let state = AppState::default();
+            let removed = remove_worktree(&state, &repo, &wt, None, force, None).await;
+            set(0o700);
+            let is_told =
+                matches!(&removed, Err(AppError::InvalidArgument(said)) if *said == words);
+            assert!(is_told, "force: {force}, {removed:?}");
+            assert!(file.is_file());
         }
     }
 

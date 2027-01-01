@@ -3985,8 +3985,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   in git's record of it before it fills the folder; no mark, or an error, is no
   yes. `is_own_review_checkout` asks before git writes in it,
   `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
-  the review a temporary checkout. The one exception is the sweep at the app's
-  start, which goes by name and age.
+  the review a temporary checkout. A folder with files and no `.git` is never
+  proven ours, so `delete_review_checkout` deletes the `.git` last. The sweep at
+  the app's start asks for no proof. Name and age decide alone at the
+  released name, `gd-review-persistent`, which never had a mark. At today's name
+  they decide over what is no working checkout, and one without the mark stays
+  (`may_sweep_kept_review`), unless it is an add that was stopped before it was
+  used: a `.git` file alone, and no index in its record.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,

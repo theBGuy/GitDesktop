@@ -617,6 +617,44 @@ describe("DeleteWorktreeDialog over another worktree at the path by now", () => 
     },
   );
 
+  // Git names the config file it can't read, and that path can hold any word.
+  it.each([
+    [false, "Remove"],
+    [true, "Force remove"],
+  ])(
+    "toasts a list that can't be read once, and offers no force (forced: %s)",
+    async (isLocked, name) => {
+      const failed =
+        "fatal: bad config line 1 in file C:/locked/untracked/force/.gitconfig";
+      vi.mocked(listUserWorktrees).mockRejectedValue({
+        kind: "git",
+        message: failed,
+        stderr: failed,
+        code: 128,
+      });
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      renderWithClient(
+        <DeleteWorktreeDialog
+          repoPath={MAIN}
+          worktree={{ ...shown, isLocked }}
+          onClose={onClose}
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(
+        "bad config line 1",
+      );
+      expect(await screen.findByRole("button", { name })).toBeEnabled();
+      const force = screen.queryAllByRole("button", { name: "Force remove" });
+      expect(force).toHaveLength(isLocked ? 1 : 0);
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
   it("toasts the refusal of an unforced removal, and offers no force", async () => {
     const user = userEvent.setup();
     vi.mocked(removeWorktree).mockRejectedValueOnce({

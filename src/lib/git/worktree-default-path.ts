@@ -89,7 +89,9 @@ export function sameOpenCheckout(
   return sameCheckout(landingPath, openPath, { caseInsensitive: isWindows });
 }
 
-/** The registered worktree at `path`, by `sameCheckout`. */
+/** The registered worktree at `path`, by `sameCheckout`. Where two rows differ in letter
+ *  case alone it is the first, not the exact one: with `core.ignoreCase` on, git itself
+ *  removes the first it lists, so a refusal over that one is right. */
 export function rowAtPath(
   rows: UserWorktree[] | undefined,
   path: string,

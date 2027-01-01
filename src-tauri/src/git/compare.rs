@@ -1455,11 +1455,13 @@ pub async fn git_branch_tips(
     Ok(map)
 }
 
-/// Basename of the single review worktree each repo reuses across reviews.
+/// Basename of the single review worktree each repo reuses across reviews. Somebody else's
+/// working checkout at that place, one whose Git data can be reached, stays whatever its age
+/// ([`may_sweep_kept_review`]).
 const PERSISTENT_REVIEW_DIR: &str = "gd-review-kept";
 
 /// The basename that released versions gave it. Those left no [`REVIEW_MARK`], so nothing tells
-/// that checkout from a user's, and only the startup sweep goes there.
+/// that checkout from a user's, and only the startup sweep goes there, by name and age.
 const UNMARKED_REVIEW_DIR: &str = "gd-review-persistent";
 
 /// The empty file in git's record of the review worktree that says the app made it. Git keeps it
@@ -1765,10 +1767,12 @@ fn mark_review_checkout(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Whether a rebuild may delete what is at `path` and clear the records that name it: nothing, our
-/// own checkout by its marked record, in whatever state, or a folder without a `.git`, as a
-/// stopped delete leaves it. All else is somebody's, or can't be told. A worktree of the user's can
-/// have lost its `.git` or its folder, so every record that names the path has to be ours. A folder
-/// that leads to none is ours only while one names it, and waits until all of them can be read.
+/// own checkout by its marked record, in whatever state, or a folder with no more in it than a
+/// `.git` that names no place, the last that a stopped delete leaves ([`delete_review_checkout`]).
+/// All else is somebody's, or can't be told: a folder with files and no `.git` can be a project. A
+/// worktree of the user's can have lost its `.git` or its folder, so every record that names the
+/// path has to be ours. A folder that leads to none is ours only while one names it, and waits
+/// until all of them can be read.
 async fn may_rebuild_review_at(repo_path: &str, path: &std::path::Path) -> bool {
     let path_str = path.to_string_lossy();
     let found = crate::git::worktree::entries_naming(repo_path, &[&path_str]).await;
@@ -1789,7 +1793,10 @@ async fn may_rebuild_review_at(repo_path: &str, path: &std::path::Path) -> bool 
         if !is_real_folder(&at) || crate::git::init_folder::is_bare_repository(&at)? {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        place_of_git(&at).map(Some)
+        match place_of_git(&at)? {
+            None if !holds_only_git(&at)? => Err(std::io::ErrorKind::InvalidData.into()),
+            place => Ok(Some(place)),
+        }
     });
     match look.await {
         Ok(None) => true,
@@ -1799,11 +1806,21 @@ async fn may_rebuild_review_at(repo_path: &str, path: &std::path::Path) -> bool 
     }
 }
 
+/// Whether `folder` holds nothing but a `.git`, or not even that.
+fn holds_only_git(folder: &std::path::Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        if entry?.file_name() != ".git" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Re-points an existing persistent review worktree at `sha`, and fills a new one. `false` when
 /// it is absent, isn't our own checkout by its record and by git's answer
-/// ([`is_own_review_checkout`]), holds a junction that leads out of it, the forcing checkout
-/// failed, the tree could not be cleaned, a submodule's folder holds something, or a folder below
-/// the top has a `.git`.
+/// ([`is_own_review_checkout`]) before the forcing checkout and after it, holds a junction that
+/// leads out of it, that checkout failed, the tree could not be cleaned, a submodule's folder holds
+/// something, or a folder below the top has a `.git`.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1821,8 +1838,8 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
     if !looked.is_ok_and(|found| !found.has_links()) {
         return false;
     }
-    // Last, since that look can take seconds: in any other checkout the forcing checkout and the
-    // clean below would destroy the user's files.
+    // Last, since that look can take seconds: in any other checkout the forcing checkout would
+    // destroy the user's files.
     if !is_own_review_checkout(repo_path, path).await {
         return false;
     }
@@ -1838,6 +1855,12 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
     // Same budget as the `add` — a big tree is the same order of work.
     let out = run_git_raw(Some(path_str), &checkout, NETWORK_TIMEOUT).await;
     if !matches!(&out, Ok(out) if out.code == 0) {
+        return false;
+    }
+    #[cfg(test)]
+    call_review_hook(&REVIEW_FILLED_HOOK, path);
+    // Again, since that can take minutes, and the clean deletes even ignored files.
+    if !is_own_review_checkout(repo_path, path).await {
         return false;
     }
     // The forcing checkout restores tracked files; this clears the untracked ones a
@@ -1892,6 +1915,26 @@ fn holds_no_git_below(top: &std::path::Path) -> bool {
     })
 }
 
+/// Deletes the review checkout at `folder` with its `.git` last, and stops at the first entry that
+/// can't be deleted: by that `.git` and its record, what a stopped delete leaves is still ours. The
+/// folder itself goes only once it is empty, so what came meanwhile stays. A link goes as a link.
+fn delete_review_checkout(folder: &std::path::Path) -> std::io::Result<()> {
+    if !is_real_folder(folder) {
+        return crate::fsops::remove_entry(folder);
+    }
+    let mut entries = std::fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name() == ".git");
+    for entry in entries {
+        // No link is a folder here. Not `remove_entry` for a folder: it would first give its owner
+        // back the rights to change it.
+        match entry.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(entry.path())?,
+            false => crate::fsops::remove_entry(&entry.path())?,
+        }
+    }
+    std::fs::remove_dir(folder)
+}
+
 /// Deletes this repo's persistent review worktree, which the caller has checked may go
 /// ([`may_rebuild_review_at`]), and then its record. Never by `git worktree remove`, which drops
 /// the record of a folder it couldn't delete: only that record says that what is left is ours. No
@@ -1901,7 +1944,8 @@ async fn demolish_persistent_review_worktree(repo_path: &str, path: &std::path::
     let path_str = path.to_string_lossy().into_owned();
     if path.exists() && is_persistent_review_path(repo_path, &path_str).await {
         // Blocking I/O over a whole checkout, kept off the async workers.
-        let _ = tokio::fs::remove_dir_all(path).await;
+        let folder = path.to_path_buf();
+        let _ = crate::fsops::off_thread(move || delete_review_checkout(&folder)).await;
     }
     // It leaves the record of a folder that is still there. The caller holds the domain.
     let _ = crate::git::worktree::clear_own_records(repo_path, &[&path_str]).await;
@@ -2254,6 +2298,7 @@ fn sweep_review_husks_in(dir: &std::path::Path) -> std::io::Result<usize> {
 /// How long a persistent review worktree may sit untouched before the startup sweep
 /// reclaims its disk. Generous on purpose: a repo reviewed weekly keeps its warm
 /// checkout, and for a checkout of ours the cost of being wrong is one slow review, not lost work.
+/// At today's name a working checkout of somebody else's stays ([`may_sweep_kept_review`]).
 const PERSISTENT_REVIEW_MAX_IDLE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Reclaim persistent review worktrees that no review has touched in a week — the
@@ -2290,6 +2335,9 @@ thread_local! {
     /// test can ask for its claim at both ends.
     static REVIEW_SWEEP_HOOK: std::cell::RefCell<Option<ReviewHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Called with a checkout once git has put the review's files in it, before the clean.
+    static REVIEW_FILLED_HOOK: std::cell::RefCell<Option<ReviewHook>> =
+        const { std::cell::RefCell::new(None) };
     /// Called with a new checkout before it gets its mark.
     static REVIEW_MADE_HOOK: std::cell::RefCell<Option<ReviewHook>> =
         const { std::cell::RefCell::new(None) };
@@ -2304,21 +2352,50 @@ fn call_review_hook(slot: &'static ReviewHookSlot, dir: &std::path::Path) {
     });
 }
 
+/// Whether the startup sweep may go by age at `dir`, a [`PERSISTENT_REVIEW_DIR`]. Not over a link,
+/// which is never ours, nor over a working checkout whose record lacks the mark. One of those can be
+/// ours: an add that was stopped before the mark leaves its `.git` file and nothing else, and a
+/// record without an index. Once that folder is gone the next prune can take the record, and a
+/// review gets the kept folder back, but a stop inside git's own add leaves the record locked for
+/// good, and reviews go on with temporary checkouts. What can't be read stays.
+fn may_sweep_kept_review(dir: &std::path::Path) -> bool {
+    if !is_real_folder(dir) {
+        return false;
+    }
+    if !crate::git::worktree::holds_checkout(dir) {
+        return true;
+    }
+    let Ok(Some(record)) = place_of_git(dir) else {
+        return false;
+    };
+    let holds = |name: &str| {
+        let there = record.join(name).symlink_metadata();
+        there.is_ok_and(|there| there.is_file())
+    };
+    // Only a worktree's record has a `commondir`: a repository's Git folder can lie apart too. An
+    // index, which such an add doesn't leave, can hold staged work whose files are gone.
+    let is_unused = || crate::git::container_worktree::is_gone(&record.join("index"));
+    let is_stopped_add = || is_unused() && holds_only_git(dir).unwrap_or(false);
+    holds(REVIEW_MARK) || holds("commondir") && is_stopped_add()
+}
+
 /// The testable core of [`sweep_stale_persistent_review_worktrees`], over an explicit
 /// worktrees root so a test never scans real app data. Only [`PERSISTENT_REVIEW_DIR`] and
 /// [`UNMARKED_REVIEW_DIR`] are ever considered — the exact basenames, one level down — and
 /// only when the git activity of each is older than [`PERSISTENT_REVIEW_MAX_IDLE_MS`] AND the
-/// sweep gets its own claim.
+/// sweep gets its own claim. At the first name somebody else's working checkout stays
+/// ([`may_sweep_kept_review`]). At the second nothing tells one, so name and age decide.
 ///
 /// Age comes from git activity, falling back to the `.git` pointer file's mtime and
 /// finally to the directory's own. Each fallback covers a shape that would otherwise
 /// read unknown forever and could never age out: a checkout whose SOURCE REPO was
-/// deleted has an unresolvable admin dir, and a bare wreck (a half-finished add, no
+/// deleted, or is out of reach, has an unresolvable admin dir, and its age is then that of
+/// the pointer file, not of the last work in it; and a bare wreck (a half-finished add, no
 /// `.git` at all) answers neither probe. A live workspace answers from index/HEAD
 /// first, and a mid-review checkout is spared by its claim regardless.
 ///
-/// No git runs here: the source repo's record of a deleted checkout goes with the next prune,
-/// and one with the mark also with the next review's rebuild
+/// No git runs here: the source repo's record of a deleted checkout can go with the next prune,
+/// unless it is locked, and one with the mark also with the next review's rebuild
 /// ([`demolish_persistent_review_worktree`]). Returns how many were reclaimed.
 fn sweep_stale_persistent_reviews_in(
     worktrees_root: &std::path::Path,
@@ -2348,13 +2425,15 @@ fn sweep_stale_persistent_reviews_in(
         if !matches!(try_claim_review_worktree(&dir), ReviewClaim::Taken) {
             continue;
         }
-        #[cfg(test)]
-        call_review_hook(&REVIEW_SWEEP_HOOK, &dir);
-        if std::fs::remove_dir_all(&dir).is_ok() {
-            removed += 1;
+        if !dir.ends_with(PERSISTENT_REVIEW_DIR) || may_sweep_kept_review(&dir) {
+            #[cfg(test)]
+            call_review_hook(&REVIEW_SWEEP_HOOK, &dir);
+            if delete_review_checkout(&dir).is_ok() {
+                removed += 1;
+            }
+            #[cfg(test)]
+            call_review_hook(&REVIEW_SWEEP_HOOK, &dir);
         }
-        #[cfg(test)]
-        call_review_hook(&REVIEW_SWEEP_HOOK, &dir);
         release_review_worktree(&dir.to_string_lossy());
     }
     Ok(removed)
@@ -4199,7 +4278,10 @@ mod tests {
         }
         let elsewhere = ["nothing", "an empty folder"].map(|kind| (kind, true));
         let kinds = kinds.into_iter().map(|kind| (kind, false));
-        for (kind, is_elsewhere) in kinds.chain(elsewhere) {
+        // With files in it such a folder can be somebody's, so only an emptied one is rebuilt.
+        let both =
+            |(kind, is_elsewhere)| [true, false].map(|is_full| (kind, is_elsewhere, is_full));
+        for (kind, is_elsewhere, is_full) in kinds.chain(elsewhere).flat_map(both) {
             let (base, repo, sha1, sha2) = seed_review_repo("review-inside").await;
             let top = std::path::Path::new(&repo);
             let root = top.join("data/worktrees");
@@ -4212,8 +4294,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            let dot_git = std::path::Path::new(&first).join(".git");
+            let kept = std::path::Path::new(&first);
+            let dot_git = kept.join(".git");
             std::fs::remove_file(&dot_git).unwrap();
+            if !is_full {
+                std::fs::remove_dir_all(kept).unwrap();
+                std::fs::create_dir(kept).unwrap();
+            }
             match kind {
                 "an empty folder" => std::fs::create_dir(&dot_git).unwrap(),
                 #[cfg(unix)]
@@ -4230,7 +4317,7 @@ mod tests {
                 let files = files.to_string_lossy().into_owned();
                 run(&repo, &["config", "core.worktree", &files]).await;
             }
-            let kind = format!("{kind}, files elsewhere: {is_elsewhere}");
+            let kind = format!("{kind}, files elsewhere: {is_elsewhere}, full: {is_full}");
             let answers = crate::git::worktree::is_top_for_git(&first).await;
             assert!(
                 matches!(answers, Ok(false)),
@@ -4247,12 +4334,15 @@ mod tests {
                 let text = std::fs::read_to_string(files.join(file)).unwrap();
                 assert_eq!(text, "the user's\n", "{kind}, {file}");
             }
-            assert_eq!(again, first);
+            assert_eq!(again == first, !is_full, "{kind}");
+            assert_eq!(kept.join("two.txt").is_file(), !is_full, "{kind}");
+            assert!(kept.join("one.txt").is_file(), "{kind}");
             assert!(is_registered_worktree(&repo, &again).await);
             let made = std::path::Path::new(&again);
             assert!(made.join(".git").is_file() && made.join("two.txt").is_file());
             assert_eq!(run(&again, &["rev-parse", "HEAD"]).await.trim(), sha2);
             assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
+            let_go(&state, &repo, &again).await;
         }
     }
 
@@ -4326,8 +4416,11 @@ mod tests {
             // record has 222. A temporary checkout's has 246, and git makes none whose record has
             // 250 (measured, 2.51.1). By the full spelling, since the system can give a short one.
             true => {
-                let full = dunce::canonicalize(at.path()).unwrap();
-                "r".repeat(192 - text(&full).len() - 1)
+                let full = text(&dunce::canonicalize(at.path()).unwrap());
+                let len = full.len();
+                let left = 191_usize.checked_sub(len).filter(|left| *left > 0);
+                let too_long = || panic!("the temporary folder {full} has {len} characters");
+                "r".repeat(left.unwrap_or_else(too_long))
             }
             false => "repo".to_string(),
         };
@@ -4476,17 +4569,34 @@ mod tests {
                 std::fs::write(path.join("one.txt"), "one\n").unwrap();
                 assert!(!record.exists(), "the premise");
             }
-            "a folder with the user's clone in it" => {
+            "a folder with the user's clone in it"
+            | "a folder with the user's clone in it, our record left" => {
                 clear();
-                run(&repo_s, &["worktree", "prune"]).await;
+                if !what.ends_with("left") {
+                    run(&repo_s, &["worktree", "prune"]).await;
+                }
                 let theirs = path.join("project");
                 run(&repo_s, &["clone", "-q", ".", &text(&theirs)]).await;
                 Seeded::ignore(&theirs.join(".git"));
                 dirty(&theirs);
                 asked.push(theirs);
-                assert!(!record.exists(), "the premise");
+                assert_eq!(mark.exists(), what.ends_with("left"), "the premise");
             }
-            // What a delete that stopped halfway can leave.
+            // The last that a stopped delete of ours leaves.
+            "an empty folder" => {
+                clear();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "nothing but an empty .git" => {
+                clear();
+                std::fs::create_dir_all(&dot_git).unwrap();
+            }
+            "nothing but a .git file without text" => {
+                clear();
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(&dot_git, "").unwrap();
+            }
+            // With files in it, as none of our deletes leaves it.
             "no .git" => std::fs::remove_file(&dot_git).unwrap(),
             "empty .git" => {
                 std::fs::remove_file(&dot_git).unwrap();
@@ -4802,10 +4912,17 @@ mod tests {
             ("own", Repointed),
             ("own, put on a branch by somebody", Repointed),
             ("missing", Rebuilt),
-            ("no .git", Rebuilt),
-            ("empty .git", Rebuilt),
+            ("an empty folder", Rebuilt),
+            ("nothing but an empty .git", Rebuilt),
+            ("nothing but a .git file without text", Rebuilt),
+            ("no .git", Untouched),
+            ("empty .git", Untouched),
             ("no .git, and no record of it", Untouched),
             ("a folder with the user's clone in it", Untouched),
+            (
+                "a folder with the user's clone in it, our record left",
+                Untouched,
+            ),
             ("pointer to nothing", Untouched),
             ("link to nothing as .git", Untouched),
             ("own, its HEAD emptied", Rebuilt),
@@ -4815,7 +4932,7 @@ mod tests {
             ("own, its record without the mark", Untouched),
             ("own, stopped before the mark", Untouched),
             ("own, stopped in the fill", Rebuilt),
-            ("a project with HEAD and objects in it", Rebuilt),
+            ("a project with HEAD and objects in it", Untouched),
             ("own, its files elsewhere", Rebuilt),
             ("link to the user's worktree", Untouched),
             ("link to a namesake", Untouched),
@@ -4869,7 +4986,7 @@ mod tests {
         for (kind, then) in [
             ("missing", Rebuilt),
             ("own, its HEAD emptied", Rebuilt),
-            ("no .git", Untouched),
+            ("an empty folder", Untouched),
         ] {
             let kind = format!("{kind}{BESIDE_UNREADABLE}");
             wrong.extend(review_over(&seeded, &kind, "nothing", then).await);
@@ -4888,14 +5005,58 @@ mod tests {
         for around in ["a checkout", "a bare repository"] {
             for (kind, then) in [
                 ("own", Repointed),
-                ("no .git", Rebuilt),
-                ("empty .git", Rebuilt),
+                ("an empty folder", Rebuilt),
+                ("nothing but an empty .git", Rebuilt),
+                ("no .git", Untouched),
+                ("empty .git", Untouched),
                 ("a bare repository", Untouched),
             ] {
                 wrong.extend(review_over(&seeded, kind, around, then).await);
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The forcing checkout can take minutes, and another Git client can put a worktree there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_worktree_put_there_during_the_checkout_keeps_its_ignored_files() {
+        use crate::git::runner::TestGitEnv;
+        let (base, repo, sha1, sha2) = seed_review_repo("review-replaced").await;
+        Seeded::ignore(&std::path::Path::new(&repo).join(".git"));
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let first = git_review_worktree_core(&state, repo.clone(), sha1.clone()).await;
+        let first = first.unwrap().unwrap();
+        let_go(&state, &repo, &first).await;
+
+        let (away, inside) = (base.path().join("away"), repo.clone());
+        REVIEW_FILLED_HOOK.set(Some(Box::new(move |at| {
+            std::fs::rename(at, &away).unwrap();
+            let at_s = at.to_string_lossy();
+            let add = ["worktree", "add", "-q", "-b", "my/there", &at_s, &sha1];
+            for args in [&["worktree", "prune"][..], &add] {
+                let mut git = std::process::Command::new("git");
+                git.args(["-C", &inside]).args(args).test_git_env();
+                assert!(git.status().unwrap().success(), "{args:?}");
+            }
+            std::fs::write(at.join("ignored.txt"), "the user's\n").unwrap();
+        })));
+        let made = git_review_worktree_core(&state, repo.clone(), sha2.clone()).await;
+        REVIEW_FILLED_HOOK.set(None);
+        let made = made.unwrap().unwrap();
+        let ignored = std::path::Path::new(&first).join("ignored.txt");
+        assert_eq!(std::fs::read_to_string(ignored).unwrap(), "the user's\n");
+        let on = run(&first, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+        assert_eq!(on.trim(), "my/there");
+        assert!(is_review_worktree_temp_path(std::path::Path::new(&made)));
+        assert_eq!(run(&made, &["rev-parse", "HEAD"]).await.trim(), sha2);
+        assert!(std::path::Path::new(&made).join("two.txt").is_file());
+        assert_eq!(run(&made, &["status", "--porcelain"]).await, "");
+        let_go(&state, &repo, &made).await;
     }
 
     /// Nothing would say whose that checkout is from then on.
@@ -5168,7 +5329,7 @@ mod tests {
         assert!(mid.join("own.txt").is_file());
     }
 
-    /// Only git's record says that what such a delete leaves is ours.
+    /// Only its `.git` and git's record say that what such a delete leaves is ours.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_file_that_cant_be_deleted_costs_only_the_reviews_until_it_can() {
@@ -5221,13 +5382,13 @@ mod tests {
         let_go(&state, &repo, &made).await;
         assert!(file.is_file(), "control: it stayed");
         assert!(mark.is_file() && witness.is_file(), "the record stays");
-        // What such a delete took goes by the system's order. A checkout that still has its `.git`
-        // is only re-pointed.
-        let _ = std::fs::remove_file(std::path::Path::new(&first).join(".git"));
+        let first_at = std::path::Path::new(&first);
+        assert!(first_at.join(".git").is_file(), "so does the way to it");
 
         let next = review(&sha2).await.unwrap().unwrap();
         assert_eq!(next, first);
-        assert!(mark.is_file() && !witness.exists(), "rebuilt");
+        assert!(mark.is_file() && witness.is_file(), "only re-pointed");
+        assert_eq!(run(&next, &["rev-parse", "HEAD"]).await.trim(), sha2);
         assert!(!folder.exists() && std::path::Path::new(&next).join("two.txt").is_file());
         assert_eq!(run(&next, &["status", "--porcelain"]).await, "");
         let_go(&state, &repo, &next).await;
@@ -5748,11 +5909,11 @@ mod tests {
             .unwrap();
     }
 
-    /// A plain directory at the persistent path that git's record of our checkout still names,
-    /// as a stopped delete leaves it, is torn down and rebuilt in place.
+    /// A folder with a file in it can be somebody's, also while git's record of our checkout still
+    /// names the path.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn a_non_worktree_at_the_persistent_path_is_rebuilt() {
+    async fn a_plain_folder_at_the_persistent_path_stays() {
         let (base, repo, sha1, _sha2) = seed_review_repo("review-rebuild").await;
         let root = base.path().join("worktrees");
         let planted = root.join(PERSISTENT_REVIEW_DIR);
@@ -5764,23 +5925,20 @@ mod tests {
         let_go(&state, &repo, &ours.unwrap().unwrap()).await;
         std::fs::remove_dir_all(&planted).unwrap();
         std::fs::create_dir(&planted).unwrap();
-        let debris = planted.join("debris.txt");
-        std::fs::write(&debris, b"not a worktree").unwrap();
+        let file = planted.join("notes.txt");
+        std::fs::write(&file, "somebody's\n").unwrap();
+        let records = std::path::Path::new(&repo).join(".git/worktrees");
+        let mark = records.join(PERSISTENT_REVIEW_DIR).join(REVIEW_MARK);
+        assert!(mark.is_file(), "the premise");
 
         let path = git_review_worktree_core(&state, repo.clone(), sha1.clone())
             .await
             .unwrap()
-            .expect("a wreck at the persistent path is rebuilt, not refused");
-        assert_eq!(
-            std::path::Path::new(&path),
-            planted,
-            "rebuilt in place rather than falling back to a mint"
-        );
+            .expect("a review worktree");
+        assert!(is_review_worktree_temp_path(std::path::Path::new(&path)));
         assert_eq!(run(&path, &["rev-parse", "HEAD"]).await.trim(), sha1);
-        assert!(
-            !debris.exists(),
-            "the planted debris was cleared by the rebuild"
-        );
+        assert_eq!(run(&path, &["status", "--porcelain"]).await, "");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "somebody's\n");
         assert!(is_registered_worktree(&repo, &path).await);
         git_remove_worktree_core(&state, repo, path).await.unwrap();
     }
@@ -5816,7 +5974,7 @@ mod tests {
     /// source repo was deleted (its age comes from the dangling `.git` pointer). A
     /// fresh checkout, one a live review still holds, and a differently-named sibling
     /// in the SAME hash dir all survive. So for the name of today and for the released one,
-    /// each by its own age and its own claim.
+    /// each by its own age and its own claim. Those at today's name carry the mark, as ours do.
     #[tokio::test]
     async fn stale_review_worktree_sweep_is_age_and_claim_gated() {
         sweep_is_gated(PERSISTENT_REVIEW_DIR, UNMARKED_REVIEW_DIR).await;
@@ -5845,6 +6003,9 @@ mod tests {
             let dir_s = dir.to_string_lossy().into_owned();
             run(&repo, &["worktree", "add", "--detach", &dir_s, &sha1]).await;
             assert!(dir.exists(), "fixture worktree {hash}/{name} was created");
+            if name == PERSISTENT_REVIEW_DIR {
+                mark_review_checkout(&dir).unwrap();
+            }
             made.push(dir);
         }
         let (aged, fresh, locked, dangling, sibling) =
@@ -5933,6 +6094,128 @@ mod tests {
             "a `.git`-less wreck still ages out on the directory's own mtime"
         );
         assert!(!bare.exists());
+    }
+
+    /// Somebody's checkout is still theirs after a week without work in it. At the released name
+    /// nothing tells it from ours.
+    #[tokio::test]
+    async fn the_sweep_leaves_a_checkout_that_isnt_ours_at_todays_name() {
+        let (base, repo, sha1, _) = seed_review_repo("review-sweep-whose").await;
+        let base = base.path();
+        run(&repo, &["checkout", "-q", "--orphan", "one-file"]).await;
+        run(&repo, &["rm", "-rqf", "."]).await;
+        commit_file(&repo, "one.txt", "one\n", "one file").await;
+        let mut wrong = Vec::new();
+        let cases = [
+            // The kind, and whether it goes at today's name.
+            ("a worktree of ours", true),
+            ("the user's worktree", false),
+            ("the user's worktree with only staged work", false),
+            ("a clone", false),
+            ("a bare repository", false),
+            ("a repository with only its .git folder", false),
+            ("a repository whose .git folder lies apart", false),
+            ("a link to the user's worktree", false),
+            ("an add stopped before the mark", true),
+            ("a worktree without its .git", true),
+            (".git leads nowhere", true),
+            ("nothing but an empty .git", true),
+            ("an empty folder", true),
+        ];
+        for (n, (kind, goes)) in cases.into_iter().enumerate() {
+            for name in [PERSISTENT_REVIEW_DIR, UNMARKED_REVIEW_DIR] {
+                let scan = base.join(format!("scan {n} {name}"));
+                let dir = scan.join("hash").join(name);
+                std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+                let (dir_s, dot_git) = (dir.to_string_lossy().into_owned(), dir.join(".git"));
+                let theirs = base.join(format!("theirs {n} {name}"));
+                std::fs::create_dir(&theirs).unwrap();
+                let theirs_s = theirs.to_string_lossy();
+                let apart = format!("--separate-git-dir={theirs_s}/apart");
+                let staged = format!("staged/{name}");
+                let add = ["worktree", "add", "-q", "--detach", &dir_s, &sha1];
+                let git: &[&str] = match kind {
+                    "a clone" => &["clone", "-q", ".", &dir_s],
+                    "a bare repository" => &["clone", "-q", "--bare", ".", &dir_s],
+                    "a repository with only its .git folder" => &["init", "-q", &dir_s],
+                    "a repository whose .git folder lies apart" => &["init", "-q", &apart, &dir_s],
+                    "a link to the user's worktree" => {
+                        &["worktree", "add", "-q", "--detach", &theirs_s, &sha1]
+                    }
+                    "an add stopped before the mark" => &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "--no-checkout",
+                        "--detach",
+                        &dir_s,
+                        &sha1,
+                    ],
+                    "the user's worktree with only staged work" => {
+                        &["worktree", "add", "-q", "-b", &staged, &dir_s, "one-file"]
+                    }
+                    _ => &add,
+                };
+                run(&repo, git).await;
+                match kind {
+                    "the user's worktree with only staged work" => {
+                        std::fs::write(dir.join("one.txt"), "staged\n").unwrap();
+                        run(&dir_s, &["add", "one.txt"]).await;
+                        std::fs::rename(dir.join("one.txt"), theirs.join("one.txt")).unwrap();
+                        assert!(holds_only_git(&dir).unwrap(), "the premise");
+                    }
+                    "a worktree of ours" => mark_review_checkout(&dir).unwrap(),
+                    "a link to the user's worktree" => link_folder(&dir, &theirs),
+                    "a worktree without its .git" => std::fs::remove_file(&dot_git).unwrap(),
+                    ".git leads nowhere" => {
+                        std::fs::write(&dot_git, "gitdir: /nonexistent/gone\n").unwrap();
+                    }
+                    "nothing but an empty .git" => {
+                        std::fs::remove_dir_all(&dir).unwrap();
+                        std::fs::create_dir_all(&dot_git).unwrap();
+                    }
+                    "an empty folder" => {
+                        std::fs::remove_dir_all(&dir).unwrap();
+                        std::fs::create_dir(&dir).unwrap();
+                    }
+                    _ => {}
+                }
+                let before = (everything_in(&dir), everything_in(&theirs));
+                let goes = goes || name == UNMARKED_REVIEW_DIR;
+                let later = now_epoch_ms() + PERSISTENT_REVIEW_MAX_IDLE_MS + 1;
+                // A git that another test is just starting can hold a copy of the claim for a
+                // moment, so one that stays is asked about more than once too.
+                let mut swept = 0;
+                for _ in 0..if goes { 500 } else { 3 } {
+                    swept += sweep_stale_persistent_reviews_in(&scan, later).unwrap();
+                    if swept > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let is_as_told = match goes {
+                    true => swept == 1 && !is_there(&dir),
+                    false => swept == 0 && is_there(&dir) && everything_in(&dir) == before.0,
+                };
+                if !is_as_told || everything_in(&theirs) != before.1 {
+                    wrong.push(format!("{kind} at {name}: swept {swept}"));
+                }
+                // The next review needs the claim on what stays too.
+                let mut is_free = goes;
+                for _ in 0..500 {
+                    is_free |= matches!(try_claim_review_worktree(&dir), ReviewClaim::Taken);
+                    if is_free {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                release_review_worktree(&dir_s);
+                if !is_free {
+                    wrong.push(format!("{kind} at {name}: its claim stayed"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The sweep takes the review claim first: one held here, or through another handle as
@@ -6070,7 +6353,9 @@ mod tests {
         assert_kept("the first review").await;
         release(&first).await.unwrap();
 
-        std::fs::remove_file(std::path::Path::new(&first).join(".git")).unwrap();
+        // Unusable for git, and still ours by the mark.
+        let records = std::path::Path::new(&repo).join(".git/worktrees");
+        std::fs::write(records.join(PERSISTENT_REVIEW_DIR).join("HEAD"), "").unwrap();
         let rebuilt = review(&sha1).await.unwrap().expect("a review worktree");
         assert_eq!(rebuilt, first, "rebuilt in place");
         assert!(is_registered_worktree(&repo, &first).await);

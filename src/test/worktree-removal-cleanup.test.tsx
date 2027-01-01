@@ -2211,7 +2211,11 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       const listener = listen(path);
       expect(startRemoval(path, force)).toBeNull();
       await waitFor(() => expect(Object.keys(removals())).toEqual([]));
-      expect(listener.onError.mock.calls).toEqual([[failed, force]]);
+      expect(listener.onError).not.toHaveBeenCalled();
+      expect(listener.onSuccess).not.toHaveBeenCalled();
+      expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual([
+        failed.message,
+      ]);
       expect(releaseFolder).not.toHaveBeenCalled();
       expect(removeWorktree).not.toHaveBeenCalled();
       listener.unregister();
