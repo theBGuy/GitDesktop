@@ -103,6 +103,7 @@ fn turn_of(text: &str, settings: TurnSettings) -> TurnInput {
         attachments: Vec::new(),
         settings,
         instructions: None,
+        when_flagged: Default::default(),
     }
 }
 

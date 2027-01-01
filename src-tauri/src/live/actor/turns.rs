@@ -5,6 +5,7 @@ use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
 use super::*;
+use crate::live::contract::FLAGGED;
 use crate::live::driver::opened_without;
 use crate::live::names;
 use crate::live::places::{from_folder, guarded_and_there, Kept};
@@ -14,6 +15,17 @@ use crate::live::places::{from_folder, guarded_and_there, Kept};
 pub(super) struct ToldBefore {
     last_turn_id: Option<String>,
     cli_had: Option<Has>,
+}
+
+/// What the end of a turn says. Without a text, one that failed over a flagged message would only
+/// read as failed.
+pub(in crate::live) fn why_it_failed(
+    outcome: Outcome,
+    withheld: Option<Withheld>,
+    error: Option<String>,
+) -> Option<String> {
+    let is_flagged = outcome == Outcome::Failed && withheld == Some(Withheld::Flagged);
+    error.or_else(|| is_flagged.then(|| FLAGGED.to_string()))
 }
 
 /// Nothing of what the turn did is left to save.
@@ -64,6 +76,7 @@ impl<H: Host> Actor<H> {
             outcome: None,
             error: None,
             withheld: None,
+            taken_back: false,
             outlived_others: false,
             items: Vec::new(),
             usage: None,
@@ -776,6 +789,8 @@ impl<H: Host> Actor<H> {
             cancel: Some(cancel),
             closing: false,
             tells: None,
+            waiting: 0,
+            model: None,
             future,
         });
     }
@@ -878,6 +893,7 @@ impl<H: Host> Actor<H> {
             attachments: self.files(&prompt),
             settings: ready.settings,
             instructions,
+            when_flagged: ready.when_flagged,
         };
         if let Some(turn) = &mut self.turn {
             (turn.asked, turn.instructed) = (true, instructed);
@@ -1042,11 +1058,12 @@ impl<H: Host> Actor<H> {
         self.record(SessionEvent::TurnEnded {
             turn_id: turn_id.to_string(),
             outcome: end.outcome,
-            error: end.error,
+            error: why_it_failed(end.outcome, end.withheld, end.error),
             usage: end.usage,
             cost_usd: end.cost_usd,
             ended_at: Some(self.host.now_ms()),
             withheld: end.withheld,
+            taken_back: end.taken_back,
         })
     }
 
@@ -1118,6 +1135,9 @@ impl<H: Host> Actor<H> {
         self.log_unlogged()?;
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
+        if let (Some(edits), Some(Withheld::Flagged)) = (&turn.edits, turn.withheld) {
+            end.taken_back = self.take_back(&turn, edits)?;
+        }
         self.log_meter(&turn.id, end.cost_usd)?;
         // However it was cut off, no agent got a message that a hook held back, and Claude got one
         // that its safety check stopped.
@@ -1162,6 +1182,10 @@ impl<H: Host> Actor<H> {
                 // Before the pause, which looks for a message that it holds.
                 self.withdraw_behind(false)?;
             }
+        }
+        if turn.withheld == Some(Withheld::Flagged) {
+            // One that its driver took after all has another id, or gets it once that is known.
+            self.ahead.retain(|id| !self.put_off.contains(id));
         }
         match outcome {
             Outcome::Stopped => self.pause(Paused::Stopped)?,
@@ -1403,6 +1427,10 @@ pub(super) async fn prepare<H: Host>(
         mcp,
         kept,
     };
+    let when_flagged = match record.agent {
+        Agent::Claude => host.when_flagged().await,
+        _ => WhenFlagged::default(),
+    };
     Ok(Ready {
         settings,
         servers: record.mcp_servers.clone(),
@@ -1411,5 +1439,6 @@ pub(super) async fn prepare<H: Host>(
         parent_turns,
         parent_asks,
         parent_goal,
+        when_flagged,
     })
 }

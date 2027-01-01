@@ -599,6 +599,7 @@ impl Rig {
             attachments: Vec::new(),
             settings: self.request.settings.clone(),
             instructions: None,
+            when_flagged: Default::default(),
         }
     }
 

@@ -6,8 +6,15 @@ use super::*;
 use crate::live::one_shot::name_of;
 
 impl<H: Host> Actor<H> {
+    /// Not while the user is asked about a flagged message: the CLI drops that question as soon as
+    /// anything new comes in. Nor once they take it back, since the turn ends then.
     pub(super) fn can_steer(&self) -> bool {
-        let takes = |turn: &Running| turn.takes_events() && !turn.stopping;
+        let takes = |turn: &Running| {
+            let of_turn = |request: &&Request| turn_of(request) == Some(&turn.id);
+            let mut open = self.session.requests.iter().filter(of_turn);
+            let is_asked = open.any(|request| flagged_in(request).is_some());
+            turn.takes_events() && !turn.stopping && !is_asked && turn.edits.is_none()
+        };
         self.capabilities.steer && self.connected() && self.turn.as_ref().is_some_and(takes)
     }
 
@@ -93,7 +100,7 @@ impl<H: Host> Actor<H> {
         Some((turn.id.clone(), prompt.clone(), *state, at))
     }
 
-    fn steer_item(&self, id: &str) -> Option<(&Turn, &Item)> {
+    pub(super) fn steer_item(&self, id: &str) -> Option<(&Turn, &Item)> {
         let is_it =
             |item: &&Item| matches!(item, Item::Steer { id: of, .. } if native_id(of) == id);
         let mut turns = self.session.turns.iter().rev().filter(|turn| !turn.hidden);
@@ -137,6 +144,37 @@ impl<H: Host> Actor<H> {
             *read_in = reader.filter(|id| *id != turn_id).map(str::to_string);
         }
         self.record(SessionEvent::ItemUpserted { turn_id, item })
+    }
+
+    /// `turn` is over, and what its agent had read of `edits` goes back to the user. Gives whether
+    /// that is all the turn was asked with.
+    pub(super) fn take_back(&mut self, turn: &Running, edits: &Flagged) -> AppResult<bool> {
+        let mut has_taken = false;
+        for id in &edits.steers {
+            let Some((stands_in, steer)) = self.steer_item(native_id(id)) else {
+                continue;
+            };
+            let (turn_id, mut item) = (stands_in.id.clone(), steer.clone());
+            match &mut item {
+                Item::Steer { state, .. } if *state == SteerState::Read => {
+                    *state = SteerState::TakenBack;
+                }
+                _ => continue,
+            }
+            self.record(SessionEvent::ItemUpserted { turn_id, item })?;
+            has_taken = true;
+        }
+        let was_read_here = |(stands_in, item): (&Turn, &Item)| match item {
+            Item::Steer {
+                state: SteerState::Read,
+                read_in,
+                ..
+            } => *read_in.as_ref().unwrap_or(&stands_in.id) == turn.id,
+            _ => false,
+        };
+        let turns = self.session.turns.iter();
+        let mut items = turns.flat_map(|of| of.items.iter().map(move |item| (of, item)));
+        Ok(edits.own || (turn.named && has_taken && !items.any(was_read_here)))
     }
 
     /// Nobody will read these any more. They go to the front of the queue, or are only marked:
@@ -308,8 +346,8 @@ impl<H: Host> Actor<H> {
         refusal: Option<AppError>,
     ) -> AppResult<()> {
         let found = self.find_steer(id);
-        let Some((turn_id, prompt, state, _)) = found.filter(|found| found.2 != SteerState::Read)
-        else {
+        let was_read = |state| matches!(state, SteerState::Read | SteerState::TakenBack);
+        let Some((turn_id, prompt, state, _)) = found.filter(|found| !was_read(found.2)) else {
             let _ = sender.answer.send(Ok(Sent::Steered));
             return Ok(());
         };

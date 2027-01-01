@@ -278,6 +278,7 @@ fn input(settings: TurnSettings) -> TurnInput {
         attachments: Vec::new(),
         settings,
         instructions: None,
+        when_flagged: Default::default(),
     }
 }
 

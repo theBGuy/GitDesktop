@@ -334,14 +334,16 @@ impl<H: Host> Actor<H> {
         }
         for turn in &self.session.turns {
             if turn.outcome.is_none() {
+                let outcome = when_cut_off(turn.withheld);
                 events.push(SessionEvent::TurnEnded {
                     turn_id: turn.id.clone(),
-                    outcome: when_cut_off(turn.withheld),
-                    error: None,
+                    outcome,
+                    error: why_it_failed(outcome, turn.withheld, None),
                     usage: None,
                     cost_usd: None,
                     ended_at: None,
                     withheld: turn.withheld,
+                    taken_back: turn.taken_back,
                 });
             }
         }
@@ -551,7 +553,9 @@ impl<H: Host> Actor<H> {
         queue: Vec<Queued>,
         paused: Option<Paused>,
     ) -> AppResult<()> {
-        self.ahead.retain(|id| queue.iter().any(|q| q.id == *id));
+        let waits = |id: &String| queue.iter().any(|q| q.id == *id);
+        self.ahead.retain(waits);
+        self.put_off.retain(waits);
         let paused = paused.filter(|_| !queue.is_empty());
         self.record(SessionEvent::QueueChanged { queue, paused })
     }
@@ -623,6 +627,8 @@ impl<H: Host> Actor<H> {
                     self.steer(id, message.prompt, message.at, None)?;
                 } else {
                     self.until_failure.remove(&id);
+                    // The user's own word counts for more than whose turn came first.
+                    self.put_off.remove(&id);
                     self.ahead.insert(id);
                     queue.insert(0, message);
                 }
@@ -767,6 +773,13 @@ impl<H: Host> Actor<H> {
         self.waited_for(&request);
         if let (Some(turn), true) = (&mut self.turn, declines(&request, &reply)) {
             turn.declined = true;
+        }
+        // Kept when the driver doesn't get the answer: the turn can end without another one. And no
+        // answer to anything else open beside it changes it.
+        let asked_in = turn_of(&request);
+        let turn = self.turn.as_mut().filter(|turn| asked_in == Some(&turn.id));
+        if let (Some(turn), Some(flagged)) = (turn, flagged_in(&request)) {
+            turn.edits = takes_back(&request, &reply).then(|| flagged.clone());
         }
         self.keep_yes(&request, &reply);
         let during = turn_of(&request).filter(|id| self.is_current(id)).cloned();

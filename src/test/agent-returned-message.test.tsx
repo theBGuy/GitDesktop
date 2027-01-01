@@ -1,21 +1,56 @@
-// A message that its agent never read, from its place in the conversation back into the box.
+// A message that its agent never read, or that the user took back to edit it: from its card or
+// its place in the conversation into the box again.
 import "./fixtures/agent/composer-mocks";
-import { screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item, Snapshot } from "@/features/agent/contract";
+import { act, fireEvent, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { say } from "@/features/agent/composer/pending";
+import type {
+  Item,
+  PageEvent,
+  Prompt,
+  Question,
+  Snapshot,
+  Turn,
+} from "@/features/agent/contract";
+import { SETTLE_MS } from "@/features/agent/requests/use-card-sight";
+import { openSide } from "@/features/agent/store/side";
 import {
+  answer,
   box,
+  button,
   draftOf,
+  flush,
+  happens,
+  noButton,
+  notice,
+  press as pressButton,
+  sent,
   setDraft,
   unsent,
 } from "./fixtures/agent/composer-harness";
-import { queued, session, turn } from "./fixtures/agent/composer-sessions";
-import { attachment, comment } from "./fixtures/agent/sessions";
-import { drawSide, resetSide } from "./fixtures/agent/side-harness";
-import { summary } from "./fixtures/agent/summaries";
+import {
+  queued,
+  running,
+  session,
+  turn,
+  unable,
+} from "./fixtures/agent/composer-sessions";
+import { attachment, comment, issueBlock } from "./fixtures/agent/sessions";
+import {
+  chat,
+  chatBox,
+  chatRow,
+  drawSide,
+  mainBox,
+  openAll,
+  resetSide,
+} from "./fixtures/agent/side-harness";
+import { fake } from "./fixtures/agent/store-harness";
+import { NOW, summary } from "./fixtures/agent/summaries";
 
+const size = vi.hoisted(() => ({ width: 640 }));
 vi.mock("@/lib/use-container-width", () => ({
-  useContainerWidth: () => [() => undefined, 640],
+  useContainerWidth: () => [() => undefined, size.width],
 }));
 vi.mock("@/lib/pulls/audit", async (original) => ({
   ...(await original<object>()),
@@ -63,6 +98,52 @@ it("goes into the box with its files, and what was there waits above", async () 
   await press(view);
   expect(unsent()).toEqual(["Something else"]);
   expect(box()).toHaveFocus();
+});
+
+describe("more lines than the box shows", () => {
+  /** jsdom lays nothing out. */
+  const tall = () =>
+    Object.defineProperty(box(), "scrollHeight", { value: 376 });
+
+  it("shows where the caret is, and stays there while the user types", async () => {
+    const view = await drawn();
+    tall();
+    expect(box().scrollTop).toBe(0);
+    await press(view);
+    expect(box().scrollTop).toBe(376);
+    box().scrollTop = 40;
+    await view.user.type(box(), "!", {
+      initialSelectionStart: 4,
+      initialSelectionEnd: 4,
+    });
+    expect(box()).toHaveValue("Only! the first one");
+    await view.user.type(box(), "?");
+    expect(box()).toHaveValue("Only! the first one?");
+    expect(box().scrollTop).toBe(40);
+  });
+
+  it("shows where the caret is in an earlier message too", async () => {
+    const { user } = await drawn();
+    tall();
+    await user.type(box(), "{ArrowUp}");
+    expect(box().value).not.toBe("");
+    expect(box().scrollTop).toBe(376);
+  });
+
+  it("isn't scrolled when it is drawn with its text", async () => {
+    const height = vi.spyOn(Element.prototype, "scrollHeight", "get");
+    height.mockReturnValue(376);
+    // jsdom leaves the caret at the start here.
+    const field = HTMLTextAreaElement.prototype;
+    const caret = vi.spyOn(field, "selectionEnd", "get");
+    caret.mockReturnValue("Something else".length);
+    setDraft("a", { text: "Something else" });
+    await drawn();
+    height.mockRestore();
+    caret.mockRestore();
+    expect(box()).toHaveValue("Something else");
+    expect(box().scrollTop).toBe(0);
+  });
 });
 
 describe("one with line comments", () => {
@@ -133,4 +214,393 @@ it.each<[string, Partial<Snapshot>]>([
 ])("offers nothing for one that %s", async (_, change) => {
   await drawn(change);
   expect(action()).toBeNull();
+});
+
+describe("a flagged message that the user took back", () => {
+  const WHY = "Claude's safety check flagged this, so it came back to you.";
+  const EDIT = "Edit the message";
+  const DIGEST = { type: "digest", title: "Before", body: "What was said" };
+  const OWN: Prompt = {
+    text: "Only the totals",
+    attachments: [attachment("f1"), attachment("f2")],
+    comments: [comment(1)],
+    context: [issueBlock("#12"), DIGEST as Prompt["context"][number]],
+  };
+  const ASK: Question = {
+    type: "question",
+    id: "flag",
+    turnId: "t1",
+    at: 1500,
+    blocking: true,
+    flagged: { own: true, steers: [] },
+    questions: [
+      {
+        id: "0",
+        text: "Claude's safety check flagged this message.",
+        multi: false,
+        allowText: false,
+        options: [
+          {
+            label: "Switch to Opus 5.5",
+            detail:
+              "Claude answers with it and stays on it until you pick another model.",
+            recommended: false,
+          },
+          {
+            label: EDIT,
+            detail: "Your words go back into the box.",
+            recommended: false,
+          },
+        ],
+      },
+    ],
+  };
+  const CLOSED: Extract<PageEvent, { kind: "requestClosed" }> = {
+    kind: "requestClosed",
+    requestId: ASK.id,
+    by: "user",
+  };
+  const ended = (turnId: string): PageEvent[] => [
+    {
+      kind: "turnEnded",
+      turnId,
+      outcome: "failed",
+      withheld: "flagged",
+      takenBack: true,
+    },
+    { kind: "phaseChanged", phase: "idle" },
+  ];
+
+  /** Later in every test, since the store remembers when it filled a box. */
+  let start = NOW;
+  beforeEach(() => {
+    start += 60_000;
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    size.width = 640;
+  });
+  const later = () => vi.setSystemTime(Date.now() + SETTLE_MS + 1);
+
+  const asked = (change: Partial<Snapshot> = {}) =>
+    drawn({
+      phase: "waiting",
+      turns: [{ ...running("t1"), prompt: OWN }],
+      requests: [ASK],
+      ...change,
+    });
+  const key = async (init: { repeat?: boolean } = {}) => {
+    fireEvent.keyDown(box(), { key: "Enter", code: "Enter", ...init });
+    await act(flush);
+  };
+  /** Its files, as its bubble in the conversation names them. */
+  const sentAlong = () =>
+    screen
+      .getAllByRole("list", { name: "Sent along" })
+      .map((one) => one.textContent)
+      .join();
+
+  /** Picks "Edit the message" on its card, by keys alone, and its turn ends. */
+  async function edited() {
+    const view = await asked();
+    act(() =>
+      screen.getByRole("group", { name: ASK.questions[0].text }).focus(),
+    );
+    later();
+    await view.user.keyboard("2");
+    await view.user.keyboard("{Enter}");
+    await answer("replyToRequest");
+    await happens("a", CLOSED);
+    expect(box()).toHaveValue("");
+    await happens("a", ...ended("t1"));
+    return view;
+  }
+
+  it("comes from its card into the box, which has focus and says why", async () => {
+    await edited();
+    expect(sent("replyToRequest")).toEqual([
+      [
+        "a",
+        ASK.id,
+        { type: "answer", answers: [{ questionId: "0", labels: [EDIT] }] },
+      ],
+    ]);
+    expect(box()).toHaveFocus();
+    expect(box()).toHaveValue(OWN.text);
+    expect([box().selectionStart, box().selectionEnd]).toEqual([
+      OWN.text.length,
+      OWN.text.length,
+    ]);
+    expect(notice()).toContain(WHY);
+    expect(unsent()).toEqual([]);
+  });
+
+  it("isn't sent again by a held key, nor by a press that was on its way", async () => {
+    const { user } = await edited();
+    const goesNowhere = async (press: () => unknown) => {
+      await press();
+      await act(flush);
+      expect(sent("sendToSession")).toEqual([]);
+    };
+    await goesNowhere(() => key({ repeat: true }));
+    await goesNowhere(() => key());
+    await goesNowhere(() => user.keyboard("{Control>}{Enter}{/Control}"));
+    await goesNowhere(() => fireEvent.click(button("Send")));
+    expect(box()).toHaveValue(OWN.text);
+    expect(notice()).toContain(WHY);
+    later();
+    await key();
+    expect(sent("sendToSession")).toMatchObject([
+      ["a", { text: OWN.text }, "auto", expect.any(String)],
+    ]);
+  });
+
+  it("takes no focus from where the user is by then, and shows its end", async () => {
+    await asked({ requests: [] });
+    Object.defineProperty(box(), "scrollHeight", { value: 376 });
+    const elsewhere = button("Attach files");
+    act(() => elsewhere.focus());
+    await happens("a", ...ended("t1"));
+    expect(box()).toHaveValue(OWN.text);
+    expect(box().scrollTop).toBe(376);
+    expect(elsewhere).toHaveFocus();
+  });
+
+  it("goes out as it was changed, and the conversation keeps the file", async () => {
+    const { user } = await edited();
+    later();
+    const before = [...fake.log];
+    await pressButton(user, "Remove f1.png");
+    expect(fake.log).toEqual(before);
+    expect(sentAlong()).toContain("f1.png");
+    fireEvent.change(box(), { target: { value: "Only the averages" } });
+    await key();
+    expect(sent("sendToSession")).toEqual([
+      [
+        "a",
+        {
+          text: "Only the averages",
+          attachments: [OWN.attachments[1]],
+          comments: OWN.comments,
+          context: [OWN.context[0]],
+        },
+        "auto",
+        expect.any(String),
+      ],
+    ]);
+  });
+
+  it("brings a file again that was removed from the box", async () => {
+    const view = await edited();
+    later();
+    await pressButton(view.user, "Remove f1.png");
+    expect(draftOf("a").attachments).toEqual([OWN.attachments[1]]);
+    await press(view);
+    expect(draftOf("a").attachments).toEqual(OWN.attachments);
+  });
+
+  it("says why until the first character is typed", async () => {
+    const { user } = await edited();
+    await user.type(box(), "!");
+    expect(box()).toHaveValue(`${OWN.text}!`);
+    expect(notice()).not.toContain(WHY);
+  });
+
+  it("says why until the box shows another message", async () => {
+    const { user } = await asked({
+      requests: [],
+      turns: [
+        turn("t0", { prompt: { ...PROMPT, text: "Count the pineapples" } }),
+        { ...running("t1"), index: 1, prompt: OWN },
+      ],
+    });
+    await happens("a", ...ended("t1"));
+    await user.type(box(), "{ArrowUp}");
+    expect(box()).toHaveValue(OWN.text);
+    expect(notice()).toContain(WHY);
+    await user.keyboard("{ArrowUp}");
+    expect(box()).toHaveValue("Count the pineapples");
+    expect(notice()).not.toContain(WHY);
+  });
+
+  it("leaves a line about something else when an earlier message is shown", async () => {
+    const { user } = await asked({
+      requests: [],
+      phase: "idle",
+      turns: [turn("t1", { prompt: OWN })],
+    });
+    act(() => say("a", "About the files."));
+    await user.type(box(), "{ArrowUp}");
+    expect(box()).toHaveValue(OWN.text);
+    expect(notice()).toContain("About the files.");
+  });
+
+  it("waits above a box with words in it, and can only be edited", async () => {
+    await asked({ requests: [] });
+    setDraft("a", { text: "Something else" });
+    await happens("a", ...ended("t1"));
+    expect(box()).toHaveValue("Something else");
+    expect(unsent()).toEqual([OWN.text]);
+    const row = within(
+      screen.getByRole("list", { name: "Not sent" }),
+    ).getByRole("listitem");
+    expect(row).toHaveTextContent(WHY);
+    expect(within(row).queryByRole("button", { name: /Send/ })).toBeNull();
+  });
+
+  it("comes back into the box of its own side chat", async () => {
+    size.width = 1200;
+    await drawSide(
+      [summary("a"), chatRow("c", "a")],
+      [
+        session("a"),
+        chat("c", {
+          phase: "running",
+          turns: [{ ...running("c-t1"), access: "plan", prompt: OWN }],
+        }),
+      ],
+    );
+    await act(async () => {
+      openSide("a", "c");
+      await flush();
+    });
+    await openAll();
+    await happens("c", ...ended("c-t1"));
+    expect(chatBox()).toHaveValue(OWN.text);
+    expect(mainBox()).toHaveValue("");
+    expect(draftOf("a")).toBeUndefined();
+  });
+
+  describe("in the conversation", () => {
+    const back = (prompt: Prompt, change: Partial<Turn> = {}) =>
+      turn("t1", {
+        prompt,
+        outcome: "failed",
+        withheld: "flagged",
+        takenBack: true,
+        ...change,
+      });
+    const words = (text: string): Prompt => ({ ...PROMPT, text });
+    const steered: Item = { ...steer, state: "takenBack" };
+    const GOAL: Prompt = {
+      ...words("ship it"),
+      context: [{ type: "goal", title: "Goal", body: "ship it" }],
+    };
+
+    it.each<[string, Turn, string]>([
+      ["the turn's own", back(OWN), OWN.text],
+      ["one that set a goal", back(GOAL), "/goal ship it"],
+      [
+        "one that was read on the way",
+        turn("t1", { items: [steered] }),
+        PROMPT.text,
+      ],
+    ])("goes into the box on a press: %s", async (_, one, text) => {
+      const view = await drawn({ turns: [one] });
+      expect([box().value, unsent()]).toEqual(["", []]);
+      setDraft("a", { text: "Something else" });
+      await press(view);
+      expect(box()).toHaveValue(text);
+      expect(box()).toHaveFocus();
+      expect(unsent()).toEqual(["Something else"]);
+      await press(view);
+      expect(box()).toHaveValue(text);
+      expect(box()).toHaveFocus();
+      expect(unsent()).toEqual(["Something else"]);
+    });
+
+    const since = (prompt: Prompt) => turn("t2", { index: 1, prompt });
+    it.each<[string, Partial<Snapshot>]>([
+      ["is kept", { record: session("a", { record: { kept: true } }).record }],
+      ["is open in another window", { heldElsewhere: true }],
+      ["sent it since", { turns: [back(OWN), since(OWN)] }],
+      [
+        "sent it since, with what the engine tells the agent",
+        {
+          turns: [
+            back({ ...OWN, context: [OWN.context[0]] }),
+            since({
+              ...OWN,
+              context: [
+                ...OWN.context,
+                { type: "goal", title: "Goal", body: "Make it pass" },
+              ],
+            }),
+          ],
+        },
+      ],
+      [
+        "ended the turn without giving it back",
+        { turns: [back(OWN, { takenBack: undefined })] },
+      ],
+      [
+        "had no words of the user's in that turn",
+        { turns: [back({ ...words(""), attachments: [], context: [] })] },
+      ],
+      [
+        "had only the engine's words in that turn",
+        {
+          turns: [
+            back({
+              ...words(""),
+              attachments: [],
+              context: OWN.context.slice(1),
+            }),
+          ],
+        },
+      ],
+    ])("isn't offered once its session %s", async (_, change) => {
+      await drawn({ turns: [back(OWN)], ...change });
+      // Its bubble is there.
+      screen.getAllByText("You");
+      expect(action()).toBeNull();
+    });
+  });
+
+  describe("while its question is open", () => {
+    const queue = [queued("one"), queued("two")];
+    const ordinary: Question = { ...ASK, id: "other", flagged: undefined };
+
+    it("sends a queued message next, and into the turn again after it", async () => {
+      await asked({ queue });
+      button("Send next: Message two");
+      expect(noButton(/^Send now/)).toBe(true);
+      await happens("a", CLOSED);
+      button("Send now: Message two");
+      await happens("a", { kind: "requestOpened", request: ordinary });
+      button("Send now: Message two");
+    });
+
+    it("sends it next until the turn ends, once the message is taken back", async () => {
+      await asked({ queue });
+      await happens("a", {
+        ...CLOSED,
+        reply: {
+          type: "answer",
+          answers: [{ questionId: "0", labels: [EDIT] }],
+        },
+      });
+      button("Send next: Message two");
+      expect(noButton(/^Send now/)).toBe(true);
+      await happens("a", ended("t1")[0], {
+        kind: "turnStarted",
+        turn: { ...running("t2"), index: 1 },
+      });
+      button("Send now: Message two");
+    });
+
+    it("takes the files of the next message's agent, not the asking one's", async () => {
+      fake.answers.agentCapabilities = unable(["attachments"]);
+      const held = () =>
+        button("Attach files").getAttribute("aria-disabled") === "true";
+      const { record } = session("a", { record: { agent: "codex" } });
+      await asked({ record });
+      expect(held()).toBe(true);
+      await happens("a", CLOSED);
+      expect(held()).toBe(false);
+      await happens("a", { kind: "requestOpened", request: ordinary });
+      expect(held()).toBe(false);
+    });
+  });
 });

@@ -111,6 +111,18 @@ pub struct TurnInput {
     pub attachments: Vec<PathBuf>,
     pub settings: TurnSettings,
     pub instructions: Option<String>,
+    /// Only Claude's driver reads it.
+    pub when_flagged: WhenFlagged,
+}
+
+/// What Claude does when its safety check flags a message, as the user chose it for GitDesktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenFlagged {
+    /// The user's own Claude setting counts.
+    #[default]
+    AsInClaude,
+    Ask,
+    Switch,
 }
 
 /// When a settings change takes effect.

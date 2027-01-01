@@ -35,15 +35,16 @@ use super::contract::{
 };
 use super::contract::{
     Access, Agent, ApprovalAction, Capabilities, Checkpoint, ClosedBy, ConfigurePatch,
-    ConfigureResult, ContextBlock, Conversation, Delivery, ForkInput, ForkKind, ForkWorkspace,
-    Goal, Isolation, Item, Link, Meter, NewWorkspace, NoCheckpoint, Outcome, Paused, Permission,
-    Phase, PlanState, Prompt, QueueOp, Queued, RemovingBy, Replied, Reply, Request, ResearchStyle,
-    Seen, Sent, SessionEvent, SessionPatch, SessionRecord, Snapshot, SteerState, SubagentStatus,
-    TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Withheld, Workspace, WorkspaceMode,
+    ConfigureResult, ContextBlock, Conversation, Delivery, Flagged, ForkInput, ForkKind,
+    ForkWorkspace, Goal, Isolation, Item, Link, Meter, NewWorkspace, NoCheckpoint, Outcome, Paused,
+    Permission, Phase, PlanState, Prompt, QueueOp, Queued, RemovingBy, Replied, Reply, Request,
+    ResearchStyle, Seen, Sent, SessionEvent, SessionPatch, SessionRecord, Snapshot, SteerState,
+    SubagentStatus, TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Withheld, Workspace,
+    WorkspaceMode,
 };
 use super::driver::{
     Applied, Connection, DeltaField, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest,
-    ResolvedMcp, TurnInput, TurnSettings,
+    ResolvedMcp, TurnInput, TurnSettings, WhenFlagged,
 };
 use super::lock::DriverLock;
 use super::log::{cap_output, load, reread, LoadedSession, LogEnd, SessionLog};
@@ -66,11 +67,11 @@ use events::is_running;
 pub(crate) use fork::Forked;
 use moves::{moves_on, NativeMove};
 use requests::{
-    answer_prompt, as_native, closed, declines, effect, is_blocking, native_id, summary, turn_of,
-    Allowed,
+    answer_prompt, as_native, closed, declines, effect, flagged_in, is_blocking, native_id,
+    summary, takes_back, turn_of, Allowed,
 };
-pub(super) use turns::was_asked;
 use turns::{mode_of, prepare};
+pub(super) use turns::{was_asked, why_it_failed};
 
 /// How long a driver may take to close before its connection is dropped, which ends the
 /// process anyway.
@@ -218,6 +219,9 @@ pub(crate) trait Host: Send + Sync + 'static {
         &self,
         record: &SessionRecord,
     ) -> impl Future<Output = AppResult<Vec<ResolvedMcp>>> + Send;
+
+    /// What Claude does when it flags a message. Never fails: a choice nobody can read is none.
+    fn when_flagged(&self) -> impl Future<Output = WhenFlagged> + Send;
 
     fn artifact(&self, answer: Answer) -> impl Future<Output = Option<Item>> + Send;
 
@@ -849,6 +853,7 @@ pub(crate) fn spawn<H: Host>(
         log_failing: false,
         ahead: HashSet::new(),
         until_failure: HashSet::new(),
+        put_off: HashSet::new(),
         held: Vec::new(),
         refused: Vec::new(),
         did: Vec::new(),
@@ -1053,6 +1058,10 @@ struct CallInFlight {
     closing: bool,
     /// What it tells the agent. Until it is over, nobody knows whether that is in force already.
     tells: Option<TurnSettings>,
+    /// How many of the driver's events were there before it began and haven't been heard yet.
+    waiting: usize,
+    /// The model that the driver had behind the last of those, when it names one.
+    model: Option<String>,
     future: Pending<Finished>,
 }
 
@@ -1223,6 +1232,7 @@ struct Ready {
     parent_turns: Vec<Turn>,
     parent_asks: Vec<Request>,
     parent_goal: Option<Goal>,
+    when_flagged: WhenFlagged,
 }
 
 struct End {
@@ -1235,6 +1245,7 @@ struct End {
     /// The driver says that the agent never got the message.
     unread: bool,
     withheld: Option<Withheld>,
+    taken_back: bool,
 }
 
 impl End {
@@ -1247,6 +1258,7 @@ impl End {
             held: Vec::new(),
             unread: false,
             withheld: None,
+            taken_back: false,
         }
     }
 
@@ -1299,6 +1311,10 @@ struct Running {
     outlived_others: bool,
     /// Its message is held back, as far as that is known by now.
     withheld: Option<Withheld>,
+    /// The user takes these back to edit them, once the turn is over.
+    edits: Option<Flagged>,
+    /// The CLI began it with messages of the user's.
+    named: bool,
     /// Its driver is done with it.
     end: Option<End>,
 }
@@ -1328,6 +1344,8 @@ impl Running {
             quiet: false,
             outlived_others: false,
             withheld: None,
+            edits: None,
+            named: false,
             end: None,
         }
     }
@@ -1456,10 +1474,11 @@ struct Actor<H> {
     /// What a turn has that the CLI begins by itself. There from when a connection begins to open
     /// until it is closed.
     cli_has: Option<Has>,
-    /// The model the agent went to by itself since the last call to its driver began, or since the
-    /// connection did. The answer to that call can be from before it.
+    /// The model the agent went to by itself, as heard since the last call to its driver began, or
+    /// since the connection did. The answer to that call can be from before it. Not one that the
+    /// driver had left again by the time the call began.
     switched: Option<String>,
-    /// That call may tell the driver another model than the connection had.
+    /// That call may tell the driver another model than it had. A change that names none never does.
     may_set_model: bool,
     /// What the instructions are for that the agent goes by: those it was last handed with a start,
     /// and before the first one those of a new conversation or of what a resumed one has read
@@ -1519,6 +1538,9 @@ struct Actor<H> {
     /// Those of them that only didn't have to wait for the paused ones. After a failure or a
     /// refused commit they wait like any other; one the user sent on by name doesn't.
     until_failure: HashSet<String>,
+    /// Queued messages that a turn of the CLI's own sent back before their driver had them. Behind
+    /// a flagged turn they wait like any other, whichever turn sent them back.
+    put_off: HashSet<String>,
     /// Unread steers the CLI still has between two turns. It is about to start one with them.
     held: Vec<String>,
     /// Steers a hook of the user's refused, as a connection that was given up still had to say.
@@ -2063,6 +2085,7 @@ impl<H: Host> Actor<H> {
                 cost_usd: None,
                 ended_at: Some(self.host.now_ms()),
                 withheld: None,
+                taken_back: false,
             });
         }
         if !self.session.queue.is_empty() && self.session.paused.is_none() {

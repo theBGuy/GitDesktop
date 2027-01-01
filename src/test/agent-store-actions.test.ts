@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionSummary, SummaryEvent } from "@/features/agent/contract";
+import type {
+  Item,
+  PageEvent,
+  Prompt,
+  SessionSummary,
+  SummaryEvent,
+  Turn,
+} from "@/features/agent/contract";
 import type { Draft, StartChoices } from "@/features/agent/store";
 import { worktreeRemoveRefusalError } from "@/lib/git/worktree";
 import { running } from "./fixtures/agent/session-turns";
@@ -121,6 +128,7 @@ const CHOICES: StartChoices = {
 };
 const NEW = `new:${REPO}`;
 const DONE = { now: [], nextTurn: [] };
+const EMPTY = { text: "", attachments: [], comments: [], context: [] };
 
 /** The texts above a box. */
 const waiting = (page: Page, key: string) =>
@@ -660,6 +668,382 @@ describe("a message that its agent never read", () => {
     const page = await opened({ ...RUNNING, phase: "stopping" });
     tell("returned");
     expect(rows(page)?.[0][0]).toBe("stopped");
+  });
+});
+
+describe("a flagged message that the user took back", () => {
+  const SENTENCE =
+    "Claude's safety check flagged this, so it came back to you.";
+  const own = (change: Partial<Prompt> = {}): Prompt => ({
+    text: "Only the totals",
+    attachments: [attachment("shot"), attachment("log")],
+    comments: [comment(4)],
+    context: [
+      { type: "digest", title: "Earlier turns", body: "What was said" },
+      issueBlock("#7"),
+      { type: "goal", title: "Goal", body: "Another goal" },
+    ],
+    ...change,
+  });
+  const BACK = {
+    text: "Only the totals",
+    attachments: [attachment("shot"), attachment("log")],
+    comments: [comment(4)],
+    context: [issueBlock("#7")],
+  };
+  const NO_WORDS = own({
+    text: "",
+    attachments: [],
+    comments: [],
+    context: [],
+  });
+  const OWN_ROW = ["flagged", BACK.text, { id: "t1", agent: "claude" }];
+
+  type SteerState = "read" | "returned" | "takenBack";
+  const steerOf = (
+    id: string,
+    state: SteerState,
+    change: { readIn?: string } = {},
+  ) => ({
+    type: "steer" as const,
+    id,
+    prompt: own({ text: `Words of ${id}`, attachments: [], comments: [] }),
+    state,
+    ...change,
+  });
+  const steerRow = (id: string, why = "flagged") => [
+    why,
+    `Words of ${id}`,
+    { id, agent: "claude" },
+  ];
+  const tell = (...items: ReturnType<typeof steerOf>[]) => {
+    for (const item of items)
+      channelOf("a").emit({
+        kind: "itemUpserted",
+        turnId: item.id.split("/")[0],
+        item,
+      });
+  };
+  type End = Extract<PageEvent, { kind: "turnEnded" }>;
+  const end = (change: Partial<End> = { takenBack: true }) =>
+    channelOf("a").emit({
+      kind: "turnEnded",
+      turnId: "t1",
+      outcome: "failed",
+      ...change,
+    });
+
+  const turnOf = (change: Partial<Turn> = {}, items: Item[] = []) =>
+    running("t1", items, { agent: "claude", prompt: own(), ...change });
+  const opened = async (...turns: Turn[]) => {
+    const page = await loadList();
+    await openOn(page, "a", {
+      phase: "running",
+      turns: turns.length > 0 ? turns : [turnOf()],
+    });
+    return page;
+  };
+  const draft = (page: Page) => page.get().drafts.a;
+  const rows = (page: Page) =>
+    draft(page)?.unsent?.map(({ why, text, steer }) => [why, text, steer]);
+  /** `loadPage` makes every module anew. */
+  const boxes = () => import("@/features/agent/composer/pending");
+
+  it("is in the empty box as it was sent, once its turn has ended", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { start: { model: "opus" } });
+    end();
+    expect(draft(page)).toMatchObject({ ...BACK, start: { model: "opus" } });
+    expect(rows(page)).toBeUndefined();
+    expect((await boxes()).boxAt("a").notice).toBe(SENTENCE);
+  });
+
+  it("goes over a box with nothing but spaces", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { text: "  " });
+    end();
+    expect(draft(page).text).toBe(BACK.text);
+    expect(rows(page)).toBeUndefined();
+  });
+
+  it("comes back when it is only a file", async () => {
+    const page = await opened(
+      turnOf({ prompt: { ...NO_WORDS, attachments: [attachment("shot")] } }),
+    );
+    end();
+    expect(draft(page)).toMatchObject({
+      text: "",
+      attachments: [attachment("shot")],
+    });
+  });
+
+  it.each([
+    ["words", { text: "Typed meanwhile" }],
+    ["only a file", { attachments: [attachment("mine")] }],
+    ["only a comment", { comments: [comment(9)] }],
+  ])("waits above a box that holds %s", async (_, mine) => {
+    const page = await opened();
+    page.get().setDraft("a", mine);
+    const { unsent: _none, ...before } = draft(page);
+    end();
+    const { unsent, ...after } = draft(page);
+    expect(after).toEqual(before);
+    expect(rows(page)).toEqual([OWN_ROW]);
+    expect(unsent?.[0]).toMatchObject(BACK);
+    expect((await boxes()).boxAt("a").notice).toBeNull();
+    expect(page.isJustFilled("a")).toBe(false);
+  });
+
+  it.each([
+    ["an earlier prompt", { recalling: true }],
+    ["a queued message", { editing: { id: "q", prompt: own(), at: 1 } }],
+    ["the answer to a request", { aim: { request: "r1" } }],
+    ["a file on its way", { files: [{ id: "f", label: "a.png" }] }],
+    ["an issue on its way", { references: [{ id: "i", label: "#7" }] }],
+  ])("waits above a box that is there for %s", async (_, state) => {
+    const page = await opened();
+    const { patchBox } = await boxes();
+    patchBox("a", state);
+    end();
+    expect(draft(page).text).toBe("");
+    expect(rows(page)).toEqual([OWN_ROW]);
+  });
+
+  it.each([
+    ["ship it", "/goal ship it"],
+    ["ship all of it", "ship it"],
+  ])("says %s as its goal and comes back as %s", async (body, text) => {
+    const page = await opened(
+      turnOf({
+        prompt: own({
+          text: "ship it",
+          context: [{ type: "goal", title: "Goal", body }],
+        }),
+      }),
+    );
+    end();
+    expect(draft(page)).toMatchObject({ text, context: [] });
+    expect(page.rowOfReturned("a", "t1")).toBeNull();
+  });
+
+  it("stays where it is when its turn ends without the mark", async () => {
+    const page = await opened();
+    end({ withheld: "flagged" });
+    expect(draft(page)).toBeUndefined();
+  });
+
+  it("isn't given back into a box that holds it already", async () => {
+    const page = await opened();
+    page.get().setDraft("a", BACK);
+    end();
+    expect(rows(page)).toBeUndefined();
+  });
+
+  it("says that the box filled by itself, for as long as a press can be late", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const page = await opened();
+    expect(page.isJustFilled("a")).toBe(false);
+    end();
+    expect(page.isJustFilled("a")).toBe(true);
+    vi.setSystemTime(Date.now() + 400);
+    expect(page.isJustFilled("a")).toBe(false);
+    page.get().setDraft("a", { ...EMPTY });
+    const row = page.rowOfReturned("a", "t1");
+    page.editUnsent("a", row ?? "");
+    expect(draft(page)).toMatchObject(BACK);
+    expect(page.isJustFilled("a")).toBe(false);
+  });
+
+  it("has a row again when it is asked for, and only one", async () => {
+    const page = await opened(turnOf({ outcome: "failed", takenBack: true }));
+    page.get().setDraft("a", { text: "Typed meanwhile" });
+    const row = page.rowOfReturned("a", "t1");
+    expect(rows(page)).toEqual([OWN_ROW]);
+    expect(page.rowOfReturned("a", "t1")).toBe(row);
+    page.editUnsent("a", row ?? "");
+    expect(page.rowOfReturned("a", "t1")).toBeNull();
+  });
+
+  describe("sent while the agent worked", () => {
+    it("waits above the box, and stays there when the box has words", async () => {
+      const page = await opened();
+      page.get().setDraft("a", { text: "Typed meanwhile" });
+      tell(steerOf("t1/m1", "read"));
+      tell(steerOf("t1/m1", "takenBack"));
+      expect(rows(page)).toBeUndefined();
+      end({});
+      expect(draft(page).unsent?.[0].context).toEqual([issueBlock("#7")]);
+      expect(draft(page).text).toBe("Typed meanwhile");
+      expect(rows(page)).toEqual([steerRow("t1/m1")]);
+    });
+
+    it("gives the box the newest of two when the turn has ended", async () => {
+      const page = await opened();
+      tell(steerOf("t1/m1", "read"), steerOf("t1/m2", "read"));
+      tell(steerOf("t1/m1", "takenBack"), steerOf("t1/m2", "takenBack"));
+      expect(draft(page)).toBeUndefined();
+      end({});
+      expect(draft(page).text).toBe("Words of t1/m2");
+      expect(rows(page)).toEqual([steerRow("t1/m1")]);
+      expect((await boxes()).boxAt("a").notice).toBe(SENTENCE);
+    });
+
+    it("leaves the box to the turn's own message", async () => {
+      const page = await opened();
+      tell(steerOf("t1/m1", "takenBack"));
+      end();
+      expect(draft(page).text).toBe(BACK.text);
+      expect(rows(page)).toEqual([steerRow("t1/m1")]);
+    });
+
+    it("waits below the turn's own message, in the order they were sent", async () => {
+      const page = await opened();
+      page.get().setDraft("a", { text: "Typed meanwhile" });
+      tell(steerOf("t1/m1", "takenBack"), steerOf("t1/m2", "takenBack"));
+      end();
+      expect(rows(page)).toEqual([
+        OWN_ROW,
+        steerRow("t1/m1"),
+        steerRow("t1/m2"),
+      ]);
+    });
+
+    it("goes straight into the box, with no row above it on the way", async () => {
+      const page = await opened();
+      const drawn: unknown[] = [];
+      // As React does: once what runs now is over.
+      const stop = page.useAgentStore.subscribe(() =>
+        queueMicrotask(() =>
+          drawn.push([draft(page)?.text ?? "", rows(page) ?? []]),
+        ),
+      );
+      tell(steerOf("t1/m1", "read"), steerOf("t1/m1", "takenBack"));
+      await settle();
+      channelOf("a").emit({ kind: "meterChanged", costUsd: 1 });
+      await settle();
+      expect(new Set(drawn.map((one) => JSON.stringify(one)))).toEqual(
+        new Set(['["",[]]']),
+      );
+      drawn.length = 0;
+      end({});
+      await settle();
+      stop();
+      expect(new Set(drawn.map((one) => JSON.stringify(one)))).toEqual(
+        new Set(['["Words of t1/m1",[]]']),
+      );
+    });
+
+    it("stays above the box when its own send was still open", async () => {
+      const page = await opened();
+      page.get().setDraft("a", {
+        text: "Words of t1/m1",
+        context: [issueBlock("#7")],
+      });
+      const going = page.actions.steer("a");
+      tell(steerOf("t1/m1", "read"), steerOf("t1/m1", "takenBack"));
+      end({});
+      expect(draft(page)).toBeUndefined();
+      await callsOf("sendToSession")[0].resolve("steered");
+      await going;
+      expect(draft(page).text).toBe("");
+      expect(rows(page)).toEqual([steerRow("t1/m1")]);
+    });
+
+    it("fills the box after a turn of Claude's own that read it", async () => {
+      const readIn = { readIn: "t2" };
+      const page = await opened(
+        turnOf({ outcome: "done" }, [steerOf("t1/m1", "read", readIn)]),
+        running("t2", [], {
+          agent: "claude",
+          trigger: "agent",
+          prompt: NO_WORDS,
+        }),
+      );
+      tell(steerOf("t1/m1", "takenBack", readIn));
+      expect(rows(page)).toBeUndefined();
+      end({ turnId: "t2", takenBack: true });
+      expect(draft(page).text).toBe("Words of t1/m1");
+      expect(rows(page)).toBeUndefined();
+    });
+
+    it("stays above the box when no agent ever read it", async () => {
+      const page = await opened();
+      tell(steerOf("t1/m1", "returned"));
+      end({});
+      expect(draft(page).text).toBe("");
+      expect(rows(page)).toEqual([steerRow("t1/m1", "unread")]);
+    });
+
+    it("isn't there twice when its own send gave it back", async () => {
+      const page = await opened();
+      page.get().setDraft("a", { text: "Words of t1/m1" });
+      page.get().setDraft("a", { context: [issueBlock("#7")] });
+      const going = page.actions.steer("a");
+      tell(steerOf("t1/m1", "read"));
+      await callsOf("sendToSession")[0].reject("no");
+      await going;
+      tell(steerOf("t1/m1", "takenBack"));
+      page.get().setDraft("a", { text: "Typed meanwhile" });
+      end({});
+      expect(rows(page)).toEqual([["failed", "Words of t1/m1", undefined]]);
+    });
+
+    it("isn't given back into a box that holds it already", async () => {
+      const page = await opened();
+      tell(steerOf("t1/m1", "returned"));
+      page.editUnsent("a", rowId(page, "a"));
+      tell(steerOf("t1/m1", "read"), steerOf("t1/m1", "takenBack"));
+      end({});
+      expect(draft(page).text).toBe("Words of t1/m1");
+      expect(rows(page)).toBeUndefined();
+    });
+  });
+
+  describe("told more than once", () => {
+    it("is in the box once, and not again after the user emptied it", async () => {
+      const page = await opened();
+      end();
+      end();
+      expect(draft(page)).toMatchObject(BACK);
+      expect(rows(page)).toBeUndefined();
+      page.get().setDraft("a", EMPTY);
+      end();
+      expect(draft(page)).toBeUndefined();
+    });
+
+    it("is one row above the box, and stays away once removed", async () => {
+      const page = await opened();
+      page.get().setDraft("a", { text: "Typed meanwhile" });
+      const again = steerOf("t1/m1", "takenBack");
+      tell(again, again);
+      expect(rows(page)).toBeUndefined();
+      end();
+      end();
+      expect(rows(page)).toEqual([OWN_ROW, steerRow("t1/m1")]);
+      page.takeUnsent("a", rowId(page, "a"));
+      page.takeUnsent("a", rowId(page, "a"));
+      tell(again);
+      end();
+      expect(rows(page)).toBeUndefined();
+      expect(draft(page).text).toBe("Typed meanwhile");
+    });
+
+    it("gives nothing back after a reload", async () => {
+      const steer = steerOf("t1/m1", "takenBack");
+      const before = await opened();
+      tell(steer);
+      end();
+      expect(rows(before)).toEqual([steerRow("t1/m1")]);
+      before.takeUnsent("a", rowId(before, "a"));
+      before.get().setDraft("a", EMPTY);
+      const page = await opened(
+        turnOf({ outcome: "failed", takenBack: true }, [steer]),
+      );
+      expect(draft(page)).toBeUndefined();
+      tell(steer);
+      end();
+      expect(draft(page)).toBeUndefined();
+    });
   });
 });
 

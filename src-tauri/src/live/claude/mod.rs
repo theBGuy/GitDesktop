@@ -32,7 +32,7 @@ use super::contract::{
     QuestionSupport, Reply, Request,
 };
 use super::driver::{
-    Applied, DriverEvent, DriverSink, Launch, OpenRequest, TurnInput, TurnSettings,
+    Applied, DriverEvent, DriverSink, Launch, OpenRequest, TurnInput, TurnSettings, WhenFlagged,
 };
 use super::one_shot::{cant_take_over, NotReady};
 use super::places::{hooks_seen_from, Hooks};
@@ -92,6 +92,9 @@ struct Live {
     last_instructions: Option<String>,
     /// The last message that carried instructions, and which.
     carrier: Option<(String, String)>,
+    /// What this process surely does with a flagged message. `None` when a request about it went
+    /// unanswered: it may have landed.
+    when_flagged: Option<WhenFlagged>,
 }
 
 /// Why a change of settings stopped on its way.
@@ -346,7 +349,10 @@ async fn begin(
 ) -> AppResult<Begun> {
     let args = protocol::launch_args(settings, start, appended, ask)?;
     let wire = Wire::start(launch, args, Mapper::new(setup), sink).await?;
-    let request = json!({ "subtype": "initialize" });
+    let request = json!({
+        "subtype": "initialize",
+        "supportedDialogKinds": [protocol::FLAGGED_DIALOG],
+    });
     let reply = match wire.control(request, INITIALIZE_LIMIT).await {
         Ok(reply) => reply,
         Err(why) => {
@@ -576,6 +582,7 @@ impl Claude {
             pending_instructions,
             last_instructions,
             carrier: None,
+            when_flagged: Some(WhenFlagged::AsInClaude),
         };
         let live = Some(Box::new(live));
         Ok((Self { live }, capabilities))
@@ -629,8 +636,15 @@ impl Claude {
         let Some(id) = request.id() else {
             return Ok(());
         };
-        let wire = &self.live()?.wire;
-        let answer = wire.mapper().reply(id, reply)?;
+        let Live { wire, sink, .. } = self.live()?;
+        let (answer, events) = {
+            let mut mapper = wire.mapper();
+            (mapper.reply(id, reply)?, mapper.take_replied())
+        };
+        // Ahead of the write: that can end the turn, and no text of a turn that is over counts.
+        for event in events {
+            sink.send(event).await;
+        }
         match answer {
             Some(answer) => wire.write(&answer).await,
             None => Ok(()),
@@ -695,6 +709,7 @@ impl Claude {
         live.started = Started::with(&live.settings);
         live.asks = Some(protocol::is_guarded(&live.settings));
         live.doubt = None;
+        live.when_flagged = Some(WhenFlagged::AsInClaude);
         live.may_have_left_auto = false;
         live.doubts_model = false;
         old.close().await;
@@ -721,6 +736,7 @@ impl Live {
             attachments: attached,
             settings,
             instructions,
+            when_flagged,
             ..
         } = input;
         // Before anything is sent: a refused turn changes nothing.
@@ -747,6 +763,7 @@ impl Live {
             tries += 1;
             self.apply(again(), &settings, CONTROL_LIMIT).await?;
         }
+        self.tell_when_flagged(when_flagged).await;
 
         self.recall_instructions();
         let given = instructions
@@ -786,6 +803,21 @@ impl Live {
             self.carrier = Some((uuid, sent));
         }
         Ok(())
+    }
+
+    /// The message matters more than this choice, so whatever comes of it holds nothing up. The
+    /// next message tells what didn't get through.
+    async fn tell_when_flagged(&mut self, choice: WhenFlagged) {
+        if self.when_flagged == Some(choice) {
+            return;
+        }
+        let had = self.when_flagged.take();
+        let request = protocol::when_flagged(choice);
+        self.when_flagged = match self.wire.control(request, CONTROL_LIMIT).await {
+            Ok(_) => Some(choice),
+            Err(Unanswered::Refused(_)) => had,
+            Err(Unanswered::Lost | Unanswered::TimedOut) => None,
+        };
     }
 
     /// Takes back the instructions of a message that was cancelled before Claude read it.

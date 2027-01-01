@@ -162,6 +162,7 @@ fn input(folder: &Path) -> TurnInput {
         attachments: Vec::new(),
         settings: request(folder, "", "").settings,
         instructions: None,
+        when_flagged: Default::default(),
     }
 }
 

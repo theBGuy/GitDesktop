@@ -9,6 +9,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useRef,
   useState,
 } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -162,7 +163,10 @@ export function MessageBox({
 
   // ------------------------------------------------------------ the text
 
+  /** The text that was drawn last, or that the user's own edit is about to draw. */
+  const known = useRef(text);
   function change(next: string) {
+    known.current = next;
     const along = onType?.(next);
     onRecall(null);
     setDraft(draftKey, { ...along, text: next });
@@ -182,9 +186,15 @@ export function MessageBox({
   }
 
   useFocusOnControlsSwap(controlsKey, inputRef);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the height follows the text.
   useLayoutEffect(() => {
-    if (inputRef.current) fitTextareaHeight(inputRef.current, MAX_HEIGHT_PX);
+    const textarea = inputRef.current;
+    if (!textarea) return;
+    fitTextareaHeight(textarea, MAX_HEIGHT_PX);
+    // A browser shows the caret only where the user typed. Any other text leaves it at its end.
+    const isAtEnd = textarea.selectionEnd === textarea.value.length;
+    if (known.current !== text && isAtEnd)
+      textarea.scrollTop = textarea.scrollHeight;
+    known.current = text;
   }, [text, inputRef]);
   // A narrower box, or the app's font arriving, wraps the same text onto more lines.
   useEffect(() => {

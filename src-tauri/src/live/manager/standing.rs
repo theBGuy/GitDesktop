@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::git::worktree::same_wt_path;
+use crate::live::actor::why_it_failed;
 use crate::live::contract::{
     Access, ApprovalAction, Artifact, Changes, Checkpoint, Item, LastTurn, Link, NoCheckpoint,
     Outcome, Phase, PlanState, Question, Request, Seen, SessionRecord, SessionSummary,
@@ -217,7 +218,11 @@ pub(crate) fn settle_unowned(session: &mut LoadedSession) {
     session.settle_for_owner();
     session.requests.retain(|request| !blocks(request));
     for turn in &mut session.turns {
-        turn.outcome.get_or_insert(when_cut_off(turn.withheld));
+        if turn.outcome.is_none() {
+            let outcome = when_cut_off(turn.withheld);
+            turn.outcome = Some(outcome);
+            turn.error = why_it_failed(outcome, turn.withheld, turn.error.take());
+        }
     }
     if let Some(goal) = goal::at_rest(session) {
         session.record.goal = Some(goal);

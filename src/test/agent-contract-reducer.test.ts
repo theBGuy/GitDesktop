@@ -5,8 +5,11 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   type Capabilities,
+  EDIT_MESSAGE,
   isLogged,
   type PageEvent,
+  type Question,
+  type Reply,
   type SessionEvent,
   type SessionPatch,
   type SessionRecord,
@@ -129,6 +132,108 @@ describe("applyEvent", () => {
       phase: "running",
     });
     expect(running.phaseDetail).toBeUndefined();
+  });
+
+  it("keeps on the turn that its message went back to the user", () => {
+    const end = { kind: "turnEnded", turnId: "t2", outcome: "failed" } as const;
+    const ended = (event: PageEvent) => applyEvent(twoTurns(), event).turns[1];
+    expect(ended({ ...end, takenBack: true }).takenBack).toBe(true);
+    expect(ended(end).takenBack).toBeUndefined();
+  });
+
+  describe("the turn whose flagged message the user takes back", () => {
+    const ask = (id: string, change: Partial<Question> = {}): PageEvent => ({
+      kind: "requestOpened",
+      request: {
+        type: "question",
+        id,
+        turnId: "t2",
+        at: 1,
+        blocking: true,
+        questions: [],
+        flagged: { own: true, steers: [] },
+        ...change,
+      },
+    });
+    const picked = (label: string): Reply => ({
+      type: "answer",
+      answers: [{ questionId: "0", labels: [label] }],
+    });
+    const EDIT = picked(EDIT_MESSAGE);
+    const closed = (requestId: string, reply?: Reply): PageEvent => ({
+      kind: "requestClosed",
+      requestId,
+      by: reply ? "user" : "agent",
+      reply,
+    });
+    const after = (...events: PageEvent[]) =>
+      events.reduce(applyEvent, twoTurns()).takingBack;
+    const end = (turnId: string): PageEvent => ({
+      kind: "turnEnded",
+      turnId,
+      outcome: "failed",
+    });
+
+    it.each<[string, string | undefined, PageEvent[]]>([
+      ["is there after Edit", "t2", [ask("q"), closed("q", EDIT)]],
+      [
+        "isn't after a switch",
+        undefined,
+        [ask("q"), closed("q", picked("Switch to Opus 5.5"))],
+      ],
+      [
+        "isn't after a skip",
+        undefined,
+        [ask("q"), closed("q", { type: "skip" })],
+      ],
+      [
+        "is gone when the question came again and got another answer",
+        undefined,
+        [
+          ask("q"),
+          closed("q", EDIT),
+          ask("q2"),
+          closed("q2", { type: "skip" }),
+        ],
+      ],
+      [
+        "stays when the question came again and nobody answered",
+        "t2",
+        [ask("q"), closed("q", EDIT), ask("q2"), closed("q2")],
+      ],
+      [
+        "stays when another question is answered",
+        "t2",
+        [
+          ask("q"),
+          ask("other", { flagged: undefined }),
+          closed("q", EDIT),
+          closed("other", { type: "skip" }),
+        ],
+      ],
+      [
+        "isn't after the same answer to another question",
+        undefined,
+        [ask("q", { flagged: undefined }), closed("q", EDIT)],
+      ],
+      [
+        "is gone once it has ended",
+        undefined,
+        [ask("q"), closed("q", EDIT), end("t2")],
+      ],
+      [
+        "stays when another turn ends",
+        "t2",
+        [ask("q"), closed("q", EDIT), end("t1")],
+      ],
+      [
+        "isn't one that is over",
+        undefined,
+        [ask("q"), end("t2"), closed("q", EDIT)],
+      ],
+    ])("%s", (_, turnId, events) => {
+      expect(after(...events)).toBe(turnId);
+    });
   });
 
   it("streams a delta into the named field", () => {

@@ -7,7 +7,7 @@ import {
 import { memo } from "react";
 import { landFocus } from "@/components/confirm-swap-focus";
 import { editInBox } from "@/features/agent/composer/pending";
-import type { Access, Item } from "@/features/agent/contract";
+import type { Access, Item, Prompt } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import { isSamePrompt } from "@/features/agent/store/drafts";
 import { rowOfReturned } from "@/features/agent/store/index";
@@ -134,44 +134,61 @@ function SubagentRow({
   );
 }
 
-/** What the user said while the agent worked. */
-function SteerRow({ item, turnId }: { item: ItemOf<"steer">; turnId: string }) {
+/** Brings a message that came back into the box, from its place in the conversation. Without
+ *  `item` it is the turn's own message. */
+export function PutInBox({
+  turnId,
+  item,
+  prompt,
+}: {
+  turnId: string;
+  item?: ItemOf<"steer">;
+  prompt: Prompt;
+}) {
   const { sessionId } = useStepScope();
   const isOver = useAgentStore((s) => {
     const session = s.open[sessionId];
-    if (item.state !== "returned" || !session) return true;
+    if (!session) return true;
     const { record, heldElsewhere, queue, turns } = session;
     const at = turns.findIndex(({ id }) => id === turnId);
     return (
       record.kept ||
       heldElsewhere ||
-      queue.some((one) => `${turnId}/${one.id}` === item.id) ||
+      queue.some((one) => `${turnId}/${one.id}` === item?.id) ||
       // The queue sent it since, or the user.
       turns
         .slice(at + 1)
-        .some((one) => !one.hidden && isSamePrompt(one.prompt, item.prompt))
+        .some((one) => !one.hidden && isSamePrompt(one.prompt, prompt))
     );
   });
+  return isOver ? null : (
+    <RowAction
+      onClick={({ currentTarget }) => {
+        const row = rowOfReturned(sessionId, turnId, item);
+        if (row) editInBox(sessionId, row);
+        else landFocus(boxBeside(currentTarget));
+      }}
+    >
+      Put it in the box
+    </RowAction>
+  );
+}
+
+/** What the user said while the agent worked. */
+function SteerRow({ item, turnId }: { item: ItemOf<"steer">; turnId: string }) {
+  const { state, prompt } = item;
   return (
     <Bubble
       label={TRIGGER_LABEL.user}
       detail={
         <>
-          <span>{`· ${STEER_STATE_WORD[item.state]}`}</span>
-          {isOver ? null : (
-            <RowAction
-              onClick={({ currentTarget }) => {
-                const row = rowOfReturned(sessionId, turnId, item);
-                if (row) editInBox(sessionId, row);
-                else landFocus(boxBeside(currentTarget));
-              }}
-            >
-              Put it in the box
-            </RowAction>
+          <span>{`· ${STEER_STATE_WORD[state]}`}</span>
+          {(state === "returned" || state === "takenBack") && (
+            <PutInBox turnId={turnId} item={item} prompt={prompt} />
           )}
         </>
       }
-      prompt={item.prompt}
+      prompt={prompt}
     />
   );
 }

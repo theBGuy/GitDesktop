@@ -667,7 +667,8 @@ pub enum Withheld {
     Hook,
     /// Claude's safety check stopped it. Claude did read it, and may have worked on it. Another
     /// agent is told it as any other turn, with a line that says so. Claude, whose check would stop
-    /// it again, is told that line alone, and whether files were changed before that.
+    /// it again, is told that line alone, and whether files were changed before that. So is every
+    /// agent of a turn that was `taken_back`.
     Flagged,
     /// By a newer build. Every agent is told as little of the turn as Claude is of a flagged one.
     #[serde(other)]
@@ -703,6 +704,10 @@ pub struct Turn {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<Withheld>,
+    /// What the turn was asked with went back to the user, who edits it. Only ever together with
+    /// `withheld: flagged`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub taken_back: bool,
     /// Work beside this turn ended during it, and only its agent's own memory has what that came to.
     /// So the agent never goes back to before it by itself.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -954,13 +959,15 @@ pub enum PlanState {
     Unknown,
 }
 
-/// `Returned` = never read, so it went back to the queue or the composer.
+/// `Returned` = never read, so it went back to the queue or the composer. `TakenBack` = an agent had
+/// read it, and the user took it back to edit it: this never changes again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SteerState {
     Sent,
     Read,
     Returned,
+    TakenBack,
     #[serde(other)]
     Unknown,
 }
@@ -1210,6 +1217,26 @@ pub struct Question {
     /// False = the agent keeps going and polls for the answer.
     pub blocking: bool,
     pub questions: Vec<SubQuestion>,
+    /// Present = this is the question about a flagged message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<Flagged>,
+}
+
+/// The answer to the question about a flagged message that gives the message back. The driver offers
+/// it by this label, and the engine knows the answer by it.
+pub const EDIT_MESSAGE: &str = "Edit the message";
+
+/// What the question about a flagged message asks, and why its turn failed where nothing else says.
+pub const FLAGGED: &str = "Claude's safety check flagged this message.";
+
+/// What `EDIT_MESSAGE` gives back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Flagged {
+    /// The turn's own message.
+    pub own: bool,
+    /// By item id: the driver's own ids, or the session's once the engine has it.
+    pub steers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1432,6 +1459,8 @@ pub enum SessionEvent {
         ended_at: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         withheld: Option<Withheld>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        taken_back: bool,
     },
     /// May repeat for one turn; the last one wins.
     Checkpointed {
@@ -2185,7 +2214,9 @@ mod tests {
         FileChange { Add = "add", Edit = "edit", Delete = "delete", Rename = "rename" }
         TaskStatus { Todo = "todo", Doing = "doing", Done = "done" }
         PlanState { Draft = "draft", Ready = "ready", Superseded = "superseded" }
-        SteerState { Sent = "sent", Read = "read", Returned = "returned" }
+        SteerState {
+            Sent = "sent", Read = "read", Returned = "returned", TakenBack = "takenBack",
+        }
         SubagentStatus {
             Running = "running", Done = "done", Failed = "failed", Stopped = "stopped",
         }
@@ -2324,6 +2355,7 @@ mod tests {
             json!({ "type": "report", "id": "i", "title": "t", "markdown": "m" }),
             json!({ "type": "steer", "id": "i", "prompt": prompt(), "state": "returned", "at": 1,
                 "readIn": "t" }),
+            json!({ "type": "steer", "id": "i", "prompt": prompt(), "state": "takenBack" }),
             json!({
                 "type": "subagent", "id": "i", "name": "n", "status": "running", "summary": "s",
                 "sessionId": "x",
@@ -2354,6 +2386,10 @@ mod tests {
                     },
                     { "id": "q2", "text": "t", "multi": false, "allowText": true, "options": [] },
                 ],
+            }),
+            json!({
+                "type": "question", "id": "q", "turnId": "t", "at": 1, "blocking": true,
+                "questions": [], "flagged": { "own": true, "steers": ["s"] },
             }),
         ]
     }
@@ -2386,7 +2422,7 @@ mod tests {
             "nativeId": "n", "prompt": prompt(), "agent": "codex", "model": "m",
             "effort": "high", "access": "research", "permission": "full",
             "researchStyle": "brainstorm", "outcome": "failed", "error": "e",
-            "withheld": "hook", "outlivedOthers": true, "items": items(),
+            "withheld": "flagged", "takenBack": true, "outlivedOthers": true, "items": items(),
             "usage": usage(), "costUsd": 0.5, "before": "b", "checkpoint": checkpoints()[0],
             "hidden": true,
         })
@@ -2429,7 +2465,8 @@ mod tests {
             }),
             json!({
                 "kind": "turnEnded", "turnId": "t", "outcome": "done", "error": "e",
-                "usage": usage(), "costUsd": 0.5, "endedAt": 2, "withheld": "hook",
+                "usage": usage(), "costUsd": 0.5, "endedAt": 2, "withheld": "flagged",
+                "takenBack": true,
             }),
             json!({ "kind": "checkpointed", "turnId": "t", "checkpoint": checkpoints()[2] }),
             json!({ "kind": "requestOpened", "request": requests()[0] }),

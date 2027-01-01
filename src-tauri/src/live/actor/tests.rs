@@ -92,6 +92,9 @@ struct World {
     /// What the agent was last told it switched to.
     switched_to: Option<(Access, Option<ResearchStyle>)>,
     settings_gate: Option<Arc<Semaphore>>,
+    /// The user's choice about a message Claude flags, and how often it was read.
+    when_flagged: WhenFlagged,
+    choice_read: usize,
     /// Whoever takes a folder away.
     lends: Option<watch::Sender<LentFolders>>,
     now: i64,
@@ -242,6 +245,13 @@ impl Host for TestHost {
             Some(error) => Err(AppError::Command(error.clone())),
             None => Ok(world.mcp.clone()),
         }
+    }
+
+    async fn when_flagged(&self) -> WhenFlagged {
+        self.world(|world| {
+            world.choice_read += 1;
+            world.when_flagged
+        })
     }
 
     async fn artifact(&self, answer: Answer) -> Option<Item> {

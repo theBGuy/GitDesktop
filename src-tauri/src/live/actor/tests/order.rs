@@ -928,6 +928,9 @@ async fn is_never_told_again(loses_connection: bool) {
         let rig = Rig::over(rig.root, rig.script).await;
         rig.tells_the_real_history();
         assert_eq!(rig.logged().turns[1].outcome, Some(outcome), "{how}");
+        let says_why = loses_connection && outcome == Outcome::Failed;
+        let error = rig.logged().turns[1].error.clone();
+        assert_eq!(error.is_some(), says_why, "{how}: {error:?}");
         assert_eq!(rig.held_back_turns(), [None, Some(Withheld::Hook)], "{how}");
         assert!(rig.handle.go_on().await.is_err(), "{how}");
         rig.started("three").await;

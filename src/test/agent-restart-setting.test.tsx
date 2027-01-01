@@ -34,6 +34,7 @@ beforeEach(() => {
   stored = { ...structuredClone(DEFAULT_SETTINGS) };
   delete stored.agentContinueAfterRestart;
   delete stored.agentTidyAfterDays;
+  delete stored.agentFlaggedMessage;
   vi.mocked(loadSettings).mockImplementation(async () => healed(stored));
   vi.mocked(saveSettingsMerged)
     .mockReset()
@@ -123,6 +124,92 @@ describe("Continue sessions after a restart", () => {
     ["an object", { agentContinueAfterRestart: {} }, false],
   ])("reads %s as the backend does", (_, file, on) => {
     expect(healed(file).agentContinueAfterRestart).toBe(on);
+  });
+});
+
+describe("When Claude flags a message", () => {
+  const FLAGGED = "When Claude flags a message";
+
+  it("is Claude Code's own with nothing stored, and saves what the keyboard picks", async () => {
+    const user = userEvent.setup();
+    openAiSettings();
+    const picker = await screen.findByRole("combobox", { name: FLAGGED });
+    await waitFor(() => expect(loadSettings).toHaveBeenCalled());
+    expect(picker).toHaveTextContent("Same as in Claude Code");
+    expect(picker).toHaveAccessibleDescription(
+      "Claude's safety check can stop a message. Claude then switches to another model, or asks you first. Your choice here counts in GitDesktop only and doesn't change Claude Code's own setting.",
+    );
+    const follows = (a: Element, b: Element) =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(
+      follows(
+        screen.getByRole("switch", { name: "Let agents ask other agents" }),
+        picker,
+      ),
+    ).toBe(true);
+    expect(
+      follows(
+        picker,
+        screen.getByRole("combobox", {
+          name: "Move finished sessions to Earlier",
+        }),
+      ),
+    ).toBe(true);
+
+    act(() => picker.focus());
+    await user.keyboard("{Enter}");
+    const options = await screen.findAllByRole("option");
+    expect(options.map((one) => one.textContent)).toEqual([
+      "Same as in Claude Code",
+      "Ask each time",
+      "Switch automatically",
+    ]);
+    await waitFor(() => expect(options[0]).toHaveFocus());
+    await user.keyboard("{ArrowDown}{Enter}");
+    await waitFor(() => expect(picker).toHaveTextContent("Ask each time"));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(stored.agentFlaggedMessage).toBe("ask"));
+  });
+
+  it("shows the stored choice, and the section's intro names the row", async () => {
+    stored.agentFlaggedMessage = "switch";
+    openAiSettings();
+    const picker = await screen.findByRole("combobox", { name: FLAGGED });
+    await waitFor(() =>
+      expect(picker).toHaveTextContent("Switch automatically"),
+    );
+    expect(
+      screen.getByText(
+        "The agent and isolation new sessions start with, whether sessions continue after a restart, whether agents may ask each other, what happens when Claude flags a message, and when finished sessions move to Earlier.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("is absent with AI hidden", async () => {
+    stored.hideAi = true;
+    openAiSettings();
+    await screen.findByText("Create pull requests as drafts");
+    expect(screen.queryByRole("combobox", { name: FLAGGED })).toBeNull();
+  });
+
+  // The backend's reader (live/mcp_resolve.rs) is tested over the same values.
+  it.each<[unknown, string]>([
+    [undefined, "claude"],
+    [null, "claude"],
+    ["", "claude"],
+    ["Ask", "claude"],
+    [1, "claude"],
+    [true, "claude"],
+    ["other", "claude"],
+    ["claude", "claude"],
+    ["ask", "ask"],
+    ["switch", "switch"],
+  ])("reads %j as %s", (agentFlaggedMessage, choice) => {
+    expect(healed({ agentFlaggedMessage }).agentFlaggedMessage).toBe(choice);
+  });
+
+  it("reads a file without the key as claude", () => {
+    expect(healed({}).agentFlaggedMessage).toBe("claude");
   });
 });
 

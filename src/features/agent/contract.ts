@@ -200,7 +200,8 @@ export type Outcome = Stored<
 /** Why a turn's message is held back from the agents that are told of the turn later. The page shows
  *  it all the same. "hook" = a hook of the user's own stopped it, and no agent is told it.
  *  "flagged" = Claude's safety check did: other agents are told it as any other turn, with a line
- *  that says so, and Claude that line alone and whether files were changed before that. */
+ *  that says so, and Claude that line alone and whether files were changed before that. So is
+ *  every agent of a turn that was `takenBack`. */
 export type Withheld = Stored<"hook" | "flagged">;
 
 export interface Turn {
@@ -223,6 +224,9 @@ export interface Turn {
   outcome?: Outcome;
   error?: string;
   withheld?: Withheld;
+  /** What the turn was asked with went back to the user, who edits it. Only ever together with
+   *  `withheld: "flagged"`. */
+  takenBack?: boolean;
   /** Work beside this turn ended during it, and only its agent's own memory has what that came to.
    *  So the agent never goes back to before it by itself. */
   outlivedOthers?: boolean;
@@ -310,8 +314,9 @@ export type ToolStatus = Stored<
 export type FileChange = Stored<"add" | "edit" | "delete" | "rename">;
 export type TaskStatus = Stored<"todo" | "doing" | "done">;
 export type PlanState = Stored<"draft" | "ready" | "superseded">;
-/** "returned" = never read, so it went back to the queue or the composer. */
-export type SteerState = Stored<"sent" | "read" | "returned">;
+/** "returned" = never read, so it went back to the queue or the composer. "takenBack" = an
+ *  agent had read it, and the user took it back to edit it: this never changes again. */
+export type SteerState = Stored<"sent" | "read" | "returned" | "takenBack">;
 /** "stopped" = by the user, or with the connection it ran on. */
 export type SubagentStatus = Stored<"running" | "done" | "failed" | "stopped">;
 
@@ -466,7 +471,14 @@ export interface Question {
   /** False = the agent keeps going and polls for the answer. */
   blocking: boolean;
   questions: SubQuestion[];
+  /** Only on the question about a flagged message: what "Edit the message" gives back, the
+   *  turn's own message and steers by item id. */
+  flagged?: { own: boolean; steers: string[] };
 }
+
+/** The answer to that question which gives the message back. KEEP IN SYNC with the engine's
+ *  `EDIT_MESSAGE`. */
+export const EDIT_MESSAGE = "Edit the message";
 
 export type Request = Approval | Question;
 
@@ -568,6 +580,7 @@ export type SessionEvent =
       costUsd?: number;
       endedAt?: number;
       withheld?: Withheld;
+      takenBack?: boolean;
     }
   /** May repeat for one turn; the last one wins. */
   | { kind: "checkpointed"; turnId: string; checkpoint: Checkpoint }
@@ -749,6 +762,9 @@ export interface Snapshot {
   meter?: Meter;
   capabilities: Capabilities;
   heldElsewhere: boolean;
+  /** The running turn whose flagged message the user takes back, by id. The page's own: the
+   *  engine never sends it, so a session that is opened anew doesn't have it. */
+  takingBack?: string;
   /** The settings, by patch name, that the running turn doesn't surely have as the record says;
    *  between two turns, one the agent would begin by itself while its connection stays open. One
    *  whose change is on its way to the agent isn't added until that is answered. */

@@ -29,7 +29,11 @@ import {
   useGoingOut,
 } from "@/features/agent/store/actions";
 import { hasContent } from "@/features/agent/store/drafts";
-import { editUnsent, setTextAside } from "@/features/agent/store/index";
+import {
+  editUnsent,
+  isJustFilled,
+  setTextAside,
+} from "@/features/agent/store/index";
 import { isSideChat, useSideChats } from "@/features/agent/store/side";
 import { useCutOff } from "@/features/agent/store/use-cut-off";
 import {
@@ -43,6 +47,7 @@ import { cutOffText } from "@/features/agent/words/status";
 import {
   checkoutLines,
   END_HOLD_REASON,
+  FLAGGED_CAME_BACK,
   PAUSED_REASON,
   QUEUE_STOPPING,
   SESSION_STRIP,
@@ -87,6 +92,7 @@ import {
   lastUsed,
   noteUsed,
   type SendAction,
+  takesSteer,
 } from "./state";
 import { hasTools, ToolsList, useTools } from "./Tools";
 import { UnsentRows } from "./UnsentRows";
@@ -334,6 +340,17 @@ export function SessionComposer({
   const pick = (patch: Partial<StartChoices>) =>
     setDraft(sessionId, ({ start }) => ({ start: mergePicks(start, patch) }));
 
+  /** The other lines are about the session or the draft below; this one is about the text. */
+  function showRecall(next: Recall | null) {
+    setRecall(next);
+    if (
+      next !== null &&
+      next.text !== draft.text &&
+      boxAt(boxKey).notice === FLAGGED_CAME_BACK
+    )
+      say(boxKey, null);
+  }
+
   /** What the first character typed into an empty box makes of the text holds until the
    *  box is empty again. An earlier prompt that is changed is a message. */
   function onType(typed: string): DraftPatch {
@@ -430,6 +447,8 @@ export function SessionComposer({
   }
 
   function submit(action: SendAction | null) {
+    // Meant for what was there before the box filled by itself.
+    if (isJustFilled(sessionId)) return;
     if (isEmpty) inputRef.current?.focus();
     else void act(action);
   }
@@ -663,7 +682,7 @@ export function SessionComposer({
           sendHeld={goHold}
           joinsTurn={
             session?.phase === "idle" ||
-            (!isSwitched && session?.capabilities.steer === true)
+            (!isSwitched && session !== undefined && takesSteer(session))
           }
           firstGoes={!session?.paused && session?.phase !== "stopping"}
           inputRef={inputRef}
@@ -755,7 +774,7 @@ export function SessionComposer({
         hold={hold}
         entries={view.recalls ? promptHistory(session?.turns ?? []) : []}
         recall={recall}
-        onRecall={setRecall}
+        onRecall={showRecall}
         onTake={view.recalls && newest ? () => editRow(newest.id) : undefined}
         onType={onType}
         keys={{ submit: (chord) => submit(view[chord]), escape: leave }}
