@@ -20,16 +20,29 @@ async fn killed_once<T: Send + 'static>(
     there: &Path,
     task: impl Future<Output = AppResult<T>> + Send + 'static,
 ) {
+    ended(begun(there, task).await).await;
+}
+
+/// Runs `task` until its git has made the file `there`.
+async fn begun<T: Send + 'static>(
+    there: &Path,
+    task: impl Future<Output = AppResult<T>> + Send + 'static,
+) -> tokio::task::JoinHandle<AppResult<T>> {
     let task = tokio::spawn(task);
     appears(there).await;
     assert!(!task.is_finished());
+    task
+}
+
+/// Ends `task` with its git.
+async fn ended<T>(task: tokio::task::JoinHandle<AppResult<T>>) {
     task.abort();
     assert!(task.await.is_err_and(|e| e.is_cancelled()));
 }
 
 // ------------------------------------------------------------- a build
 
-/// Where a `git worktree add` was when it was killed.
+/// Where a `git worktree add`, or the app that took its work back, was when it was killed.
 #[derive(Debug, Clone, Copy)]
 enum Killed {
     /// Between two files: no index yet, and the entry locked as "initializing".
@@ -42,14 +55,14 @@ enum Killed {
     WithoutLink,
     /// After the last file, before it unlocked the entry.
     BeforeUnlock,
-    /// Its checkout had died before it, so it had unlocked the entry, to delete all it built.
+    /// Its checkout had died first, so it had unlocked the entry, and the deleting came next.
     Unlocked,
-    /// Later in that: the entry goes before the folder.
+    /// Later in that: the entry goes before the folder, which has lost a file already.
     WithoutEntry,
     /// After that.
     TakenBack,
-    /// The build had failed, and the app died while it took that back, the folder first. The
-    /// entry is locked, so no prune takes it.
+    /// The build had run out of time, and the app died while it took that back, the folder
+    /// first. The entry is still locked, so no prune takes it.
     WithoutFolder,
 }
 
@@ -65,20 +78,19 @@ async fn slow_to_build() -> (Rig, PathBuf) {
     (rig.watched().await, there)
 }
 
-/// What the checkout of `z.txt` runs: it makes the file `there`, then waits to be killed. A kill
-/// reaches one process after the other, and a git that outlives its child goes on: `worktree add`
-/// then deletes all it built. So on unix both gits are stopped before `there` is made, and never
-/// the tests themselves. Windows has no such stop, so the order stays open there.
-fn waits_to_be_killed(there: &Path) -> String {
-    let there = there.to_string_lossy().replace('\\', "/");
-    let tests = std::process::id();
-    let stop = match cfg!(unix) {
-        true => format!(
-            "add=$(ps -o ppid= -p $PPID) && [ $add != {tests} ] && kill -STOP $PPID $add && "
-        ),
-        false => String::new(),
-    };
-    format!("{stop}touch '{there}'; sleep 600")
+/// Stops a git and all it started, found by the process id that its filter wrote to `pid_file`.
+/// A kill reaches one process after the other, and a git that outlives its child goes on:
+/// `worktree add` then deletes all it built. Windows has no such stop, so the order stays
+/// open there.
+#[cfg(unix)]
+fn stop_git(pid_file: &str) {
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    // SAFETY: these calls take plain integers and touch no memory of ours.
+    let (group, own) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+    assert!(group > 1 && group != own, "the group of {pid}: {group}");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::killpg(group, libc::SIGSTOP) }, 0);
 }
 
 /// Deletes a folder. Windows can hold one for a moment after a process in it ended.
@@ -94,6 +106,11 @@ async fn deleted(folder: &Path) {
     }
 }
 
+/// Git's entry for the session's worktree. Git's list can leave out a damaged one.
+fn entry_of(rig: &Rig, id: &str) -> PathBuf {
+    Path::new(&rig.repo).join(".git/worktrees").join(id)
+}
+
 /// The session's worktree on git's list.
 async fn listed(rig: &Rig, id: &str) -> Option<crate::git::worktree::WorktreeRecord> {
     let records = list_worktree_records(&rig.repo).await.unwrap();
@@ -105,21 +122,26 @@ async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspa
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(rig, &id).await;
     rig.manager.keep(&id, false, None).await.unwrap();
-    let smudge = waits_to_be_killed(there);
+    let there = &there.with_extension(&id);
+    let spelled = there.to_string_lossy().replace('\\', "/");
+    let smudge = format!("echo $$ > '{spelled}.pid'; touch '{spelled}'; sleep 600");
     git(&rig.repo, &["config", "filter.slow.smudge", &smudge]).await;
-    let _ = std::fs::remove_file(there);
     let (manager, one) = (rig.manager.clone(), id.clone());
-    killed_once(there, async move { manager.resume(&one).await }).await;
+    let build = begun(there, async move { manager.resume(&one).await }).await;
+    #[cfg(unix)]
+    stop_git(&format!("{spelled}.pid"));
+    ended(build).await;
     git(&rig.repo, &["config", "--unset", "filter.slow.smudge"]).await;
     rig.manager.handle(&id).await.unwrap().shutdown().await;
 
     let at = |name: &str| Path::new(&folder.path).join(name);
-    let admin = Path::new(&rig.repo).join(".git/worktrees").join(&id);
-    let all = ["a.txt", "b.txt", "z.txt", ".git", "HEAD", "locked", "index"];
-    let is_left = |name: &&str| at(name).exists() || admin.join(name).exists();
-    let left: Vec<_> = all.into_iter().filter(is_left).collect();
-    let half = ["a.txt", "b.txt", ".git", "HEAD", "locked"];
-    assert_eq!(left, half, "what git left, before {killed:?}");
+    let admin = entry_of(rig, &id);
+    let mut files = vec!["a.txt", "b.txt", "z.txt", ".git"];
+    files.retain(|name| at(name).exists());
+    let mut entry = vec!["HEAD", "locked", "index"];
+    entry.retain(|name| admin.join(name).exists());
+    let half = (vec!["a.txt", "b.txt", ".git"], vec!["HEAD", "locked"]);
+    assert_eq!((files, entry), half, "what git left, before {killed:?}");
     let own = listed(rig, &id).await.unwrap();
     assert_eq!(own.locked.as_deref(), Some("initializing"));
     match killed {
@@ -184,6 +206,8 @@ async fn a_resume_that_was_killed_can_be_done_again() {
         }
         let own = listed(&rig, &id).await.unwrap();
         assert_eq!((own.locked, own.prunable), (None, None), "{killed:?}");
+        let lock = entry_of(&rig, &id).join("index.lock");
+        assert!(!lock.exists(), "{killed:?}");
         assert_eq!(git(&folder.path, &["status", "--porcelain"]).await, "");
         let record = rig.logged(&id).record;
         assert_eq!((record.removing_since, record.removing_by), (None, None));
@@ -200,7 +224,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         let before = tip(&rig, &folder).await;
         rig.manager.keep(&id, true, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists(), "{killed:?}");
-        assert!(listed(&rig, &id).await.is_none(), "{killed:?}");
+        assert!(!entry_of(&rig, &id).exists(), "{killed:?}");
         assert_eq!(tip(&rig, &folder).await, before);
         assert!(rig.logged(&id).record.kept);
         rig.manager.resume(&id).await.unwrap();
@@ -209,7 +233,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{killed:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
-        assert!(listed(&rig, &id).await.is_none(), "{killed:?}");
+        assert!(!entry_of(&rig, &id).exists(), "{killed:?}");
     }
 }
 
