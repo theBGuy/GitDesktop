@@ -23,7 +23,8 @@ const OVER_SEVERAL: [&str; 2] = [
 /// How many names one sentence spells out.
 const SPELLED_OUT: usize = 3;
 
-/// The longest sentence, in characters: a toast shows about eight lines, and a longer one scrolls.
+/// Above this many characters a sentence names fewer files, since a toast shows about eight lines
+/// and scrolls beyond. A name that stands alone is never left out, however long.
 const SENTENCE_LIMIT: usize = 220;
 
 /// Which names of a list a sentence has. The rest are counted.
@@ -121,7 +122,15 @@ pub(super) async fn what_stops(repo: &str, op: &str, named: Option<&str>) -> App
         },
         async { Ok(repo_ignorecase(&top).await) },
     )?;
-    let fold = |path: &str| folded(path, in_any_case);
+    // Unlike git's listing, which `folded` follows, the disk folds letters beyond ASCII as well.
+    // Where it doesn't, the file is moved though unstaging would do. Each letter goes by itself,
+    // since `str::to_lowercase` writes a sigma at the end of a word in another way.
+    let fold = |path: &str| -> String {
+        match in_any_case {
+            true => path.chars().flat_map(char::to_lowercase).collect(),
+            false => path.to_string(),
+        }
+    };
 
     let is_folder = |there: &OnDisk| matches!(there, OnDisk::Folder | OnDisk::Repository);
     let (mut asked, mut repositories) = (BTreeSet::new(), BTreeSet::new());

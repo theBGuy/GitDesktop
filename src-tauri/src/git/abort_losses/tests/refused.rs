@@ -12,16 +12,25 @@ fn stopping(staged: &[&str], in_the_way: &[&str]) -> Stopping {
 }
 
 /// Every file of the working tree, git's index and what each of its `*_HEAD` files says.
-fn everything(repo: &str) -> (Files, Files) {
+fn everything(repo: &str) -> Files {
     let git_dir = Path::new(repo).join(".git");
     let names = std::fs::read_dir(&git_dir).unwrap();
     let names = names.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
     let kept = names.filter(|name| name == "index" || name.ends_with("HEAD"));
     let read = |name: String| {
         let bytes = std::fs::read(git_dir.join(&name)).unwrap();
-        (name, bytes)
+        (format!(".git/{name}"), bytes)
     };
-    (files(repo), kept.map(read).collect())
+    let mut found = files(repo);
+    found.extend(kept.map(read));
+    found
+}
+
+/// The names of the files that aren't the same in both.
+fn differing(before: &Files, after: &Files) -> Vec<String> {
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let differ = |name: &&String| before.get(*name) != after.get(*name);
+    names.into_iter().filter(differ).cloned().collect()
 }
 
 /// The file at `place`, or each one under it, found as the disk finds names.
@@ -73,17 +82,22 @@ async fn assert_advice_ends_it(
 ) -> (Repo, tempfile::TempDir) {
     let (dir, repo) = make().await;
     let before = everything(&repo);
-    let is_as_before = || everything(&repo) == before;
+    let changed = || differing(&before, &everything(&repo));
+    let nothing: [&str; 0] = [];
     let args = [op, "--abort"];
     let refused = run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD);
     let refused = refused.await.unwrap();
     assert_ne!(refused.code, 0, "{op}: git must refuse");
-    assert!(is_as_before(), "{op}: the refused abort changed something");
+    assert_eq!(
+        changed(),
+        nothing,
+        "{op}: the refused abort changed something"
+    );
     let named = refused_over(&refused.stderr);
     let named = named.unwrap_or_else(|| panic!("{op}: another refusal: {}", refused.stderr));
     let found = what_stops(&repo, op, named.as_deref()).await.unwrap();
     assert_eq!(found, expected, "{op}: {}", refused.stderr);
-    assert!(is_as_before(), "{op}: the read changed something");
+    assert_eq!(changed(), nothing, "{op}: the read changed something");
 
     let state = AppState::default();
     let said = match op_abort(&state, &repo, op).await {
@@ -92,7 +106,11 @@ async fn assert_advice_ends_it(
     };
     let text = expected.text().unwrap() + &refused.full_failure_text();
     assert_eq!(said, text, "{op}");
-    assert!(is_as_before(), "{op}: the second refusal changed something");
+    assert_eq!(
+        changed(),
+        nothing,
+        "{op}: the second refusal changed something"
+    );
 
     let aside = tempfile::tempdir().unwrap();
     let to = aside.path().to_string_lossy().into_owned();
@@ -396,9 +414,13 @@ async fn moves_a_repository_in_the_way_with_its_commits() {
 
 /// Whether the disk takes two letter cases for one name.
 fn disk_folds_case() -> bool {
+    disk_takes_for_one("probe", "PROBE")
+}
+
+fn disk_takes_for_one(name: &str, other: &str) -> bool {
     let disk = tempfile::tempdir().unwrap();
-    std::fs::write(disk.path().join("probe"), "").unwrap();
-    disk.path().join("PROBE").exists()
+    std::fs::write(disk.path().join(name), "").unwrap();
+    disk.path().join(other).exists()
 }
 
 /// The user's names differ from those that the abort puts back in letter case only. Git names
@@ -428,6 +450,29 @@ async fn takes_two_letter_cases_for_one_name_to_move() {
             };
             assert_advice_ends_it("merge", make, stopping(others, &[moved])).await;
         }
+    }
+}
+
+/// Git takes these for two names, and the disk for one: with the user's file unstaged, the abort
+/// writes over it where git ignores it, and is refused again where it doesn't.
+#[tokio::test]
+async fn moves_a_file_whose_name_only_the_disk_takes_for_another() {
+    if !disk_takes_for_one("ä", "Ä") {
+        return;
+    }
+    for (deleted, mine) in [("ä.txt", "Ä.txt"), ("ä.log", "Ä.log")] {
+        let make = async || {
+            let first = async |repo: &str| {
+                write(repo, deleted, "original\n");
+                git(repo, &["add", "-f", deleted]).await;
+                commit(repo, "with").await;
+            };
+            let (dir, repo) = stopped_over(MERGE, first).await;
+            git(&repo, &["rm", "-q", deleted]).await;
+            stage_and_edit(&repo, mine).await;
+            (dir, repo)
+        };
+        assert_advice_ends_it("merge", make, stopping(&[], &[mine])).await;
     }
 }
 
@@ -628,6 +673,36 @@ async fn gives_no_advice_for_another_failure_or_without_an_answer() {
     assert_eq!(advice(REFUSED).await, None);
 }
 
+/// Git itself leaves such a folder out of its listing and names the other file alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn gives_no_advice_beside_a_folder_that_cant_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, repo) = stopped(MERGE).await;
+    write(&repo, "gone/local", "mine\n");
+    stage_and_edit(&repo, "again").await;
+    let folder = dir.path().join("gone");
+    let allow = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode).unwrap();
+    };
+    allow(0o111);
+    if std::fs::read_dir(&folder).is_ok() {
+        // Root lists it anyway.
+        allow(0o755);
+        return;
+    }
+    let abort = run_git_raw(Some(&repo), &["merge", "--abort"], TEST_GIT_HANG_GUARD);
+    let said = abort.await.map(|out| out.stderr).unwrap_or_default();
+    let unlisted = refusal_advice(&repo, "merge", &said).await;
+    allow(0o755);
+    assert!(refused_over(&said).is_some(), "{said}");
+    assert_eq!(unlisted, None, "{said}");
+    let listed = refusal_advice(&repo, "merge", &said).await;
+    assert_eq!(listed, stopping(&["again"], &["gone/"]).text());
+}
+
 /// Every round of git makes the read wait at least once, and the runtime ends a wait only after
 /// it fired the timers that are due. So a budget of zero is over ahead of any answer.
 #[tokio::test]
@@ -653,6 +728,10 @@ fn reads_each_of_gits_sentences() {
         (
             "error: Updating 'a\nb' would lose untracked files in it\n",
             one("a\nb"),
+        ),
+        (
+            "error: Entry 'a' not uptodate. Cannot merge.\nb' not uptodate. Cannot merge.\nfatal: x\n",
+            one("a' not uptodate. Cannot merge.\nb"),
         ),
         (
             "error: The following untracked working tree files would be overwritten by reset:\n\ta\n",

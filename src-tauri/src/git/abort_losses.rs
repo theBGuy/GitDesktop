@@ -707,6 +707,11 @@ async fn untracked_files(
     }
     args.extend(specs.iter().map(String::as_str));
     let out = run_git(Some(top), &args, DEFAULT_TIMEOUT).await?;
+    // Git leaves out what it can't list, and still exits 0.
+    let is_short = |line: &str| line.starts_with("warning: could not open directory ");
+    if matches!(which, Untracked::NotIgnored { .. }) && out.stderr.lines().any(is_short) {
+        return Err(unreadable("git ls-files"));
+    }
     let wanted = places.iter().map(|place| folded(place, in_any_case));
     let wanted: BTreeSet<String> = wanted.collect();
     let mut found = BTreeSet::new();
@@ -1487,6 +1492,8 @@ mod tests {
         git(&inside, &["init", "-q", "-b", "main"]).await;
         git(&inside, &["config", "user.email", "t@t"]).await;
         git(&inside, &["config", "user.name", "t"]).await;
+        // A commit starts maintenance in the background, whose files would show in a comparison.
+        git(&inside, &["config", "maintenance.auto", "false"]).await;
         commit(&inside, "mine").await;
     }
 
@@ -1631,7 +1638,9 @@ mod tests {
         let looked = look_on_disk(repo, paths).await.err();
         let said = looked.map(|e| e.to_string());
         let link = unreadable("what is behind a link").to_string();
-        assert_eq!(said, Some(link), "{stop:?}: {target}");
+        assert_eq!(said.as_ref(), Some(&link), "{stop:?}: {target}");
+        let advice = refusal::what_stops(repo, stop.op, None).await.err();
+        assert_eq!(advice.map(|e| e.to_string()), Some(link), "{stop:?}");
         assert_eq!(ask(repo, stop.op).await, UNKNOWN, "{stop:?}: {target}");
     }
 
