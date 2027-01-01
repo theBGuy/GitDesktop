@@ -24,8 +24,7 @@
  * ~17MB of ASTs) and its weight killed the WebView2 renderer live.
  *
  * Everything here is FAIL-OPEN: any failure (grammar load, tokenize throw)
- * responds `result: null`, and the main thread falls back by itself. The
- * whole handler is wrapped so no error escapes unhandled.
+ * responds `result: null`, and the main thread falls back by itself.
  *
  * This module and what it imports take the diff library from
  * `@git-diff-view/core` alone, highlight.js included, never from
@@ -34,6 +33,7 @@
 import { DiffFile, disableCache, highlighter } from "@git-diff-view/core";
 import { createTokenWriter, hljsTokens } from "@/features/files/line-runs";
 import type { CustomLanguage } from "@/lib/settings/api";
+import { limitNesting } from "./gap-isolation";
 import type {
   FileTokens,
   FileWorkRequest,
@@ -202,12 +202,14 @@ export async function fileTokens(
     return (await ensureGrammar(lang, custom)) ? shikiTokens(req) : null;
   }
   // The window's engine without its gap isolation: that is for a diff's padded
-  // buffer, and a file that is half empty lines would pass for one.
+  // buffer, and a file that is half empty lines would pass for one. The nesting
+  // limit that comes with it is applied here, since `hljsTokens` calls itself
+  // once per level.
   const hljs = highlighter.getHighlighterEngine();
   installPatchedJsGrammars(hljs);
   ensureCustomLanguages(customLanguages);
   if (!hljs.registered(lang)) return null;
-  return hljsTokens(hljs.highlight(lang, req.text));
+  return hljsTokens(limitNesting(hljs.highlight(lang, req.text)));
 }
 
 async function answerFile(req: FileWorkRequest): Promise<void> {

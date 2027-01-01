@@ -109,6 +109,7 @@ describe("the highlight worker's request", () => {
       "filePath",
       "lang",
       "hunkText",
+      "cutLines",
       "content",
       "tmGrammar",
     ]);

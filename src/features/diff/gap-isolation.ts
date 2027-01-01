@@ -49,10 +49,10 @@ function astTextLength(node: DiffAST | DiffAST["children"][number]): number {
     : 0;
 }
 
-/** Deepest level an element keeps in a tokenizer's tree. The library walks the
- *  tree with one call per level, and nesting that hostile code can choose would
- *  overflow its stack; no real source comes near it (the deepest in this
- *  repository is 11). */
+/** Deepest level an element keeps in a tokenizer's tree. The library and the
+ *  file viewer's `hljsTokens` walk the tree with one call per level, and nesting
+ *  that hostile code can choose would overflow the stack; no real source comes
+ *  near it (the deepest in this repository is 11). */
 export const MAX_NESTING = 100;
 
 /** The text under `nodes`, without recursion. */

@@ -153,6 +153,10 @@ function escapeRegex(s: string): string {
   return s.replace(RX_SPECIAL, "\\$&");
 }
 
+/** How many different string marks of a language count. The engine tries the rule of
+ *  each at every place in the text, and a shared language can be somebody else's. */
+const MAX_STRING_MARKS = 16;
+
 function buildGrammar(lang: CustomLanguage): () => Grammar {
   const keywords = lang.keywords
     .split(/[\s,]+/)
@@ -174,8 +178,10 @@ function buildGrammar(lang: CustomLanguage): () => Grammar {
         end: escapeRegex(lang.blockCommentEnd),
       });
     }
-    for (const quote of new Set(lang.stringDelimiters.split(""))) {
-      if (!quote.trim()) continue;
+    const quotes = [...new Set(lang.stringDelimiters.split(""))]
+      .filter((quote) => quote.trim())
+      .slice(0, MAX_STRING_MARKS);
+    for (const quote of quotes) {
       contains.push({
         scope: "string",
         begin: escapeRegex(quote),

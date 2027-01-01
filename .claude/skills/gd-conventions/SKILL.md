@@ -2129,14 +2129,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `use-worker-highlight.ts`, with a whole file's time limit). It goes by size
   alone: highlight.js can take time that grows with the square of its input, and
   no rule about the text's shape bounds that. New code that colors text takes
-  its limit from there, or adds one there. The viewer colors a long line whole
+  its limit from there, or adds one there. A diff's long lines are cut by
+  `shortenLongLines`, which can draw one from near its change, so a drawn line
+  isn't always the start of its full line; where the limits allow it, the engines
+  read what was cut along with it, its long runs shortened (`withLineRests` in
+  `src/features/diff/line-rests.ts`). The viewer colors a long line whole
   and cuts its colors. Only these are passed cut: a Shiki line over
   `SHIKI_LINE_MAX_CHARS`, and all the long lines of a Shiki file where they pass
   `SHIKI_LONG_LINES_MAX_CHARS` together, or of any text over its budget
   (highlight.js gets an empty line for each, and its drawn start is colored
-  alone). A cut line has no say in the lines after it, since a string it leaves
-  open would color them. In a text that is over its budget even so, each drawn
-  line is colored alone.
+  alone). There a cut line has no say in the lines after it, since a string it
+  leaves open would color them. In a text that is over its budget even so, each
+  drawn line is colored alone.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one

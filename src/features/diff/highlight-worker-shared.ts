@@ -33,7 +33,8 @@ export interface HighlightWorkRequest {
   /** Already resolved on the main thread via `diffLang`. */
   lang: string;
   hunkText: string;
-  /** The lines cut short in `hunkText`, whose heads and rests are colored along. */
+  /** The lines cut short in `hunkText`, whose heads and rests are colored along,
+   *  and the uncut ones that read like a cut one (`shortenLongLines` tells why). */
   cutLines: readonly CutLine[];
   content: { old: string | null; new: string | null } | null;
   /** A custom language's raw tmLanguage JSON, when that's what routed to Shiki. */

@@ -310,6 +310,42 @@ describe("a whole file's tokens", () => {
     expect(runsByLine(cases[3][1], embedded)[1][0]).toEqual(magic);
   });
 
+  it("takes the first 16 different string marks of a custom language", async () => {
+    const { fileTokens } = await freshWorker();
+    const marks = [..."!#$%&*+/:;<=>?@^~"];
+    expect(marks).toHaveLength(17);
+    const text = "^in the 16th^ ~in the 17th~";
+    const tokens = await fileTokens(
+      request("manymarks", text, {
+        engine: "hljs",
+        customLanguages: [
+          // Blanks and repeated marks in between.
+          customLanguage({
+            id: "manymarks",
+            stringDelimiters: marks.join(" !\t"),
+          }),
+        ],
+      }),
+    );
+    const [runs] = runsByLine(text, tokens);
+    expect(
+      runs.filter((r) => r.className === "hljs-string").map((r) => r.text),
+    ).toEqual(["^in the 16th^"]);
+  });
+
+  it("keeps a comment's color above code nested deeper than the stack", async () => {
+    const { fileTokens } = await freshWorker();
+    const text = `/* one\ntwo */\n${"`${".repeat(20_000)}`;
+    const runs = runsByLine(
+      text,
+      await fileTokens(request("javascript", text, { engine: "hljs" })),
+    );
+    expect(runs.slice(0, 2)).toEqual([
+      [{ text: "/* one", className: "hljs-comment" }],
+      [{ text: "two */", className: "hljs-comment" }],
+    ]);
+  });
+
   it.each([
     ["hljs", "typescript"],
     ["shiki", "tsx"],
@@ -340,6 +376,7 @@ describe("a diff's request", () => {
     filePath: "a.rs",
     lang: "rust",
     hunkText: "@@ -1,2 +1,2 @@\n fn main() {\n-    1\n+    2\n",
+    cutLines: [],
     content: { old: "fn main() {\n    1\n}\n", new: "fn main() {\n    2\n}\n" },
     tmGrammar: null,
   };
