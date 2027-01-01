@@ -249,27 +249,34 @@ function startsNearChange(
   let hasAdded = false;
   /** The block's removed and added lines, pairs or not. */
   let block: number[] = [];
-  const readAlike = (rows: readonly number[]) => {
+  /** Whether both sides of `rows` read the same, each line drawn from its place in
+   *  `places`; `blank` takes along the rows that are drawn blank. */
+  const readAlike = (
+    rows: readonly number[],
+    places: ReadonlyMap<number, number>,
+    blank: boolean,
+  ) => {
     const textsOf = (marker: string) =>
       rows
-        // A blank line is no row that swaps. The line is asked, never what is drawn
-        // of it: one with a place can end in more blanks than are drawn.
-        .filter(
-          (i) =>
-            lines[i][0] === marker &&
-            (starts.has(i) || lines[i].slice(1).trim() !== ""),
-        )
-        .map((i) => drawnFrom(lines[i], starts.get(i) ?? 1, maxChars).slice(1));
+        .filter((i) => lines[i][0] === marker)
+        .map((i) => drawnFrom(lines[i], places.get(i) ?? 1, maxChars).slice(1))
+        .filter((text) => blank || text.trim() !== "");
     const [before, after] = [textsOf("-"), textsOf("+")];
     return (
       before.length === after.length && before.every((t, i) => t === after[i])
     );
   };
   // Rows that swap places can have one ending, and a place near it would hide the
-  // swap: where the sides then read alike, the block is cut at its lines' ends.
+  // swap. A block loses its places where its sides read alike with them and would
+  // not if its lines were cut at their ends, asked with and without blank rows.
+  const hidesChange = (rows: readonly number[]) =>
+    [true, false].some(
+      (blank) =>
+        readAlike(rows, starts, blank) && !readAlike(rows, new Map(), blank),
+    );
   const endBlock = () => {
     const moved = block.filter((i) => starts.has(i));
-    if (moved.length > 0 && (readAlike(moved) || readAlike(block)))
+    if (moved.length > 0 && (hidesChange(moved) || hidesChange(block)))
       for (const i of moved) starts.delete(i);
     block = [];
   };

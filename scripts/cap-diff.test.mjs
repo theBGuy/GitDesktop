@@ -360,7 +360,7 @@ test("where one line ends and the other goes on is a difference", () => {
     `-${SAME.slice(-199)}x`,
     `+${SAME.slice(-199)}x\r`,
   ]);
-  // Shorter than what is drawn of the other: today's cut shows that already.
+  // Shorter than what is drawn of the other: a cut at the end shows that already.
   assert.equal(shorten(`-${SAME.slice(1)}`, `+${SAME}xy`).nearChange, 0);
 });
 
@@ -786,6 +786,13 @@ test("rows that swap places are cut at their ends where that shows the swap", ()
     [blanks("let a = 1;", 5000), blanks("let a = 1;", 5100)],
   ])
     assert.equal(near(`-${was}`, `+${now}`), 2);
+  // Blanks are all that is drawn of a row near its end: it reads like a blank one.
+  const [T, W] = [blanks(P, 200), blanks("", 200)];
+  assert.equal(near(`-${T}`, `-${W}X`, `+${W}`, `+${T}X`), 0);
+  // And where only the blank rows show the swap.
+  const [t, w] = [blanks("qrstuvwxyzqrst", 6), blanks("", 6)];
+  const rows = [`-${t}\t`, `-${w}`, `+${w}\t`, `+${t}`].join("\n");
+  assert.equal(shortenLongLines(rows, 12).nearChange, 0);
 });
 
 test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {

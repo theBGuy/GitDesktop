@@ -829,7 +829,7 @@ describe("a change past the cut", () => {
   });
 });
 
-describe("a diff whose two sides read the same once drawn", () => {
+describe("the changed lines of a diff drawn from its hunks alone", () => {
   const long = (end: string) => `data = "${"ab ".repeat(1400)}${end}`;
   /** Two rows, the second the first one's end. */
   const [row, end] = [long(""), long("").slice(-200)];

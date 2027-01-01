@@ -756,7 +756,7 @@ test("two sides drawn alike are colored with their rests only when these agree",
 test("two sides drawn alike from near their changes are colored as drawn", {
   skip,
 }, () => {
-  // Each side draws the same three lines. The first and the second open a comment
+  // Each side draws the same four lines. The first and the second open a comment
   // out of sight, the one on the old side, the other on the new one.
   const opens = `/* ${PAD}`;
   const short = PAD.slice(-200);
