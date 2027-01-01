@@ -24,7 +24,7 @@ use super::protocol::{
 use super::tools::{self, str_of, Asked, Shape};
 use crate::error::{AppError, AppResult};
 
-/// What one line leads to. `outgoing` are replies GitDesktop gives by itself.
+/// What one line leads to. `outgoing` are replies and questions GitDesktop sends by itself.
 #[derive(Default)]
 pub struct Mapped {
     pub events: Vec<DriverEvent>,
@@ -144,7 +144,7 @@ enum End {
 }
 
 /// The size at which Claude works on the conversation. The user can set one below what the model
-/// takes, for each model its own, so none outlives its model.
+/// takes, for each model its own, so a switch forgets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Size {
     Unasked,
@@ -152,11 +152,11 @@ enum Size {
     /// before.
     Asked {
         by: String,
-        /// Figures wait for the answer, until the turn is over: it may never come.
-        holds: bool,
+        /// Ahead of the first reply since a switch, which can be by another model.
+        early: bool,
     },
     Told(u64),
-    /// Claude Code doesn't say, so what the model takes counts.
+    /// Claude Code didn't say.
     Untold,
 }
 
@@ -310,6 +310,9 @@ pub struct Mapper {
     /// What each model takes at most, which results alone say.
     windows: BTreeMap<String, u64>,
     size: Size,
+    /// This process has told a size. From then on nothing stands in for one that is missing, since
+    /// what a model takes can show too low a share.
+    tells_size: bool,
     /// How many requests have asked for it.
     size_requests: u64,
     /// The model of the newest message since a switch. Ahead of the first, the one that the size is
@@ -374,6 +377,7 @@ impl Mapper {
             carried: (None, None),
             windows: BTreeMap::new(),
             size: Size::Unasked,
+            tells_size: false,
             size_requests: 0,
             answered_by: None,
             used: None,
@@ -452,7 +456,7 @@ impl Mapper {
         self.turn = Turn::Copying(uuid.to_string());
     }
 
-    /// Anything new would make Claude Code drop the question about a flagged message, and nothing is
+    /// A new message would make Claude Code drop the question about a flagged one, and nothing is
     /// read any more once the user took that back. A question still on its way here when a message is
     /// queued ends all the same: nobody knows of it yet.
     pub fn add_steer(&mut self, uuid: &str, item_id: &str) -> AppResult<()> {
@@ -977,7 +981,6 @@ impl Mapper {
     fn goes_to(&mut self, id: &str, out: &mut Mapped) -> String {
         let model = listed_name(&self.models, id);
         self.forget_size();
-        self.main_model = Some(id.to_string());
         self.switched = Some(model.clone());
         out.events.push(DriverEvent::ModelSwitched {
             model: model.clone(),
@@ -995,18 +998,17 @@ impl Mapper {
         let Some(by) = by else {
             return;
         };
-        // Claude can answer with another model before it says that it switched.
+        // A switch that Claude tells of later, or never.
         if self.answered_by.as_deref().is_some_and(|last| last != by) {
             self.forget_size();
         }
         self.answered_by = Some(by.to_string());
     }
 
-    /// Claude has another model, or may have, so what is known of the one before counts no more.
+    /// Claude has another model, or may have, so the size for the one before counts no more.
     fn forget_size(&mut self) {
         self.size = Size::Unasked;
         self.answered_by = None;
-        self.main_model = None;
     }
 
     /// For a turn, whose replies bring figures, and at rest for the figure that shows by then. A
@@ -1019,7 +1021,30 @@ impl Mapper {
         self.size_requests += 1;
         let by = format!("gd-size-{}", self.size_requests);
         out.outgoing.push(control_request(&by, context_size()));
-        self.size = Size::Asked { by, holds: true };
+        let early = self.answered_by.is_none();
+        self.size = Size::Asked { by, early };
+    }
+
+    /// What the newest request for it brought. Nothing = Claude Code refused.
+    fn size_answered(&mut self, answer: Option<&Value>, early: bool, out: &mut Mapped) {
+        let told = answer.and_then(|answer| Some((answer, size_in(answer)?)));
+        let Some((answer, size)) = told else {
+            self.size = Size::Untold;
+            return;
+        };
+        self.tells_size = true;
+        self.size = Size::Told(size);
+        let model = str_of(answer, "model").map(without_suffix);
+        match (&self.answered_by, model) {
+            // So that a first reply by another model is a switch too.
+            (None, Some(model)) => self.answered_by = Some(model.to_string()),
+            // The reply came meanwhile, so it is asked once more. That answer counts whatever model
+            // it names: it is the size at which Claude summarizes, and a provider can have a name of
+            // its own.
+            (Some(by), Some(model)) if early && by != model => self.size = Size::Unasked,
+            _ => {}
+        }
+        self.context(out);
     }
 
     fn init(&mut self, frame: &Value, out: &mut Mapped) {
@@ -1094,6 +1119,10 @@ impl Mapper {
         self.error_kind = None;
         self.retry_noted = false;
         self.carried = (None, None);
+        if self.tells_size && !matches!(self.size, Size::Told(_)) {
+            // No answer so far, or none of use, and nothing stands in for it.
+            self.size = Size::Unasked;
+        }
     }
 
     /// A main-thread frame shows a turn running: when GitDesktop didn't start one, the CLI
@@ -1358,9 +1387,6 @@ impl Mapper {
         if let Some(native_id) = self.last_message.take() {
             out.events.push(DriverEvent::NativeTurn { native_id });
         }
-        if let Size::Asked { holds, .. } = &mut self.size {
-            *holds = false;
-        }
         self.context(out);
     }
 
@@ -1463,10 +1489,9 @@ impl Mapper {
     }
 
     fn context(&mut self, out: &mut Mapped) {
-        let window = match &self.size {
-            Size::Told(size) => Some(*size),
-            // What the model takes would show too low a share until the answer comes.
-            Size::Asked { holds: true, .. } => None,
+        let window = match self.size {
+            Size::Told(size) => Some(size),
+            _ if self.tells_size => None,
             _ => {
                 let model = self.main_model.as_ref();
                 model.and_then(|model| self.windows.get(model)).copied()
@@ -1546,11 +1571,10 @@ impl Mapper {
                 let id = str_of(message, "id").unwrap_or_default();
                 self.blocks = (id.to_string(), 0);
                 self.block = None;
-                // First, since it can forget the model that Claude had.
-                self.is_by(str_of(message, "model"), out);
                 if let Some(model) = str_of(message, "model") {
                     self.main_model = Some(model.to_string());
                 }
+                self.is_by(str_of(message, "model"), out);
                 self.tries_again();
             }
             "content_block_start" => {
@@ -2422,16 +2446,12 @@ impl Mapper {
             (self.switched, self.left) = (None, None);
             self.forget_size();
         }
-        if matches!(&self.size, Size::Asked { by, .. } if by == id) {
-            let told = answer.as_ref().ok();
-            self.size = told.and_then(size_in).map_or(Size::Untold, Size::Told);
-            if let (Size::Told(_), None) = (&self.size, &self.answered_by) {
-                // So that a first reply by another model is a switch too. Where the two spell one
-                // model differently, that costs one more question.
-                let model = told.and_then(|answer| str_of(answer, "model"));
-                self.answered_by = model.map(|model| without_suffix(model).to_string());
-            }
-            self.context(out);
+        let early = match &self.size {
+            Size::Asked { by, early } if by == id => Some(*early),
+            _ => None,
+        };
+        if let Some(early) = early {
+            self.size_answered(answer.as_ref().ok(), early, out);
         }
         if self.interrupts.remove(id) {
             let cancelled = answer

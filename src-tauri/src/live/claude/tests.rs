@@ -91,7 +91,7 @@ struct Played {
     /// What the files on this machine hold.
     there: fn(&Path) -> OnDisk,
     log: Vec<Entry>,
-    /// What GitDesktop wrote, automatic replies included.
+    /// What GitDesktop wrote, automatic replies included, questions about the size left out.
     written: Vec<Value>,
     /// The ids of the questions about the size. One goes with nearly every first turn.
     sizes_asked: Vec<String>,
@@ -162,7 +162,7 @@ impl Played {
                 .extend(self.mapper.output_read(unread, held).events);
         }
         for message in mapped.outgoing.drain(..) {
-            match message["request"] == protocol::context_size() {
+            match message["request"] == size_request() {
                 true => self
                     .sizes_asked
                     .push(tools::str_of(&message, "request_id").unwrap().into()),
@@ -1826,14 +1826,23 @@ fn size_answer(id: &str, size: Value) -> Value {
     size_answer_of(HAIKU, id, size)
 }
 
-fn size_answer_of(model: &str, id: &str, size: Value) -> Value {
-    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id,
-        "response": { "totalTokens": 49690, "maxTokens": size, "rawMaxTokens": size,
-            "autocompactSource": "settings", "percentage": 12, "model": model,
-            "autoCompactThreshold": 367_000, "isAutoCompactEnabled": true } } })
+fn size_refused(id: &str) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "error", "request_id": id,
+        "error": "Unsupported control request subtype" } })
 }
 
-/// What the meter shows after these frames: how much is used, and of what.
+fn size_request() -> Value {
+    json!({ "subtype": "get_context_usage", "detail": "summary" })
+}
+
+fn size_answer_of(model: &str, id: &str, size: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id,
+        "response": { "totalTokens": 49690, "maxTokens": size, "percentage": 12, "model": model,
+            "autocompactSource": "settings", "autoCompactThreshold": 367_000,
+            "isAutoCompactEnabled": true } } })
+}
+
+/// Each new figure that these frames bring to the meter: how much is used, and of what.
 fn shown(played: &mut Played, frames: &[Value]) -> Vec<(u64, u64)> {
     let events = frames.iter().flat_map(|frame| played.json(frame.clone()));
     let meters = meters(&events.collect::<Vec<_>>());
@@ -1871,9 +1880,7 @@ fn a_size_below_what_the_model_takes_is_what_counts() {
 
 #[test]
 fn where_claude_names_no_size_what_the_model_takes_counts() {
-    let refused = json!({ "type": "control_response", "response": { "subtype": "error",
-        "request_id": "gd-size-1", "error": "Unsupported control request subtype" } });
-    let mut none = vec![refused];
+    let mut none = vec![size_refused("gd-size-1")];
     let odd = [
         json!(null),
         json!(0),
@@ -1922,15 +1929,21 @@ fn no_size_outlives_its_model() {
     // Claude can say that it switched ahead of the other model's first answer or behind it, and
     // one model can have two sizes, which its messages don't tell apart.
     let switches = [
-        ("ours", vec![took(), begins_by(UNLISTED)]),
-        ("ours to another size of it", vec![took(), begins_by(HAIKU)]),
+        ("ours", UNLISTED, vec![took(), begins_by(UNLISTED)]),
+        (
+            "ours to another size of it",
+            HAIKU,
+            vec![took(), begins_by(HAIKU)],
+        ),
         (
             "its own",
+            UNLISTED,
             vec![goes_to(UNLISTED, session()), begins_by(UNLISTED)],
         ),
-        // As 2.1.354 did it against a server that declined: the refused reply's figures come last.
+        // As 2.1.354 did it against a server that declined.
         (
             "its own, ahead of the refused reply's figures",
+            UNLISTED,
             vec![
                 begins_by(HAIKU),
                 goes_to(UNLISTED, session()),
@@ -1940,11 +1953,18 @@ fn no_size_outlives_its_model() {
         ),
         (
             "its own, told late",
+            UNLISTED,
             vec![begins_by(UNLISTED), goes_to(UNLISTED, session())],
         ),
-        ("its own, never told", vec![begins_by(UNLISTED)]),
+        ("its own, never told", UNLISTED, vec![begins_by(UNLISTED)]),
+        (
+            "its own, never told, in one piece",
+            UNLISTED,
+            vec![by("a", UNLISTED)],
+        ),
         (
             "its own and back",
+            HAIKU,
             vec![
                 goes_to(UNLISTED, session()),
                 begins_by(UNLISTED),
@@ -1952,7 +1972,7 @@ fn no_size_outlives_its_model() {
             ],
         ),
     ];
-    for (name, frames) in switches {
+    for (name, model, frames) in switches {
         for is_told in [true, false] {
             let mut played = asked_for_size();
             let before = size_answer("gd-size-1", json!(400_000));
@@ -1965,10 +1985,18 @@ fn no_size_outlives_its_model() {
             played.mapper.asks_for_model("m1");
             let mut frames = frames.clone();
             frames.extend([uses(6), before]);
-            assert_eq!(shown(&mut played, &frames), [], "{name}");
+            let meanwhile = shown(&mut played, &frames);
+            // Claude Code may be one that tells none, and then all is as if it weren't asked.
+            let of_a_million = |frame: &Value| {
+                let used = frame.pointer("/event/usage/cache_read_input_tokens")?;
+                Some((used.as_u64()?, 1_000_000))
+            };
+            let untold: Vec<_> = frames.iter().filter_map(of_a_million).collect();
+            let expected = if is_told { vec![] } else { untold };
+            assert_eq!(meanwhile, expected, "{name}");
             let newest = played.sizes_asked.last().unwrap().clone();
             assert_ne!(newest, "gd-size-1", "{name}");
-            let told = size_answer_of(UNLISTED, &newest, json!(200_000));
+            let told = size_answer_of(model, &newest, json!(200_000));
             assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{name}");
             let asked = played.sizes_asked.len();
             assert_eq!(shown(&mut played, &[uses(7)]), [(7, 200_000)], "{name}");
@@ -1984,32 +2012,58 @@ fn an_answer_ahead_of_the_notice_counts_no_more() {
     let mut played = asked_for_size();
     played.json(size_answer("gd-size-1", json!(400_000)));
     played.json(begins_by(UNLISTED));
-    played.json(size_answer("gd-size-2", json!(400_000)));
+    let early = [size_answer("gd-size-2", json!(400_000)), uses(6)];
+    assert_eq!(shown(&mut played, &early), [(6, 400_000)]);
     let session = json!({ "scope": "session", "original_model": HAIKU });
-    let notice = [goes_to(UNLISTED, session), uses(6)];
+    let notice = [goes_to(UNLISTED, session), uses(7)];
     assert_eq!(shown(&mut played, &notice), []);
     let told = size_answer_of(UNLISTED, "gd-size-3", json!(200_000));
-    assert_eq!(shown(&mut played, &[told]), [(6, 200_000)]);
+    assert_eq!(shown(&mut played, &[told]), [(7, 200_000)]);
 }
 
-/// The notice names the model that Claude went to, whose first reply can be over by then or never
-/// come.
+/// Where no size is told, a switch changes nothing by itself: the model of the last streamed reply
+/// counts, until a turn starts with another.
 #[test]
-fn what_the_model_of_the_notice_takes_counts_where_no_size_is_told() {
+fn a_switch_takes_no_figure_where_no_size_is_told() {
     let session = json!({ "scope": "session", "original_model": HAIKU });
     let takes = |tokens: u64| json!({ "contextWindow": tokens });
     let windows = json!({ HAIKU: takes(1_000_000), UNLISTED: takes(500_000) });
-    for replies in [vec![begins_by(UNLISTED)], vec![]] {
-        let mut played = asked_for_size();
-        for frame in replies {
-            played.json(frame);
+    let took = || model_answer("m1", "success");
+    let late = || goes_to(UNLISTED, session.clone());
+    for (name, frames, window) in [
+        ("picked behind the last reply", vec![took()], 1_000_000),
+        (
+            "picked ahead of one",
+            vec![took(), begins_by(UNLISTED)],
+            500_000,
+        ),
+        ("told behind it", vec![begins_by(UNLISTED), late()], 500_000),
+    ] {
+        for is_refused in [true, false] {
+            let mut played = asked_for_size();
+            played.mapper.asks_for_model("m1");
+            for frame in &frames {
+                played.json(frame.clone());
+            }
+            if is_refused {
+                let newest = played.sizes_asked.last().unwrap().clone();
+                played.json(size_refused(&newest));
+            }
+            let end = [uses(5), result(json!({ "modelUsage": windows }))];
+            assert_eq!(shown(&mut played, &end), [(5, window)], "{name}");
+            // By then both are known, and a refusal is still no news.
+            next_turn(&mut played);
+            played.mapper.asks_for_model("m1");
+            let other = if window == 500_000 { HAIKU } else { UNLISTED };
+            let mut switch = vec![took(), begins_by(other)];
+            if is_refused {
+                let next = format!("gd-size-{}", played.sizes_asked.len() + 1);
+                switch.push(size_refused(&next));
+            }
+            assert_eq!(shown(&mut played, &switch), [], "{name}");
+            let other = 1_500_000 - window;
+            assert_eq!(shown(&mut played, &[uses(6)]), [(6, other)], "{name}");
         }
-        let end = [
-            goes_to(UNLISTED, session.clone()),
-            uses(5),
-            result(json!({ "modelUsage": windows })),
-        ];
-        assert_eq!(shown(&mut played, &end), [(5, 500_000)]);
     }
 }
 
@@ -2028,31 +2082,102 @@ fn a_switch_is_asked_about_once() {
     }
 }
 
-/// The answer names a model too, which a first reply is compared with.
+/// The answer names a model too, which is compared with a first reply ahead of it or behind it.
 #[test]
 fn a_first_reply_by_another_model_is_a_switch() {
-    let first = |named: &str, by: &str| {
-        let mut played = started();
+    for is_ahead in [true, false] {
+        let first = |named: &str, by: &str| {
+            let mut played = started();
+            played.json(requesting());
+            let mut frames = [
+                size_answer_of(named, "gd-size-1", json!(400_000)),
+                begins_by(by),
+                uses(6),
+            ];
+            if is_ahead {
+                frames.swap(0, 1);
+            }
+            let shown = shown(&mut played, &frames);
+            (played, shown)
+        };
+        assert_eq!(first(HAIKU, HAIKU).1, [(6, 400_000)], "{is_ahead}");
+        let (played, suffixed) = first("claude-haiku-5-5[1m]", HAIKU);
+        assert_eq!(suffixed, [(6, 400_000)], "{is_ahead}");
+        assert_eq!(played.sizes_asked.len(), 1, "{is_ahead}");
+        let (mut played, held) = first(HAIKU, UNLISTED);
+        assert_eq!(held, [], "{is_ahead}");
+        let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
+        assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{is_ahead}");
+
+        // A provider can have a name of its own for it: one more question, and no third.
+        const OTHER: &str = "us.anthropic.claude-haiku-5-5-v1:0";
+        let (mut played, held) = first(OTHER, HAIKU);
+        assert_eq!(held, [], "{is_ahead}");
+        let told = size_answer_of(OTHER, "gd-size-2", json!(400_000));
+        let again = shown(&mut played, &[told, begins_by(HAIKU), uses(7)]);
+        assert_eq!(again, [(6, 400_000), (7, 400_000)], "{is_ahead}");
+        assert_eq!(played.sizes_asked.len(), 2, "{is_ahead}");
+    }
+}
+
+/// Behind a switch too. The reply can be one of the model before, which still ran.
+#[test]
+fn a_first_reply_behind_a_switch_is_compared_as_well() {
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let told = |id: &str| size_answer_of(UNLISTED, id, json!(200_000));
+    let switch = [
+        model_answer("m1", "success"),
+        begins_by(HAIKU),
+        told("gd-size-2"),
+        uses(6),
+    ];
+    assert_eq!(shown(&mut played, &switch), []);
+    assert_eq!(shown(&mut played, &[told("gd-size-3")]), [(6, 200_000)]);
+}
+
+/// Nothing stands in for a size in a process that tells them, so each turn asks for one that got
+/// lost.
+#[test]
+fn a_lost_size_is_asked_for_again_with_the_next_turn() {
+    for lost in [
+        None,
+        Some(size_refused("gd-size-2")),
+        // What it says about the model counts no more than the rest.
+        Some(size_answer("gd-size-2", Value::Null)),
+    ] {
+        let mut played = rests_with_another_model();
+        let lost: Vec<_> = lost.into_iter().collect();
+        assert_eq!(shown(&mut played, &lost), [], "{lost:?}");
+        assert_eq!(played.sizes_asked.len(), 2, "{lost:?}");
+        next_turn(&mut played);
+        let turn = [requesting(), begins_by(UNLISTED), uses(6)];
+        assert_eq!(shown(&mut played, &turn), [], "{lost:?}");
+        assert_eq!(played.sizes_asked.len(), 3, "{lost:?}");
+        let told = size_answer_of(UNLISTED, "gd-size-3", json!(200_000));
+        assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{lost:?}");
+        played.json(ends_with_windows());
+        next_turn(&mut played);
         played.json(requesting());
-        let told = size_answer_of(named, "gd-size-1", json!(400_000));
-        let shown = shown(&mut played, &[told, begins_by(by), uses(6)]);
-        (played, shown)
-    };
-    assert_eq!(first(HAIKU, HAIKU).1, [(6, 400_000)]);
-    assert_eq!(first("claude-haiku-5-5[1m]", HAIKU).1, [(6, 400_000)]);
-    let (mut played, held) = first(HAIKU, UNLISTED);
-    assert_eq!(held, []);
+        assert_eq!(played.sizes_asked.len(), 3, "{lost:?}");
+    }
+}
+
+#[test]
+fn an_answer_behind_the_end_of_its_turn_counts() {
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let end = [
+        model_answer("m1", "success"),
+        begins_by(UNLISTED),
+        uses(6),
+        ends_with_windows(),
+    ];
+    assert_eq!(shown(&mut played, &end), []);
     let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
     assert_eq!(shown(&mut played, &[told]), [(6, 200_000)]);
-
-    // A provider can have a name of its own for it: one more question, and no third.
-    const OTHER: &str = "us.anthropic.claude-haiku-5-5-v1:0";
-    let (mut played, held) = first(OTHER, HAIKU);
-    assert_eq!(held, []);
-    let told = size_answer_of(OTHER, "gd-size-2", json!(400_000));
-    let again = [told, begins_by(HAIKU), uses(7)];
-    assert_eq!(shown(&mut played, &again), [(6, 400_000), (7, 400_000)]);
-    assert_eq!(played.sizes_asked.len(), 2);
 }
 
 /// A turn that used 5 of 400,000, and then another model, picked while Claude rests.
@@ -2078,9 +2203,7 @@ fn a_model_picked_at_rest_changes_the_meter_at_once() {
 #[test]
 fn what_the_model_before_takes_counts_no_more() {
     let mut played = rests_with_another_model();
-    let mut refused = size_answer("gd-size-2", Value::Null);
-    refused["response"]["subtype"] = json!("error");
-    assert_eq!(shown(&mut played, &[refused]), []);
+    assert_eq!(shown(&mut played, &[size_refused("gd-size-2")]), []);
 
     // A Stop can be the first thing that the next turn hears of.
     let mut played = rests_with_another_model();
@@ -2096,6 +2219,19 @@ fn what_the_model_before_takes_counts_no_more() {
     played.json(uses(5));
     played.mapper.asks_for_model("m1");
     let end = [model_answer("m1", "success"), ends_with_windows()];
+    assert_eq!(shown(&mut played, &end), []);
+
+    // Or go on without a size for the new one.
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let end = [
+        model_answer("m1", "success"),
+        size_refused("gd-size-2"),
+        begins_by(UNLISTED),
+        uses(6),
+        ends_with_windows(),
+    ];
     assert_eq!(shown(&mut played, &end), []);
 }
 
@@ -5401,8 +5537,8 @@ const BLOCKED: &str =
     "UserPromptSubmit operation blocked by hook:\nNot this one\n\nOriginal prompt: blocked";
 
 /// A stand-in for the CLI: this binary, run again with Claude's flags behind a `--`. It
-/// answers every message with what it was given: its flags, the control requests it heard,
-/// and the message's blocks.
+/// answers every message with what it was given: its flags, the control requests it heard
+/// (without questions about the size), and the message's blocks.
 #[test]
 #[ignore = "run by the other tests of this module"]
 fn fake_cli() {
@@ -5650,7 +5786,7 @@ fn fake_cli() {
             continue;
         }
         let request = &message["request"];
-        if *request == protocol::context_size() {
+        if *request == size_request() {
             if kind == "sized" {
                 say(size_answer(
                     message["request_id"].as_str().unwrap(),
