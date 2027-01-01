@@ -1,7 +1,11 @@
 import "./fixtures/agent/composer-mocks";
 import { act, screen, within } from "@testing-library/react";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import type { RemovingBy, Snapshot } from "@/features/agent/contract";
+import type {
+  ContextBlock,
+  RemovingBy,
+  Snapshot,
+} from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
   answer,
@@ -30,7 +34,7 @@ import {
   session,
   turn,
 } from "./fixtures/agent/composer-sessions";
-import { attachment } from "./fixtures/agent/sessions";
+import { attachment, comment } from "./fixtures/agent/sessions";
 import { fake } from "./fixtures/agent/store-harness";
 import { REPO, worktree } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
@@ -50,6 +54,11 @@ const rows = () =>
   within(screen.getByRole("list", { name: "Waiting to be sent" })).getAllByRole(
     "listitem",
   );
+/** What each sign of a row says, and what the pointer finds on it. */
+const signs = (index: number) =>
+  within(rows()[index])
+    .queryAllByRole("img")
+    .map((one) => [one.getAttribute("aria-label"), one.textContent, one.title]);
 const ops = () => sent("changeQueue").map(([, op]) => op);
 const queueIs = (...ids: string[]) =>
   happens("a", {
@@ -135,11 +144,64 @@ describe("the queue", () => {
     expect(button("Attach files")).toHaveFocus();
   });
 
-  it("names a message without text by what goes along", async () => {
-    const bare = queued("one", "");
-    bare.prompt.attachments = [attachment("shot")];
-    await drawComposer([busy({ queue: [bare] })]);
-    expect(rows()[0]).toHaveTextContent("shot.png");
+  it.each(["", " \n"])(
+    "names a message without text by what goes along: %j",
+    async (text) => {
+      const bare = queued("one", text);
+      bare.prompt.attachments = [attachment("shot")];
+      await drawComposer([busy({ queue: [bare] })]);
+      expect(rows()[0]).toHaveTextContent("shot.png");
+      expect(rows()[0]).toHaveAccessibleName("1: shot.png");
+      expect(signs(0)).toEqual([]);
+    },
+  );
+
+  const ISSUE: ContextBlock = {
+    type: "issue",
+    title: "Totals are off by a cent",
+    body: "",
+    ref: "#41",
+  };
+
+  it("counts what goes along with a message that has text", async () => {
+    const [one, two, three] = ["one", "two", "three"].map((id) => queued(id));
+    one.prompt.attachments = [attachment("shot")];
+    two.prompt.attachments = [attachment("shot"), attachment("plan")];
+    await drawComposer([busy({ queue: [one, two, three] })]);
+    expect([0, 1, 2].map(signs)).toEqual([
+      [["1 file", "1", "shot.png"]],
+      [["2 files", "2", "shot.png\nplan.png"]],
+      [],
+    ]);
+    expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
+      "1: Message one. 1 file",
+      "2: Message two. 2 files",
+      "3: Message three",
+    ]);
+    expect(button("Edit: Message two")).toBeVisible();
+  });
+
+  it("counts each kind by itself", async () => {
+    const full = queued("one");
+    full.prompt.attachments = [attachment("shot")];
+    full.prompt.comments = [
+      { ...comment(12), text: "Rename this\n\nand add a test" },
+      comment(40),
+    ];
+    full.prompt.context = [ISSUE, { type: "quote", title: "Claude", body: "" }];
+    await drawComposer([busy({ queue: [full] })]);
+    expect(signs(0)).toEqual([
+      ["1 file", "1", "shot.png"],
+      [
+        "2 comments",
+        "2",
+        "src/cart.ts:12 Rename this and add a test\nsrc/cart.ts:40 Look at line 40",
+      ],
+      ["2 references", "2", "#41 Totals are off by a cent\nClaude"],
+    ]);
+    expect(rows()[0]).toHaveAccessibleName(
+      "1: Message one. 1 file, 2 comments, 2 references",
+    );
   });
 
   it("says why it waits, and goes on", async () => {
@@ -230,6 +292,19 @@ describe("editing a queued message", () => {
       expect(ops()).toEqual([]);
     },
   );
+
+  it("keeps showing what goes along with one that is edited", async () => {
+    const withFile = queued("two");
+    withFile.prompt.attachments = [attachment("shot")];
+    const FILE = ["1 file", "1", "shot.png"];
+    const { user } = await edit({ queue: [QUEUE[0], withFile, QUEUE[2]] });
+    expect(rows()[1]).toHaveTextContent("In the box");
+    expect(signs(1)).toEqual([FILE]);
+    await user.type(box(), "!");
+    await press(user, "Edit: Message three");
+    const UNSAVED = "Edit not saved";
+    expect(signs(1)).toEqual([FILE, [UNSAVED, UNSAVED, UNSAVED]]);
+  });
 
   it("keeps the change when another one is edited", async () => {
     const { user } = await edit();

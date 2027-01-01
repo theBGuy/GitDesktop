@@ -1,17 +1,65 @@
 import {
+  ChatTextIcon,
+  type Icon,
+  NoteIcon,
+  PaperclipIcon,
   PaperPlaneTiltIcon,
   PencilSimpleIcon,
   QueueIcon,
+  WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import type { RefObject } from "react";
-import type { Queued, QueueOp } from "@/features/agent/contract";
+import type { Prompt, Queued, QueueOp } from "@/features/agent/contract";
 import { changeQueue } from "@/features/agent/store/actions";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { lineOf, RowButton, RowIcon, Rows } from "./Rows";
 import { useIsUnsaved } from "./use-queue-edit";
 
 const FIRST_HOLD = "This is next already.";
+
+/** What can go along with a message, with the icons it has in the conversation. */
+const KINDS: {
+  icon: Icon;
+  noun: string;
+  namesOf: (prompt: Prompt) => string[];
+}[] = [
+  {
+    icon: PaperclipIcon,
+    noun: "file",
+    namesOf: ({ attachments }) => attachments.map(({ name }) => name),
+  },
+  {
+    icon: ChatTextIcon,
+    noun: "comment",
+    namesOf: ({ comments }) =>
+      comments.map(
+        ({ path, line, text }) =>
+          `${path}:${line} ${text.trim().replace(/\s+/g, " ")}`,
+      ),
+  },
+  {
+    icon: NoteIcon,
+    noun: "reference",
+    namesOf: ({ context }) =>
+      context.map((block) =>
+        ["ref" in block && block.ref, block.title].filter(Boolean).join(" "),
+      ),
+  },
+];
+
+/** What goes along, counted by kind. Nothing for a message without text, whose line names
+ *  it already. */
+const extrasIn = (prompt: Prompt) =>
+  prompt.text.trim()
+    ? KINDS.flatMap(({ icon, noun, namesOf }) => {
+        const names = namesOf(prompt);
+        const count = names.length;
+        if (count === 0) return [];
+        const words = `${count} ${noun}${count === 1 ? "" : "s"}`;
+        return [{ icon, count, words, names }];
+      })
+    : [];
 
 /** Where a row goes on a move by one; null at the end of the list. */
 function moveBy(queue: Queued[], index: number, step: 1 | -1): QueueOp | null {
@@ -65,18 +113,44 @@ export function QueueRows({
       {(rowOf) =>
         queue.map((queued, index) => {
           const line = lineOf(queued.prompt);
+          const extras = extrasIn(queued.prompt);
+          const along = extras.map(({ words }) => words).join(", ");
           const { id } = queued;
           return (
-            <li key={id} {...rowOf(id)} aria-label={`${index + 1}: ${line}`}>
+            <li
+              key={id}
+              {...rowOf(id)}
+              aria-label={[`${index + 1}: ${line}`, along]
+                .filter(Boolean)
+                .join(". ")}
+            >
               <RowIcon icon={QueueIcon} isFirst={index === 0} />
               {index === 0 ? (
-                <span className="shrink-0 text-muted-foreground">Next:</span>
+                // In the narrowest pane its icon says it, and the message gets the room.
+                <span className="shrink-0 text-muted-foreground @max-[20rem]/composer:hidden">
+                  Next:
+                </span>
               ) : null}
-              <span
-                className="min-w-0 flex-1 truncate"
-                onMouseEnter={clipTitleFromText}
-              >
-                {line}
+              <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                <span
+                  className="min-w-0 truncate"
+                  onMouseEnter={clipTitleFromText}
+                >
+                  {line}
+                </span>
+                {extras.map(({ icon: KindIcon, count, words, names }) => (
+                  <span
+                    key={words}
+                    // Takes the icon and the number out, so the label says both.
+                    role="img"
+                    aria-label={words}
+                    title={names.join("\n")}
+                    className="flex shrink-0 items-center gap-1 text-muted-foreground tabular-nums"
+                  >
+                    <KindIcon aria-hidden className="size-3" />
+                    {count}
+                  </span>
+                ))}
               </span>
               {id === editing ? (
                 <span className="shrink-0 px-2 text-muted-foreground">
@@ -124,9 +198,23 @@ export function QueueRows({
   );
 }
 
-/** Sending the message now would send it without the change. */
+const UNSAVED = "Edit not saved";
+
+/** Sending the message now would send it without the change. An icon in a narrow pane, as
+ *  the buttons beside it: the words would leave what goes along no room. */
 function Unsaved({ sessionId, id }: { sessionId: string; id: string }) {
   return useIsUnsaved(sessionId, id) ? (
-    <span className="px-1.5 text-muted-foreground">Edit not saved</span>
+    <span
+      role="img"
+      aria-label={UNSAVED}
+      title={UNSAVED}
+      className="px-1.5 text-muted-foreground"
+    >
+      <WarningCircleIcon
+        aria-hidden
+        className="size-3.5 @[30rem]/composer:hidden"
+      />
+      <span className="@max-[30rem]/composer:hidden">{UNSAVED}</span>
+    </span>
   ) : null;
 }
