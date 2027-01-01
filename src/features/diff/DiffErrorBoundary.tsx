@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { trackCaughtError } from "@/lib/analytics";
 import { focusIsLost } from "@/lib/focus-lost";
 import { useReportPaneSettled } from "./diff-pane-hold";
+import { DIFF_FAILED_MESSAGE } from "./diff-resting-message";
 
 interface Props {
   /** When this changes, a caught error is cleared (e.g. a new file). */
@@ -60,7 +61,7 @@ function DiffFailed({
   useReportPaneSettled(true);
   return (
     <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-muted-foreground">
-      <p className="text-xs">This file's diff couldn't be displayed.</p>
+      <p className="text-xs">{DIFF_FAILED_MESSAGE}</p>
       <Button size="xs" variant="outline" onClick={onRetry}>
         Try again
       </Button>

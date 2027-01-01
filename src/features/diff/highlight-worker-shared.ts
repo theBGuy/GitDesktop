@@ -4,6 +4,7 @@
 // references the worker only via `new Worker(new URL("./highlight-worker.ts",
 // ...))`.
 import type { DiffAST } from "@git-diff-view/core";
+import type { CutLine } from "./cap-diff";
 
 /** djb2 over a full string: a short tag for a text, never its identity. Two
  *  texts of one length can share its 32 bits, by chance or on purpose. */
@@ -32,6 +33,8 @@ export interface HighlightWorkRequest {
   /** Already resolved on the main thread via `diffLang`. */
   lang: string;
   hunkText: string;
+  /** The lines cut short in `hunkText`, whose rests are colored along. */
+  cutLines: readonly CutLine[];
   content: { old: string | null; new: string | null } | null;
   /** A custom language's raw tmLanguage JSON, when that's what routed to Shiki. */
   tmGrammar: object | null;

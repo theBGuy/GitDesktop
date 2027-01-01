@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import { withBlankContextSpaces } from "@/lib/git/diff-split";
+import { type CutLine, NO_CUT_LINES, restsLength, restsText } from "./cap-diff";
 import type {
   HighlightWorkRequest,
   HighlightWorkResponse,
@@ -75,6 +76,7 @@ interface WorkerHighlightArgs {
   enabled: boolean;
   filePath: string;
   text: string;
+  cutLines: readonly CutLine[];
   lang: string | null;
   content: { old: string | null; new: string | null } | null;
   tmGrammar: object | null;
@@ -93,6 +95,9 @@ interface WorkerInputs {
   filePath: string;
   lang: string;
   text: string;
+  /** The cut lines' rests as the worker gets them: long runs shortened, empty
+   *  when they are left out. */
+  rests: string;
   oldText: string;
   newText: string;
 }
@@ -111,6 +116,10 @@ export function useWorkerHighlight(
   const { filePath, lang, text } = args;
   // The size ceiling is enforced here, once, folded into engagement.
   const engaged = args.enabled && !!lang && text.length <= WORKER_MAX_CHARS;
+  // Rests that would pass it stay behind, and the text goes alone.
+  const restsFit = text.length + restsLength(args.cutLines) <= WORKER_MAX_CHARS;
+  const cutLines = restsFit ? args.cutLines : NO_CUT_LINES;
+  const rests = restsText(cutLines);
   // The whole files shape the request too (they're what gets tokenized). The
   // renderer takes a null side as an empty one.
   const oldText = args.content?.old ?? "";
@@ -125,6 +134,7 @@ export function useWorkerHighlight(
     result.filePath === filePath &&
     result.lang === lang &&
     result.text === text &&
+    result.rests === rests &&
     result.oldText === oldText &&
     result.newText === newText
       ? result.asts
@@ -153,6 +163,7 @@ export function useWorkerHighlight(
       // The renderer's own input (createDiffFile), so the worker parses what the
       // view draws and its side texts match; `inputs` keeps the text as it came.
       hunkText: withBlankContextSpaces(inputs.text),
+      cutLines,
       content: args.content,
       tmGrammar: args.tmGrammar,
     };
@@ -169,14 +180,21 @@ export function useWorkerHighlight(
 
   useEffect(() => {
     if (!engaged) return;
-    const id = postRequest({ filePath, lang, text, oldText, newText });
+    const id = postRequest({
+      filePath,
+      lang,
+      text,
+      rests,
+      oldText,
+      newText,
+    });
     if (id === null) return;
     return () => {
       // Disarm the pending handler so a late reply for a superseded/unmounted
       // request is dropped by the onmessage map lookup (and the map doesn't leak).
       handlers.delete(id);
     };
-  }, [engaged, filePath, lang, text, oldText, newText]);
+  }, [engaged, filePath, lang, text, rests, oldText, newText]);
 
   return asts;
 }

@@ -26,9 +26,10 @@
  * whole handler is wrapped so no error escapes unhandled.
  *
  * This module imports ONLY from `@git-diff-view/core` (`DiffFile`,
- * `disableCache`), the worker-safe shiki helpers, and the shared types module
- * — never `@git-diff-view/react` (React in the worker chunk) and no longer
- * `@git-diff-view/lowlight` (hljs isn't run here).
+ * `disableCache`), the worker-safe shiki helpers, `line-rests` (which has
+ * type-only imports), and the shared types module — never `@git-diff-view/react`
+ * (React in the worker chunk) and no longer `@git-diff-view/lowlight` (hljs
+ * isn't run here).
  */
 import { DiffFile, disableCache } from "@git-diff-view/core";
 import type { CustomLanguage } from "@/lib/settings/api";
@@ -38,6 +39,7 @@ import type {
   HighlightWorkResponse,
   WorkerAsts,
 } from "./highlight-worker-shared";
+import { withLineRests } from "./line-rests";
 import {
   ensureBuiltinShikiLang,
   ensureShikiGrammars,
@@ -109,11 +111,12 @@ export async function handle(
   // request's own char ceiling (WORKER_MAX_CHARS) bounds the patch, not the
   // padded texts the library builds from it.
   const inner = shikiDiffHighlighter();
+  const colored = withLineRests(inner, file, req.cutLines);
   const sides: HighlightAst[] = [];
   const capturing = {
     ...inner,
     getAST: (raw: string, fileName?: string, lang?: string) => {
-      const ast = inner.getAST(raw, fileName, lang);
+      const ast = colored.getAST(raw, fileName, lang);
       // An unchanged side (identical old/new content) tokenizes to the same AST,
       // so store it once.
       if (!sides.some((s) => s.raw === raw)) sides.push({ raw, ast });

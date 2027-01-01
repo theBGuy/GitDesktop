@@ -105,6 +105,108 @@ export function shortenLine(
   return { text: line.slice(0, cut), hidden: line.length - cut };
 }
 
+/** A line of a diff at the cap, and what {@link shortenLongLines} cut off it. */
+export interface CutLine {
+  /** The line's first character: which side of the diff it is on. */
+  marker: string;
+  /** The drawn line, without its marker. */
+  kept: string;
+  /** What was cut, its long runs shortened (see `shortenRuns`), for the
+   *  highlighter alone: after {@link CutLine.kept}, it colors the lines that
+   *  follow as the whole line would, but for what a shortened run loses. Empty
+   *  for an uncut line. */
+  rest: string;
+}
+
+export const NO_CUT_LINES: readonly CutLine[] = [];
+
+/** Longest rest that is colored: with the kept text, a line that the app draws
+ *  without asking first. */
+const REST_MAX_CHARS = DIFF_MEGA_LINE_CHARS - DIFF_MAX_LINE_CHARS;
+/** All the rests of one text, whose costs add up in one synchronous pass. */
+const RESTS_MAX_CHARS = 64_000;
+/** Embedded data and long names: letters and digits joined by one mark, or by
+ *  any number of underscores. */
+const JOINED_RUN = /[A-Za-z0-9]+(?:(?:[+/$-]|_+)[A-Za-z0-9]+)*/g;
+const JOINED_RUN_MAX_CHARS = 256;
+/** The marks of a joined run that come in pairs in some language: a regular
+ *  expression's, Markdown's emphasis, a dollar-quoted string's. */
+const PAIRED_MARKS = ["/", "_", "$"];
+/** Bare words between blanks. */
+const WORD_RUN = /[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+)*/g;
+const WORD_RUN_MAX_CHARS = 1_000;
+/** A doubled `+` or `/` breaks image data into many joined runs, which together
+ *  can pass the limit of a rest. Only a stretch over that limit is taken whole: a
+ *  shorter one fits without it, and may be code, where a `//` opens a comment or
+ *  ends an expression. */
+const DATA_RUN = /[A-Za-z0-9+/]+/g;
+const DOUBLED_MARK = /[+/]{2}/;
+/** One character again and again, by its first 32, since a length limit in the
+ *  expression would count every shorter run over and over. Brackets stay: their
+ *  number has to match the ones already drawn. */
+const SAME_RUN = /([^\p{L}\p{N}()[\]{}<>])\1{31,}/gu;
+const SAME_RUN_MAX_CHARS = 256;
+/** What is left of one: a count that divides by two, three and four as before,
+ *  for the marks that come in pairs, in threes or in fours. */
+const SAME_RUN_KEPT = 60;
+const SAME_RUN_CYCLE = 12;
+
+/** The two ends of `run` around `middle`, which keeps them from joining. */
+const endsOf = (run: string, middle: string) =>
+  `${run.slice(0, 32)}${middle}${run.slice(-32)}`;
+
+/** The marks that `run` loses an odd number of, each followed by a `0`. */
+function oddMarks(run: string): string {
+  const dropped = run.slice(32, -32);
+  const odd = PAIRED_MARKS.filter(
+    (mark) => dropped.split(mark).length % 2 === 0,
+  );
+  return odd.map((mark) => `${mark}0`).join("");
+}
+
+/**
+ * `rest` with its long runs shortened to their ends: highlight.js can take time
+ * that grows with the square of one. Of the marks that open and close something,
+ * an odd number stays odd. What a run over its limit holds in its middle is lost
+ * to the highlighter: a keyword, or part of a delimiter longer than that.
+ *
+ * Image data keeps a `//`, which may open a comment. Rows of one character come
+ * last, so that only those no name and no words hold are left.
+ */
+function shortenRuns(rest: string): string {
+  return rest
+    .replace(DATA_RUN, (run) => {
+      if (run.length <= REST_MAX_CHARS || !DOUBLED_MARK.test(run)) return run;
+      const comment = run.includes("//") ? "//0" : "";
+      return endsOf(run, `0${oddMarks(run)}${comment}`);
+    })
+    .replace(JOINED_RUN, (run) =>
+      run.length > JOINED_RUN_MAX_CHARS
+        ? endsOf(run, `0${oddMarks(run)}`)
+        : run,
+    )
+    .replace(WORD_RUN, (run) =>
+      run.length > WORD_RUN_MAX_CHARS ? endsOf(run, "0") : run,
+    )
+    .replace(SAME_RUN, (run, char: string) => {
+      const count = run.length / char.length;
+      return count > SAME_RUN_MAX_CHARS
+        ? char.repeat(SAME_RUN_KEPT + (count % SAME_RUN_CYCLE))
+        : run;
+    });
+}
+
+/** The rests of `cutLines` as one text: with the drawn text, it tells whether
+ *  two diffs are colored alike. */
+export function restsText(cutLines: readonly CutLine[]): string {
+  return cutLines.map(({ rest }) => rest).join("\n");
+}
+
+/** How many characters the rests of `cutLines` add to what an engine reads. */
+export function restsLength(cutLines: readonly CutLine[]): number {
+  return cutLines.reduce((sum, { rest }) => sum + rest.length, 0);
+}
+
 /**
  * Hard-shorten every line longer than `maxChars` so the un-virtualized renderer
  * never mounts a mega-line that freezes the main thread. Shortening a line is
@@ -115,24 +217,48 @@ export function shortenLine(
  * headers stay valid and line numbers stay true. Fast-path: when no line
  * exceeds the cap, return the ORIGINAL string with `shortened: 0` (no split, no
  * allocation) — the common case.
+ *
+ * `cutLines` lists the cut lines in order, and among them each uncut line long
+ * enough to read like one, so that equal lines are told apart by their order. It
+ * is empty when a rest, or all together, would take too long to color: a rest
+ * that opens something, beside a missing one that closes it, is worse than none.
  */
 export function shortenLongLines(
   text: string,
   maxChars: number,
-): { text: string; shortened: number } {
-  if (longestLineLength(text) <= maxChars) return { text, shortened: 0 };
+): { text: string; shortened: number; cutLines: readonly CutLine[] } {
+  if (longestLineLength(text) <= maxChars)
+    return { text, shortened: 0, cutLines: NO_CUT_LINES };
   // Past the fast-path we know at least one line overflows. Split once and
   // shorten in place — mutate only the overflowing entries — rather than
   // building a second array with `.map`.
   const lines = text.split("\n");
   let shortened = 0;
+  let cutLines: CutLine[] | null = [];
+  let restChars = 0;
   for (let i = 0; i < lines.length; i++) {
-    const { text: kept, hidden } = shortenLine(lines[i], maxChars);
-    if (hidden === 0) continue;
-    shortened++;
-    lines[i] = kept;
+    const line = lines[i];
+    // A cut beside an emoji keeps one unit less than the cap.
+    if (line.length < maxChars - 1) continue;
+    const { text: kept, hidden } = shortenLine(line, maxChars);
+    let rest = "";
+    if (hidden > 0) {
+      shortened++;
+      lines[i] = kept;
+      if (cutLines !== null) {
+        rest = shortenRuns(line.slice(kept.length));
+        restChars += rest.length;
+        if (rest.length > REST_MAX_CHARS || restChars > RESTS_MAX_CHARS)
+          cutLines = null;
+      }
+    }
+    cutLines?.push({ marker: line[0], kept: kept.slice(1), rest });
   }
-  return { text: lines.join("\n"), shortened };
+  return {
+    text: lines.join("\n"),
+    shortened,
+    cutLines: cutLines ?? NO_CUT_LINES,
+  };
 }
 
 interface CappedDiff {

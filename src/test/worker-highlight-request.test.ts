@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type CutLine, shortenLongLines } from "@/features/diff/cap-diff";
 import {
   djb2,
   type HighlightWorkRequest,
@@ -29,10 +30,15 @@ beforeEach(() => {
 });
 
 type Content = { old: string | null; new: string | null } | null;
-const args = (text: string, content: Content = null) => ({
+const args = (
+  text: string,
+  content: Content = null,
+  cutLines: readonly CutLine[] = [],
+) => ({
   enabled: true,
   filePath: "big.tsx",
   text,
+  cutLines,
   lang: "tsx",
   content,
   tmGrammar: null,
@@ -77,6 +83,47 @@ describe("the highlight worker's request", () => {
     mount(text);
     expect(posted).toHaveLength(1);
     expect(posted[0].hunkText).toBe(text);
+  });
+});
+
+describe("the highlight worker's request with cut lines", () => {
+  const cut = (rest: string) =>
+    shortenLongLines(`@@ -0,0 +1 @@\n+/* ${"a b ".repeat(1200)}${rest}`, 4000);
+
+  it("carries them, and asks again when only what was cut changes", () => {
+    const first = cut("*/");
+    const second = cut("x");
+    expect(second.text).toBe(first.text);
+    const { result, rerender } = mount(first.text);
+    rerender(args(first.text, null, first.cutLines));
+    const own = answer(1);
+    expect(result.current).toBe(own);
+    // An equal list in another array asks for nothing.
+    rerender(args(first.text, null, cut("*/").cutLines));
+    expect(result.current).toBe(own);
+    rerender(args(second.text, null, second.cutLines));
+    expect(result.current).toBeNull();
+    expect(posted.map((r) => r.cutLines)).toEqual([
+      [],
+      first.cutLines,
+      second.cutLines,
+    ]);
+  });
+
+  it("leaves them out where they would pass the longest text it takes", () => {
+    const text = "x".repeat(1_499_990);
+    // Two cut lines around one that is as long as they are drawn.
+    const lines = (length: number) =>
+      [3, 0, length - 3].map((chars) => ({
+        marker: "+",
+        kept: "k",
+        rest: "r".repeat(chars),
+      }));
+    const { rerender } = mount("");
+    posted.length = 0;
+    rerender(args(text, null, lines(11)));
+    rerender(args(text, null, lines(10)));
+    expect(posted.map((r) => r.cutLines)).toEqual([[], lines(10)]);
   });
 });
 
