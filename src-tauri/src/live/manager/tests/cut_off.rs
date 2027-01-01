@@ -42,6 +42,15 @@ enum Killed {
     WithoutLink,
     /// After the last file, before it unlocked the entry.
     BeforeUnlock,
+    /// Its checkout had died before it, so it had unlocked the entry, to delete all it built.
+    Unlocked,
+    /// Later in that: the entry goes before the folder.
+    WithoutEntry,
+    /// After that.
+    TakenBack,
+    /// The build had failed, and the app died while it took that back, the folder first. The
+    /// entry is locked, so no prune takes it.
+    WithoutFolder,
 }
 
 /// A repository whose worktrees stop being built at the file `z.txt` once `slow` is on.
@@ -56,13 +65,47 @@ async fn slow_to_build() -> (Rig, PathBuf) {
     (rig.watched().await, there)
 }
 
+/// What the checkout of `z.txt` runs: it makes the file `there`, then waits to be killed. A kill
+/// reaches one process after the other, and a git that outlives its child goes on: `worktree add`
+/// then deletes all it built. So on unix both gits are stopped before `there` is made, and never
+/// the tests themselves. Windows has no such stop, so the order stays open there.
+fn waits_to_be_killed(there: &Path) -> String {
+    let there = there.to_string_lossy().replace('\\', "/");
+    let tests = std::process::id();
+    let stop = match cfg!(unix) {
+        true => format!(
+            "add=$(ps -o ppid= -p $PPID) && [ $add != {tests} ] && kill -STOP $PPID $add && "
+        ),
+        false => String::new(),
+    };
+    format!("{stop}touch '{there}'; sleep 600")
+}
+
+/// Deletes a folder. Windows can hold one for a moment after a process in it ended.
+async fn deleted(folder: &Path) {
+    let began = std::time::Instant::now();
+    loop {
+        let result = std::fs::remove_dir_all(folder);
+        if crate::git::container_worktree::is_gone(folder) {
+            return;
+        }
+        assert!(began.elapsed() < HANG_GUARD, "{folder:?}: {result:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The session's worktree on git's list.
+async fn listed(rig: &Rig, id: &str) -> Option<crate::git::worktree::WorktreeRecord> {
+    let records = list_worktree_records(&rig.repo).await.unwrap();
+    records.into_iter().find(|one| one.path.ends_with(id))
+}
+
 /// A kept session whose Resume was killed.
 async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspace) {
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(rig, &id).await;
     rig.manager.keep(&id, false, None).await.unwrap();
-    let spelled = there.to_string_lossy().replace('\\', "/");
-    let smudge = format!("touch '{spelled}'; sleep 600");
+    let smudge = waits_to_be_killed(there);
     git(&rig.repo, &["config", "filter.slow.smudge", &smudge]).await;
     let _ = std::fs::remove_file(there);
     let (manager, one) = (rig.manager.clone(), id.clone());
@@ -72,10 +115,12 @@ async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspa
 
     let at = |name: &str| Path::new(&folder.path).join(name);
     let admin = Path::new(&rig.repo).join(".git/worktrees").join(&id);
-    assert!(at("a.txt").exists() && at("b.txt").exists() && at(".git").exists());
-    assert!(!at("z.txt").exists() && !admin.join("index").exists());
-    let listed = list_worktree_records(&rig.repo).await.unwrap();
-    let own = listed.iter().find(|one| one.path.ends_with(&id)).unwrap();
+    let all = ["a.txt", "b.txt", "z.txt", ".git", "HEAD", "locked", "index"];
+    let is_left = |name: &&str| at(name).exists() || admin.join(name).exists();
+    let left: Vec<_> = all.into_iter().filter(is_left).collect();
+    let half = ["a.txt", "b.txt", ".git", "HEAD", "locked"];
+    assert_eq!(left, half, "what git left, before {killed:?}");
+    let own = listed(rig, &id).await.unwrap();
     assert_eq!(own.locked.as_deref(), Some("initializing"));
     match killed {
         Killed::BetweenFiles => {}
@@ -91,16 +136,30 @@ async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspa
             std::fs::remove_file(admin.join("index.lock")).unwrap();
             git(&folder.path, &["reset", "--hard"]).await;
         }
+        Killed::Unlocked => std::fs::remove_file(admin.join("locked")).unwrap(),
+        Killed::WithoutEntry => {
+            deleted(&admin).await;
+            std::fs::remove_file(at("a.txt")).unwrap();
+        }
+        Killed::TakenBack => {
+            deleted(&admin).await;
+            deleted(Path::new(&folder.path)).await;
+        }
+        Killed::WithoutFolder => deleted(Path::new(&folder.path)).await,
     }
     (id, folder)
 }
 
-const KILLED: [Killed; 5] = [
+const KILLED: [Killed; 9] = [
     Killed::BetweenFiles,
     Killed::InAFile,
     Killed::BeforeHead,
     Killed::WithoutLink,
     Killed::BeforeUnlock,
+    Killed::Unlocked,
+    Killed::WithoutEntry,
+    Killed::TakenBack,
+    Killed::WithoutFolder,
 ];
 
 #[tokio::test]
@@ -123,6 +182,8 @@ async fn a_resume_that_was_killed_can_be_done_again() {
             let file = Path::new(&folder.path).join(file);
             assert!(file.exists(), "{killed:?}: {file:?}");
         }
+        let own = listed(&rig, &id).await.unwrap();
+        assert_eq!((own.locked, own.prunable), (None, None), "{killed:?}");
         assert_eq!(git(&folder.path, &["status", "--porcelain"]).await, "");
         let record = rig.logged(&id).record;
         assert_eq!((record.removing_since, record.removing_by), (None, None));
@@ -139,6 +200,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         let before = tip(&rig, &folder).await;
         rig.manager.keep(&id, true, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists(), "{killed:?}");
+        assert!(listed(&rig, &id).await.is_none(), "{killed:?}");
         assert_eq!(tip(&rig, &folder).await, before);
         assert!(rig.logged(&id).record.kept);
         rig.manager.resume(&id).await.unwrap();
@@ -147,6 +209,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{killed:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
+        assert!(listed(&rig, &id).await.is_none(), "{killed:?}");
     }
 }
 
