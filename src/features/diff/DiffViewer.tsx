@@ -2350,7 +2350,12 @@ function StagingDiffView({
     const cutHunk = hidden > 0 && capped?.cutHunk === true;
     const short =
       longest <= DIFF_MAX_LINE_CHARS
-        ? { text: cappedText, shortened: 0, cutLines: NO_CUT_LINES }
+        ? {
+            text: cappedText,
+            shortened: 0,
+            nearChange: 0,
+            cutLines: NO_CUT_LINES,
+          }
         : shortenLongLines(cappedText, DIFF_MAX_LINE_CHARS);
     return {
       text: deferredText,
@@ -2363,6 +2368,7 @@ function StagingDiffView({
       displayText: short.text,
       cutLines: short.cutLines,
       shortened: short.shortened,
+      nearChange: short.nearChange,
       hidden,
       wholeHunks,
       cutHunk,
@@ -2403,11 +2409,12 @@ function StagingDiffView({
     displayText,
     cutLines: shownCutLines,
     shortened,
+    nearChange,
     hidden,
     wholeHunks,
   } = useRetained(live, !holdingBuild);
-  // The same list through a change of the diff that leaves the drawn text and the
-  // rests alone, so that one never rebuilds the rows.
+  // The same list through a change of the diff that leaves the drawn text, the
+  // heads and the rests alone, so that one never rebuilds the rows.
   const [drawnCut, setDrawnCut] = useState({
     text: displayText,
     lines: shownCutLines,
@@ -3342,6 +3349,7 @@ function StagingDiffView({
       <DiffCapFooter
         hidden={hidden}
         shortened={shortened}
+        nearChange={nearChange}
         onShowFull={onShowFullClick}
         onButtonKeyDown={swallowRepeatedActivation}
         held={held || contentPending}

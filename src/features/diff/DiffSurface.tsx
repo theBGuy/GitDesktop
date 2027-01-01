@@ -104,6 +104,7 @@ import {
   HIGHLIGHT_MAX_LINES,
   hasLineLongerThan,
   highlightCostLength,
+  isCutShort,
   longestLineLength,
   NO_CUT_LINES,
   realLineCount,
@@ -814,7 +815,8 @@ export function createDiffFile(
   // and switches to collapsible full-file context instead of a bare hunk.
   content?: { old: string | null; new: string | null },
   theme?: { readonly current: "light" | "dark" },
-  // The lines `shortenLongLines` cut in `text`, whose rests are colored along.
+  // The lines `shortenLongLines` cut in `text`, whose heads and rests are colored
+  // along.
   cutLines: readonly CutLine[] = [],
 ): DiffFile | null {
   if (!text.trim()) return null;
@@ -839,17 +841,16 @@ export function createDiffFile(
     // plain; the rebuild that picks it up rides useShikiRouting's
     // `holdForGrammar` turning false.
     const useShiki = lang ? isShikiLang(lang) : false;
-    // Gate on the char budget for the engine this diff routes to (~8× apart —
-    // see the constants), counting both whole files in content mode since this
-    // pass tokenizes them.
+    // Gate on the char budget for the engine this diff routes to (see the
+    // constants), counting both whole files in content mode since this pass
+    // tokenizes them.
     const overBudget = (length: number) =>
       overHighlightBudget(highlightCostLength(length, content), useShiki);
-    // The rests never change the route: what doesn't fit goes without them.
+    // Heads and rests never change the route: what doesn't fit goes without them.
     const rests = restsText(cutLines);
-    const withRests =
-      !!lang &&
-      cutLines.some(({ rest }) => rest !== "") &&
-      !overBudget(text.length + restsLength(cutLines));
+    const isCut = !!lang && cutLines.some(isCutShort);
+    const withRests = isCut && !overBudget(text.length + restsLength(cutLines));
+    const ownKey = withRests || (isCut && overBudget(text.length));
     const hunkText = withBlankContextSpaces(text);
     const data = {
       oldFile: {
@@ -865,9 +866,10 @@ export function createDiffFile(
       hunks: [hunkText],
     };
     // The library keeps each side's colors under its drawn text, which two diffs
-    // with different rests can share, so a build with rests gets a key of its own.
-    // The whole texts, never a hash: a kept entry's own text is what is drawn.
-    const file = withRests
+    // with different rests can share, so a build with rests gets a key of its own,
+    // and so does one for the worker, whose answer the library refuses over colors
+    // that it kept. The whole texts, never a hash: a kept entry's own text is drawn.
+    const file = ownKey
       ? new DiffFile(
           filePath,
           content?.old ?? "",
@@ -1931,11 +1933,17 @@ function RenderedDiff({
     deferredWhitespaceHidden,
   );
 
-  const { shown, hidden, shortened, cutLines } = useMemo(() => {
+  const { shown, hidden, shortened, nearChange, cutLines } = useMemo(() => {
     // On a blocked mega file we show a placeholder, not a diff — do no cap or
     // shorten work on the (potentially ~1MB single-line) text.
     if (blocked)
-      return { shown: "", hidden: 0, shortened: 0, cutLines: NO_CUT_LINES };
+      return {
+        shown: "",
+        hidden: 0,
+        shortened: 0,
+        nearChange: 0,
+        cutLines: NO_CUT_LINES,
+      };
     // Content mode renders the full diff (the renderer collapses non-hunk
     // context into expandable gaps), so the cap doesn't apply there.
     const capped = content
@@ -1950,12 +1958,18 @@ function RenderedDiff({
     // shorten pass is safe and avoids a re-scan.
     const short =
       longestLine <= DIFF_MAX_LINE_CHARS
-        ? { text: capped.text, shortened: 0, cutLines: NO_CUT_LINES }
+        ? {
+            text: capped.text,
+            shortened: 0,
+            nearChange: 0,
+            cutLines: NO_CUT_LINES,
+          }
         : shortenLongLines(capped.text, DIFF_MAX_LINE_CHARS);
     return {
       shown: short.text,
       hidden: capped.hidden,
       shortened: short.shortened,
+      nearChange: short.nearChange,
       cutLines: short.cutLines,
     };
   }, [deferredText, showFull, content, blocked, longestLine]);
@@ -2113,6 +2127,7 @@ function RenderedDiff({
   // The cap footer counts what the rows on screen hid: a held build's own.
   const shownHidden = useRetained(hidden, !rowsHold);
   const shownShortened = useRetained(shortened, !rowsHold);
+  const shownNearChange = useRetained(nearChange, !rowsHold);
   const rowsBehind = paintedText !== text;
   // The one cause that asks to close an editor: the keep refused a replacement
   // that is there now (a candidate build, or the final mega-line placeholder)
@@ -2772,6 +2787,7 @@ function RenderedDiff({
       <DiffCapFooter
         hidden={shownHidden}
         shortened={shownShortened}
+        nearChange={shownNearChange}
         onShowFull={() => {
           keepLine();
           setShowFull(true);
@@ -2798,6 +2814,7 @@ const SHOW_FULL_DIFF_LABEL = "Show full diff";
 export function DiffCapFooter({
   hidden,
   shortened,
+  nearChange,
   onShowFull,
   onButtonKeyDown,
   held,
@@ -2806,6 +2823,8 @@ export function DiffCapFooter({
 }: {
   hidden: number;
   shortened: number;
+  /** How many of the shortened lines are drawn from near their change. */
+  nearChange: number;
   onShowFull: (e: ReactMouseEvent<HTMLElement>) => void;
   onButtonKeyDown?: (e: ReactKeyboardEvent<HTMLElement>) => void;
   held?: boolean;
@@ -2826,6 +2845,10 @@ export function DiffCapFooter({
           {shortened.toLocaleString()} long {shortened === 1 ? "line" : "lines"}{" "}
           shortened
           {hidden > 0 ? "" : " for performance"}
+          {nearChange > 0 &&
+            (nearChange === shortened
+              ? ", shown from near the change"
+              : `, ${nearChange.toLocaleString()} of them shown from near the change`)}
         </span>
       )}
       {hidden > 0 &&

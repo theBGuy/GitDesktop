@@ -26,10 +26,10 @@
  * whole handler is wrapped so no error escapes unhandled.
  *
  * This module imports ONLY from `@git-diff-view/core` (`DiffFile`,
- * `disableCache`), the worker-safe shiki helpers, `line-rests` (which has
- * type-only imports), and the shared types module — never `@git-diff-view/react`
- * (React in the worker chunk) and no longer `@git-diff-view/lowlight` (hljs
- * isn't run here).
+ * `disableCache`), the worker-safe shiki helpers, `line-rests` (whose one runtime
+ * import, `cap-diff`, has none), and the shared types module — never
+ * `@git-diff-view/react` (React in the worker chunk) and no longer
+ * `@git-diff-view/lowlight` (hljs isn't run here).
  */
 import { DiffFile, disableCache } from "@git-diff-view/core";
 import type { CustomLanguage } from "@/lib/settings/api";

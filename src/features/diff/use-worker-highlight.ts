@@ -95,8 +95,8 @@ interface WorkerInputs {
   filePath: string;
   lang: string;
   text: string;
-  /** The cut lines' rests as the worker gets them: long runs shortened, empty
-   *  when they are left out. */
+  /** The cut lines' heads and rests as the worker gets them: long runs shortened,
+   *  empty when they are left out. */
   rests: string;
   oldText: string;
   newText: string;
@@ -116,7 +116,7 @@ export function useWorkerHighlight(
   const { filePath, lang, text } = args;
   // The size ceiling is enforced here, once, folded into engagement.
   const engaged = args.enabled && !!lang && text.length <= WORKER_MAX_CHARS;
-  // Rests that would pass it stay behind, and the text goes alone.
+  // Heads and rests that would pass it stay behind, and the text goes alone.
   const restsFit = text.length + restsLength(args.cutLines) <= WORKER_MAX_CHARS;
   const cutLines = restsFit ? args.cutLines : NO_CUT_LINES;
   const rests = restsText(cutLines);

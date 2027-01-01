@@ -3,7 +3,7 @@ import type {
   DiffFile,
   DiffFileHighlighter,
 } from "@git-diff-view/core";
-import type { CutLine } from "./cap-diff.ts";
+import { type CutLine, isCutShort } from "./cap-diff.ts";
 
 // No engine is imported here, since the highlight worker loads this too.
 
@@ -13,18 +13,34 @@ interface Range {
   length: number;
 }
 
-/** `raw`, one side's text, with each cut line's rest behind what was kept of it,
- *  and where those rests are; null when it has none or one can't be placed. */
+/** `raw`, one side's text, with each cut line's head and rest around what was
+ *  kept of it, and where those are; null when it has none or one can't be placed. */
 function withRests(
   raw: string,
   cutLines: readonly CutLine[],
 ): { text: string; rests: Range[] } | null {
-  const wanted = cutLines.filter(({ rest }) => rest !== "").length;
+  const wanted = cutLines.filter(isCutShort).length;
   if (wanted === 0) return null;
   const shortest = Math.min(...cutLines.map(({ kept }) => kept.length));
+  /** The cut lines by their drawn text, each text's first one last. */
+  const places = new Map<string, number[]>();
+  for (let i = cutLines.length - 1; i >= 0; i--) {
+    const { kept } = cutLines[i];
+    const same = places.get(kept);
+    if (same) same.push(i);
+    else places.set(kept, [i]);
+  }
   const rests: Range[] = [];
   let text = "";
   let copied = 0;
+  const putIn = (cut: string, at: number) => {
+    if (cut === "") return;
+    text += raw.slice(copied, at);
+    copied = at;
+    rests.push({ at: text.length, length: cut.length });
+    text += cut;
+  };
+  let placed = 0;
   let next = 0;
   // By its line breaks, never split: a hunk deep in a file has a blank line here
   // for each line before it.
@@ -32,27 +48,21 @@ function withRests(
     const lf = raw.indexOf("\n", start);
     const end = lf === -1 ? raw.length : lf;
     if (end - start >= shortest) {
-      const line = raw.slice(start, end);
       // In order, past any that the library doesn't draw as code.
-      const match = cutLines.findIndex(
-        ({ kept }, i) => i >= next && kept === line,
-      );
-      if (match !== -1) {
+      const same = places.get(raw.slice(start, end));
+      let match = same?.pop();
+      while (match !== undefined && match < next) match = same?.pop();
+      if (match !== undefined) {
         next = match + 1;
-        const { rest } = cutLines[match];
-        if (rest !== "") {
-          text += raw.slice(copied, end);
-          copied = end;
-          rests.push({ at: text.length, length: rest.length });
-          text += rest;
-        }
+        const { head, rest } = cutLines[match];
+        putIn(head, start);
+        putIn(rest, end);
+        if (isCutShort(cutLines[match])) placed++;
       }
     }
     start = end + 1;
   }
-  return rests.length === wanted
-    ? { text: text + raw.slice(copied), rests }
-    : null;
+  return placed === wanted ? { text: text + raw.slice(copied), rests } : null;
 }
 
 /** `ast` without the text in `ranges`, which are in ascending order, nor the
@@ -99,24 +109,24 @@ function takeOut(
 
 /**
  * `inner`, coloring `file`'s two texts as if the diff had cut no line short: each
- * cut line is read with its rest, whose colors are then taken out again. Without
- * the rest, a string or a comment that lost its end would run on into the lines
+ * cut line is read with its head and rest, whose colors are then taken out again.
+ * Without them, a string or a comment that lost its end would run on into the lines
  * after it. Call it after `initRaw`, which builds the two texts.
  *
  * An engine whose tree doesn't hold exactly the text it was given colors the drawn
  * text, as without this. All else is `inner`'s own, its name too, by which the
  * library tells whether a text it keeps is colored already: on a thread with the
- * library's cache, `file` needs a `uuid` that holds the rests.
+ * library's cache, `file` needs a `uuid` that holds both.
  */
 export function withLineRests(
   inner: DiffFileHighlighter,
   file: Pick<DiffFile, "_oldFileContent" | "_newFileContent">,
   cutLines: readonly CutLine[],
 ): DiffFileHighlighter {
-  if (!cutLines.some(({ rest }) => rest !== "")) return inner;
-  // Old and new can keep the same start of a line and differ in its rest. Where
-  // that leaves two equal texts, nothing tells which side is asked for, so both
-  // are colored as drawn unless their rests agree.
+  if (!cutLines.some(isCutShort)) return inner;
+  // Old and new can draw the same text of two lines that differ. Where that leaves
+  // two equal texts, nothing tells which side is asked for, so both are colored as
+  // drawn unless their whole texts agree.
   const sideOf = (raw: string, marker: string) =>
     withRests(
       raw,

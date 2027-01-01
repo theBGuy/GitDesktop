@@ -241,16 +241,18 @@ test("shortenLongLines cuts each long line and keeps the line count", () => {
   assert.deepEqual(shortenLongLines(`+ab\n+abcd\n+ab${emoji}\n`, 4), {
     text: "+ab\n+abc\n+ab\n",
     shortened: 2,
+    nearChange: 0,
     cutLines: [
       // Not cut, but it reads like the line the emoji was cut off.
-      { marker: "+", kept: "ab", rest: "" },
-      { marker: "+", kept: "abc", rest: "d" },
-      { marker: "+", kept: "ab", rest: emoji },
+      { marker: "+", head: "", kept: "ab", rest: "" },
+      { marker: "+", head: "", kept: "abc", rest: "d" },
+      { marker: "+", head: "", kept: "ab", rest: emoji },
     ],
   });
   assert.deepEqual(shortenLongLines("+ab\n", 4), {
     text: "+ab\n",
     shortened: 0,
+    nearChange: 0,
     cutLines: [],
   });
 });
@@ -259,14 +261,15 @@ test("a cut line keeps its marker, its drawn text and its rest", () => {
   const cap = DIFF_MAX_LINE_CHARS;
   const long = "ab, ".repeat(1500);
   const { text, cutLines } = shortenLongLines(
-    ["@@ -1,2 +1,2 @@", `-${long}`, `+${long}x`, ` ${long}y`, " z"].join("\n"),
+    ["@@ -1,2 +1,2 @@", `+${long}`, `-${long}x`, ` ${long}y`, " z"].join("\n"),
     cap,
   );
   assert.deepEqual(
     cutLines.map(({ marker }) => marker),
-    ["-", "+", " "],
+    ["+", "-", " "],
   );
-  cutLines.forEach(({ marker, kept, rest }, i) => {
+  cutLines.forEach(({ marker, head, kept, rest }, i) => {
+    assert.equal(head, "");
     assert.ok(text.split("\n")[i + 1] === marker + kept);
     assert.ok(kept + rest === long + ["", "x", "y"][i]);
   });
@@ -274,6 +277,239 @@ test("a cut line keeps its marker, its drawn text and its rest", () => {
   assert.ok(restsText(cutLines) === `${rest}\n${rest}x\n${rest}y`);
   assert.equal(restsLength(cutLines), 3 * rest.length + 2);
   assert.equal(restsLength([]), 0);
+});
+
+/** As long as a line is drawn, and the same in every line below. */
+const SAME = "ab, ".repeat(1000).slice(0, DIFF_MAX_LINE_CHARS - 1);
+
+/** What is drawn of `lines` in one hunk, and the rest of the answer. */
+const shorten = (...lines) => {
+  const short = shortenLongLines(
+    ["@@ -1,9 +1,9 @@", ...lines].join("\n"),
+    DIFF_MAX_LINE_CHARS,
+  );
+  const drawn = short.text.split("\n").slice(1);
+  assert.equal(drawn.length, lines.length);
+  return { ...short, drawn };
+};
+
+/** `line` from 200 characters before `at` on, both without the marker. */
+const near = (line, at) =>
+  line[0] + line.slice(at - 199, at - 199 + DIFF_MAX_LINE_CHARS - 1);
+
+test("a pair that differs past the cut is drawn from near its change", () => {
+  const middle = "c; ".repeat(2000);
+  const end = "d. ".repeat(3000);
+  const lines = [
+    `-${SAME}${middle}old${end}`,
+    `+${SAME}${middle}new${end}`,
+    " z",
+  ];
+  const at = SAME.length + middle.length;
+  const { drawn, shortened, nearChange, cutLines } = shorten(...lines);
+  assert.deepEqual([shortened, nearChange], [2, 2]);
+  assert.ok(drawn[0] === near(lines[0], at));
+  assert.ok(drawn[1] === near(lines[1], at));
+  assert.ok(drawn[0].length === DIFF_MAX_LINE_CHARS && drawn[2] === " z");
+  assert.ok(drawn[0].slice(201, 204) === "old");
+  // What an engine reads beside the drawn text.
+  const left = (i) => lines[i].length - drawn[i].length;
+  assert.equal(restsLength(cutLines), left(0) + left(1));
+  cutLines.forEach(({ marker, head, kept, rest }, i) => {
+    assert.ok(marker + kept === drawn[i]);
+    assert.ok(marker + head + kept + rest === lines[i]);
+  });
+});
+
+test("the place of the difference decides whether a pair moves", () => {
+  const long = "e".repeat(300);
+  // The last character that is drawn anyway.
+  const before = shorten(
+    `-${SAME.slice(0, -1)}1${long}`,
+    `+${SAME.slice(0, -1)}2${long}`,
+  );
+  assert.equal(before.nearChange, 0);
+  assert.ok(before.drawn[0].endsWith("1") && before.drawn[1].endsWith("2"));
+  // The first one that isn't, and a later one.
+  for (const gap of ["", "f", long]) {
+    const lines = [`-${SAME}${gap}1${long}`, `+${SAME}${gap}2${long}`];
+    const at = SAME.length + gap.length;
+    const { drawn, nearChange } = shorten(...lines);
+    assert.equal(nearChange, 2);
+    assert.ok(drawn.every((line, i) => line === near(lines[i], at)));
+    assert.deepEqual(
+      drawn.map((line) => line[201]),
+      ["1", "2"],
+    );
+  }
+});
+
+test("where one line ends and the other goes on is a difference", () => {
+  const lead = SAME.slice(-200);
+  // The shorter one is exactly as long as what is drawn of it, and is cut too.
+  const grown = shorten(`-${SAME}`, `+${SAME}xy`);
+  assert.deepEqual(grown.drawn, [`-${lead}`, `+${lead}xy`]);
+  assert.deepEqual([grown.shortened, grown.nearChange], [2, 2]);
+  // The same the other way round, and with both of them longer.
+  assert.deepEqual(shorten(`-${SAME}xy`, `+${SAME}x`).drawn, [
+    `-${SAME.slice(-199)}xy`,
+    `+${SAME.slice(-199)}x`,
+  ]);
+  // Only a carriage return more.
+  assert.deepEqual(shorten(`-${SAME}x`, `+${SAME}x\r`).drawn, [
+    `-${SAME.slice(-199)}x`,
+    `+${SAME.slice(-199)}x\r`,
+  ]);
+  // Shorter than what is drawn of the other: today's cut shows that already.
+  assert.equal(shorten(`-${SAME.slice(1)}`, `+${SAME}xy`).nearChange, 0);
+});
+
+test("lines pair off in order, and only within their change block", () => {
+  const line = (marker, name) => `${marker}${SAME}, ${name}`;
+  const names = (lines) =>
+    shorten(...lines).drawn.map((text) =>
+      text.length === DIFF_MAX_LINE_CHARS ? "start" : text.slice(201),
+    );
+  const A = ["-", "a"];
+  const rows = [
+    // Two pairs with the same start.
+    [
+      [A, ["-", "b"], ["+", "c"], ["+", "d"]],
+      ["a", "b", "c", "d"],
+    ],
+    // Unequal blocks: what has no partner is cut at its end.
+    [
+      [A, ["-", "b"], ["+", "c"]],
+      ["a", "start", "c"],
+    ],
+    [
+      [A, ["+", "b"], ["+", "c"]],
+      ["a", "b", "start"],
+    ],
+    // Equal lines have no change to show, and take no other line's partner.
+    [
+      [A, ["+", "a"]],
+      ["start", "start"],
+    ],
+    [
+      [A, ["-", "b"], ["+", "a"], ["+", "c"]],
+      ["start", "b", "start", "c"],
+    ],
+  ];
+  for (const [lines, want] of rows)
+    assert.deepEqual(names(lines.map(([m, n]) => line(m, n))), want);
+  const [removed, added] = [line("-", "a"), line("+", "b")];
+  const moved = (...lines) => shorten(...lines).nearChange;
+  const noNewline = `${String.fromCharCode(92)} No newline at end of file`;
+  assert.equal(moved(removed, "-x", "+y", added), 2);
+  assert.equal(moved(removed, noNewline, added, noNewline), 2);
+  for (const between of [" z", "", "@@ -20,1 +20,1 @@"])
+    assert.equal(moved(removed, between, added), 0);
+  assert.equal(moved(added, removed), 0);
+  assert.equal(moved(removed, "+y", "-x", added), 0);
+  // The same line, its newline gone.
+  assert.equal(moved(removed, `+${removed.slice(1)}`, noNewline), 0);
+});
+
+test("a line whose partner the cap hides is cut at its end", () => {
+  const hunk = ["@@ -1,2 +1,2 @@", "-a", `-${SAME}1`, "+b", `+${SAME}2`];
+  const shown = (maxLines) =>
+    shortenLongLines(
+      capDiffText(hunk.join("\n"), maxLines).text,
+      DIFF_MAX_LINE_CHARS,
+    );
+  assert.equal(shown(5).nearChange, 2);
+  const { text, shortened, nearChange } = shown(4);
+  assert.deepEqual([shortened, nearChange], [1, 0]);
+  assert.ok(text.split("\n")[2] === `-${SAME}`);
+});
+
+test("a cut near a change never leaves half an emoji", () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  const lines = (lead, tail) => [
+    `-${SAME}${lead}1${tail}`,
+    `+${SAME}${lead}2${tail}`,
+  ];
+  // 200 characters before the change is the second half of one: it stays whole.
+  const start = shorten(...lines(`${emoji}${"g".repeat(199)}`, "h"));
+  assert.deepEqual(start.drawn, [
+    `-${emoji}${"g".repeat(199)}1h`,
+    `+${emoji}${"g".repeat(199)}2h`,
+  ]);
+  // One unit later, and it is left out whole.
+  const after = shorten(...lines(`${emoji}${"g".repeat(200)}`, "h"));
+  assert.ok(after.drawn[0] === `-${"g".repeat(200)}1h`);
+  // Across the other end.
+  const fill = "h".repeat(DIFF_MAX_LINE_CHARS - 1 - 201 - 1);
+  const end = shorten(...lines("g".repeat(200), `${fill}${emoji}i`));
+  assert.ok(end.drawn[0] === `-${"g".repeat(200)}1${fill}`);
+  assert.equal(end.cutLines[0].rest, `${emoji}i`);
+  // The change can be in an emoji's second half.
+  const other = String.fromCodePoint(0x1f601);
+  const inside = shorten(`-${SAME}${emoji}`, `+${SAME}${other}`);
+  for (const [i, last] of [emoji, other].entries())
+    assert.ok(inside.drawn[i].endsWith(last) && inside.drawn[i].isWellFormed());
+});
+
+test("an uncut line that reads like one drawn from near its change is listed", () => {
+  const lead = SAME.slice(-200);
+  const { cutLines, shortened } = shorten(
+    ` ${lead}x`,
+    `+${lead}y`,
+    " z",
+    `-${SAME}x`,
+    `+${SAME}y`,
+    `-${lead}x`,
+  );
+  assert.equal(shortened, 2);
+  assert.deepEqual(
+    cutLines.map(({ marker, head, kept }) => [marker, head !== "", kept]),
+    [
+      [" ", false, `${lead}x`],
+      ["+", false, `${lead}y`],
+      ["-", true, `${lead}x`],
+      ["+", true, `${lead}y`],
+      ["-", false, `${lead}x`],
+    ],
+  );
+});
+
+test("the lines in front of the first hunk are cut, and never listed", () => {
+  const long = `${SAME}x`;
+  const { text, shortened, cutLines } = shortenLongLines(
+    [`--- ${long}`, "+++ b/x", "@@ -1,1 +1,1 @@", `+${long}`].join("\n"),
+    DIFF_MAX_LINE_CHARS,
+  );
+  assert.equal(shortened, 2);
+  assert.ok(text.startsWith(`--- ${SAME.slice(0, -3)}\n`));
+  assert.deepEqual(
+    cutLines.map(({ marker, rest }) => [marker, rest]),
+    [["+", "x"]],
+  );
+});
+
+test("the text of the rests tells two diffs with the same drawn lines apart", () => {
+  const same = (one, two) => {
+    const [a, b] = [shorten(...one), shorten(...two)];
+    assert.ok(a.text === b.text && a.nearChange === b.nearChange);
+    return restsText(a.cutLines) === restsText(b.cutLines);
+  };
+  const pair = (start, [before, after]) => [
+    `-${start}${before}`,
+    `+${start}${after}`,
+  ];
+  assert.equal(same(pair(SAME, "xy"), pair(SAME, "xy")), true);
+  // Only what is left out in front of the change differs.
+  assert.equal(same(pair(SAME, "xy"), pair(`/* ${SAME}`, "xy")), false);
+  // The same head, on one pair or on the other.
+  const short = SAME.slice(-200);
+  assert.equal(
+    same(
+      [...pair(SAME, "xy"), " z", ...pair(short, "vw")],
+      [...pair(short, "xy"), " z", ...pair(SAME, "vw")],
+    ),
+    false,
+  );
 });
 
 /** The rest of a line that goes on with `tail` past the cut. */
@@ -442,6 +678,114 @@ test("a text gets all of its rests or none", () => {
   const four = new Array(4).fill(limit);
   assert.deepEqual(restsOf(...four), four);
   assert.deepEqual(restsOf(...four, 1), []);
+});
+
+test("a pair's heads count toward the limits of the rests", () => {
+  const filler = "a,".repeat(40_000);
+  /** A pair's list, with `head` characters in front of what is drawn of it and
+   *  `behind` after its change. */
+  const pair = (head, behind) => {
+    const lines = ["1", "2"].map(
+      (n) => filler.slice(0, head + 200) + n + filler.slice(0, behind),
+    );
+    const { cutLines, nearChange } = shorten(`-${lines[0]}`, `+${lines[1]}`);
+    assert.equal(nearChange, 2);
+    return cutLines.map(({ head, rest }) => [head.length, rest.length]);
+  };
+  // What is drawn to the cap, the marker in it, leaves 16,000 for both.
+  const shown = DIFF_MAX_LINE_CHARS - 1 - 201;
+  assert.deepEqual(pair(10_000, shown + 6000), [
+    [10_000, 6000],
+    [10_000, 6000],
+  ]);
+  assert.deepEqual(pair(10_000, shown + 6001), []);
+  // A line drawn to its end leaves what that doesn't take: 20,000 in all.
+  const most = DIFF_MEGA_LINE_CHARS - 1 - 201;
+  assert.deepEqual(pair(most, 0), [
+    [most, 0],
+    [most, 0],
+  ]);
+  assert.deepEqual(pair(most + 1, 0), []);
+  // The same beside an emoji at the cut, which leaves one character undrawn.
+  const emoji = String.fromCodePoint(0x1f600);
+  const beside = (rest) => {
+    const before = filler.slice(0, 10_200);
+    const behind = `${filler.slice(0, shown - 1)}${emoji}${filler.slice(0, rest - 2)}`;
+    const lines = [`-${before}1${behind}`, `+${before}2${behind}`];
+    const { drawn, cutLines } = shorten(...lines);
+    assert.equal(drawn[0].length, DIFF_MAX_LINE_CHARS - 1);
+    return [lines[0].length, cutLines.length];
+  };
+  assert.deepEqual(beside(6001), [DIFF_MEGA_LINE_CHARS, 2]);
+  assert.deepEqual(beside(6002), [DIFF_MEGA_LINE_CHARS + 1, 0]);
+});
+
+test("a line with a head counts toward the 64,000 as if cut at its end", () => {
+  const filler = "a,".repeat(40_000);
+  /** Pairs that change at their end, each with `rests` characters past the cut. */
+  const listed = (rests, end = "") => {
+    const lines = rests.flatMap((rest, i) => {
+      const same = filler.slice(0, DIFF_MAX_LINE_CHARS - 2 + rest);
+      const last = i === 0 ? end : "";
+      return [`-${same}1`, `+${same}2${last}`, " z"];
+    });
+    const { nearChange, cutLines } = shorten(...lines);
+    assert.equal(nearChange, 2 * rests.length);
+    return cutLines.length;
+  };
+  // Twice 32,000, and one character more.
+  assert.equal(listed([10_667, 10_667, 10_666]), 6);
+  assert.equal(listed([10_667, 10_667, 10_666], "3"), 0);
+  // Image data past the cut, with the change inside: all in front of the data is
+  // read, and only the shortened data counts.
+  const plain = "1, ".repeat(1333);
+  const rows = Array.from({ length: 8 }, (_, i) => {
+    const row = (mark) =>
+      `${plain}"${"Q7".repeat(3000)}${mark}${"Q7".repeat(3000)}", ${i}`;
+    return [`-${row("-")}`, `+${row("+")}`, " z"];
+  });
+  const { nearChange, cutLines } = shorten(...rows.flat());
+  assert.deepEqual([nearChange, cutLines.length], [16, 16]);
+  assert.ok(restsLength(cutLines) > 64_000);
+});
+
+test("rows that swap places are cut at their ends where that shows the swap", () => {
+  // Two starts, and one ending that is longer than what is drawn near a change.
+  const [P, Q] = ["p, ", "q, "].map(
+    (start) => start.repeat(1500) + "ab, ".repeat(60),
+  );
+  const near = (...lines) => shorten(...lines).nearChange;
+  const swap = [`-${P}1`, `-${Q}2`, `+${Q}1`, `+${P}2`];
+  const { drawn, nearChange } = shorten(...swap);
+  assert.equal(nearChange, 0);
+  assert.deepEqual(
+    drawn.map((line) => line[1]),
+    ["p", "q", "q", "p"],
+  );
+  // Another line beside it changes nothing.
+  assert.equal(near(...swap, "+x"), 0);
+  // Values that swap, in rows that stay, are a change near the end.
+  assert.equal(near(`-${P}0`, `-${Q}1`, `+${P}1`, `+${Q}0`), 4);
+  // Each block is judged alone.
+  assert.equal(near(...swap, " z", `-${P}1`, `+${P}2`), 2);
+  assert.equal(near(`-${P}1`, `+${P}2`, " z", ...swap), 2);
+  // A short row that reads like the other one's end, which alone is drawn.
+  const end = P.slice(-200);
+  const short = [`-${P}1`, `-${end}2`, `+${end}1`, `+${P}2`];
+  assert.equal(near(...short), 0);
+  // Nor does a blank line that one side has more.
+  for (const blank of ["+", "-", "+\r", "+  "])
+    assert.equal(near(...short.slice(0, 2), blank, ...short.slice(2)), 0);
+  // Added alone, it has no counterpart, and nothing swaps.
+  assert.equal(near(`-${P}1`, `+${end}1`, `+${P}2`), 2);
+  // A pair that is blank where it is drawn is still a pair.
+  const blanks = (text, count) => text + " ".repeat(count);
+  for (const [was, now] of [
+    [blanks(P, 250), `${blanks(P, 250)}\r`],
+    [blanks(P, 250), `${blanks(P, 249)}\t`],
+    [blanks("let a = 1;", 5000), blanks("let a = 1;", 5100)],
+  ])
+    assert.equal(near(`-${was}`, `+${now}`), 2);
 });
 
 test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {
