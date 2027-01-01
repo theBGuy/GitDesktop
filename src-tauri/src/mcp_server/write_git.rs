@@ -359,7 +359,8 @@ fn default_true() -> bool {
 /// matches its glob-siblings — silently, with no way to tell from the result.
 /// `:(literal)` still recurses directories, so only a deliberate glob needs
 /// `literal: false`. Getting that wrong fails loudly for stage/unstage
-/// ("did not match any files", measured exit 128) — but NOT for `stash_push`:
+/// ("did not match any files", measured exit 128), unless the list also names a
+/// folder above the glob, which then goes ahead — but NOT for `stash_push`:
 /// `git stash push` with a matched-nothing pathspec no-ops at exit 0
 /// ("No local changes to save", measured), so `git_stash_paths_core` reports
 /// whether an entry was created and the tool answers "nothing was stashed"
