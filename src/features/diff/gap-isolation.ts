@@ -49,6 +49,47 @@ function astTextLength(node: DiffAST | DiffAST["children"][number]): number {
     : 0;
 }
 
+/** Deepest level an element keeps in a tokenizer's tree. The library walks the
+ *  tree with one call per level, and nesting that hostile code can choose would
+ *  overflow its stack; no real source comes near it (the deepest in this
+ *  repository is 11). */
+export const MAX_NESTING = 100;
+
+/** The text under `nodes`, without recursion. */
+function textOf(nodes: DiffAST["children"]): string {
+  let text = "";
+  const pending = nodes.toReversed();
+  for (let node = pending.pop(); node; node = pending.pop()) {
+    if (node.type === "text") text += node.value;
+    else if ("children" in node)
+      for (let i = node.children.length - 1; i >= 0; i--)
+        pending.push(node.children[i]);
+  }
+  return text;
+}
+
+/**
+ * Dissolves, in place, every element deeper than {@link MAX_NESTING} into its
+ * text, which takes the color of the element at the limit. Without recursion,
+ * since the tree can be deeper than the stack.
+ */
+export function limitNesting(ast: DiffAST): DiffAST {
+  let level: DiffAST["children"][] = [ast.children];
+  for (let depth = 1; level.length > 0; depth++) {
+    const deeper: DiffAST["children"][] = [];
+    for (const nodes of level) {
+      for (const node of nodes) {
+        if (!("children" in node)) continue;
+        if (depth < MAX_NESTING) deeper.push(node.children);
+        else if (node.children.some((child) => child.type !== "text"))
+          node.children = [{ type: "text", value: textOf(node.children) }];
+      }
+    }
+    level = deeper;
+  }
+  return ast;
+}
+
 /**
  * Tokenize each run of non-blank lines separately and merge the ASTs; `lines`
  * must be `raw.split("\n")`. Null means the merge lost text and the caller
@@ -102,15 +143,17 @@ export function mergeSegments(
 
 /**
  * Tokenize `raw` segment by segment when it looks hunk-reconstructed; a
- * sub-threshold buffer takes the unchanged single `tokenize(raw)` path.
+ * sub-threshold buffer takes the unchanged single `tokenize(raw)` path. Every
+ * tree `tokenize` gives goes through {@link limitNesting}.
  */
 export function gapIsolatedAst(
   raw: string,
   tokenize: (segment: string) => DiffAST,
 ): DiffAST {
   const lines = raw.split("\n");
-  if (!isHoley(lines)) return tokenize(raw);
-  return mergeSegments(raw, lines, tokenize) ?? tokenize(raw);
+  const limited = (segment: string) => limitNesting(tokenize(segment));
+  if (!isHoley(lines)) return limited(raw);
+  return mergeSegments(raw, lines, limited) ?? limited(raw);
 }
 
 type SyntaxFile = Record<number, SyntaxLine>;

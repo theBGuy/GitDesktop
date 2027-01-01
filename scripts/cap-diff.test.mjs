@@ -9,10 +9,13 @@ import { test } from "node:test";
 import {
   capDiffText,
   DIFF_LINE_CAP,
+  DIFF_MAX_LINE_CHARS,
+  DIFF_MEGA_LINE_CHARS,
   HIGHLIGHT_MAX_LINES,
   hasLineLongerThan,
   highlightCostLength,
   realLineCount,
+  restsText,
   STAGING_DIFF_LINE_CAP,
   shortenLine,
   shortenLongLines,
@@ -237,11 +240,117 @@ test("shortenLongLines cuts each long line and keeps the line count", () => {
   assert.deepEqual(shortenLongLines(`+ab\n+abcd\n+ab${emoji}\n`, 4), {
     text: "+ab\n+abc\n+ab\n",
     shortened: 2,
+    cutLines: [
+      // Not cut, but it reads like the line the emoji was cut off.
+      { marker: "+", kept: "ab", rest: "" },
+      { marker: "+", kept: "abc", rest: "d" },
+      { marker: "+", kept: "ab", rest: emoji },
+    ],
   });
   assert.deepEqual(shortenLongLines("+ab\n", 4), {
     text: "+ab\n",
     shortened: 0,
+    cutLines: [],
   });
+});
+
+test("a cut line keeps its marker, its drawn text and its rest", () => {
+  const cap = DIFF_MAX_LINE_CHARS;
+  const long = "ab, ".repeat(1500);
+  const { text, cutLines } = shortenLongLines(
+    ["@@ -1,2 +1,2 @@", `-${long}`, `+${long}x`, ` ${long}y`, " z"].join("\n"),
+    cap,
+  );
+  assert.deepEqual(
+    cutLines.map(({ marker }) => marker),
+    ["-", "+", " "],
+  );
+  cutLines.forEach(({ marker, kept, rest }, i) => {
+    assert.ok(text.split("\n")[i + 1] === marker + kept);
+    assert.ok(kept + rest === long + ["", "x", "y"][i]);
+  });
+  const rest = long.slice(cap - 1);
+  assert.ok(restsText(cutLines) === `${rest}\n${rest}x\n${rest}y`);
+});
+
+/** The rest of a line that goes on with `tail` past the cut. */
+const restOf = (tail) => {
+  const head = "-".repeat(DIFF_MAX_LINE_CHARS - 1);
+  const { text, cutLines } = shortenLongLines(
+    `+${head}${tail}`,
+    DIFF_MAX_LINE_CHARS,
+  );
+  assert.ok(text === `+${head}` && cutLines[0].kept === head);
+  return cutLines[0].rest;
+};
+
+test("a rest's long data and names keep their two ends", () => {
+  const a = "a".repeat(32);
+  const b = "b".repeat(32);
+  const c = "c".repeat(192);
+  // 256 characters stay, 257 don't.
+  assert.equal(restOf(`${a}${c}${b}`), `${a}${c}${b}`);
+  assert.equal(restOf(`${a}${c}c${b}`), `${a}0${b}`);
+  // An odd number of dropped marks that come in pairs stays odd.
+  for (const [dropped, middle] of [
+    [`+${c}-${c}`, "0"],
+    [`/${c}`, "0/0"],
+    [`/${c}/`, "0"],
+    [`/${c}/d+e/`, "0/0"],
+    [`_${c}`, "0_0"],
+    [`_${c}_`, "0"],
+    // Underscores in a row join a name too.
+    [`__${c}`, "0"],
+    [`_${c}__`, "0_0"],
+    [`${c}$`, "0$0"],
+    [`$${c}$`, "0"],
+    [`$${c}_d/e`, "0/0_0$0"],
+  ])
+    assert.equal(restOf(`${a}${dropped}${b}`), `${a}${middle}${b}`, dropped);
+  // Anything else between two words ends the run.
+  const half = "h".repeat(200);
+  for (const mark of ["//", "/*", "*/", "=", ".", "--", "++", '"', " ", " / "])
+    assert.equal(restOf(`${half}${mark}${half}`), `${half}${mark}${half}`);
+});
+
+test("a rest's bare words stay until their run is very long", () => {
+  const words = (length) => "class asm do ".repeat(200).slice(0, length - 1);
+  // The leading mark keeps the run apart from what is drawn.
+  assert.equal(restOf(`;${words(1000)}x`), `;${words(1000)}x`);
+  const long = `${words(1001)}x`;
+  assert.equal(
+    restOf(`;${long};`),
+    `;${long.slice(0, 32)}0${long.slice(-32)};`,
+  );
+  // A slash ends a run of words, and so does any other mark.
+  const two = `${words(600)}x/${words(600)}x`;
+  assert.equal(restOf(`;${two}`), `;${two}`);
+});
+
+test("the drawn text is never shortened", () => {
+  const word = "aB3+/x".repeat(2000);
+  const { text, cutLines } = shortenLongLines(`+${word}`, DIFF_MAX_LINE_CHARS);
+  assert.ok(text === `+${word.slice(0, DIFF_MAX_LINE_CHARS - 1)}`);
+  assert.ok(cutLines[0].kept === text.slice(1));
+});
+
+test("a text gets all of its rests or none", () => {
+  const cap = DIFF_MAX_LINE_CHARS;
+  const limit = DIFF_MEGA_LINE_CHARS - cap;
+  const restsOf = (...lengths) => {
+    const lines = lengths.map(
+      (n) => `+${"a,".repeat(20_000).slice(0, cap - 1 + n)}`,
+    );
+    const short = shortenLongLines(lines.join("\n"), cap);
+    assert.equal(short.shortened, lengths.length);
+    return short.cutLines.map(({ rest }) => rest.length);
+  };
+  assert.deepEqual(restsOf(limit, 1), [limit, 1]);
+  assert.deepEqual(restsOf(1, limit + 1, 1), []);
+  // 64,000 in all.
+  const four = new Array(4).fill(limit);
+  assert.deepEqual(restsOf(...four), four);
+  assert.deepEqual(restsOf(...four, 1), []);
 });
 
 test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {

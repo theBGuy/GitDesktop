@@ -36,6 +36,7 @@ it.each([
       filePath: `row.${lang}`,
       lang,
       hunkText: `--- a/row\n+++ b/row\n@@ -1,1 +1,1 @@\n-${line}\n+${line} // now\n`,
+      cutLines: [],
       content: { old, new: now },
       tmGrammar: null,
     };
@@ -56,6 +57,7 @@ const change = (old: string, now: string): HighlightWorkRequest => ({
   filePath: "row.tsx",
   lang: "tsx",
   hunkText: `--- a/row\n+++ b/row\n@@ -1,1 +1,1 @@\n-${old}+${now}`,
+  cutLines: [],
   content: { old, new: now },
   tmGrammar: null,
 });

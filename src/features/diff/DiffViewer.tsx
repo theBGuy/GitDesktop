@@ -101,6 +101,8 @@ import {
   DIFF_MAX_LINE_CHARS,
   DIFF_MEGA_LINE_CHARS,
   longestLineLength,
+  NO_CUT_LINES,
+  restsText,
   STAGING_DIFF_LINE_CAP,
   shortenLongLines,
   stagingContentMaxLines,
@@ -137,7 +139,7 @@ import {
   type WhitespaceFlip,
   whitespaceFlipHeld,
 } from "./diff-pane-slots";
-import { restingDiffMessage } from "./diff-resting-message";
+import { noBuildMessage, restingDiffMessage } from "./diff-resting-message";
 import {
   collapseAllContext,
   diffRendersRows,
@@ -2348,7 +2350,7 @@ function StagingDiffView({
     const cutHunk = hidden > 0 && capped?.cutHunk === true;
     const short =
       longest <= DIFF_MAX_LINE_CHARS
-        ? { text: cappedText, shortened: 0 }
+        ? { text: cappedText, shortened: 0, cutLines: NO_CUT_LINES }
         : shortenLongLines(cappedText, DIFF_MAX_LINE_CHARS);
     return {
       text: deferredText,
@@ -2359,6 +2361,7 @@ function StagingDiffView({
           : deferredHunks,
       longestLine: longest,
       displayText: short.text,
+      cutLines: short.cutLines,
       shortened: short.shortened,
       hidden,
       wholeHunks,
@@ -2398,10 +2401,22 @@ function StagingDiffView({
     hunks: viewHunks,
     displayHunks,
     displayText,
+    cutLines: shownCutLines,
     shortened,
     hidden,
     wholeHunks,
   } = useRetained(live, !holdingBuild);
+  // The same list through a change of the diff that leaves the drawn text and the
+  // rests alone, so that one never rebuilds the rows.
+  const [drawnCut, setDrawnCut] = useState({
+    text: displayText,
+    lines: shownCutLines,
+  });
+  const sameCut =
+    drawnCut.text === displayText &&
+    restsText(drawnCut.lines) === restsText(shownCutLines);
+  const cutLines = sameCut ? drawnCut.lines : shownCutLines;
+  if (!sameCut) setDrawnCut({ text: displayText, lines: shownCutLines });
   // The buttons hold until the display has caught up with the text the parent
   // released them for, not only until that text arrives.
   const trailing = shownText !== diffText;
@@ -2556,6 +2571,7 @@ function StagingDiffView({
   const { holdForGrammar, grammarState, workerHighlighter } = useShikiRouting({
     filePath: deferredPath,
     text: displayText,
+    cutLines,
     content: content ?? null,
     contentPending: holdingBuild,
     syntaxMap,
@@ -2578,6 +2594,7 @@ function StagingDiffView({
       { syntaxMap, customLanguages },
       content ?? undefined,
       themeRef,
+      cutLines,
     );
     // Rows prebuilt for both layouts, as the library's own mount effect builds
     // them: its view remounts on every rebuild, and rows built only in that
@@ -2590,6 +2607,7 @@ function StagingDiffView({
   }, [
     deferredPath,
     displayText,
+    cutLines,
     live.displayText,
     syntaxMap,
     customLanguages,
@@ -3198,7 +3216,8 @@ function StagingDiffView({
   // so loading never reads as "No changes to show"; the effects above guard on
   // `!diffFile`, so they no-op while blank and re-bind on the single build.
   if (holdForGrammar || holdBlank) return null;
-  if (!diffFile) return <DiffPlaceholder message="No changes to show" />;
+  if (!diffFile)
+    return <DiffPlaceholder message={noBuildMessage(displayText)} />;
   // A line-1 hunk has nothing above it to host its buttons — the pane-top bar
   // instead, labeled with the hunk's own header even when the cap cut it short
   // (then without buttons). Predicted from the hunk so it paints with the first

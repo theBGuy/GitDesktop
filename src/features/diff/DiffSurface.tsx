@@ -96,6 +96,7 @@ import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import { BinaryFileSummary } from "./BinaryFileSummary";
 import {
+  type CutLine,
   capDiffText,
   DIFF_LINE_CAP,
   DIFF_MAX_LINE_CHARS,
@@ -104,7 +105,9 @@ import {
   hasLineLongerThan,
   highlightCostLength,
   longestLineLength,
+  NO_CUT_LINES,
   realLineCount,
+  restsText,
   shortenLongLines,
 } from "./cap-diff";
 import { DiffErrorBoundary } from "./DiffErrorBoundary";
@@ -118,6 +121,7 @@ import {
   useReportPaneSettled,
 } from "./diff-pane-hold";
 import { HOLD_BOUND_MS } from "./diff-pane-slots";
+import { noBuildMessage } from "./diff-resting-message";
 import { usePaintedPublish } from "./file-slot";
 import { base64Bytes } from "./forge-whitespace";
 import type { Assert, IsData } from "./held-data";
@@ -180,6 +184,7 @@ import {
 import { installPatchedJsGrammars } from "./hljs-ts-no-jsx";
 import { hunksMatchContent } from "./hunk-match";
 import { ImageDiff, ImagePanes, type ImageRevs, imageMime } from "./ImageDiff";
+import { withLineRests } from "./line-rests";
 import {
   canPreviewMarkdown,
   type MarkdownDiffView,
@@ -788,11 +793,16 @@ installHljsGapIsolation();
 // still wins.
 installPatchedJsGrammars(highlighter.getHighlighterEngine());
 
+/** Stands between the parts of a cache key. Half of a surrogate pair is in no
+ *  text the app reads, so no other key or text can equal one that holds it. */
+const KEY_SEPARATOR = String.fromCharCode(0xd800);
+
 /**
  * Build a parsed `DiffFile` from unified-diff text, with syntax highlighting
  * when the file is small enough for the renderer to bother. Returns null for
- * empty/unparseable input. Exposed so callers that need the instance (e.g. the
- * line-selection manager) can build it directly.
+ * blank text and for a build that failed, which `noBuildMessage` tells apart.
+ * Exposed so callers that need the instance (e.g. the line-selection manager)
+ * can build it directly.
  */
 export function createDiffFile(
   filePath: string,
@@ -803,6 +813,8 @@ export function createDiffFile(
   // and switches to collapsible full-file context instead of a bare hunk.
   content?: { old: string | null; new: string | null },
   theme?: { readonly current: "light" | "dark" },
+  // The lines `shortenLongLines` cut in `text`, whose rests are colored along.
+  cutLines: readonly CutLine[] = [],
 ): DiffFile | null {
   if (!text.trim()) return null;
   try {
@@ -826,6 +838,18 @@ export function createDiffFile(
     // plain; the rebuild that picks it up rides useShikiRouting's
     // `holdForGrammar` turning false.
     const useShiki = lang ? isShikiLang(lang) : false;
+    // Gate on the char budget for the engine this diff routes to (~8× apart —
+    // see the constants), counting both whole files in content mode since this
+    // pass tokenizes them.
+    const overBudget = (length: number) =>
+      overHighlightBudget(highlightCostLength(length, content), useShiki);
+    // The rests never change the route: what doesn't fit goes without them.
+    const rests = restsText(cutLines);
+    const withRests =
+      !!lang &&
+      cutLines.some(({ rest }) => rest !== "") &&
+      !overBudget(text.length + rests.length);
+    const hunkText = withBlankContextSpaces(text);
     const data = {
       oldFile: {
         fileName: filePath,
@@ -837,28 +861,42 @@ export function createDiffFile(
         fileLang: lang,
         content: content?.new ?? null,
       },
-      hunks: [withBlankContextSpaces(text)],
+      hunks: [hunkText],
     };
-    const file = DiffFile.createInstance(data);
+    // The library keeps each side's colors under its drawn text, which two diffs
+    // with different rests can share, so a build with rests gets a key of its own.
+    // The whole texts, never a hash: a kept entry's own text is what is drawn.
+    const file = withRests
+      ? new DiffFile(
+          filePath,
+          content?.old ?? "",
+          filePath,
+          content?.new ?? "",
+          data.hunks,
+          lang,
+          lang,
+          [hunkText, rests, content?.old ?? "", content?.new ?? ""].join(
+            KEY_SEPARATOR,
+          ),
+        )
+      : DiffFile.createInstance(data);
     // Read through a ref at build time: the view re-themes its clone on a
     // toggle, while a build dependency would rebuild and drop expanded context.
     if (theme) file.initTheme(theme.current);
     file.initRaw();
-    // Gate on the char budget for the engine this diff routes to (~8× apart —
-    // see the constants), counting both whole files in content mode since this
-    // pass tokenizes them. Line count only picks the hljs highlighter: the
-    // singleton's whole-buffer pass below the cap, the hunk-scoped one past it.
-    if (
-      lang &&
-      !overHighlightBudget(highlightCostLength(text.length, content), useShiki)
-    ) {
-      if (useShiki) {
-        file.initSyntax({ registerHighlighter: shikiDiffHighlighter() });
-      } else if (pastSyntaxCap(text)) {
-        file.initSyntax({ registerHighlighter: hunkScopedHljsHighlighter });
-      } else {
-        file.initSyntax();
-      }
+    // Line count only picks the hljs highlighter: the singleton's whole-buffer
+    // pass below the cap, the hunk-scoped one past it.
+    if (lang && !overBudget(text.length)) {
+      const engine = useShiki
+        ? shikiDiffHighlighter()
+        : pastSyntaxCap(text)
+          ? hunkScopedHljsHighlighter
+          : highlighter;
+      file.initSyntax({
+        registerHighlighter: withRests
+          ? withLineRests(engine, file, cutLines)
+          : engine,
+      });
     }
     return file;
   } catch {
@@ -1141,6 +1179,7 @@ export function useFileContent(
 export function useShikiRouting({
   filePath,
   text,
+  cutLines,
   content,
   contentPending,
   blocked = false,
@@ -1151,6 +1190,8 @@ export function useShikiRouting({
   filePath: string;
   /** The exact text that will be handed to createDiffFile (already capped/shortened). */
   text: string;
+  /** The lines cut in `text`, as createDiffFile gets them. */
+  cutLines: readonly CutLine[];
   /** Whole-file old/new content (content mode), or null. */
   content: { old: string; new: string } | null;
   /** Content-mode reads still settling — worker requests must wait on this. */
@@ -1250,6 +1291,7 @@ export function useShikiRouting({
     enabled: overBudget && useShikiWorker && !contentPending,
     filePath,
     text,
+    cutLines,
     lang: lang ?? null,
     content,
     tmGrammar,
@@ -1651,6 +1693,7 @@ type AnchorExtendData = Record<string, { data: AnchorRowData }>;
 interface DiffBuildInputs extends SyntaxPrefs {
   path: string;
   text: string;
+  cutLines: readonly CutLine[];
   content: { old: string; new: string } | null;
 }
 
@@ -1658,6 +1701,7 @@ function sameBuildInputs(a: DiffBuildInputs, b: DiffBuildInputs): boolean {
   return (
     a.path === b.path &&
     a.text === b.text &&
+    restsText(a.cutLines) === restsText(b.cutLines) &&
     a.syntaxMap === b.syntaxMap &&
     a.customLanguages === b.customLanguages &&
     (a.content === b.content ||
@@ -1693,6 +1737,7 @@ function useDiffBuild(
     inputs,
     inputs.content ?? undefined,
     theme,
+    inputs.cutLines,
   );
   // Rows prebuilt for both layouts, as the library's own mount effect builds
   // them: its view remounts on every rebuild (Show full diff among them), and
@@ -1885,10 +1930,11 @@ function RenderedDiff({
     deferredWhitespaceHidden,
   );
 
-  const { shown, hidden, shortened } = useMemo(() => {
+  const { shown, hidden, shortened, cutLines } = useMemo(() => {
     // On a blocked mega file we show a placeholder, not a diff — do no cap or
     // shorten work on the (potentially ~1MB single-line) text.
-    if (blocked) return { shown: "", hidden: 0, shortened: 0 };
+    if (blocked)
+      return { shown: "", hidden: 0, shortened: 0, cutLines: NO_CUT_LINES };
     // Content mode renders the full diff (the renderer collapses non-hunk
     // context into expandable gaps), so the cap doesn't apply there.
     const capped = content
@@ -1903,12 +1949,13 @@ function RenderedDiff({
     // shorten pass is safe and avoids a re-scan.
     const short =
       longestLine <= DIFF_MAX_LINE_CHARS
-        ? { text: capped.text, shortened: 0 }
+        ? { text: capped.text, shortened: 0, cutLines: NO_CUT_LINES }
         : shortenLongLines(capped.text, DIFF_MAX_LINE_CHARS);
     return {
       shown: short.text,
       hidden: capped.hidden,
       shortened: short.shortened,
+      cutLines: short.cutLines,
     };
   }, [deferredText, showFull, content, blocked, longestLine]);
   // What a build of the deferred text draws of it.
@@ -1933,6 +1980,7 @@ function RenderedDiff({
   const { holdForGrammar, workerHighlighter } = useShikiRouting({
     filePath: deferredPath,
     text: shown,
+    cutLines,
     content: content ?? null,
     contentPending: contentPending || contentHold,
     blocked,
@@ -1944,6 +1992,7 @@ function RenderedDiff({
     {
       path: deferredPath,
       text: shown,
+      cutLines,
       content: content ?? null,
       syntaxMap,
       customLanguages,
@@ -2646,7 +2695,7 @@ function RenderedDiff({
   // `holdForGrammar` is never true — the interim hljs paint isn't delayed for a
   // grammar only the worker needs.
   if (!waiting && (contentPending || holdForGrammar || holdBlank)) return null;
-  if (!diffFile) return <DiffPlaceholder message="No changes to show" />;
+  if (!diffFile) return <DiffPlaceholder message={noBuildMessage(shown)} />;
   return (
     // The Show full landing: a named group, so focus that lands here stays in
     // the diff (scroll keys keep reading it) and announces which diff it is.

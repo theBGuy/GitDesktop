@@ -38,6 +38,7 @@ import type {
   HighlightWorkResponse,
   WorkerAsts,
 } from "./highlight-worker-shared";
+import { withLineRests } from "./line-rests";
 import {
   ensureBuiltinShikiLang,
   ensureShikiGrammars,
@@ -109,11 +110,12 @@ export async function handle(
   // request's own char ceiling (WORKER_MAX_CHARS) bounds the patch, not the
   // padded texts the library builds from it.
   const inner = shikiDiffHighlighter();
+  const colored = withLineRests(inner, file, req.cutLines);
   const sides: HighlightAst[] = [];
   const capturing = {
     ...inner,
     getAST: (raw: string, fileName?: string, lang?: string) => {
-      const ast = inner.getAST(raw, fileName, lang);
+      const ast = colored.getAST(raw, fileName, lang);
       // An unchanged side (identical old/new content) tokenizes to the same AST,
       // so store it once.
       if (!sides.some((s) => s.raw === raw)) sides.push({ raw, ast });
