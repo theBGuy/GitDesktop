@@ -30,8 +30,8 @@ import type { LineJump } from "./FileRows";
 import {
   type FileState,
   FileStateBody,
-  MAX_DRAWN_LINES,
   stateWords,
+  useDrawnLineLimit,
 } from "./FileStates";
 import { FileTextPane } from "./FileTextPane";
 import { FileToolbar, type HeldReason, type SvgSide } from "./FileToolbar";
@@ -79,8 +79,25 @@ const NO_TEXT: Partial<
     reason: "This file is too large to show here.",
     inMenu: "too large",
   },
+  unreadable: {
+    reason: "This file can't be shown here.",
+    inMenu: "can't be read",
+  },
   absent: { reason: "There is no file at this path.", inMenu: "no file" },
 };
+
+/** What the toast says once the file is copied. Where both hold, the NUL is named: it can cost the
+ *  rest of the paste, and the note above the text tells of the characters. */
+function copiedWords({ text, lossy }: FileText): string {
+  switch (true) {
+    case text.includes("\0"):
+      return "File copied. Some programs stop pasting at its first NUL character.";
+    case lossy:
+      return "File copied. Some characters may be wrong.";
+    default:
+      return "File copied";
+  }
+}
 
 /** The text on screen, one object for as long as it reads the same: find's cache, the colors and
  *  the rows all hang on its lines. */
@@ -199,7 +216,8 @@ export function FileContents({
     }
   }
   const lineCount = drawn?.lines.length ?? 0;
-  const tooManyLines = lineCount > MAX_DRAWN_LINES;
+  const lineLimit = useDrawnLineLimit(lineCount);
+  const tooManyLines = lineCount > lineLimit;
   const drawsRows = drawn !== null && lineCount > 0 && !tooManyLines;
 
   // By hand, since the React Compiler leaves this component out (a `switch (true)` over
@@ -250,7 +268,7 @@ export function FileContents({
       case drawsRows:
         return null;
       case tooManyLines:
-        return { kind: "tooManyLines", lineCount };
+        return { kind: "tooManyLines", lineCount, limit: lineLimit };
       case drawn !== null || view.kind === "text" || view.kind === "lfsPointer":
         return { kind: "empty" };
       // Its root is an `svg`, and a NUL further on makes the rest no text.
@@ -304,26 +322,30 @@ export function FileContents({
   const about = versionNote?.about ?? null;
   const kind =
     state?.kind === "link" ? `link to ${state.target}` : (state?.kind ?? null);
+  const stated = words && spoken(words.title, words.detail);
   const [noted, setNoted] = useState<{
     side: SvgSide;
     about: string | null;
     lossyNote: string | null;
     kind: string | null;
+    /** A file that grows is read every few seconds: its new size only takes the old words away. */
+    stated: string | null;
   } | null>(null);
   const sideChanged = noted !== null && noted.side !== svgSide;
   const changed =
     sideChanged ||
     noted?.about !== about ||
     noted.lossyNote !== lossyNote ||
-    noted.kind !== kind;
+    noted.kind !== kind ||
+    noted.stated !== stated;
   if (changed) {
-    setNoted({ side: svgSide, about, lossyNote, kind });
+    setNoted({ side: svgSide, about, lossyNote, kind, stated });
     if (sideChanged && kind !== "undrawable")
       news.push(showsRaw ? "Showing the source" : "Showing the picture");
     if (versionNote && noted?.about !== about) news.push(versionNote.text);
     if (lossyNote && noted?.lossyNote !== lossyNote) news.push(lossyNote);
-    if (words && noted?.kind !== kind && !(sideChanged && kind === "image"))
-      news.push(spoken(words.title, words.detail));
+    if (stated && noted?.kind !== kind && !(sideChanged && kind === "image"))
+      news.push(stated);
   }
   if (news.length > 0 || (changed && said.text !== "")) say(spoken(...news));
 
@@ -476,7 +498,10 @@ export function FileContents({
         onCopyFile={() => {
           if (shownText === null) return;
           const { bom, text } = shownText;
-          void copyText(bom ? BYTE_ORDER_MARK + text : text, "File copied");
+          void copyText(
+            bom ? BYTE_ORDER_MARK + text : text,
+            copiedWords(shownText),
+          );
         }}
         copyHeld={copyHeld}
       />

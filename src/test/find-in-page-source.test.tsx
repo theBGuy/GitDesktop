@@ -695,6 +695,63 @@ describe("a re-count of a source", () => {
     },
   );
 
+  it.each([
+    ["the match it names", 12, 12],
+    ["the first", 0, 0],
+    ["the last for one past the end", 30, 29],
+  ])("asks the source where the match is now: %s", (_, answer, current) => {
+    const frames = holdFrames();
+    const first = sourceOver(textOf(20));
+    const { rerender } = show(<Host source={first} follows />);
+    openOn(first);
+    act(() => step(1));
+    frames.flush();
+    const next = sourceOver(textOf(30));
+    next.carry = (was) => {
+      next.log.push(`carry ${was}`);
+      return answer;
+    };
+    rerender(<Host source={next} follows />);
+    frames.flush();
+    expect(next.log).toEqual(["search needle", "carry 1", `show ${current}`]);
+    expect(getSnapshot().current).toBe(current);
+  });
+
+  it("asks it nothing without a match before or after, or for a search", () => {
+    const frames = holdFrames();
+    const carry = vi.fn(() => 3);
+    const some = { ...sourceOver(textOf(20)), carry };
+    const none = { ...sourceOver(textOf(0)), carry };
+    const { rerender } = show(<Host source={some} follows />);
+    openOn(null);
+    act(() => step(1));
+    frames.flush();
+    carry.mockClear();
+    rerender(<Host source={none} follows />);
+    frames.flush();
+    expect(getSnapshot().current).toBe(-1);
+    rerender(<Host source={some} follows />);
+    frames.flush();
+    expect(getSnapshot().current).toBe(0);
+    type("needl");
+    act(() => step(1));
+    expect(carry).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing for a scope that searches its DOM", () => {
+    const frames = holdFrames();
+    const carry = vi.fn(() => 0);
+    const source = { ...sourceOver(textOf(20)), carry };
+    const { rerender } = show(<Host source={source} prose="needle needle" />);
+    rerender(<Host prose="needle needle" />);
+    openOn(null);
+    act(() => step(1));
+    fireEvent.click(button("recount file"));
+    frames.flush();
+    expect(status()).toHaveTextContent("2 of 2");
+    expect(carry).not.toHaveBeenCalled();
+  });
+
   it("a step before the frame re-counts first, and the frame still runs", () => {
     const frames = holdFrames();
     const first = sourceOver(textOf(20));

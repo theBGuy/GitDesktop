@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
 import { CHECKERBOARD } from "@/features/diff/image-views";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -7,9 +7,62 @@ import { formatBytes } from "@/lib/format-bytes";
 import { CenteredMessage } from "./FileViewerDialog";
 import type { ViewedFile } from "./viewed-file";
 
-/** More lines than this can't be drawn: an element holds 33,554,428 px at most (measured in
+/** More lines than this are never drawn: an element holds 33,554,428 px at most (measured in
  *  Chromium 161 and WebKit 27.2), 1,864,134 rows, and wrapped lines need some of that room. */
-export const MAX_DRAWN_LINES = 1_500_000;
+const MAX_DRAWN_LINES = 1_500_000;
+/** The height that takes, a little under the most there is, since a scaled answer comes back a few
+ *  px short. */
+const HEIGHT_FOR_MAX = 33_550_000;
+/** So many fit at five times the scale, the app's largest zoom on a screen at 250%, so nothing is
+ *  measured for a file of fewer. */
+const ALWAYS_FITS = 300_000;
+
+/** How many lines fit at the zoom and screen scale of now; null until it is asked. */
+let fitting: number | null = null;
+
+/** Measured, not computed: the most an element holds counts after the zoom in both engines, and
+ *  after the screen's scale in Chromium alone. */
+function linesThatFit(): number {
+  if (fitting !== null) return fitting;
+  const box = document.createElement("div");
+  box.style.cssText =
+    "position:fixed;top:0;left:0;width:0;height:0;overflow:hidden;visibility:hidden";
+  const tall = document.createElement("div");
+  tall.style.height = "40000000px";
+  box.append(tall);
+  document.body.append(box);
+  const height = tall.offsetHeight;
+  box.remove();
+  // No height at all: nothing lays out here.
+  const share = height === 0 ? 1 : Math.min(1, height / HEIGHT_FOR_MAX);
+  fitting = Math.floor((share * MAX_DRAWN_LINES) / 10_000) * 10_000;
+  return fitting;
+}
+
+function onResize(changed: () => void) {
+  // Nothing listened until now, and a hidden pane measures without listening.
+  fitting = null;
+  const again = () => {
+    fitting = null;
+    changed();
+  };
+  window.addEventListener("resize", again);
+  return () => {
+    window.removeEventListener("resize", again);
+    fitting = null;
+  };
+}
+const neverChanges = () => () => undefined;
+const fullLimit = () => MAX_DRAWN_LINES;
+
+/** The most lines that a file of `lineCount` lines may have to be drawn as rows. */
+export function useDrawnLineLimit(lineCount: number): number {
+  const asks = lineCount > ALWAYS_FITS;
+  return useSyncExternalStore(
+    asks ? onResize : neverChanges,
+    asks ? linesThatFit : fullLimit,
+  );
+}
 
 /** The ways out to the file on disk. */
 export interface FileOpens {
@@ -106,7 +159,7 @@ function Picture({
 /** What is shown of a file that isn't drawn as rows. */
 export type FileState =
   | { kind: "empty" }
-  | { kind: "tooManyLines"; lineCount: number }
+  | { kind: "tooManyLines"; lineCount: number; limit: number }
   /** A picture whose bytes the browser refused. */
   | { kind: "undrawable"; size: number }
   | Exclude<ViewedFile, { kind: "text" | "lfsPointer" }>;
@@ -130,7 +183,7 @@ export function stateWords(
     case "tooManyLines":
       return {
         title: `This file has ${state.lineCount.toLocaleString()} lines`,
-        detail: `GitDesktop shows files up to ${MAX_DRAWN_LINES.toLocaleString()} lines.`,
+        detail: `${state.limit < MAX_DRAWN_LINES ? "At this zoom and screen resolution, " : ""}GitDesktop shows files up to ${state.limit.toLocaleString()} lines.`,
       };
     case "image":
       return { title: `Picture, ${formatBytes(state.size)}` };
@@ -142,7 +195,7 @@ export function stateWords(
     case "binary":
       return { title: `Binary file, ${formatBytes(state.size)}` };
     case "tooLarge":
-      // Without a size it can be a small picture with too many pixels.
+      // Without a size it is a picture with too many pixels, however small the file.
       return state.size === null
         ? { title: "This file is too large to show" }
         : {
@@ -150,6 +203,11 @@ export function stateWords(
             // The cap is 20,000,000 bytes, 19.1 of the MB that the size is counted in.
             detail: "GitDesktop shows files up to 19 MB.",
           };
+    case "unreadable":
+      return {
+        title: "This file can't be shown",
+        detail: "It starts like a picture, but GitDesktop can't read it.",
+      };
     case "link":
       return {
         title:
@@ -208,6 +266,7 @@ export function FileStateBody({
         />
       );
     case "undrawable":
+    case "unreadable":
     case "binary":
       return (
         <CenteredMessage title={title} detail={detail}>
@@ -240,8 +299,8 @@ export function FileStateBody({
           title={
             <span
               dir="ltr"
-              title={target}
               className="line-clamp-3 max-w-md break-all"
+              onMouseEnter={clipTitleFromText}
             >
               {title}
             </span>

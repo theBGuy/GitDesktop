@@ -209,14 +209,9 @@ export function highlightJson(code: string): CodeToken[][] | null {
 
 export type LineTokenState = GrammarState;
 
-/** The grammar object behind `lang`. Loading a language that `lang` embeds
- *  lazily replaces it, and a state taken from the old one no longer fits. */
-export function shikiGrammar(lang: string): object {
-  return getCore().getLanguage(lang);
-}
-
-/** One chunk of lines, continuing from `state`; throws when `lang` isn't
- *  loaded. */
+/** One chunk of a whole file's lines, continuing from `state`; throws when
+ *  `lang` isn't loaded. Without Shiki's 500 ms per line, which a cold start
+ *  passes on an ordinary line, whose rest then has wrong colors. */
 export function shikiLineTokens(
   text: string,
   lang: string,
@@ -226,6 +221,7 @@ export function shikiLineTokens(
     lang,
     theme: gdDiff.name,
     grammarState: state,
+    tokenizeTimeLimit: 0,
   });
   return { lines, state: getCore().getLastGrammarState(lines) };
 }

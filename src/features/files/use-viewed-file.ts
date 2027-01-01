@@ -29,6 +29,10 @@ const FORGE_GC_MS = 5 * 60_000;
 const READ_ROUNDS = 3;
 
 function viewOfBytes(file: FileBytes, path: string, shown: Shown): ViewedFile {
+  // A refusal with neither a size nor a type is a picture whose header can't be read. A file of the
+  // working tree that grows past the cap within one read answers the same, until it is read again.
+  if (file.tooLarge && file.size === null && file.mime === null)
+    return { kind: "unreadable", shown };
   if (file.tooLarge) return { kind: "tooLarge", size: file.size, shown };
   const { base64 } = file;
   if (base64 === null) throw new Error("The file came without its content.");

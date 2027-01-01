@@ -1,8 +1,9 @@
 // Shared between the worker entry (`highlight-worker.ts`) and the main thread
 // (diffs and the file viewer), so the worker implementation never enters a
 // main-thread chunk: it is referenced only via `new Worker(new URL(...))`.
-// A diff's messages have no `kind`; every other request and reply carries one.
+// A diff's request has no `kind`; a whole file's carries one.
 import type { DiffAST } from "@git-diff-view/core";
+import type { CustomLanguage } from "@/lib/settings/api";
 
 /** djb2 over a full string: a short tag for a text, never its identity. Two
  *  texts of one length can share its 32 bits, by chance or on purpose. */
@@ -23,9 +24,8 @@ export interface WorkerAsts {
   sides: HighlightAst[];
 }
 
-/** A diff's work, posted from the main thread. The worker is Shiki-only, so
- *  there's no engine flag — the call site only requests when the file routes to
- *  Shiki. */
+/** A diff's work, posted from the main thread. It is Shiki-only, so there's no
+ *  engine flag — the call site only requests when the file routes to Shiki. */
 export interface HighlightWorkRequest {
   id: number;
   filePath: string;
@@ -63,27 +63,22 @@ export interface FileTokens {
   palette: TokenStyle[];
 }
 
-/** Asks for a whole file's tokens; `text` is its drawn lines joined by "\n". */
+/** Asks a worker of its own for a whole file's tokens; `text` is its lines
+ *  joined by "\n". */
 export interface FileWorkRequest {
   kind: "file";
-  id: number;
+  engine: "shiki" | "hljs";
   lang: string;
+  /** The user's languages the file needs: for Shiki the one behind `lang`, for
+   *  highlight.js every keyword one, since a file can embed them (CSS in HTML). */
+  customLanguages: readonly CustomLanguage[];
   text: string;
-  /** Where each line that was cut to be drawn starts in `text`, ascending. It is
+  /** Where each line that isn't whole in `text` starts there, ascending. It is
    *  colored without a say in the lines after it. */
   cutLineStarts: readonly number[];
-  tmGrammar: object | null;
-}
-
-/** Stops a file request at its next chunk; it gets no reply. */
-export interface FileWorkCancel {
-  kind: "cancelFile";
-  id: number;
 }
 
 /** `result: null`: couldn't color it. */
 export interface FileWorkResponse {
-  kind: "file";
-  id: number;
   result: FileTokens | null;
 }

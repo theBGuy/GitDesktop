@@ -34,6 +34,8 @@ export type ViewedFile =
   | { kind: "image"; base64: string; mime: string; size: number; shown: Shown }
   | { kind: "binary"; size: number; shown: Shown }
   | { kind: "tooLarge"; size: number | null; shown: Shown }
+  /** It starts like a picture, and its header can't be read. */
+  | { kind: "unreadable"; shown: Shown }
   | { kind: "link"; target: string | null; shown: Shown }
   | { kind: "behindLink"; shown: Shown }
   | { kind: "submodule"; shown: Shown }

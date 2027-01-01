@@ -9,6 +9,7 @@ import {
   comparePositions,
   digitsOf,
   endOfText,
+  carriedLine,
   keptLine,
   movedLine,
   textBetween,
@@ -133,6 +134,37 @@ test("a line between two edits keeps its place, blank and repeated ones too", ()
   }
 });
 
+test("the line that stands for another says which way from it it was", () => {
+  const six = ["A", "B", "C", "D", "E", "F"];
+  for (const [name, old, next, line, want] of [
+    ["the line itself", six, ["x", ...six], 1, [2, 0]],
+    ["edited", six, six.with(1, "b"), 1, [1, 0]],
+    ["gone", six, six.toSpliced(1, 1), 1, [1, 1]],
+    ["gone, a line added near it", six, ["A", "C", "x", "D"], 1, [1, 1]],
+    ["gone, and nothing below it", six, six.slice(0, 5), 5, [4, -1]],
+    ["moved with the next", six, ["A", "D", "E", "F", "B", "C"], 1, [4, 0]],
+    ["moved alone", six, ["A", "C", "D", "E", "F", "B"], 1, [5, 0]],
+    [
+      "indented, as another is already",
+      ["A", "B", "x", "  B", "C"],
+      ["A", "  B", "x", "  B", "C"],
+      1,
+      [1, 0],
+    ],
+    // Equal lines on both sides: the one below stands for it.
+    ["gone between two alike", ["A", "x", "B", "x", "C"], ["A", "x", "x", "C"], 2, [2, 1]],
+    ["gone, all others indented", ["A", "B", "C"], ["  A", "  C"], 1, [1, 1]],
+  ]) {
+    const { at, was } = carriedLine(old, next, line);
+    assert.deepEqual([at, was], want, name);
+  }
+  // Too far away to be looked for, so it counts as edited.
+  const far = Array.from({ length: 2_000 }, (_, i) => `line ${i}`);
+  const ahead = (away) => carriedLine(far, [far[10 + away]], 10).was;
+  assert.equal(ahead(1_000), 1);
+  assert.equal(ahead(1_001), 0);
+});
+
 test("a line that is gone goes by the nearest one above that is not", () => {
   const old = ["a", "b", "c", "d", "e", "f"];
   // "c" and "d" were rewritten, under a new first line.
@@ -215,6 +247,8 @@ test("a line whose neighbors all changed goes by its text, if that is there once
   assert.equal(movedLine(old, ["before", "x", "after"], 1), null);
   assert.equal(movedLine(old, old, 1), 1);
   assert.equal(movedLine(old, ["other"], 3), null);
+  // Of several, the one with its number is taken for it.
+  assert.equal(movedLine(old, ["x", "target", "target"], 1), 1);
   // Deleted, with one like it left further down.
   const braces = ["one", "}", "two", "three", "}", "four"];
   const left = ["ONE", "TWO", "THREE", "}", "FOUR"];
@@ -230,6 +264,13 @@ test("the line field takes digits and stays inside the file", () => {
     ["236", 235, 235],
     ["abc", 235, null],
     ["1a2", 235, 12],
+    ["12:34", 5_000, 12],
+    [" 40:2", 5_000, 40],
+    ["12:", 5_000, 12],
+    ["7:1:2", 5_000, 7],
+    ["1,234:5", 5_000, 1234],
+    ["1,234", 5_000, 1234],
+    [":12", 5_000, 12],
     ["99999999999999999999", 235, 235],
     ["007", 235, 7],
     ["5", 0, null],

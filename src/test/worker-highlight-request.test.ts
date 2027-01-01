@@ -1,5 +1,13 @@
 import { act, renderHook } from "@testing-library/react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   djb2,
   type FileTokens,
@@ -153,10 +161,11 @@ describe("a whole-file request beside a diff's", () => {
   const patch = "@@ -1 +1 @@\n-x\n+y\n";
   const asts = astsOf("the diff's answer");
   const file = {
+    engine: "shiki" as const,
     lang: "rust",
+    customLanguages: [],
     text: "fn a() {}",
     cutLineStarts: [0],
-    tmGrammar: null,
   };
   const tokens: FileTokens = {
     lineStarts: new Uint32Array([0, 0]),
@@ -165,87 +174,148 @@ describe("a whole-file request beside a diff's", () => {
     palette: [],
   };
 
-  /** Modules of their own, as a crash ends the worker for the whole module. */
-  async function fresh() {
-    const sent: { kind?: string; id: number }[] = [];
-    const workers: WorkerHandlers[] = [];
-    class RecordingWorker extends WorkerHandlers {
-      constructor() {
-        super();
-        workers.push(this);
-      }
-      postMessage(message: { kind?: string; id: number }) {
-        sent.push(message);
-      }
+  const made: OwnWorker[] = [];
+  class OwnWorker extends WorkerHandlers {
+    sent: { id?: number }[] = [];
+    ended = false;
+    constructor() {
+      super();
+      made.push(this);
     }
-    vi.stubGlobal("Worker", RecordingWorker);
-    vi.resetModules();
-    const module = await import("@/features/diff/use-worker-highlight");
-    const settle = vi.fn();
-    return {
-      sent,
-      settle,
-      mountDiff: () => renderHook(() => module.useWorkerHighlight(args(patch))),
-      ask: (to = settle) => module.requestFileTokens(file, to),
-      reply: (data: object) =>
-        act(() => workers[0].onmessage?.({ data } as MessageEvent)),
-      crash: () => act(() => workers[0].onerror?.(new Error("gone"))),
-    };
+    postMessage(message: { id?: number }) {
+      this.sent.push(message);
+    }
+    terminate() {
+      this.ended = true;
+    }
+    reply(data: object) {
+      act(() => this.onmessage?.({ data } as MessageEvent));
+    }
+    crash() {
+      act(() => this.onerror?.(new Error("gone")));
+    }
   }
 
-  it("settles each with its own reply, whichever lands first", async () => {
-    const { sent, settle, mountDiff, ask, reply } = await fresh();
-    const diff = mountDiff();
-    ask();
-    const [diffId, fileId] = sent.map((m) => m.id);
-    expect(sent[1]).toEqual({ kind: "file", id: fileId, ...file });
-    expect(fileId).not.toBe(diffId);
-
-    reply({ kind: "file", id: fileId, result: tokens });
-    expect(settle.mock.calls).toEqual([[tokens]]);
-    expect(diff.result.current).toBeNull();
-    reply({ id: diffId, result: asts });
-    expect(diff.result.current).toEqual(asts);
-    // A second reply finds no one waiting.
-    reply({ kind: "file", id: fileId, result: tokens });
-    expect(settle).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops a cancelled one, tells the worker once and leaves the diff's open", async () => {
-    const { sent, settle, mountDiff, ask, reply } = await fresh();
-    const diff = mountDiff();
+  /** Modules of their own, as a crash ends the diffs' worker for the whole
+   *  module. A diff and then a file are asked for. */
+  async function both() {
+    made.length = 0;
+    vi.stubGlobal("Worker", OwnWorker);
+    vi.resetModules();
+    const { useWorkerHighlight, requestFileTokens } = await import(
+      "@/features/diff/use-worker-highlight"
+    );
+    const settle = vi.fn();
+    const diff = renderHook(() => useWorkerHighlight(args(patch)));
+    const ask = (to = settle) => requestFileTokens(file, to);
     const cancel = ask();
-    const [diffId, fileId] = sent.map((m) => m.id);
-    cancel();
-    cancel();
-    expect(sent.slice(2)).toEqual([{ kind: "cancelFile", id: fileId }]);
-    reply({ kind: "file", id: fileId, result: tokens });
+    const [forDiffs, forFile] = made;
+    const answerDiff = () =>
+      forDiffs.reply({ id: forDiffs.sent[0].id, result: asts });
+    return { diff, settle, ask, cancel, forDiffs, forFile, answerDiff };
+  }
+
+  it("has a worker of its own, which ends with its answer", async () => {
+    const { diff, settle, forDiffs, forFile, answerDiff } = await both();
+    expect(made).toHaveLength(2);
+    expect(forDiffs.sent).toHaveLength(1);
+    expect(forFile.sent).toEqual([{ kind: "file", ...file }]);
+
+    // The diff's is answered while the file is still being colored.
+    answerDiff();
+    expect(diff.result.current).toEqual(asts);
+    expect(forFile.ended).toBe(false);
     expect(settle).not.toHaveBeenCalled();
-    reply({ id: diffId, result: asts });
+
+    forFile.reply({ result: tokens });
+    forFile.reply({ result: tokens });
+    expect(settle.mock.calls).toEqual([[tokens]]);
+    expect([forDiffs.ended, forFile.ended]).toEqual([false, true]);
+  });
+
+  it("ends its worker when it is cancelled, and settles nothing", async () => {
+    const { diff, settle, cancel, forDiffs, forFile, answerDiff } =
+      await both();
+    cancel();
+    expect([forDiffs.ended, forFile.ended]).toEqual([false, true]);
+    cancel();
+    forFile.reply({ result: tokens });
+    forFile.crash();
+    expect(settle).not.toHaveBeenCalled();
+    answerDiff();
     expect(diff.result.current).toEqual(asts);
   });
 
-  it("sends no cancel once the reply has landed", async () => {
-    const { sent, ask, reply } = await fresh();
-    const cancel = ask();
-    reply({ kind: "file", id: sent[0].id, result: tokens });
-    cancel();
-    expect(sent).toHaveLength(1);
-  });
-
-  it("settles with null in a crash, and at once when no worker is left", async () => {
+  it("settles with null in a crash, which is its own alone", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const { sent, settle, mountDiff, ask, crash } = await fresh();
-    const diff = mountDiff();
-    const cancel = ask();
-    crash();
+    const { diff, settle, ask, forFile, answerDiff } = await both();
+    forFile.crash();
     expect(settle.mock.calls).toEqual([[null]]);
-    expect(diff.result.current).toBeNull();
-    cancel();
+    expect(forFile.ended).toBe(true);
+    answerDiff();
+    expect(diff.result.current).toEqual(asts);
 
     const later = vi.fn();
     ask(later);
+    made[2].reply({ result: tokens });
+    expect(later.mock.calls).toEqual([[tokens]]);
+  });
+
+  it("goes on when the diffs' worker crashes", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { settle, ask, forDiffs, forFile } = await both();
+    forDiffs.crash();
+    expect(settle).not.toHaveBeenCalled();
+    forFile.reply({ result: tokens });
+    ask();
+    made[2].reply({ result: tokens });
+    expect(settle.mock.calls).toEqual([[tokens], [tokens]]);
+  });
+
+  it("settles with null at once where no worker can be made", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { ask } = await both();
+    vi.stubGlobal("Worker", undefined);
+    const later = vi.fn();
+    const cancel = ask(later);
     expect(later.mock.calls).toEqual([[null]]);
-    expect(sent).toHaveLength(2);
+    cancel();
+  });
+
+  it("settles with null once when the request can't be sent", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { ask } = await both();
+    const waiting = vi.getTimerCount();
+    const refusal = new Error("not cloneable");
+    const post = vi.spyOn(OwnWorker.prototype, "postMessage");
+    onTestFinished(() => post.mockRestore());
+    post.mockImplementation(() => {
+      throw refusal;
+    });
+    const later = vi.fn();
+    const cancel = ask(later);
+    expect(later.mock.calls).toEqual([[null]]);
+    expect(made[2].ended).toBe(true);
+    expect(vi.getTimerCount()).toBe(waiting);
+    expect(warn.mock.calls.at(-1)?.[1]).toBe(refusal);
+    cancel();
+    made[2].crash();
+    expect(later).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves no timer behind once it is answered or cancelled", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { ask, cancel, forFile } = await both();
+    const waiting = vi.getTimerCount();
+    forFile.reply({ result: tokens });
+    expect(vi.getTimerCount()).toBe(waiting - 1);
+    cancel();
+    const again = ask();
+    expect(vi.getTimerCount()).toBe(waiting);
+    again();
+    expect(vi.getTimerCount()).toBe(waiting - 1);
   });
 });

@@ -250,8 +250,8 @@ shown, and a list that can't load says why and offers **Retry**.
 ### Read a whole file
 
 **View file** opens a file in a large dialog, with line numbers and syntax colors. The
-title names the version you're reading after an **@**: *working tree*, a commit's short id,
-a branch or *HEAD* (the last commit).
+title names the version you're reading after an **@**: *working tree*, a commit's short
+id, a branch or *HEAD* (the last commit).
 
 - In **Changes**, the file in your working tree, whichever side its row is on. It follows
   your edits: a file under 1 MB is read again every few seconds, a larger one when you
@@ -272,25 +272,28 @@ Press {{kbd:focus-filter}} or {{kbd:find-in-page}} to search the file, type a nu
 **Line** and press {{key:enter}} to go to that line, or click a line's number to mark it;
 click it again, or empty **Line** and press {{key:enter}}, to remove the mark. A search
 starts at the line you're reading and, past the end of the file, goes on from the top.
-Drag to select text, or use {{key:shift+up}} and {{key:shift+down}} to select whole lines
-from the marked one on, and {{key:mod+a}} for all of it. Then copy as usual: the copy is
-the file's own text, without the line numbers. A line longer than 4,000 characters is cut
-on screen, and its end says how many more characters aren't shown; a search and a copy
-still take all of it. **Blame…** and **File history…** open on top, so closing them brings
-you back to the same line. **More actions** copies the whole file or its path.
+Drag to select text, or use {{key:shift+up}} and {{key:shift+down}} to select whole
+lines, from the marked one if it's on screen and otherwise from the top one, and
+{{key:mod+a}} for all of it. Then copy as usual: the copy is the file's text, without the
+line numbers. A line longer than 4,000 characters is cut on screen, and its end says how
+many more characters aren't shown; a search and a copy still take all of it. **Blame…**
+and **File history…** open on top, so closing them brings you back to the same line.
+**More actions** copies the whole file or its path.
 
 An SVG opens on **Preview**, its picture, and **Raw** shows its source, where find, go to
 line and copying work. Most other picture files show as the picture. A link shows where it
-points. A binary file, a submodule or a file over 19 MB has no text here, and the dialog
-says so. **View file** is for reading only: to change a file from **Changes**, use **Open
-in _your editor_** (once you've set one in **Settings**), or **Open with default program**
-under **More actions**.
+points; in a pull request whose commits aren't in your clone, it's shown as text (on
+Bitbucket, it can't be shown). A binary file, a submodule, or a file over 19 MB or
+1,500,000 lines (fewer when zoomed in or on a high-resolution screen) has no text here,
+and the dialog says so. **View file** is for reading only: to change a file from
+**Changes**, use **Open in _your editor_** (once you've set one in **Settings**), or
+**Open with default program** under **More actions**.
 
 ### Use a file's menu
 
-{{Secondaryclick}} any file row to reach all three: in the **Changes** list, in the file list
-of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one
-diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
+{{Secondaryclick}} any file row to reach all three: in the **Changes** list, in the file
+list of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as
+one diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
 historical surfaces **Blame** is pinned at that commit or branch (the newest commit, when
 there are several) — you see the file *as of* that revision, not your working copy. In
 **Changes**, a new file has no history or blame yet, and a submodule can't be opened with

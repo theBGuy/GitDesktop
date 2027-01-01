@@ -364,6 +364,19 @@ describe.each(VIEWS)("in %s", (_name, node) => {
     expect(document.activeElement).toBe(expandButton());
   });
 
+  it("the open menu closes when another repository is visited", async () => {
+    mount(node);
+    const target = await row();
+    await settle();
+    fireEvent.contextMenu(target);
+    await screen.findByRole("menuitem", { name: "View file" });
+    act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 2 })));
+    expect(screen.queryByRole("menu")).toBeNull();
+    await settle();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("focus goes back to the row while that is there", async () => {
     mount(node);
     const user = await openDialog("View file");

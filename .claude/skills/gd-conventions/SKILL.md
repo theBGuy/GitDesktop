@@ -2095,26 +2095,36 @@ one grep away on the named symbol. Grows via Conventions-sync.
   them.
 - **File viewer** — `FileViewerDialog` (`src/features/files/`) shows a whole file
   at one version, read-only. A viewer's whole-file read goes through
-  `useViewedFile`, and "what sits at this path" through `gitPathAtRev`: null means
-  nothing is there, and only a read that answered so gives it. A whole file's
-  colors come from `useFileColors`, and new work for the highlight worker goes
-  through a `kind` of its request. A list whose browser selection must outlive
-  its rows keeps the rows of both ends mounted, reads the ends before a repaint
-  and puts them back after it, and copies from the text, never from the DOM. An
-  element taller than 33,554,428 px can't be scrolled to its end (measured,
-  Chromium 161 and WebKit 27.2), so a list of fixed-height rows caps its count.
+  `useViewedFile`, and "what sits at this path" through `gitPathAtRev`: null
+  means nothing is there, and only a read that answered so gives it. A whole
+  file's colors come from `useFileColors`, which asks a highlight worker made for
+  that file alone (`requestFileTokens`), for highlight.js as well as Shiki:
+  ending the worker is the only way to stop a pass, and it ends at the answer, a
+  cancel, an error or the time limit. The one that all diffs share stays. A list
+  whose browser selection must outlive its rows keeps the rows of both ends
+  mounted, reads the ends before a repaint and puts them back after it, and
+  copies from the text, never from the DOM. An element taller than 33,554,428 px
+  can't be scrolled to its end (measured, Chromium 161 and WebKit 27.2), and
+  zoom, in Chromium the screen's scale too, lowers that, so a list of
+  fixed-height rows caps its count by measuring (`useDrawnLineLimit`).
 - **Limits on text that is drawn or colored** — text of unknown length goes
   through the shared limits first. `hasLineLongerThan` tests for a long line and
   `shortenLine` cuts one line, at `DIFF_MAX_LINE_CHARS` where it is drawn (all in
   `src/features/diff/cap-diff.ts`); the cut never splits a surrogate pair, and
   `hidden` counts what it left out. How much may be colored at once is a constant
   in `src/features/diff/highlight-budget.ts`, one per kind of caller (the
-  highlight worker's two ceilings sit in `use-worker-highlight.ts`). It goes by
-  size alone: highlight.js can take time that grows with the square of its
-  input, and no rule about the text's shape bounds that. New code that colors
-  text takes its limit from there, or adds one there. A cut line is colored on
-  its own, since a string it leaves open would color the lines after it
-  (`useFileColors` does it).
+  ceilings for Shiki in a worker, a diff's and a whole file's, sit in
+  `use-worker-highlight.ts`, with a whole file's time limit). It goes by size
+  alone: highlight.js can take time that grows with the square of its input, and
+  no rule about the text's shape bounds that. New code that colors text takes
+  its limit from there, or adds one there. The viewer colors a long line whole
+  and cuts its colors. Only these are passed cut: a Shiki line over
+  `SHIKI_LINE_MAX_CHARS`, and all the long lines of a Shiki file where they pass
+  `SHIKI_LONG_LINES_MAX_CHARS` together, or of any text over its budget
+  (highlight.js gets an empty line for each, and its drawn start is colored
+  alone). A cut line has no say in the lines after it, since a string it leaves
+  open would color them. In a text that is over its budget even so, each drawn
+  line is colored alone.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -3651,13 +3661,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A pane whose text is not all in the DOM passes `source`, a `FindSource` over
   the text it holds: the store then never walks or observes its DOM, opens
   where the CSS Custom Highlight API is missing, and tells the source which
-  match is current: after a search the first one, or, where the source has
-  `start`, the one it answers (in the file viewer the first from where the
-  reader is). The host searches with `findInLines` (`find-text.ts`, the
-  scan `findMatches` runs), draws its own marks in `FIND_MARK_CLASS` /
-  `FIND_MARK_CURRENT_CLASS` (`highlight-registry.ts`), and calls the hook's
-  `recount` when its text changes. `watchProse` and `landOnMatch` do nothing
-  beside a source.
+  match is current: after a search the first one (backward, the last), or, where
+  the source has `start`, the one it answers (in the file viewer the next one
+  that way from where the reader is); and, where the source has `carry`, a
+  re-count asks it which match the current one is now (the file viewer follows
+  its line); without it the current match keeps its number. The host searches
+  with `findInLines` (`find-text.ts`, the scan `findMatches` runs), draws its
+  own marks in `FIND_MARK_CLASS` / `FIND_MARK_CURRENT_CLASS`
+  (`highlight-registry.ts`), and calls the hook's `recount` when its text
+  changes. `watchProse` and `landOnMatch` do nothing beside a source.
 
   Text being written is searched only through `SearchableTextarea`
   (`src/features/find/SearchableTextarea.tsx`): a mirror marked

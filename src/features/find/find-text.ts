@@ -35,6 +35,7 @@ const WHITESPACE = /\s/;
 const WHITESPACE_RUNS = /\s+/g;
 const NON_WHITESPACE = /\S/;
 const WORD_CHAR = /^[\p{L}\p{M}\p{N}_]$/u;
+const NO_WORD_CHAR = /[^\p{L}\p{M}\p{N}_]/gu;
 
 /** A letter, combining mark or number of any script, or `_`. */
 export function isWordChar(codePoint: string): boolean {
@@ -189,6 +190,12 @@ function toNeedle(q: string, options: FindOptions): Needle {
   };
 }
 
+/** Where the word that goes on at `from` ends. */
+function wordEnd(hay: string, from: number): number {
+  NO_WORD_CHAR.lastIndex = from;
+  return NO_WORD_CHAR.exec(hay)?.index ?? hay.length;
+}
+
 /** Hands `hit` each match in one block's prepared text, in order and
  *  non-overlapping. Every search runs this one scan, so panes can't differ. */
 function scan(
@@ -207,12 +214,15 @@ function scan(
       !testEnd ||
       end === hay.length ||
       !isWordChar(String.fromCodePoint(hay.codePointAt(end) ?? 0));
-    if (!startOk || !endOk) {
-      from = at + firstCodePoint(hay.slice(at, at + 2)).length;
-      continue;
+    // From letter to letter instead, a long query in one long word is compared anew at each. No
+    // match starts inside a word. Where one runs on into a word, none ends before that word does,
+    // but the next can still start ahead of it.
+    if (!startOk) from = wordEnd(hay, at);
+    else if (!endOk) from = wordEnd(hay, end) - needle.length;
+    else {
+      hit(at, end);
+      from = end;
     }
-    hit(at, end);
-    from = end;
   }
 }
 

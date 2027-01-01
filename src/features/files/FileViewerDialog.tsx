@@ -50,10 +50,7 @@ type KeepableFile = Extract<
 
 function isKeepable(file: ViewedFile): file is KeepableFile {
   return (
-    (file.kind === "text" ||
-      file.kind === "lfsPointer" ||
-      file.kind === "image") &&
-    !file.shown.older
+    file.kind === "text" || file.kind === "lfsPointer" || file.kind === "image"
   );
 }
 
@@ -142,7 +139,8 @@ export function FileViewerDialog({
 
   // The last of the working file that was read, kept for when the file is deleted. It counts for
   // the target it was read for alone. An answer from the cache doesn't count, since the file can
-  // have gone before this opening, and it is still only that after a read that failed.
+  // have gone before this opening, and it is still only that after a read that failed. Anything else
+  // read of the working file since, a binary file say, is what was last there, so nothing is kept.
   const target = JSON.stringify([repoPath, path, rev, olderRev, source]);
   const [kept, setKept] = useState<{
     target: string;
@@ -153,10 +151,14 @@ export function FileViewerDialog({
     view.isFetchedAfterMount &&
     !view.isError &&
     current &&
-    isKeepable(current) &&
-    (kept?.file !== current || kept.target !== target)
-  )
-    setKept({ target, file: current });
+    current.kind !== "absent" &&
+    !current.shown.older
+  ) {
+    if (!isKeepable(current)) {
+      if (kept !== null) setKept(null);
+    } else if (kept?.file !== current || kept.target !== target)
+      setKept({ target, file: current });
+  }
   const older =
     current && current.kind !== "absent" && current.shown.older
       ? current.shown.rev

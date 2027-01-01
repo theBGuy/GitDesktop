@@ -168,6 +168,11 @@ describe("what a view is", () => {
       }),
       { kind: "tooLarge", size: null, shown },
     ],
+    [
+      "a file that starts like a picture, with a header that can't be read",
+      bytesOf("", { base64: null, tooLarge: true, size: null }),
+      { kind: "unreadable", shown },
+    ],
   ])("%s", async (_name, bytes, want) => {
     reads.mockResolvedValue(bytes);
     const { result } = await settled({ rev: NEW });

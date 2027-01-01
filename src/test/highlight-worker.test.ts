@@ -1,11 +1,22 @@
 import { readFileSync } from "node:fs";
+import { highlighter } from "@git-diff-view/core";
+import hljs from "highlight.js/lib/core";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   FileTokens,
   FileWorkRequest,
   HighlightWorkRequest,
 } from "@/features/diff/highlight-worker-shared";
-import { displayLine, type LineRun, runsOf } from "@/features/files/line-runs";
+import { installPatchedJsGrammars } from "@/features/diff/hljs-ts-no-jsx";
+import {
+  displayLine,
+  hljsTokens,
+  type LineRun,
+  runsOf,
+} from "@/features/files/line-runs";
+import type { CustomLanguage } from "@/lib/settings/api";
 
 // Each case gets modules of its own: a worker starts with no grammar loaded,
 // and which grammars are loaded is what some of these cases are about.
@@ -24,15 +35,27 @@ afterEach(() => {
 const request = (
   lang: string,
   text: string,
-  tmGrammar: object | null = null,
-  cutLineStarts: number[] = [],
+  over: Partial<FileWorkRequest> = {},
 ): FileWorkRequest => ({
   kind: "file",
-  id: 1,
+  engine: "shiki",
   lang,
+  customLanguages: [],
   text,
-  cutLineStarts,
-  tmGrammar,
+  cutLineStarts: [],
+  ...over,
+});
+
+const customLanguage = (over: Partial<CustomLanguage>): CustomLanguage => ({
+  id: "spells",
+  name: "Spells",
+  keywords: "",
+  lineComment: "",
+  blockCommentStart: "",
+  blockCommentEnd: "",
+  stringDelimiters: "",
+  caseInsensitive: false,
+  ...over,
 });
 
 /** The request for a file's lines, those past the display cap cut. */
@@ -45,10 +68,8 @@ function requestFor(lang: string, lines: readonly string[]): FileWorkRequest {
     at += text.length + 1;
     return text;
   });
-  return request(lang, drawn.join("\n"), null, cutLineStarts);
+  return request(lang, drawn.join("\n"), { cutLineStarts });
 }
-
-const always = () => true;
 
 const runsByLine = (text: string, tokens: FileTokens | null) => {
   if (!tokens) throw new Error("no tokens");
@@ -75,10 +96,7 @@ describe("a whole file's tokens", () => {
         .split(/\r?\n/)
         .map((line) => displayLine(line).text)
         .join("\n");
-      const runs = runsByLine(
-        text,
-        await fileTokens(request(lang, text), always),
-      );
+      const runs = runsByLine(text, await fileTokens(request(lang, text)));
       const wrong = text
         .split("\n")
         .filter((line, i) => joined(runs[i]) !== line);
@@ -102,10 +120,7 @@ describe("a whole file's tokens", () => {
   it("keeps a construct open from one chunk to the next", async () => {
     const { fileTokens } = await freshWorker();
     const text = `/*\n${"inside the comment\n".repeat(8_000)}*/ fn main() {}`;
-    const runs = runsByLine(
-      text,
-      await fileTokens(request("rust", text), always),
-    );
+    const runs = runsByLine(text, await fileTokens(request("rust", text)));
     const styles = new Set(
       runs.slice(1, -1).map((line) => JSON.stringify(line)),
     );
@@ -127,7 +142,7 @@ describe("a whole file's tokens", () => {
     ["\n\n", [[], [], []]],
   ])("counts the lines of %j", async (text, expected) => {
     const { fileTokens } = await freshWorker();
-    const tokens = await fileTokens(request("rust", text), always);
+    const tokens = await fileTokens(request("rust", text));
     expect(runsByLine(text, tokens)).toEqual(expected);
     expect(tokens?.lineStarts.length).toBe(expected.length + 1);
   });
@@ -152,7 +167,7 @@ describe("a whole file's tokens", () => {
       const own = [`let i = "${value}";`, `/* ${value} */`];
       const lines = rows.map((r) => (typeof r === "number" ? own[r] : r));
       const req = requestFor("rust", lines);
-      const tokens = await fileTokens(req, always);
+      const tokens = await fileTokens(req);
       const runs = runsByLine(req.text, tokens);
       expect(runs.map(joined).join("\n")).toBe(req.text);
       expect(tokens?.lineStarts.length).toBe(lines.length + 1);
@@ -177,7 +192,7 @@ describe("a whole file's tokens", () => {
   it("color a cut line in a comment as the comment", async () => {
     const { fileTokens } = await freshWorker();
     const req = requestFor("rust", ["/* a", LONG, "b */"]);
-    const runs = runsByLine(req.text, await fileTokens(req, always));
+    const runs = runsByLine(req.text, await fileTokens(req));
     expect(runs[1]).toEqual([
       {
         text: LONG.slice(0, 4_000),
@@ -187,14 +202,19 @@ describe("a whole file's tokens", () => {
     ]);
   });
 
-  it("pause by length, not after every cut line", async () => {
+  it("gives a line all the time it needs", async () => {
     const { fileTokens } = await freshWorker();
-    const req = requestFor("rust", Array<string>(100).fill(LONG));
-    await fileTokens(request("rust", "a"), always);
-    const pause = vi.spyOn(globalThis, "setTimeout");
-    expect(await fileTokens(req, always)).not.toBeNull();
-    // 16 of them pass 64,000 characters.
-    expect(pause).toHaveBeenCalledTimes(6);
+    const req = request("tsx", 'const a = <p id="b">{c}</p>;');
+    const expected = await fileTokens(req);
+    // A second passes each time Shiki looks at the clock.
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+      now += 1_000;
+      return now;
+    });
+    expect(await fileTokens(req)).toEqual(expected);
+    clock.mockRestore();
+    expect(expected?.ends.length).toBeGreaterThan(5);
   });
 
   it("colors with a custom TextMate grammar", async () => {
@@ -202,7 +222,11 @@ describe("a whole file's tokens", () => {
     const text = "some magic here";
     const [runs] = runsByLine(
       text,
-      await fileTokens(request("spells", text, magicGrammar), always),
+      await fileTokens(
+        request("spells", text, {
+          customLanguages: [customLanguage({ tmGrammar: magicGrammar })],
+        }),
+      ),
     );
     expect(runs.find((r) => r.text === "magic")?.color).toMatch(/^var\(--gd/);
     expect(joined(runs)).toBe(text);
@@ -210,67 +234,104 @@ describe("a whole file's tokens", () => {
 
   it("answers null for a language it has no grammar for", async () => {
     const { fileTokens } = await freshWorker();
-    expect(await fileTokens(request("nonsense", "a"), always)).toBeNull();
-    expect(await fileTokens(request("constructor", "a"), always)).toBeNull();
+    expect(await fileTokens(request("nonsense", "a"))).toBeNull();
+    expect(await fileTokens(request("constructor", "a"))).toBeNull();
     // A grammar Shiki refuses.
     expect(
-      await fileTokens(request("broken", "a", { patterns: 3 }), always),
+      await fileTokens(
+        request("broken", "a", {
+          customLanguages: [
+            customLanguage({ id: "broken", tmGrammar: { patterns: 3 } }),
+          ],
+        }),
+      ),
     ).toBeNull();
+    for (const lang of ["nonsense", "constructor"])
+      expect(
+        await fileTokens(request(lang, "a", { engine: "hljs" })),
+      ).toBeNull();
   });
 
-  it("stops at the next chunk once it isn't wanted", async () => {
-    const { fileTokens } = await freshWorker();
-    const wanted = vi.fn(() => wanted.mock.calls.length < 3);
-    const text = "let a = 1;\n".repeat(40_000);
-    expect(await fileTokens(request("rust", text), wanted)).toBeNull();
-    expect(wanted).toHaveBeenCalledTimes(3);
+  it("colors with highlight.js as the window does", async () => {
+    const spells = customLanguage({
+      id: "keywordspells",
+      keywords: "magic",
+      lineComment: "%",
+      stringDelimiters: "'",
+    });
+    const css = customLanguage({ id: "css", keywords: "magic" });
+    // The stock grammar takes the generic for a tag, which the later text closes.
+    const generic =
+      "const id = <T>(a: T) => a;\nconst end = '</T>';\nlet b = 1;";
+    const stock = hljs.newInstance();
+    stock.registerLanguage("typescript", typescript);
+    stock.registerLanguage("xml", xml);
+    expect(
+      stock.highlight(generic, { language: "typescript" }).value,
+    ).toContain("hljs-tag");
+    const cases: [lang: string, text: string, custom: CustomLanguage[]][] = [
+      ["typescript", generic, []],
+      ["markdown", "---\ntitle: a # b\n---\n# Title\nsnake_case_word", []],
+      ["keywordspells", "magic 'a magic' 7 % magic", [spells]],
+      // A language of the user's inside another: their own CSS in HTML.
+      ["xml", "<style>\nmagic color\n</style>", [spells, css]],
+    ];
+    // The worker first: its engine is this thread's too, and patching that one
+    // here would hide a worker that doesn't.
+    const inWorker: (FileTokens | null)[] = [];
+    for (const [lang, text, customLanguages] of cases) {
+      const { fileTokens } = await freshWorker();
+      inWorker.push(
+        await fileTokens(
+          request(lang, text, { engine: "hljs", customLanguages }),
+        ),
+      );
+    }
+    const engine = highlighter.getHighlighterEngine();
+    installPatchedJsGrammars(engine);
+    const { ensureCustomLanguages } = await import("@/features/diff/syntax");
+    ensureCustomLanguages([spells, css]);
+    for (const [i, [lang, text]] of cases.entries()) {
+      const inWindow = hljsTokens(engine.highlight(lang, text));
+      expect(inWorker[i], lang).toEqual(inWindow);
+      expect(inWindow.palette.length, lang).toBeGreaterThan(1);
+    }
+    const [ts, front, own, embedded] = inWorker;
+    expect(runsByLine(generic, ts)[2][0]).toEqual({
+      text: "let",
+      className: "hljs-keyword",
+    });
+    expect(runsByLine(cases[1][1], front)[1][0]).toEqual({
+      text: "title:",
+      className: "hljs-attr",
+    });
+    const magic = { text: "magic", className: "hljs-keyword" };
+    expect(runsByLine(cases[2][1], own)[0][0]).toEqual(magic);
+    expect(runsByLine(cases[3][1], embedded)[1][0]).toEqual(magic);
   });
 
-  it("starts again when a diff's language replaces its grammar midway", async () => {
-    const block = [
-      '<script lang="ts">',
-      "  let count: number = $state(0);",
-      "</script>",
-      "{#if count > 2}",
-      "  <p class={count} on:click={() => count++}>{count + 1}</p>",
-      "{/if}",
-      "<style>",
-      "  p { color: red; }",
-      "</style>",
-      "",
-    ].join("\n");
-    // The restart meets the cut line again.
-    const cut = `<p title="${"QUJD".repeat(1_500)}">a</p>`;
-    const req = requestFor("svelte", [cut, ...block.repeat(500).split("\n")]);
-    const { text } = req;
-    expect(text.length).toBeGreaterThan(64_000);
-    expect(req.cutLineStarts).toEqual([0]);
-
-    const undisturbed = await freshWorker();
-    const expected = runsByLine(
-      text,
-      await undisturbed.fileTokens(req, always),
-    );
-
-    const { fileTokens, ensureBuiltinShikiLang, shikiGrammar } =
-      await freshWorker();
-    await ensureBuiltinShikiLang("svelte");
-    const before = shikiGrammar("svelte");
-    // The pause between the first two chunks lasts until MDX has loaded.
-    const realTimeout = globalThis.setTimeout;
-    vi.spyOn(globalThis, "setTimeout").mockImplementationOnce(((
-      done: () => void,
-    ) => {
-      void ensureBuiltinShikiLang("mdx").then(() => realTimeout(done, 0));
-      return 0;
-    }) as unknown as typeof setTimeout);
-    const disturbed = runsByLine(text, await fileTokens(req, always));
-    expect(shikiGrammar("svelte")).not.toBe(before);
-    const different = disturbed.filter(
-      (line, i) => JSON.stringify(line) !== JSON.stringify(expected[i]),
-    );
-    expect(different.length).toBe(0);
-  }, 60_000);
+  it.each([
+    ["hljs", "typescript"],
+    ["shiki", "tsx"],
+  ] as const)(
+    "keeps a string open across a file's many empty lines, in %s",
+    async (engine, lang) => {
+      const { fileTokens } = await freshWorker();
+      const lines = ["const a = `one"];
+      for (let i = 0; i < 40; i++) lines.push("", "", `word ${i}`);
+      lines.push("end`;", "const b = 1;");
+      const text = lines.join("\n");
+      const runs = runsByLine(
+        text,
+        await fileTokens(request(lang, text, { engine })),
+      );
+      const [style] = runs[lines.length - 2];
+      for (let i = 3; i < 120; i += 3)
+        expect(runs[i]).toEqual([{ ...style, text: lines[i] }]);
+      expect(runs.at(-1)?.[0].text).toBe("const");
+      expect(style.className ?? style.color).toMatch(/string/);
+    },
+  );
 });
 
 describe("a diff's request", () => {
@@ -298,14 +359,14 @@ describe("a diff's request", () => {
     expect(answer?.sides[0].ast.children.length).toBeGreaterThan(3);
   });
 
-  describe("beside file requests", () => {
+  describe("and a file's, in the worker's own handler", () => {
     interface Posted {
-      message: { id: number; kind?: string; result: unknown };
+      message: { id?: number; result: unknown };
       transfer?: ArrayBuffer[];
     }
 
-    /** The worker's own message handler, with its replies collected. */
-    async function workerScope() {
+    /** What the handler posts for `data`. */
+    async function replyTo(data: unknown): Promise<Posted> {
       const posted: Posted[] = [];
       const scope = {
         onmessage: null as ((e: { data: unknown }) => void) | null,
@@ -320,27 +381,21 @@ describe("a diff's request", () => {
       vi.stubGlobal("document", undefined);
       await freshWorker();
       vi.stubGlobal("document", window.document);
-      return { posted, send: (data: unknown) => scope.onmessage?.({ data }) };
+      scope.onmessage?.({ data });
+      await vi.waitFor(() => expect(posted).toHaveLength(1), 30_000);
+      return posted[0];
     }
 
-    const long = "let a = 1;\n".repeat(60_000);
-
-    it("replies without a kind, ahead of a long file", async () => {
-      const { posted, send } = await workerScope();
-      send({ ...request("rust", long), id: 1 });
-      send(diffRequest);
-      await vi.waitFor(() => expect(posted).toHaveLength(2), 30_000);
-      expect(Object.keys(posted[0].message)).toEqual(["id", "result"]);
-      expect(posted[0].message.id).toBe(7);
-      expect(posted[0].message.result).not.toBeNull();
-      expect(posted[1].message).toMatchObject({ kind: "file", id: 1 });
+    it("replies to a diff with its id", async () => {
+      const { message } = await replyTo(diffRequest);
+      expect(message.id).toBe(7);
+      expect(message.result).toMatchObject({ sides: [{}, {}] });
     }, 40_000);
 
     it("hands over a file's three buffers", async () => {
-      const { posted, send } = await workerScope();
-      send({ ...request("rust", "fn main() {}"), id: 3 });
-      await vi.waitFor(() => expect(posted).toHaveLength(1), 30_000);
-      const { message, transfer } = posted[0];
+      const { message, transfer } = await replyTo(
+        request("rust", "fn main() {}"),
+      );
       const tokens = message.result as FileTokens;
       expect(transfer).toEqual([
         tokens.lineStarts.buffer,
@@ -349,25 +404,13 @@ describe("a diff's request", () => {
       ]);
     }, 40_000);
 
-    it("replies null when it can't color a file", async () => {
-      const { posted, send } = await workerScope();
-      send({ ...request("nonsense", "a"), id: 4 });
-      await vi.waitFor(() => expect(posted).toHaveLength(1), 30_000);
-      expect(posted[0].message).toEqual({ kind: "file", id: 4, result: null });
-    }, 40_000);
-
-    it("sends nothing for a cancelled file, and still answers the next", async () => {
-      const { posted, send } = await workerScope();
-      send({ ...request("rust", long), id: 1 });
-      send({ kind: "cancelFile", id: 1 });
-      send(diffRequest);
-      // As long as the cancelled one and behind it, so an answer to that would be in by then.
-      send({ ...request("rust", long), id: 2 });
-      await vi.waitFor(
-        () => expect(posted.map((p) => p.message.id)).toContain(2),
-        30_000,
-      );
-      expect(posted.map((p) => p.message.id).sort()).toEqual([2, 7]);
-    }, 40_000);
+    it.each(["shiki", "hljs"] as const)(
+      "replies null when %s can't color a file",
+      async (engine) => {
+        const { message } = await replyTo(request("nonsense", "a", { engine }));
+        expect(message).toEqual({ result: null });
+      },
+      40_000,
+    );
   });
 });

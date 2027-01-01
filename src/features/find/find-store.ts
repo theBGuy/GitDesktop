@@ -45,10 +45,16 @@ export interface FindSource {
   search(query: string, options: FindOptions): number;
   /** The index, among the matches the last `search` found, to make current in
    *  the direction `dir`. Asked between a `search` that found some and its
-   *  `show`, never for a re-count, which keeps the current index. One out of
-   *  range means none that way, and the search wraps: to the first match
-   *  forward, to the last backward. Left out: always those two. */
+   *  `show`, never for a re-count, where `carry` is. One out of range means
+   *  none that way, and the search wraps: to the first match forward, to the
+   *  last backward. Left out: always those two. */
   start?(dir: 1 | -1): number;
+  /** The index, among the matches the last `search` found, of the match that
+   *  was `current` before the text changed. Asked between a re-count's
+   *  `search` that found some and its `show`, unless no match was current, and
+   *  perhaps again for the same text. One past the end is held to the last
+   *  match. Left out: the current match keeps its number. */
+  carry?(current: number): number;
   /** Draws the marks, `current` as the current one (-1: none), and scrolls to
    *  it when `reveal`, which comes only with a current match and once the bar's
    *  row is mounted, perhaps in a layout effect. May repeat an index: the last
@@ -790,7 +796,8 @@ export function revealCurrent(id: string) {
   if (snapshot.current >= 0) reveal(id, snapshot.current, "bar");
 }
 
-/** Re-runs the search over changed content: keeps the ordinal, never scrolls.
+/** Re-runs the search over changed content: keeps the current match where
+ *  a source can tell which it is, else the ordinal, and never scrolls.
  *  Content with no body left keeps the bar open on no matches, so a body that
  *  returns a frame later is counted again. */
 export function recount() {
@@ -798,7 +805,10 @@ export function recount() {
   if (id === null) return;
   const scope = scopes.get(id);
   const count = search(scope);
-  const current = carryIndex(snapshot.current, count);
+  const was = snapshot.current;
+  const asked = count > 0 && was >= 0;
+  const now = asked ? scope?.source()?.carry?.(was) : undefined;
+  const current = carryIndex(now ?? was, count);
   paint(scope, current);
   set({ count, current });
 }

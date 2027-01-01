@@ -11,7 +11,12 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useSyncExternalStore } from "react";
+import {
+  type ComponentProps,
+  type ComponentType,
+  lazy,
+  useSyncExternalStore,
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileViewerDialog } from "@/features/files/FileViewerDialog";
 import { splitLines } from "@/features/files/file-text";
@@ -32,11 +37,15 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 
-/** The mocked read's answer. */
+/** The mocked read's answer, and what else a case sets. */
 const world = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   return {
     view: null as unknown,
+    /** Drawn in place of the contents: the same, in a chunk that a case lets in. */
+    late: null as ComponentType<ContentsProps> | null,
+    /** The tallest an element gets here, in px; 0 as in jsdom, which lays nothing out. */
+    tallest: 0,
     listeners,
     subscribe: (fn: () => void) => {
       listeners.add(fn);
@@ -47,6 +56,17 @@ const world = vi.hoisted(() => {
 vi.mock("@/features/files/use-viewed-file", () => ({
   useViewedFile: () => useSyncExternalStore(world.subscribe, () => world.view),
 }));
+type Contents = typeof import("@/features/files/FileContents");
+type ContentsProps = ComponentProps<Contents["FileContents"]>;
+vi.mock("@/features/files/FileContents", async (importOriginal) => {
+  const { FileContents } = await importOriginal<Contents>();
+  return {
+    FileContents: (props: ContentsProps) => {
+      const Shown = world.late ?? FileContents;
+      return <Shown {...props} />;
+    },
+  };
+});
 vi.mock("@/features/files/use-file-colors", () => ({
   useFileColors: ({ file }: { file: FileText }) => ({
     runsFor: (index: number) =>
@@ -90,6 +110,9 @@ function layOut() {
   define(HTMLElement.prototype, "offsetWidth", { get: () => 900 });
   define(HTMLElement.prototype, "offsetHeight", {
     get(this: HTMLElement) {
+      // Taller than anything drawn: the element that asks how much fits.
+      if (Number.parseFloat(this.style.height) > 30_000_000)
+        return world.tallest;
       return this.hasAttribute("data-index") ? 18 : 600;
     },
   });
@@ -164,6 +187,11 @@ const png = (shown: Shown = HERE): ViewedFile => ({
 const lines = (count: number): FileText => ({
   ...file("x"),
   lines: new Array<string>(count),
+});
+/** The same with lines that can be drawn. */
+const drawable = (count: number): FileText => ({
+  ...file(`${count} lines`),
+  lines: new Array<string>(count).fill("x"),
 });
 
 const read = (over: object = {}) => ({
@@ -280,6 +308,8 @@ async function menuItems() {
 beforeEach(() => {
   vi.clearAllMocks();
   resetFindStoreForTests();
+  world.late = null;
+  world.tallest = 0;
   layOut();
   useUiStore.setState(useUiStore.getInitialState(), true);
   useUiStore.setState({ view: "repo", repoPath: REPO });
@@ -310,17 +340,27 @@ afterEach(() => {
 });
 
 describe("focus", () => {
-  // First in the file: only the first open waits for the chunk.
   it("reaches the text once a late chunk is in", async () => {
-    mount(answered(text()));
-    expect(screen.getByText("Loading a.ts…")).toBeInTheDocument();
-    await waitFor(() => expect(document.activeElement).toBe(host()));
-    const list = await screen.findByRole(
-      "list",
-      { name: "Text of a.ts @ working tree" },
-      { timeout: 15_000 },
+    // A chunk of this case's own, since the real one is in once any case has run.
+    const { FileContents } = await vi.importActual<Contents>(
+      "@/features/files/FileContents",
     );
+    let arrive = () => undefined as void;
+    const chunk = new Promise<void>((done) => {
+      arrive = done;
+    });
+    world.late = lazy(() => chunk.then(() => ({ default: FileContents })));
+    mount(answered(text()));
+    await waitFor(() => expect(document.activeElement).toBe(host()));
+    await act(async () => undefined);
+    expect(screen.getByText("Loading a.ts…")).toBeInTheDocument();
+    expect(rows()).toBeNull();
+    await act(async () => arrive());
+    const list = await screen.findByRole("list", {
+      name: "Text of a.ts @ working tree",
+    });
     await waitFor(() => expect(document.activeElement).toBe(list));
+    expect(screen.queryByText("Loading a.ts…")).toBeNull();
   });
 
   it("reaches the text of a late read, of a second open and of a retry", async () => {
@@ -476,6 +516,15 @@ describe("what a file shows", () => {
       [EDITOR, REVEAL],
     ],
     [
+      "a damaged picture",
+      (shown) => ({ kind: "unreadable", shown }),
+      [
+        "This file can't be shown",
+        "It starts like a picture, but GitDesktop can't read it.",
+      ],
+      [DEFAULT, REVEAL],
+    ],
+    [
       "a link",
       (shown) => ({ kind: "link", target: "../x/a.js", shown }),
       ["Link to ../x/a.js", LINK],
@@ -531,6 +580,96 @@ describe("what a file shows", () => {
     for (const line of words)
       expect(screen.getAllByText(line).length).toBeGreaterThan(0);
     expect(outs()).toEqual([]);
+  });
+
+  it.each([
+    // The heights measured in Chromium at a screen scale of 1, 1.5 and 2.
+    [33_554_428, 1_500_000, null],
+    [22_369_618, 1_000_000, "1,000,000"],
+    [16_777_214, 750_000, "750,000"],
+  ])(
+    "where an element is at most %i px tall, draws up to %i lines",
+    async (tallest, limit, said) => {
+      world.tallest = tallest;
+      await open(text(drawable(limit)));
+      expect(rows()).toBeInTheDocument();
+      expect(document.querySelector('[style*="40000000px"]')).toBeNull();
+      cleanup();
+      await open(text(lines(limit + 1)));
+      expect(rows()).toBeNull();
+      expect(
+        screen.getAllByText(
+          said === null
+            ? TOO_MANY
+            : `At this zoom and screen resolution, GitDesktop shows files up to ${said} lines.`,
+        ).length,
+      ).toBeGreaterThan(0);
+    },
+  );
+
+  it("asks again how many lines fit when the window changes, and never for a smaller file", async () => {
+    world.tallest = 16_777_214;
+    await open(text(drawable(800_000)));
+    expect(rows()).toBeNull();
+    world.tallest = 33_554_428;
+    act(() => void window.dispatchEvent(new Event("resize")));
+    expect(rows()).toBeInTheDocument();
+    world.tallest = 16_777_214;
+    act(() => void window.dispatchEvent(new Event("resize")));
+    expect(rows()).toBeNull();
+    // Far less than it needs, so an answer would show.
+    world.tallest = 1_000_000;
+    await answer(text(drawable(300_000)));
+    act(() => void window.dispatchEvent(new Event("resize")));
+    expect(rows()).toBeInTheDocument();
+  });
+
+  it("asks again how many lines fit when it shows after a change it didn't hear", async () => {
+    world.tallest = 33_554_428;
+    world.view = answered(text(drawable(800_000)));
+    const client = new QueryClient();
+    const ui = (active: boolean) => (
+      <QueryClientProvider client={client}>
+        <TabPanel active={active}>
+          <FileViewerDialog
+            repoPath={REPO}
+            path="src/a.ts"
+            version={WORKING}
+            open
+            onOpenChange={() => undefined}
+          />
+        </TabPanel>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(ui(true));
+    await waitFor(() => expect(rows()).toBeInTheDocument(), {
+      timeout: 15_000,
+    });
+    rerender(ui(false));
+    // Drawn while hidden, it measures, and listens to nothing.
+    world.view = answered(text(drawable(800_001)));
+    rerender(ui(false));
+    await act(async () => undefined);
+    world.tallest = 16_777_214;
+    act(() => void window.dispatchEvent(new Event("resize")));
+    rerender(ui(true));
+    await waitFor(() => expect(rows()).toBeNull());
+    expect(
+      screen.getAllByText(
+        "At this zoom and screen resolution, GitDesktop shows files up to 750,000 lines.",
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("gives a link a tooltip only where its target is cut", async () => {
+    const target = "../x/a.js";
+    await open({ kind: "link", target, shown: HERE });
+    const [shown] = visible(`Link to ${target}`);
+    fireEvent.mouseEnter(shown);
+    expect(shown).not.toHaveAttribute("title");
+    vi.spyOn(shown, "scrollHeight", "get").mockReturnValue(900);
+    fireEvent.mouseEnter(shown);
+    expect(shown).toHaveAttribute("title", `Link to ${target}`);
   });
 
   it("copies a link's target", async () => {
@@ -812,6 +951,41 @@ describe("the status line", () => {
     expect(statusLine().textContent).toBe(`Link to two. ${LINK}`);
   });
 
+  it.each<[string, ViewedFile, ViewedFile, string]>([
+    [
+      "a binary file",
+      BINARY,
+      { kind: "binary", size: 2_048, shown: HERE },
+      "Binary file, 2.0 KB",
+    ],
+    [
+      "a file over the limit",
+      { kind: "tooLarge", size: 30_000_000, shown: HERE },
+      { kind: "tooLarge", size: 35_651_584, shown: HERE },
+      "This file is 34.0 MB",
+    ],
+    [
+      "a file of too many lines",
+      text(lines(1_500_001)),
+      text({ ...lines(1_500_002), text: "y" }),
+      "This file has 1,500,002 lines",
+    ],
+  ])(
+    "drops the old words of %s that grew, and says nothing",
+    async (_, was, is, seen) => {
+      await open(was);
+      expect(statusLine().textContent).not.toBe("");
+      await answer(is);
+      expect(visible(seen)).toHaveLength(1);
+      expect(statusLine().textContent).toBe("");
+      // Another kind is said again.
+      await answer({ kind: "folder", shown: HERE });
+      expect(statusLine().textContent).toBe(
+        "This is a folder. There is no text to show.",
+      );
+    },
+  );
+
   it("says that a mark is gone ahead of what took it", async () => {
     await open(text());
     fireEvent.click(button("Line 2"));
@@ -1050,6 +1224,28 @@ describe("a file deleted while it is open", () => {
     expect(visible(GONE)).toHaveLength(1);
   });
 
+  it.each<[string, ViewedFile]>([
+    ["a binary file", { kind: "binary", size: 3, shown: HERE }],
+    ["a link", { kind: "link", target: "b", shown: HERE }],
+    ["a folder", { kind: "folder", shown: HERE }],
+  ])("keeps no text from before it became %s", async (_, next) => {
+    await open(text());
+    await answer(next);
+    await answer(text("old\n", LAST));
+    expect(heading()).toBe("a.ts @ HEAD");
+    expect(rows()).toHaveTextContent("old");
+    expect(screen.queryByText(GONE)).toBeNull();
+  });
+
+  it("keeps its text while it is gone and an older version comes and goes", async () => {
+    await open(text());
+    await answer({ kind: "absent" });
+    await answer(text("old\n", LAST));
+    await answer({ kind: "binary", size: 3, shown: LAST });
+    await answer({ kind: "absent" });
+    expect(rows()).toHaveTextContent("one");
+  });
+
   it("keeps a picture under words of its own", async () => {
     await open(png());
     await answer({ kind: "absent" });
@@ -1173,6 +1369,7 @@ describe("the toolbar", () => {
 
   const NO_FILE = "There is no file at this path.";
   const TOO_LARGE = "This file is too large to show here.";
+  const UNREADABLE = "This file can't be shown here.";
   it.each<[string, ViewedFile, [string, string, string], string]>([
     [
       "a binary file",
@@ -1189,6 +1386,12 @@ describe("the toolbar", () => {
       { kind: "tooLarge", size: 35_651_584, shown: HERE },
       [TOO_LARGE, TOO_LARGE, TOO_LARGE],
       "too large",
+    ],
+    [
+      "a damaged picture",
+      { kind: "unreadable", shown: HERE },
+      [UNREADABLE, UNREADABLE, UNREADABLE],
+      "can't be read",
     ],
     [
       "nothing at the path",
@@ -1234,6 +1437,24 @@ describe("the toolbar", () => {
       `${String.fromCharCode(0xfeff)}a\r\nb\r\n`,
       "File copied",
     );
+  });
+
+  const NUL = String.fromCharCode(0);
+  const WRONG = "File copied. Some characters may be wrong.";
+  const STOPS =
+    "File copied. Some programs stop pasting at its first NUL character.";
+  it.each<[string, FileText, string]>([
+    ["characters that may be wrong", file("a", { lossy: true }), WRONG],
+    ["a NUL", file(`a${NUL}b`), STOPS],
+    ["both", file(`a${NUL}b`, { lossy: true }), STOPS],
+  ])("says so when it copies a file with %s", async (_, copied, said) => {
+    await open(text(copied));
+    const user = userEvent.setup();
+    await user.click(button("More actions"));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Copy file" }),
+    );
+    expect(copyText).toHaveBeenCalledExactlyOnceWith(copied.text, said);
   });
 
   it("lists the buttons a narrow window folds away in the menu", async () => {

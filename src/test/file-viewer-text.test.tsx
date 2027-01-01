@@ -108,10 +108,11 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBlame: vi.fn(),
 }));
 // jsdom is not macOS: mod is Ctrl.
+const system = vi.hoisted(() => ({ isMac: false }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isMac() {
-    return false;
+    return system.isMac;
   },
 }));
 
@@ -347,10 +348,11 @@ const said = () =>
 const pointer = async (
   type: "Down" | "Move" | "Up" | "Cancel",
   y = EDGE + 10,
+  on: Element = document.body,
 ) => {
   await act(async () => {
     fireEvent(
-      document.body,
+      on,
       new MouseEvent(`pointer${type.toLowerCase()}`, {
         bubbles: true,
         button: 0,
@@ -424,6 +426,33 @@ describe("rows", () => {
       expect(cell(1).textContent).toBe(half);
       expect(cell(2).textContent).toBe(whole);
     }
+  });
+
+  it("draws fewer rows past the view where they are tall", async () => {
+    for (let i = 0; i < 1_000; i++) tall.set(i, 432);
+    await open(numbered(1_000));
+    const showFirst = async (line: number) => {
+      const { list } = world.lists[world.lists.length - 1] as {
+        list: ReturnType<typeof useVirtualizer>;
+      };
+      list.scrollToIndex(line - 1, { align: "start" });
+      await act(() => new Promise((done) => setTimeout(done, 200)));
+    };
+    await showFirst(101);
+    // Two in view and one past either edge, which is as high as 24 of one line.
+    expect(drawnLines()).toEqual([100, 101, 102, 103]);
+    // The ends of a selection stay, wherever they are.
+    await select(at(101, 0), at(102, 2));
+    await showFirst(501);
+    expect(drawnLines()).toEqual([101, 102, 500, 501, 502, 503]);
+  });
+
+  it("draws 24 rows of one line past either edge", async () => {
+    await open(numbered(1_000));
+    await scrollTo(100 * ROW);
+    expect(drawnLines()[0]).toBe(77);
+    expect(drawnLines().at(-1)).toBeGreaterThanOrEqual(130 + 24);
+    expect(drawnLines().length).toBeLessThanOrEqual(30 + 2 + 48);
   });
 
   it("gives an empty line a place and no text", async () => {
@@ -702,6 +731,71 @@ describe("select all", () => {
     expect(copied()?.startsWith("line 101\n")).toBe(true);
   });
 
+  it.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])("takes a file that is one %s", async (_, text) => {
+    await open(text);
+    // Its two ends are one place, as a caret's are.
+    await select(at(1, 0), at(1, 0));
+    expect(copied()).toBeNull();
+    act(() => box().focus());
+    await userEvent.setup().keyboard("{Control>}a{/Control}");
+    await act(async () => {
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    expect(copied()).toBe(text);
+    // One on the line's number marks it, and leaves the selection.
+    const number = screen.getByRole("button", { name: "Line 1" });
+    await pointer("Down", EDGE + 9, number);
+    await pointer("Up", EDGE + 9, number);
+    fireEvent.click(number);
+    expect(copied()).toBe(text);
+    // One in the text puts a caret where the selection stands.
+    await pointer("Down", EDGE + 9, cell(1));
+    await pointer("Up", EDGE + 9, cell(1));
+    expect(copied()).toBeNull();
+    // The browser's own, before and after it is put on the rows.
+    act(() =>
+      screen.getByRole("button", { name: "Find in this file" }).focus(),
+    );
+    document.getSelection()?.setBaseAndExtent(...title(), ...closeButton());
+    expect(copied()).toBe(text);
+    await select(title(), closeButton());
+    expect(copied()).toBe(text);
+  });
+
+  const report = () =>
+    act(async () => {
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+
+  it.each([
+    ["nothing", () => document.getSelection()?.removeAllRanges()],
+    ["the title", () => document.getSelection()?.collapse(...title())],
+  ])("is over once %s is selected instead", async (_, other) => {
+    await open("\n");
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await report();
+    expect(copied()).toBe("\n");
+    other();
+    await report();
+    // A caret where it stood, which no press put there.
+    await select(at(1, 0), at(1, 0));
+    expect(copied()).toBeNull();
+  });
+
+  it.each(["{ArrowDown}", "{Control>}{Home}{/Control}"])(
+    "is over once the keys extend it, with %s",
+    async (key) => {
+      await open("\n");
+      await userEvent.keyboard("{Control>}a{/Control}");
+      expect(copied()).toBe("\n");
+      await userEvent.keyboard(`{Shift>}${key}{/Shift}`);
+      expect(copied()).toBeNull();
+    },
+  );
+
   it("leaves a field's Select all alone", async () => {
     await open(numbered(1_000));
     act(() => screen.getByRole("textbox", { name: "Go to line" }).focus());
@@ -810,6 +904,114 @@ describe("whole lines from the keyboard", () => {
     },
   );
 
+  it.each([
+    ["the scrollbar", () => box()],
+    ["a button", () => screen.getByRole("button", { name: "Match case" })],
+  ])("goes on from the keys' own lines after a press on %s", async (_, on) => {
+    await open("a1\na2\na3\na4\na5\n");
+    await userEvent.keyboard("{Control>}f{/Control}");
+    const beside = async () => {
+      await pointer("Down", EDGE + 9, on());
+      await pointer("Up", EDGE + 9, on());
+    };
+    const from = async (line: number) => {
+      fireEvent.click(screen.getByRole("button", { name: `Line ${line}` }));
+      document.getSelection()?.removeAllRanges();
+      await press("ArrowDown");
+    };
+    await from(4);
+    await beside();
+    await press("ArrowUp");
+    expect(copied()).toBe("a3\na4");
+    await beside();
+    await press("ArrowDown", 2);
+    expect(copied()).toBe("a4\na5");
+    await from(3);
+    await beside();
+    await toEdge("Home");
+    expect(copied()).toBe("a1\na2\na3");
+  });
+
+  it("goes on from an empty line after a press beside the text", async () => {
+    await open("a\n\nb\n");
+    fireEvent.click(screen.getByRole("button", { name: "Line 2" }));
+    await press("ArrowDown");
+    fireEvent.click(screen.getByRole("button", { name: "Line 3" }));
+    // The pane's own write reports while the button is down, as after a repaint.
+    await pointer("Down", EDGE + 9, box());
+    await act(async () => {
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    await press("ArrowDown");
+    expect(copied()).toBe("\nb");
+  });
+
+  it("starts at the mark again after a press on the empty line it stands on", async () => {
+    await open("a\n\nb\n");
+    fireEvent.click(screen.getByRole("button", { name: "Line 2" }));
+    await press("ArrowDown");
+    fireEvent.click(screen.getByRole("button", { name: "Line 3" }));
+    // The caret is there already, so the browser has nothing to tell.
+    await pointer("Down", EDGE + 9, cell(2));
+    await pointer("Up", EDGE + 9, cell(2));
+    await press("ArrowDown");
+    expect(copied()).toBe("b");
+  });
+
+  it.each([
+    ["in the text", () => cell(2)],
+    ["beside it", () => box()],
+  ])(
+    "leaves the same lines dragged over to the mouse, from %s",
+    async (_, on) => {
+      await open("a1\na2\na3\na4\n");
+      fireEvent.click(screen.getByRole("button", { name: "Line 2" }));
+      await press("ArrowDown", 2);
+      expect(copied()).toBe("a2\na3");
+      await pointer("Down", EDGE + 9, on());
+      await select(at(2, 0), at(2, 1));
+      await select(at(2, 0), at(3, 2));
+      await pointer("Up", EDGE + 9, on());
+      await press("ArrowUp", 2);
+      // The keys' own would be lines 1 and 2, whole.
+      expect(copied()).toBe("a1\n");
+    },
+  );
+
+  it.each([
+    ["of the keys'", true],
+    ["of the mouse's", false],
+  ])(
+    "keeps lines %s through repaints while the scrollbar is dragged",
+    async (_, byKeys) => {
+      await open(numbered(1_000));
+      if (byKeys) {
+        fireEvent.click(screen.getByRole("button", { name: "Line 2" }));
+        await press("ArrowDown", 2);
+      } else await select(at(2, 0), at(3, 6));
+      await pointer("Down", EDGE + 9, box());
+      const report = () =>
+        act(async () => {
+          document.dispatchEvent(new Event("selectionchange"));
+        });
+      await color(2);
+      await report();
+      await reads(`new\n${numbered(1_000)}`);
+      await report();
+      await pointer("Move", EDGE + VIEW + 40);
+      await scrollTo(500 * ROW);
+      await report();
+      await pointer("Up", EDGE + VIEW + 40);
+      expect(ends()).toEqual([
+        [3, 0],
+        [4, 6],
+      ]);
+      await press("ArrowUp", 2);
+      // The keys' go on in whole lines, the mouse's from where the drag began.
+      expect(copied()).toBe(byKeys ? "line 1\nline 2" : "line 1\n");
+    },
+  );
+
   it("moves only the far end of a selection made with the mouse", async () => {
     await open(numbered(40));
     await select(at(3, 2), at(5, 1));
@@ -854,6 +1056,152 @@ describe("whole lines from the keyboard", () => {
     await select(at(6, 3), at(6, 1));
     await press("ArrowDown", 3);
     expect(copied()).toBe("ix");
+  });
+
+  it("starts at the top row in view when the marked one is out of it", async () => {
+    await open(numbered(1_000));
+    fireEvent.click(screen.getByRole("button", { name: "Line 4" }));
+    await scrollTo(500 * ROW);
+    await press("ArrowDown");
+    expect(copied()).toBe("line 501");
+    expect(box().scrollTop).toBe(500 * ROW);
+    await press("ArrowUp");
+    expect(copied()).toBe("line 500\nline 501");
+  });
+
+  /** Ctrl+Shift (or Cmd+Shift) with a key, and the list's scroll there. Whether the key was taken
+   *  from the browser. */
+  const toEdge = async (key: string, mod = "Control") => {
+    let taken = false;
+    const read = (e: KeyboardEvent) => {
+      if (e.key === key) taken = e.defaultPrevented;
+    };
+    window.addEventListener("keydown", read);
+    await userEvent.keyboard(`{${mod}>}{Shift>}{${key}}{/Shift}{/${mod}}`);
+    window.removeEventListener("keydown", read);
+    await act(() => new Promise((done) => setTimeout(done, 120)));
+    return taken;
+  };
+  const BOTTOM = 1_000 * ROW - VIEW;
+
+  it("takes a selection to either end of the file, and the view with it", async () => {
+    const text = numbered(1_000);
+    await open(text);
+    await scrollTo(500 * ROW);
+    await select(at(505, 2), at(507, 3));
+    expect(await toEdge("End")).toBe(true);
+    expect(copied()).toBe(text.slice(text.indexOf("line 505") + 2, -1));
+    expect(ends()).toEqual([
+      [505, 2],
+      [1_000, 9],
+    ]);
+    expect(box().scrollTop).toBe(BOTTOM);
+    // The other way from the same start.
+    expect(await toEdge("Home")).toBe(true);
+    expect(copied()).toBe(text.slice(0, text.indexOf("line 505") + 2));
+    expect(box().scrollTop).toBe(0);
+    await press("ArrowDown");
+    expect(copied()?.startsWith("ine 1\n")).toBe(false);
+    expect(copied()?.endsWith("line 504\nli")).toBe(true);
+  });
+
+  it("takes whole lines to an end, and goes on in lines from there", async () => {
+    await open(numbered(1_000));
+    await scrollTo(500 * ROW);
+    // None selected: from the line the arrows would start at.
+    await toEdge("End");
+    expect(copied()?.startsWith("line 501\nline 502\n")).toBe(true);
+    expect(copied()?.endsWith("line 999\nline 1000")).toBe(true);
+    expect(box().scrollTop).toBe(BOTTOM);
+    await press("ArrowUp");
+    expect(copied()?.endsWith("line 998\nline 999")).toBe(true);
+    await toEdge("Home");
+    expect(copied()?.startsWith("line 1\nline 2\n")).toBe(true);
+    expect(copied()?.endsWith("line 500\nline 501")).toBe(true);
+    expect(box().scrollTop).toBe(0);
+    await press("ArrowDown");
+    expect(copied()?.startsWith("line 2\nline 3\n")).toBe(true);
+    // From the mark, when that is in view.
+    fireEvent.click(screen.getByRole("button", { name: "Line 4" }));
+    await select(at(9, 1), at(9, 1));
+    await toEdge("Home");
+    expect(copied()).toBe("line 1\nline 2\nline 3\nline 4");
+  });
+
+  it.each([
+    ["before anything else", async () => undefined],
+    ["after a drag", () => select(at(505, 2), at(507, 3))],
+    [
+      "after lines of the keys'",
+      async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Line 510" }));
+        await press("ArrowDown", 2);
+      },
+    ],
+  ])("goes to either edge from a Select all, %s", async (_, first) => {
+    const text = numbered(1_000);
+    await open(text);
+    await scrollTo(500 * ROW);
+    await first();
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await toEdge("End");
+    expect(copied()).toBe(text);
+    expect(box().scrollTop).toBe(BOTTOM);
+    await toEdge("Home");
+    expect(copied()).toBe("line 1");
+    expect(box().scrollTop).toBe(0);
+    await press("ArrowDown");
+    expect(copied()).toBe("line 1\nline 2");
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await press("ArrowUp");
+    expect(copied()?.endsWith("\nline 999")).toBe(true);
+  });
+
+  it("goes back from a Select all to an empty first line", async () => {
+    await open("\nb\nc\n");
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await press("ArrowUp", 2);
+    expect(ends()).toEqual([
+      [1, 0],
+      [1, 0],
+    ]);
+    await press("ArrowDown");
+    expect(copied()).toBe("\nb");
+  });
+
+  it("takes an edge's line whole when a drag began there", async () => {
+    await open(numbered(1_000));
+    await select(at(1, 0), at(3, 2));
+    await scrollTo(500 * ROW);
+    await toEdge("Home");
+    expect(copied()).toBe("line 1");
+    expect(box().scrollTop).toBe(0);
+    await press("ArrowDown");
+    expect(copied()).toBe("line 1\nline 2");
+
+    await scrollTo(BOTTOM);
+    await select(at(1_000, 9), at(995, 2));
+    await scrollTo(500 * ROW);
+    await toEdge("End");
+    expect(copied()).toBe("line 1000");
+    expect(box().scrollTop).toBe(BOTTOM);
+    await press("ArrowUp");
+    expect(copied()).toBe("line 999\nline 1000");
+  });
+
+  it("takes the arrows for the ends on a Mac alone", async () => {
+    await open(numbered(1_000));
+    await select(at(5, 0), at(5, 3));
+    expect(await toEdge("ArrowDown", "Meta")).toBe(false);
+    expect(copied()).toBe("lin");
+    system.isMac = true;
+    onTestFinished(() => {
+      system.isMac = false;
+    });
+    expect(await toEdge("ArrowDown", "Meta")).toBe(true);
+    expect(copied()?.endsWith("\nline 1000")).toBe(true);
+    expect(await toEdge("ArrowUp", "Meta")).toBe(true);
+    expect(copied()).toBe("line 1\nline 2\nline 3\nline 4\n");
   });
 
   it("keeps the browser from its own answer to the keys it takes", async () => {
@@ -1340,6 +1688,138 @@ describe("where a search starts", () => {
     // The same match, 300 lines further down.
     expect(counted()).toBe("3 of 6");
     expect(await type("f")).toBe(890);
+  });
+
+  const changed: [
+    string,
+    steps: number,
+    (lines: string[]) => string[],
+    line: number | null,
+    count: string,
+  ][] = [
+    ["another one above", 2, (all) => ["fo", ...all], 601, "4 of 7"],
+    ["the second on its line", 3, (all) => ["fo", ...all], 601, "5 of 7"],
+    ["other lines above", 2, (all) => ["y", "y", ...all], 602, "3 of 6"],
+    ["one fewer above", 2, (all) => all.with(199, "y"), 600, "2 of 5"],
+    ["its line edited", 2, (all) => all.with(599, "y foo foo"), 600, "3 of 6"],
+    ["one more below", 2, (all) => all.with(899, "fo"), 600, "3 of 7"],
+    // The one before it, out of view: nothing scrolls, and Next is the nearest below.
+    ["its line without it", 3, (all) => all.with(599, "y"), null, "2 of 4"],
+    ["none from there on", 2, (all) => all.slice(0, 599), null, "2 of 2"],
+  ];
+  it.each(changed)(
+    "stays on its match when the file changes: %s",
+    async (_, steps, change, line, count) => {
+      const lines = textWith().split("\n");
+      await open(lines.join("\n"));
+      await openFind();
+      await type("fo");
+      for (let i = 0; i < steps; i++) await press("Enter");
+      expect(counted()).toBe(`${steps + 1} of 6`);
+      const top = box().scrollTop;
+      await reads(change(lines).join("\n"));
+      expect(await now()).toBe(line);
+      expect(counted()).toBe(count);
+      if (line === 600) expect(box().scrollTop).toBe(top);
+      await press("Enter");
+      const [was, of, all] = count.split(" ");
+      const next = (Number(was) % Number(all)) + 1;
+      expect(counted()).toBe(`${next} ${of} ${all}`);
+    },
+  );
+
+  const five = ["a", "hit 1", "hit 2", "b", "hit 3", "hit 4"];
+  const six = ["hit 1", "x", "hit 2", "y", "hit 3", "hit 4"];
+  const three = ["a", "hit 1", "b"];
+  it.each([
+    ["alone", five, 3, five.toSpliced(4, 1), "2 of 3", "3 of 3"],
+    [
+      "with a line added below the next",
+      ["hit A", "hit B", "hit C", "hit D"],
+      2,
+      ["hit A", "hit C", "x", "hit D"],
+      "1 of 3",
+      "2 of 3",
+    ],
+    [
+      "with the next one",
+      ["hit A", "hit B", "hit C", "hit D", "hit E"],
+      3,
+      ["hit A", "hit B", "hit E"],
+      "2 of 3",
+      "3 of 3",
+    ],
+    ["with the one above", five, 3, five.toSpliced(3, 2), "2 of 3", "3 of 3"],
+    // None is left below, so Next goes around.
+    ["with the one below", five, 3, five.toSpliced(4, 2), "2 of 2", "1 of 2"],
+    ["the last one", six, 4, six.slice(0, 5), "3 of 3", "1 of 3"],
+    [
+      "the last one, under a line with two",
+      ["hit 1", "hit hit", "hit 2"],
+      4,
+      ["hit 1", "hit hit"],
+      "3 of 3",
+      "1 of 3",
+    ],
+    ["the last two", six, 4, six.slice(0, 4), "2 of 2", "1 of 2"],
+    // None is above, so the first one left has to do.
+    ["the first one", six, 1, six.slice(1), "1 of 3", "2 of 3"],
+    [
+      "one in the middle",
+      [...three, ...six],
+      3,
+      [...three, ...six].toSpliced(5, 1),
+      "2 of 4",
+      "3 of 4",
+    ],
+    [
+      "one replaced by two",
+      [...three, ...six],
+      3,
+      [...three, ...six].toSpliced(5, 1, "new", "hit new"),
+      "2 of 5",
+      "3 of 5",
+    ],
+  ])(
+    "goes on to the nearest match below once its line went: %s",
+    async (_, before, nth, after, count, next) => {
+      await open(`${before.join("\n")}\n`);
+      await openFind();
+      await type("hit");
+      for (let i = 1; i < nth; i++) await press("Enter");
+      expect(counted()?.startsWith(`${nth} of `)).toBe(true);
+      await reads(`${after.join("\n")}\n`);
+      await settle();
+      expect(counted()).toBe(count);
+      await press("Enter");
+      expect(counted()).toBe(next);
+    },
+  );
+
+  const moving = ["hit A", "hit B", "hit C", "hit D", "hit E", "hit F"];
+  it.each([
+    [
+      "moved with the next one",
+      moving,
+      [...moving.toSpliced(1, 2), "hit B", "hit C"],
+      "5 of 6",
+    ],
+    ["moved alone", moving, [...moving.toSpliced(1, 1), "hit B"], "6 of 6"],
+    [
+      "indented, as another is already",
+      ["hit 1", "hit();", "b", "  hit();", "hit 2"],
+      ["hit 1", "  hit();", "b", "  hit();", "hit 2"],
+      "2 of 4",
+    ],
+  ])("stays on its line, %s", async (_, before, after, count) => {
+    await open(`${before.join("\n")}\n`);
+    await openFind();
+    await type("hit");
+    await press("Enter");
+    expect(counted()?.startsWith("2 of ")).toBe(true);
+    await reads(`${after.join("\n")}\n`);
+    await settle();
+    expect(counted()).toBe(count);
   });
 
   it("is what is in view when find opens again", async () => {

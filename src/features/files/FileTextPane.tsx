@@ -7,10 +7,14 @@ import {
   useState,
 } from "react";
 import "@/features/diff/code-highlight.css";
-import { findInLines, type LineMatches } from "@/features/find/find-text";
+import {
+  findInLines,
+  type LineMatches,
+  lineMatchRange,
+} from "@/features/find/find-text";
 import { type FindSource, useFindScope } from "@/features/find/use-find-scope";
 import { focusIsLost } from "@/lib/focus-lost";
-import { eventToBinding } from "@/lib/hotkeys/binding";
+import { eventToBinding, isMac } from "@/lib/hotkeys/binding";
 import { fromOtherModal } from "@/lib/hotkeys/open-modal";
 import {
   type FileMarks,
@@ -19,7 +23,11 @@ import {
   type LineJump,
   type WantedMatch,
 } from "./FileRows";
-import { comparePositions, type LinePosition } from "./line-positions";
+import {
+  carriedLine,
+  comparePositions,
+  type LinePosition,
+} from "./line-positions";
 import { useFileColors } from "./use-file-colors";
 import type { FileText } from "./viewed-file";
 
@@ -109,6 +117,8 @@ export function FileTextPane({
     /** Whether the next match made current is where later searches start: one a step or a
      *  backward search went to, not a forward search's own. */
     movesStart: boolean;
+    /** The search before in another text, kept until this one's current match is known. */
+    before: { lines: readonly string[]; matches: LineMatches } | null;
   }>(null);
   // Not the top of the view at each search: showing a match scrolls, so every letter typed would
   // start further down.
@@ -119,7 +129,12 @@ export function FileTextPane({
   const textSource: FindSource = {
     search(query, options) {
       const matches = findInLines(lines, query, options);
-      found.current = { lines, matches, movesStart: false };
+      const was = found.current;
+      const before =
+        was && was.lines !== lines
+          ? { lines: was.lines, matches: was.matches }
+          : null;
+      found.current = { lines, matches, movesStart: false, before };
       return matches.count;
     },
     start(dir) {
@@ -138,6 +153,20 @@ export function FileTextPane({
       found.current.movesStart = dir === -1;
       const next = firstMatchFrom(found.current.matches, from);
       return dir === 1 ? next : next - 1;
+    },
+    carry(current) {
+      const now = found.current;
+      if (!now?.before) return current;
+      const { lines: oldLines, matches } = now.before;
+      const oldLine = matches.lines[current];
+      const rank = current - lineMatchRange(matches, oldLine).first;
+      const { at, was } = carriedLine(oldLines, lines, oldLine);
+      const { first, end } = lineMatchRange(now.matches, at);
+      // Its own line is gone, so the last match above the gap is current, and Next goes to the
+      // nearest below it.
+      if (was !== 0) return Math.max(0, (was > 0 ? first : end) - 1);
+      // On a line without one any more, the match before it, for the same reason.
+      return Math.max(0, Math.min(first + rank, end - 1));
     },
     show(current, reveal) {
       if (found.current?.lines !== lines) return;
@@ -160,7 +189,10 @@ export function FileTextPane({
           searchStart.current.shown = line;
       }
       // Another one without a `search` first is a step.
-      if (!reveal) found.current.movesStart = true;
+      if (!reveal) {
+        found.current.movesStart = true;
+        found.current.before = null;
+      }
       setMarks({ lines, matches, current });
       if (reveal) wantedMatch.current = { matches, index: current };
     },
@@ -205,6 +237,16 @@ export function FileTextPane({
       rows.current?.extendSelection(1);
     else if (eventToBinding(e) === "shift+up")
       rows.current?.extendSelection(-1);
+    else if (
+      eventToBinding(e) === "mod+shift+end" ||
+      (isMac && eventToBinding(e) === "mod+shift+down")
+    )
+      rows.current?.extendToEdge("end");
+    else if (
+      eventToBinding(e) === "mod+shift+home" ||
+      (isMac && eventToBinding(e) === "mod+shift+up")
+    )
+      rows.current?.extendToEdge("start");
     else return;
     e.preventDefault();
   };

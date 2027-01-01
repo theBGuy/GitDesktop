@@ -114,8 +114,8 @@ describe("runsOf", () => {
       { text: "\r" },
     ]);
   });
-  it("shows the whole line plain when a token ends past it", () => {
-    expect(runsOf("ab", tokens, 0)).toEqual([{ text: "ab" }]);
+  it("ends a token that reaches past the line with the line", () => {
+    expect(runsOf("ab", tokens, 0)).toEqual([{ text: "ab", color: "red" }]);
   });
   it("shows a line without tokens plain", () => {
     expect(runsOf("abc", tokens, 1)).toEqual([{ text: "abc" }]);
@@ -141,6 +141,23 @@ describe("highlight.js runs", () => {
     expect(comment[1]).toEqual([{ text: "middle", className: "hljs-comment" }]);
     const template = colored("typescript", ["let a = `x", "middle", "y`;"]);
     expect(template[1]).toEqual([{ text: "middle", className: "hljs-string" }]);
+  });
+
+  it("end where the line's drawn text does, before half an emoji too", () => {
+    const string = (inner: string) => `"${inner}" + b`;
+    const lines = [
+      string("x".repeat(5_000)),
+      string("x".repeat(3_998) + "\u{1f600}"),
+    ];
+    const tokens = hljsTokens(engine.highlight("typescript", lines.join("\n")));
+    expect([...tokens.ends]).toEqual([4_000, 4_000]);
+    for (const [i, line] of lines.entries()) {
+      const { text } = displayLine(line);
+      expect(text.length).toBe(4_000 - i);
+      expect(runsOf(text, tokens, i)).toEqual([
+        { text, className: "hljs-string" },
+      ]);
+    }
   });
 
   it("carry the innermost class only", () => {

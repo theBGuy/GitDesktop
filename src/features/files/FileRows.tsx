@@ -48,7 +48,8 @@ import type { FileText } from "./viewed-file";
 const ROW_PX = 18;
 const ROW_TEXT_CLASS = "text-[11px] leading-[18px]";
 
-/** Rows drawn past either edge of the view. */
+/** Rows drawn past either edge of the view, or fewer that wrap, up to the same height: a letter
+ *  that fills long lines puts thousands of marks in each. */
 const OVERSCAN = 24;
 
 /** More than any drawable file has lines, so no two texts share a row key. */
@@ -85,6 +86,9 @@ export interface FileRowsHandle {
   selectAll(): void;
   /** Selects whole lines from the keyboard, or moves the far end by one. */
   extendSelection(by: 1 | -1): void;
+  /** Takes the selection to an end of the file. The browser would put its end outside the rows,
+   *  where it only stands for the ones in view. */
+  extendToEdge(edge: "start" | "end"): void;
   /** The marked line while its row is in view, else the one at the top of the view. */
   readingLine(): number;
   /** Whether the match last made current, on `line`, is in view or the list is still on its way
@@ -347,6 +351,10 @@ export function FileRows({
     .filter((line) => line < lines.length)
     .sort((a, b) => a - b);
 
+  /** The list itself, for the range it asks for, perhaps while the hook makes it. */
+  const list = useRef<{
+    measurementsCache: readonly { size: number }[];
+  } | null>(null);
   const virtualizer = useVirtualizer({
     count: lines.length,
     getScrollElement: () => scroller,
@@ -360,8 +368,19 @@ export function FileRows({
     ),
     // In line order, which the browser's selection needs of the DOM.
     rangeExtractor: ({ startIndex, endIndex, overscan, count }) => {
-      const from = Math.max(0, startIndex - overscan);
-      const to = Math.min(count - 1, endIndex + overscan);
+      const heights = list.current?.measurementsCache;
+      const past = (edge: number, step: 1 | -1, last: number) => {
+        let at = edge;
+        let height = 0;
+        for (let rows = 0; rows < overscan && at !== last; rows++) {
+          if (height >= overscan * ROW_PX) break;
+          at += step;
+          height += heights?.[at]?.size ?? ROW_PX;
+        }
+        return at;
+      };
+      const from = past(startIndex, -1, 0);
+      const to = past(endIndex, 1, count - 1);
       const range = [];
       for (let i = from; i <= to; i++) range.push(i);
       return [
@@ -372,15 +391,25 @@ export function FileRows({
     },
   });
 
+  list.current = virtualizer;
+
   // ----------------------------------------------------------- the selection
   const ends = useRef<Ends | null>(null);
-  /** Between a press and its release: where the pointer is, and whether it is selecting. A press
-   *  on the scrollbar leaves the selection alone. */
-  const press = useRef<{ y: number; selects: boolean } | null>(null);
+  /** Between a press and its release: where the pointer is, the selection's places before it, and
+   *  whether it changed them. A press on the scrollbar doesn't, but a repaint reports the selection
+   *  again under it. */
+  const press = useRef<{
+    y: number;
+    at: Places | null;
+    selects: boolean;
+  } | null>(null);
   /** A selection waiting for the commit that mounts its rows. */
   const waiting = useRef<Places | null>(null);
   /** The lines the keys selected: a selected empty line is a collapsed selection. */
   const keyed = useRef<KeyedLines | null>(null);
+  /** The lines a Select all took: in a file of one line break its two ends are one place, as a
+   *  caret's are. */
+  const allOf = useRef<readonly string[] | null>(null);
 
   const allPlaces = (): Places | null => {
     const last = lines.length - 1;
@@ -411,10 +440,9 @@ export function FileRows({
     return press.current.y > box.bottom ? "bottom" : null;
   };
 
-  /** The live selection, when an end of it is in these rows. While a pointer is down, an end
-   *  outside stands for the rows in view now, never for the ones it stood for before. */
-  const readSelection = (): Ends | "all" | null => {
-    const held = press.current !== null;
+  /** The live selection, when an end of it is in these rows. While a pointer selects (`held`), an
+   *  end outside stands for the rows in view now, never for the ones it stood for before. */
+  const readSelectionAs = (held: boolean): Ends | "all" | null => {
     const rows = rowsRef.current;
     const selection = document.getSelection();
     if (!rows || !scroller || !selection || selection.rangeCount === 0)
@@ -435,7 +463,7 @@ export function FileRows({
     const endOf = (which: keyof Ends): End => {
       const point = points[which];
       const own = inside[which];
-      const past = which === "focus" ? draggedPast() : null;
+      const past = held && which === "focus" ? draggedPast() : null;
       if (own && !past) return { ...point, at: own, outside: false };
       const was = ends.current?.[which];
       if (
@@ -455,6 +483,27 @@ export function FileRows({
       return { ...point, at, outside: true };
     };
     return { anchor: endOf("anchor"), focus: endOf("focus") };
+  };
+
+  const placesOf = (now: Ends | "all" | null): Places | null => {
+    if (now === "all") return allPlaces();
+    return now && { anchor: now.anchor.at, focus: now.focus.at };
+  };
+
+  const readSelection = (): Ends | "all" | null => {
+    const { current: pressed } = press;
+    if (pressed && !pressed.selects) {
+      const places = placesOf(readSelectionAs(false));
+      const isSame =
+        places && pressed.at
+          ? samePlaces(places, pressed.at)
+          : places === pressed.at;
+      if (!isSame) {
+        pressed.selects = true;
+        keyed.current = null;
+      }
+    }
+    return readSelectionAs(pressed?.selects ?? false);
   };
 
   const pin = (places: Places | null) => {
@@ -484,36 +533,63 @@ export function FileRows({
     return true;
   };
 
+  /** A selection of the pane's own under a press isn't one the press made. */
+  const keepPress = (places: Places | null) => {
+    if (press.current && !press.current.selects) press.current.at = places;
+  };
+
   const select = (places: Places) => {
+    keepPress(places);
     waiting.current = writeSelection(places) ? null : places;
     pin(places);
   };
 
+  const selectAll = () => {
+    const all = allPlaces();
+    if (!all) return;
+    select(all);
+    keyed.current = { near: 0, far: lines.length - 1 };
+    allOf.current = lines;
+  };
+
+  /** The selection's two places, the whole file's for a Select all of the browser's. */
+  const selectedPlaces = (): Places | null => placesOf(readSelection());
+
   const dropSelection = () => {
+    keepPress(null);
     document.getSelection()?.removeAllRanges();
     ends.current = null;
     pin(null);
   };
 
   const onSelectionChange = useEffectEvent(() => {
-    if (press.current) press.current.selects = true;
     const now = readSelection();
     if (now === "all") {
-      const all = allPlaces();
-      if (all) select(all);
+      selectAll();
       return;
     }
-    if (now && draggedPast()) {
-      select({ anchor: now.anchor.at, focus: now.focus.at });
+    const places = placesOf(now);
+    if (places && draggedPast()) {
+      select(places);
       return;
     }
     waiting.current = null;
     ends.current = now;
-    pin(now && { anchor: now.anchor.at, focus: now.focus.at });
+    const all = places && allPlaces();
+    if (!all || !samePlaces(places, all)) allOf.current = null;
+    pin(places);
   });
 
   const onPointerDown = useEffectEvent((e: PointerEvent) => {
-    if (e.button === 0) press.current = { y: e.clientY, selects: false };
+    if (e.button !== 0) return;
+    press.current = null;
+    press.current = { y: e.clientY, at: selectedPlaces(), selects: false };
+    // A caret put where a Select all or the keys' empty line stands changes nothing, so no event
+    // would tell of it. A press beside the text keeps both.
+    if (e.target instanceof Element && e.target.closest("[data-line-text]")) {
+      allOf.current = null;
+      keyed.current = null;
+    }
   });
 
   const onPointerMove = useEffectEvent((e: PointerEvent) => {
@@ -545,12 +621,12 @@ export function FileRows({
 
   // On the document: a drag that began on the title leaves focus outside the pane.
   const onCopy = useEffectEvent((e: ClipboardEvent) => {
-    const now = readSelection();
-    const places =
-      now === "all"
-        ? allPlaces()
-        : now && { anchor: now.anchor.at, focus: now.focus.at };
-    if (!places || comparePositions(places.anchor, places.focus) === 0) return;
+    const wasAll = readSelection() === "all";
+    const places = selectedPlaces();
+    if (!places) return;
+    const isCaret = comparePositions(places.anchor, places.focus) === 0;
+    const all = allOf.current === lines ? allPlaces() : null;
+    if (isCaret && !wasAll && !(all && samePlaces(places, all))) return;
     const forward = comparePositions(places.anchor, places.focus) <= 0;
     const from = forward ? places.anchor : places.focus;
     const last = forward ? places.focus : places.anchor;
@@ -560,7 +636,7 @@ export function FileRows({
       last.column >= drawnLength(lines[last.line] ?? "")
         ? { line: last.line, column: length }
         : last;
-    const copied = textBetween(text, lines, from, to);
+    const copied = isCaret ? text : textBetween(text, lines, from, to);
     if (copied === "") return;
     e.preventDefault();
     writeClipboard(copied).catch(() => toast.error(COPY_FAILED));
@@ -571,6 +647,8 @@ export function FileRows({
     ends.current = null;
     waiting.current = null;
     press.current = null;
+    keyed.current = null;
+    allOf.current = null;
     setPins(null);
   });
 
@@ -627,18 +705,16 @@ export function FileRows({
     );
   };
 
+  const readingLine = (): number => {
+    const marked = markedLine === null ? null : markedLine - 1;
+    return marked !== null && isRowShowing(marked) ? marked : topLineInView();
+  };
+
   useImperativeHandle(handleRef, () => ({
-    selectAll() {
-      const all = allPlaces();
-      if (all) select(all);
-    },
+    selectAll,
     extendSelection(by) {
       const last = lines.length - 1;
-      const now = readSelection();
-      const own =
-        now === "all"
-          ? allPlaces()
-          : now && { anchor: now.anchor.at, focus: now.focus.at };
+      const own = selectedPlaces();
       const held = keyed.current;
       let next: Places;
       let far: number;
@@ -663,17 +739,40 @@ export function FileRows({
         keyed.current = null;
         next = { anchor, focus };
       } else {
-        far = markedLine === null ? topLineInView() : markedLine - 1;
+        far = readingLine();
         keyed.current = { near: far, far };
         next = wholeLines(lines, far, far);
       }
+      allOf.current = null;
       select(next);
       virtualizer.scrollToIndex(far, { align: "auto" });
     },
-    readingLine() {
-      const marked = markedLine === null ? null : markedLine - 1;
-      return marked !== null && isRowShowing(marked) ? marked : topLineInView();
+    extendToEdge(edge) {
+      const last = lines.length - 1;
+      const own = selectedPlaces();
+      const held = keyed.current;
+      const far = edge === "end" ? last : 0;
+      const column = edge === "end" ? drawnLength(lines[last]) : 0;
+      const focus = { line: far, column };
+      const isLines = own !== null && isKeyed(held, own, lines);
+      const isText =
+        own !== null &&
+        !isLines &&
+        comparePositions(own.anchor, own.focus) !== 0;
+      allOf.current = null;
+      if (isText && comparePositions(own.anchor, focus) !== 0) {
+        keyed.current = null;
+        select({ anchor: own.anchor, focus });
+      } else {
+        // On its own anchor nothing would be selected, so the edge's line is, whole.
+        const other = isText ? far : readingLine();
+        const near = isLines ? held.near : other;
+        keyed.current = { near, far };
+        select(wholeLines(lines, near, far));
+      }
+      virtualizer.scrollToIndex(far, { align: edge });
     },
+    readingLine,
     isShowing(line) {
       if (arriving.current?.line === line) return true;
       const drawnMarks = [
@@ -724,10 +823,8 @@ export function FileRows({
     // They count in the old text, so only a selection that is still theirs takes them along.
     const held = keyed.current;
     keyed.current = null;
-    if (selection === "all") {
-      const all = allPlaces();
-      if (all) select(all);
-    } else if (selection) {
+    if (selection === "all") selectAll();
+    else if (selection) {
       const moved = (at: LinePosition) => {
         const line = movedLine(old, lines, at.line);
         return line === null ? null : { line, column: at.column };

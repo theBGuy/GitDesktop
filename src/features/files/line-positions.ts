@@ -168,16 +168,18 @@ export function keptLine(
 }
 
 /** Where line `line` of `old` is in `next`; null when it can't be told: its text is gone, or several
- *  lines have it and no neighbor says which is this one. */
+ *  lines have it, no neighbor says which is this one, and the line with its number reads
+ *  otherwise. `kept` is `keptLine`'s answer for it, for a caller that has it. */
 export function movedLine(
   old: readonly string[],
   next: readonly string[],
   line: number,
+  kept?: number,
 ): number | null {
   if (old === next) return line;
   const text = old[line];
   if (text === undefined) return null;
-  const at = keptLine(old, next, line);
+  const at = kept ?? keptLine(old, next, line);
   if (next[at] === text) return at;
   // Its neighbors all changed, and a text that is there only once needs none.
   const only = next.indexOf(text);
@@ -188,8 +190,35 @@ export function movedLine(
     : null;
 }
 
+/** How far from a line that is gone the one that stands for it is looked for. */
+const MOST_AWAY = 1_000;
+
+/** Where line `line` of `old` is in `next`, and which way from it the line there was before: 0 is
+ *  that line itself, perhaps edited; 1 a later one and -1 an earlier one, so that its own is gone.
+ *  Lines are compared without the spaces around them, as in `keptLine`. */
+export function carriedLine(
+  old: readonly string[],
+  next: readonly string[],
+  line: number,
+): { at: number; was: -1 | 0 | 1 } {
+  const at = keptLine(old, next, line);
+  const text = next[at]?.trim();
+  if (text === old[line]?.trim()) return { at, was: 0 };
+  const moved = movedLine(old, next, line, at);
+  if (moved !== null) return { at: moved, was: 0 };
+  for (let away = 1; away <= MOST_AWAY; away++) {
+    if (old[line + away]?.trim() === text) return { at, was: 1 };
+    if (old[line - away]?.trim() === text) return { at, was: -1 };
+  }
+  return { at, was: 0 };
+}
+
+/** A line and a column, as compilers and editors write a place. */
+const LINE_AND_COLUMN = /^([\s,0-9]*[0-9]\s*):.*$/s;
+
 /** What a line number field keeps of what was typed or pasted into it. */
-export const digitsOf = (typed: string): string => typed.replace(/[^0-9]/g, "");
+export const digitsOf = (typed: string): string =>
+  typed.replace(LINE_AND_COLUMN, "$1").replace(/[^0-9]/g, "");
 
 /** The line a typed number goes to, held to the file's lines; null when there is no number to go
  *  by, or no line. */

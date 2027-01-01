@@ -123,9 +123,9 @@ export interface FindScope {
   /** Brings the open bar's current match back into view after the host changed
    *  its own layout; does nothing with no match or no bar open here. */
   revealCurrent: () => void;
-  /** Searches the `source` again in the next frame, keeping the current match's
-   *  place in the count and scrolling nothing: for a text that changed. Does
-   *  nothing with no bar open here. */
+  /** Searches the `source` again in the next frame and scrolls nothing: for a
+   *  text that changed. The source's `carry` says which match is current then;
+   *  without one it keeps its number. Does nothing with no bar open here. */
   recount: () => void;
 }
 

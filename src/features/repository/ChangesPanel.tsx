@@ -3335,15 +3335,14 @@ export function ChangesPanel({
             defaultName={defaultName}
           />
         ) : (
-          <ContextMenu>
-            {/* Keyed on the visit so a new one mints a fresh virtualizer at
-              offset 0, exactly like a fresh open. A persisted instance carries
-              its offset across element swaps: virtual-core writes scrollOffset
-              from the scroll listener, never on re-observe, and derives the
-              range from it unclamped. An uncached switch already remounts this
-              via the empty-state transit; the key covers the cached one. */}
+          // Keyed on the visit, so an open menu closes with it: its row is the
+          // old repository's, and its items act on the one shown now. The list
+          // inside gets a fresh virtualizer at offset 0, exactly like a fresh
+          // open: a persisted one carries its offset across element swaps, since
+          // virtual-core writes scrollOffset from the scroll listener, never on
+          // re-observe, and derives the range from it unclamped.
+          <ContextMenu key={visitKey}>
             <VirtualizedChangeList
-              key={visitKey}
               repoPath={repoPath}
               flatRows={flatRows}
               hasStaged={stagedEntries.length > 0}

@@ -1,7 +1,7 @@
 /**
- * The syntax-highlighting Web Worker — Shiki (TextMate) only. It answers two
- * requests: a diff's (no `kind`), described first, and the file viewer's whole
- * file (`kind: "file"`), see {@link fileTokens}.
+ * The syntax-highlighting Web Worker. It answers two requests, never both in one
+ * worker: a diff's (no `kind`), Shiki (TextMate) only and described first, and
+ * the file viewer's whole file (`kind: "file"`), see {@link fileTokens}.
  *
  * Some languages the repo routes to Shiki for correctness (Rust, TSX, Astro,
  * Svelte, custom-grammar languages &c.) are too big to tokenize synchronously on
@@ -27,17 +27,15 @@
  * responds `result: null`, and the main thread falls back by itself. The
  * whole handler is wrapped so no error escapes unhandled.
  *
- * This module imports ONLY from `@git-diff-view/core` (`DiffFile`,
- * `disableCache`), the worker-safe shiki helpers, the shared types module and
- * the pure token writer — never `@git-diff-view/react` (React in the worker
- * chunk) or `@git-diff-view/lowlight` (hljs isn't run here).
+ * This module and what it imports take the diff library from
+ * `@git-diff-view/core` alone, highlight.js included, never from
+ * `@git-diff-view/react`: that would put React in the worker chunk.
  */
-import { DiffFile, disableCache } from "@git-diff-view/core";
-import { createTokenWriter } from "@/features/files/line-runs";
+import { DiffFile, disableCache, highlighter } from "@git-diff-view/core";
+import { createTokenWriter, hljsTokens } from "@/features/files/line-runs";
 import type { CustomLanguage } from "@/lib/settings/api";
 import type {
   FileTokens,
-  FileWorkCancel,
   FileWorkRequest,
   FileWorkResponse,
   HighlightAst,
@@ -45,56 +43,63 @@ import type {
   HighlightWorkResponse,
   WorkerAsts,
 } from "./highlight-worker-shared";
+import { installPatchedJsGrammars } from "./hljs-ts-no-jsx";
 import {
   ensureBuiltinShikiLang,
   ensureShikiGrammars,
   isShikiLang,
   type LineTokenState,
   shikiDiffHighlighter,
-  shikiGrammar,
   shikiLineTokens,
 } from "./shiki-highlighter";
+import { ensureCustomLanguages } from "./syntax";
 
 // The library skips getAST for a text it has cached, and `handle` collects the
 // trees there: with the cache on, a repeated diff would answer with none.
 disableCache();
 
 /**
- * Load the Shiki grammar this file needs into the worker's own engine. The
- * worker starts with no grammars loaded, so it always loads on demand. Resolves
- * true when highlighting can proceed, false to fall back (interim paint).
+ * Load the Shiki grammar behind `lang` into the worker's own engine: `custom`'s
+ * when it has one, else the built-in. The worker starts with no grammars loaded,
+ * so it always loads on demand. Resolves true when highlighting can proceed,
+ * false to fall back (interim paint).
  */
 async function ensureGrammar(
-  req: Pick<HighlightWorkRequest, "lang" | "tmGrammar">,
+  lang: string,
+  custom: CustomLanguage | null,
 ): Promise<boolean> {
-  if (req.tmGrammar) {
-    // Synthesize a CustomLanguage-shaped object carrying just the grammar;
-    // ensureShikiGrammars registers it under `lang` and ignores the rest.
-    const synthetic: CustomLanguage = {
-      id: req.lang,
-      name: req.lang,
-      keywords: "",
-      lineComment: "",
-      blockCommentStart: "",
-      blockCommentEnd: "",
-      stringDelimiters: "",
-      caseInsensitive: false,
-      tmGrammar: req.tmGrammar as Record<string, unknown>,
-    };
-    ensureShikiGrammars([synthetic]);
+  if (custom?.tmGrammar) {
+    ensureShikiGrammars([custom]);
     // A grammar Shiki refused would send the core to its uncapped lowlight
     // fallback over the whole padded buffer; keep the interim paint instead.
-    return isShikiLang(req.lang);
+    return isShikiLang(lang);
   }
   // A built-in Shiki language (astro/tsx/rust &c.): the dynamic `@shikijs/langs/*`
   // imports work in a Vite module worker.
-  return ensureBuiltinShikiLang(req.lang);
+  return ensureBuiltinShikiLang(lang);
 }
+
+/** A custom language that carries just its grammar. */
+const languageOf = (lang: string, tmGrammar: object): CustomLanguage => ({
+  id: lang,
+  name: lang,
+  keywords: "",
+  lineComment: "",
+  blockCommentStart: "",
+  blockCommentEnd: "",
+  stringDelimiters: "",
+  caseInsensitive: false,
+  tmGrammar: tmGrammar as Record<string, unknown>,
+});
 
 export async function handle(
   req: HighlightWorkRequest,
 ): Promise<WorkerAsts | null> {
-  const ready = await ensureGrammar(req);
+  const { lang, tmGrammar } = req;
+  const ready = await ensureGrammar(
+    lang,
+    tmGrammar && languageOf(lang, tmGrammar),
+  );
   if (!ready) return null;
 
   const file = DiffFile.createInstance({
@@ -137,46 +142,28 @@ export async function handle(
   return { sides };
 }
 
-/** Characters colored before waiting messages, a diff's request among them, get
- *  a turn: 25 to 210 ms in Node, up to 1 s for a grammar's first chunk. */
+/** About how much text one Shiki call gets: all its tokens are objects until
+ *  they are written, so this bounds what a long file takes in memory. */
 const CHUNK_CHARS = 64_000;
 
-const nextTask = () => new Promise<void>((done) => setTimeout(done, 0));
-
 /**
- * A whole file's tokens, in chunks of whole lines that carry the grammar state.
- * A cut line is a chunk of its own whose state goes nowhere, since the string it
- * leaves open would color the lines after it. Null when the grammar can't load or
- * `wanted` turns false. When the grammar is replaced between two chunks, the pass
- * starts again from the first line.
+ * A whole file's Shiki tokens, in chunks of whole lines that carry the grammar
+ * state. A line that isn't whole is a chunk of its own whose state goes nowhere,
+ * since a string it leaves open would color the lines after it.
  */
-export async function fileTokens(
-  req: FileWorkRequest,
-  wanted: () => boolean,
-): Promise<FileTokens | null> {
-  const { lang, text, cutLineStarts } = req;
-  if (!(await ensureGrammar(req))) return null;
-  let grammar = shikiGrammar(lang);
-  let writer = createTokenWriter();
+function shikiTokens({
+  lang,
+  text,
+  cutLineStarts,
+}: FileWorkRequest): FileTokens {
+  const writer = createTokenWriter();
   let state: LineTokenState | undefined;
   let start = 0;
   let nextCut = 0;
-  let sincePause = 0;
-  while (wanted()) {
-    const current = shikiGrammar(lang);
-    if (current !== grammar) {
-      grammar = current;
-      writer = createTokenWriter();
-      state = undefined;
-      start = 0;
-      nextCut = 0;
-    }
+  for (;;) {
     const isCut = start === cutLineStarts[nextCut];
     if (isCut) nextCut++;
-    let newline = text.indexOf(
-      "\n",
-      isCut ? start : start + CHUNK_CHARS - sincePause,
-    );
+    let newline = text.indexOf("\n", isCut ? start : start + CHUNK_CHARS);
     // Any other chunk ends before the next cut line.
     const cutStart = cutLineStarts[nextCut];
     if (!isCut && cutStart !== undefined)
@@ -199,27 +186,31 @@ export async function fileTokens(
     }
     if (newline === -1) return writer.finish();
     if (!isCut) state = chunk.state;
-    sincePause += end - start;
     start = end;
-    // Not after every short chunk: a timer costs 4 ms.
-    if (sincePause < CHUNK_CHARS) continue;
-    sincePause = 0;
-    await nextTask();
   }
-  return null;
 }
 
-/** Ids of the file requests asked for and not cancelled. */
-const wantedFiles = new Set<number>();
+/** A whole file's tokens; null when its engine has no grammar for it. */
+export async function fileTokens(
+  req: FileWorkRequest,
+): Promise<FileTokens | null> {
+  const { engine, lang, customLanguages } = req;
+  if (engine === "shiki") {
+    const custom = customLanguages.find((c) => c.id === lang) ?? null;
+    return (await ensureGrammar(lang, custom)) ? shikiTokens(req) : null;
+  }
+  // The window's engine without its gap isolation: that is for a diff's padded
+  // buffer, and a file that is half empty lines would pass for one.
+  const hljs = highlighter.getHighlighterEngine();
+  installPatchedJsGrammars(hljs);
+  ensureCustomLanguages(customLanguages);
+  if (!hljs.registered(lang)) return null;
+  return hljsTokens(hljs.highlight(lang, req.text));
+}
 
 async function answerFile(req: FileWorkRequest): Promise<void> {
-  const { id } = req;
-  wantedFiles.add(id);
-  const result = await fileTokens(req, () => wantedFiles.has(id)).catch(
-    () => null,
-  );
-  if (!wantedFiles.delete(id)) return;
-  const res: FileWorkResponse = { kind: "file", id, result };
+  const result = await fileTokens(req).catch(() => null);
+  const res: FileWorkResponse = { result };
   self.postMessage(res, {
     transfer: result
       ? [result.lineStarts.buffer, result.ends.buffer, result.styles.buffer]
@@ -233,12 +224,11 @@ async function answerFile(req: FileWorkRequest): Promise<void> {
 // future re-import can't install an onmessage handler on the app window.
 if (typeof document === "undefined") {
   self.onmessage = (
-    e: MessageEvent<HighlightWorkRequest | FileWorkRequest | FileWorkCancel>,
+    e: MessageEvent<HighlightWorkRequest | FileWorkRequest>,
   ) => {
     const req = e.data;
     if ("kind" in req) {
-      if (req.kind === "file") void answerFile(req);
-      else wantedFiles.delete(req.id);
+      void answerFile(req);
       return;
     }
     handle(req)

@@ -29,8 +29,9 @@ function grown<T extends Uint16Array<ArrayBuffer> | Uint32Array<ArrayBuffer>>(
   return into;
 }
 
-/** Collects a file's tokens line by line. Every line, the last one too, is
- *  closed with `endLine`. */
+/** Collects a file's tokens line by line, each line's up to the display cap:
+ *  what follows isn't drawn, and a column has 16 bits. Every line, the last one
+ *  too, is closed with `endLine`. */
 export function createTokenWriter(): {
   /** Joins an equal neighbour in the same line; ignores length 0. */
   token(length: number, style: TokenStyle): void;
@@ -61,8 +62,8 @@ export function createTokenWriter(): {
 
   return {
     token(length, style) {
-      if (length === 0) return;
-      column += length;
+      if (length === 0 || column === DIFF_MAX_LINE_CHARS) return;
+      column = Math.min(column + length, DIFF_MAX_LINE_CHARS);
       const index = indexOf(style);
       if (count > lineStarts[lines] && styles[count - 1] === index) {
         ends[count - 1] = column;
@@ -139,7 +140,8 @@ export function hljsTokens(ast: DiffAST): FileTokens {
 }
 
 /** The runs of drawn text `text`, which is line `line` of `tokens`. Joined they
- *  equal `text` whatever the tokens say: a gap or a misfit shows plain. */
+ *  equal `text` whatever the tokens say: what they leave out shows plain, and
+ *  they can reach past it, by the half of an emoji that the cut leaves out. */
 export function runsOf(
   text: string,
   tokens: FileTokens,
@@ -149,10 +151,9 @@ export function runsOf(
   const { lineStarts, ends, styles, palette } = tokens;
   const first = lineStarts[line] ?? 0;
   const last = lineStarts[line + 1] ?? first;
-  if (last === first || ends[last - 1] > text.length) return [{ text }];
   const runs: LineRun[] = [];
   let start = 0;
-  for (let i = first; i < last; i++) {
+  for (let i = first; i < last && start < text.length; i++) {
     runs.push({ text: text.slice(start, ends[i]), ...palette[styles[i]] });
     start = ends[i];
   }

@@ -1,5 +1,5 @@
-// The dialogs a Changes row's menu opens belong to the repository visit they
-// were opened in.
+// A Changes row's menu and the dialogs it opens belong to the repository visit
+// they were opened in.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -137,14 +137,19 @@ function mount() {
   return { show: (repoPath: string) => view.rerender(ui(repoPath)) };
 }
 
-/** Picks `name` from the menu of the row at `path`. */
-async function pick(path: string, name: string) {
+/** Opens the menu of the row at `path`. */
+async function openMenu(path: string) {
   const row = await waitFor(() => {
     const el = document.querySelector(`[data-row="unstaged:${path}"]`);
     if (!el) throw new Error(`no row ${path}`);
     return el;
   });
   fireEvent.contextMenu(row);
+  await screen.findByRole("menu");
+}
+/** Picks `name` from it. */
+async function pick(path: string, name: string) {
+  await openMenu(path);
   fireEvent.click(await screen.findByRole("menuitem", { name }));
 }
 
@@ -153,6 +158,38 @@ const DIALOGS = [
   ["View file history…", "History a.ts"],
   ["View file", "View a.ts"],
 ];
+
+it("the open menu of a row closes when another repository is visited, for good", async () => {
+  const { show } = mount();
+  const visit = (repoPath: string) => {
+    act(() =>
+      useUiStore.setState((s) => ({ repoPath, repoVisit: s.repoVisit + 1 })),
+    );
+    show(repoPath);
+  };
+  const drawn = () =>
+    waitFor(() =>
+      expect(document.querySelector('[data-row="unstaged:a.ts"]')).toBeTruthy(),
+    );
+  // Both have been read before: a switch then draws the other's list at once,
+  // with no empty one in between to take the menu away.
+  visit(OTHER);
+  await drawn();
+  visit(REPO);
+  await openMenu("a.ts");
+  visit(OTHER);
+  expect(screen.queryByRole("menu")).toBeNull();
+  await drawn();
+  expect(document.body).toHaveFocus();
+  visit(REPO);
+  await act(() => new Promise((r) => setTimeout(r, 20)));
+  expect(screen.queryByRole("menu")).toBeNull();
+  // The next one is the row's own again.
+  await pick("a.ts", "View file");
+  expect(
+    await screen.findByRole("dialog", { name: "View a.ts" }),
+  ).toHaveTextContent(REPO);
+});
 
 it.each(DIALOGS)(
   "%s opened from a row closes when another repository is visited, for good",

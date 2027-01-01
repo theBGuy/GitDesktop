@@ -297,7 +297,7 @@ test("whole word: a block edge is a boundary, an inline edge is not", () => {
   assert.deepEqual(find(split, "foo", WORD), ["foo"]);
 });
 
-test("whole word: a rejected candidate advances one code point", () => {
+test("whole word: a rejected candidate ends at its word, not at its end", () => {
   assert.deepEqual(
     engine
       .findMatches(doc(block("xfoo foo")), "foo", WORD)
@@ -316,16 +316,100 @@ test("whole word: a rejected candidate advances one code point", () => {
 
 test("control: skipping a whole rejected candidate misses the overlap", async () => {
   const skipping = await mutatedEngine((source) =>
-    replaceOnce(
-      source,
-      "from = at + firstCodePoint(hay.slice(at, at + 2)).length;",
-      "from = end;",
-    ),
+    replaceOnce(source, "from = wordEnd(hay, at);", "from = end;"),
   );
   assert.equal(
     skipping.findMatches(doc(block("xa-a-a")), "a-a", WORD).length,
     0,
   );
+});
+
+test("whole word: a candidate cut off by a word leaves the next one that starts in it", () => {
+  const starts = (text, query) =>
+    engine
+      .findMatches(doc(block(text)), query, WORD)
+      .map((s) => s.start.offset);
+  assert.deepEqual(starts("ab ab a", "ab a"), [3]);
+  assert.deepEqual(starts("a-a-ab a-a", "a-a"), [0, 7]);
+  assert.deepEqual(starts("#a#ab #a", "#a"), [0, 6]);
+});
+
+/** The engine as it is, but that a rejected candidate advances by one code
+ *  point: slow over a long word, and right by its simplicity. */
+const letterByLetter = (source) => {
+  const step = "from = at + firstCodePoint(hay.slice(at, at + 2)).length;";
+  const plain = replaceOnce(source, "from = wordEnd(hay, at);", step);
+  return replaceOnce(plain, "from = wordEnd(hay, end) - needle.length;", step);
+};
+
+/** Texts and queries by a fixed seed: letters, digits, `_`, a mark, pairs and
+ *  their halves. Half the queries are cut from their text. */
+function* randomSearches(count) {
+  let state = 20261231;
+  const below = (n) => {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 8) % n;
+  };
+  const half = String.fromCharCode(0xd801);
+  const alphabets = [
+    ["a", "b", " "],
+    ["a", "-"],
+    ["a", "A", "_", "1", " ", "."],
+    ["a", cps(0x301), "e", " "],
+    [cps(0x10400), cps(0x10428), cps(0x1f600), "a", " "],
+    [half, String.fromCharCode(0xdc28), "a", " "],
+  ];
+  for (let i = 0; i < count; i++) {
+    const letters = alphabets[below(alphabets.length)];
+    const text = (n) =>
+      Array.from({ length: n }, () => letters[below(letters.length)]).join("");
+    const line = text(below(40));
+    const at = below(line.length + 1);
+    const query = below(2)
+      ? line.slice(at, at + 1 + below(9))
+      : text(1 + below(5));
+    yield { line, query, options: below(2) ? WORD : BOTH };
+  }
+}
+
+/** The first of the searches that the two engines answer apart. */
+function firstDifference(one, other) {
+  let hits = 0;
+  for (const search of randomSearches(20_000)) {
+    const { line, query, options } = search;
+    const a = one.findInLines([line], query, options).starts;
+    const b = other.findInLines([line], query, options).starts;
+    hits += a.length;
+    if (a.join() !== b.join()) return search;
+  }
+  assert.ok(hits > 10_000, `${hits} matches`);
+  return null;
+}
+
+test("whole word: skipping a word finds what going letter by letter finds", async () => {
+  const slow = await mutatedEngine(letterByLetter);
+  assert.equal(firstDifference(engine, slow), null);
+  // Behind the word a candidate runs on into, one that starts ahead of it is missed.
+  const rash = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "from = wordEnd(hay, end) - needle.length;",
+      "from = wordEnd(hay, end);",
+    ),
+  );
+  assert.notEqual(firstDifference(rash, slow), null);
+});
+
+test("whole word: a long query in one long word is compared once", () => {
+  const line = "a".repeat(2_000_000);
+  // The best of three, so that one pause of the machine isn't taken for the search.
+  const took = [1, 2, 3].map(() => {
+    const start = performance.now();
+    const found = engine.findInLines([line], line.slice(0, 4_000), BOTH);
+    assert.equal(found.count, 0);
+    return performance.now() - start;
+  });
+  assert.ok(Math.min(...took) < 400, `${took} ms`);
 });
 
 // Greek sigma: per-code-point lower-casing keeps final sigma apart.
@@ -628,11 +712,7 @@ test("control: an engine reading folded lines under Match case overcounts", asyn
 
 test("control: findInLines and findMatches run one scan", async () => {
   const skipping = await mutatedEngine((source) =>
-    replaceOnce(
-      source,
-      "from = at + firstCodePoint(hay.slice(at, at + 2)).length;",
-      "from = end;",
-    ),
+    replaceOnce(source, "from = wordEnd(hay, at);", "from = end;"),
   );
   assert.equal(engine.findInLines(["xa-a-a"], "a-a", WORD).count, 1);
   assert.equal(skipping.findInLines(["xa-a-a"], "a-a", WORD).count, 0);

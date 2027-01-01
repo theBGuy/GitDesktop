@@ -84,8 +84,8 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   collapsed on any tab but **Compare**, {{kbd:focus-filter}} opens find outside file
   lists and **Raw** diffs if there's text to search. A dialog with no filter of its own
   (**View file**, **File history**, the merge dialog, and the dialogs that create and edit
-  a release) does the same from anywhere in it but a **Raw** diff; with no text to search, the
-  shortcut does nothing there. When a file filter is on screen, pressing
+  a release) does the same from anywhere in it but a **Raw** diff; with no text to
+  search, the shortcut does nothing there. When a file filter is on screen, pressing
   {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter. On
   **Compare**, this applies across the tab while it lists files, except in a Markdown
   **Preview** or a commit's comments with text to search, where it opens find. To search
@@ -101,14 +101,15 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   that shows only code and folded threads{{ai}}, or a run the agent hasn't
   answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
   does its usual job, focusing the list or file filter where the screen has
-  one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
-  last search, at its first or last match when there is one, but not from a text box.
-  Bound to an action, each runs it instead. **Match case** finds only text with the same
-  capitals. **Match whole word** skips a match where a letter, digit or underscore at
+  one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search,
+  but not from a text box. It opens at the first or last match when there is one or, in
+  **View file**, at the next or previous one from the line you're reading. Bound to an
+  action, each runs it instead. **Match case** finds only text with the same capitals.
+  **Match whole word** skips a match where a letter, digit or underscore at
   its start or end runs on into another one, so \`foo\` finds \`foo-bar\` but not
   \`food\` or \`foo_bar\`. Your search and both toggles are remembered until the app
-  closes. On an older system web view find can't show matches anywhere but in **View file**,
-  and it shows a notice naming what to update instead.
+  closes. On an older system web view find can't show matches anywhere but in
+  **View file**, and it shows a notice naming what to update instead.
 
 ### Repository tab shortcuts
 

@@ -1,4 +1,6 @@
-import { highlighter } from "@git-diff-view/react";
+// Import from core, never the react entry: both re-export the same singleton,
+// but react would pull React into the highlight worker, which imports this.
+import { highlighter } from "@git-diff-view/core";
 import type { CustomLanguage } from "@/lib/settings/api";
 import { builtinShikiLangs } from "./shiki-highlighter";
 

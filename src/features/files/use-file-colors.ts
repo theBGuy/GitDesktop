@@ -5,8 +5,13 @@ import { diffLang } from "@/features/diff/diff-lang";
 import {
   HIGHLIGHT_LINE_MAX_CHARS,
   HIGHLIGHT_MAX_CHARS_HLJS,
+  SHIKI_LINE_MAX_CHARS,
+  SHIKI_LONG_LINES_MAX_CHARS,
 } from "@/features/diff/highlight-budget";
-import type { FileTokens } from "@/features/diff/highlight-worker-shared";
+import type {
+  FileTokens,
+  FileWorkRequest,
+} from "@/features/diff/highlight-worker-shared";
 import { installHljsGapIsolation } from "@/features/diff/hljs-gap-isolation";
 import { installPatchedJsGrammars } from "@/features/diff/hljs-ts-no-jsx";
 import { isBuiltinShikiLang } from "@/features/diff/shiki-highlighter";
@@ -15,7 +20,6 @@ import {
   FILE_WORKER_MAX_CHARS,
   requestFileTokens,
 } from "@/features/diff/use-worker-highlight";
-import type { CustomLanguage } from "@/lib/settings/api";
 import { useEffectiveSyntax } from "@/lib/syntax/queries";
 import { displayLine, hljsTokens, type LineRun, runsOf } from "./line-runs";
 import type { FileText } from "./viewed-file";
@@ -43,32 +47,43 @@ interface Answer {
   text: string;
   lines: readonly string[];
   lang: string;
-  custom: CustomLanguage | undefined;
+  engine: FileWorkRequest["engine"];
+  /** The user's languages that were sent with it, as text. */
+  sent: string;
   /** Null: no tokens for the whole file, so each line is colored alone. */
   tokens: FileTokens | null;
 }
 
 /** The text a pass reads, or null when it is longer than `ceiling`: the lines
- *  joined, with `cutText` of each one too long to be drawn whole, and where
- *  those start in it. */
+ *  joined, with `cutText` of each one longer than `wholeMax`, and where those
+ *  start in it. */
 function passText(
   lines: readonly string[],
   ceiling: number,
+  wholeMax: number,
   cutText: (line: string) => string,
 ): { text: string; cutLineStarts: number[] } | null {
   const parts: string[] = [];
   const cutLineStarts: number[] = [];
-  let length = 0;
+  let start = 0;
   for (const line of lines) {
-    const isCut = line.length > DIFF_MAX_LINE_CHARS;
-    if (isCut) cutLineStarts.push(length);
+    const isCut = line.length > wholeMax;
+    if (isCut) cutLineStarts.push(start);
     const part = isCut ? cutText(line) : line;
-    length += part.length + 1;
-    if (length > ceiling) return null;
+    const end = start + part.length;
+    if (end > ceiling) return null;
     parts.push(part);
+    start = end + 1;
   }
   return { text: parts.join("\n"), cutLineStarts };
 }
+
+/** How many characters the lines too long to be drawn whole have together. */
+const longLineChars = (lines: readonly string[]): number =>
+  lines.reduce(
+    (sum, { length }) => (length > DIFF_MAX_LINE_CHARS ? sum + length : sum),
+    0,
+  );
 
 /** One line colored by highlight.js without the lines around it. About 90 rows
  *  are drawn at once, and minified text costs 0.7 ms per 1,000 characters. */
@@ -108,7 +123,7 @@ function colorsOf(
     if (!answer.tokens) return loneRuns(text, lang);
     const at = sameLineIn(answer, lines, index);
     if (at === null) return [{ text }];
-    // The highlight.js pass had an empty line in place of a cut one.
+    // The highlight.js pass can have an empty line in place of a long one.
     const { lineStarts } = answer.tokens;
     if (hidden > 0 && lineStarts[at] === lineStarts[at + 1])
       return loneRuns(text, lang);
@@ -146,12 +161,28 @@ export function useFileColors({
   const custom =
     lang === null ? undefined : customLanguages.find((c) => c.id === lang);
 
+  const isShiki =
+    lang !== null &&
+    ((custom?.tmGrammar ?? null) !== null || isBuiltinShikiLang(lang));
+  const engineName = isShiki ? "shiki" : "hljs";
+  // What the pass reads of the user's languages: its own grammar, or every keyword
+  // language, which highlight.js can find inside another one.
+  const sentLanguages = customLanguages.filter((c) =>
+    isShiki ? c === custom : !c.tmGrammar,
+  );
+  // As text: another entry or a new order in the settings makes new objects.
+  const sent = JSON.stringify(sentLanguages);
+
   const [stored, setStored] = useState<Answer | null>(null);
-  const sameRoute =
-    stored !== null && stored.lang === lang && stored.custom === custom;
-  const current = sameRoute && stored.text === text;
-  // An older text of the same file still colors the lines that didn't change.
-  const answer = current || (sameRoute && stored.path === path) ? stored : null;
+  const sameLang = stored !== null && stored.lang === lang;
+  const current =
+    sameLang &&
+    stored.engine === engineName &&
+    stored.sent === sent &&
+    stored.text === text;
+  // Until the next answer, one for an older text or other languages of the user's still
+  // colors the lines of the same file that didn't change.
+  const answer = current || (sameLang && stored.path === path) ? stored : null;
 
   const colors = useMemo(
     () => colorsOf(lines, lang, answer),
@@ -162,38 +193,44 @@ export function useFileColors({
   const startPass = useEffectEvent((): (() => void) | undefined => {
     if (lang === null) return;
     const settle = (tokens: FileTokens | null) =>
-      setStored({ path, text, lines, lang, custom, tokens });
+      setStored({ path, text, lines, lang, engine: engineName, sent, tokens });
     if (customLanguages.length > 0) ensureCustomLanguages(customLanguages);
 
-    const tmGrammar = custom?.tmGrammar ?? null;
-    if (tmGrammar !== null || isBuiltinShikiLang(lang)) {
-      const drawn = passText(
-        lines,
-        FILE_WORKER_MAX_CHARS,
-        (line) => displayLine(line).text,
-      );
-      if (drawn !== null)
-        return requestFileTokens({ lang, ...drawn, tmGrammar }, settle);
+    if (!isShiki && !engine.registered(lang)) return;
+    // The long lines whole where they fit, so that what they open or close counts
+    // for the lines after them. Else highlight.js gets an empty line for each: a
+    // string that a cut one leaves open would color the lines after it.
+    const passOf = (wholeMax: number) =>
+      isShiki
+        ? passText(
+            lines,
+            FILE_WORKER_MAX_CHARS,
+            Math.min(wholeMax, SHIKI_LINE_MAX_CHARS),
+            (line) => displayLine(line).text,
+          )
+        : passText(lines, HIGHLIGHT_MAX_CHARS_HLJS, wholeMax, () => "");
+    const keepWhole =
+      !isShiki || longLineChars(lines) <= SHIKI_LONG_LINES_MAX_CHARS;
+    const pass =
+      (keepWhole ? passOf(Infinity) : null) ?? passOf(DIFF_MAX_LINE_CHARS);
+    if (pass === null) {
       settle(null);
       return;
     }
-    if (!engine.registered(lang)) return;
-    // Without the cut lines: a string that one leaves open would color the lines
-    // after it. An empty line keeps the others' places and context.
-    const uncut = passText(lines, HIGHLIGHT_MAX_CHARS_HLJS, () => "");
-    let tokens: FileTokens | null = null;
-    try {
-      if (uncut !== null)
-        tokens = hljsTokens(engine.highlight(lang, uncut.text));
-    } catch {
-      // A grammar that throws on the whole file can still do single lines.
-    }
-    settle(tokens);
+    return requestFileTokens(
+      {
+        engine: engineName,
+        lang,
+        customLanguages: sentLanguages,
+        ...pass,
+      },
+      settle,
+    );
   });
 
   const isAnswered = useEffectEvent(() => current);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these four are what a pass is made for; startPass reads the rest when it runs.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these five are what a pass is made for; startPass reads the rest when it runs.
   useEffect(() => {
     if (lang === null || text === "" || isAnswered()) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -209,7 +246,7 @@ export function useFileColors({
       clearTimeout(timer);
       cancel?.();
     };
-  }, [text, path, lang, custom]);
+  }, [text, path, lang, engineName, sent]);
 
   return colors;
 }
