@@ -393,22 +393,79 @@ describe("editing a queued message", () => {
     },
   );
 
-  it("keeps showing what goes along with one that is edited", async () => {
-    const two = queued("two");
-    two.prompt.attachments = [attachment("shot")];
-    const { user } = await edit({ queue: [QUEUE[0], two, QUEUE[2]] });
+  const withShot = (id: string) => {
+    const one = queued(id);
+    one.prompt.attachments = [attachment("shot")];
+    return one;
+  };
+  /** Message two in the box, its only file taken off and not saved yet. */
+  async function takeFileOff() {
+    const drawn = await edit({
+      queue: [withShot("one"), withShot("two"), withShot("three")],
+    });
+    await press(drawn.user, "Remove shot.png");
+    return drawn;
+  }
+
+  it("shows what goes along with one that is edited until that is saved", async () => {
+    const { user } = await takeFileOff();
     expect(rows()[1]).toHaveTextContent("In the box");
     expect(signs(1)).toEqual([["1", "shot.png"]]);
-    await press(user, "Remove shot.png");
     await press(user, "Edit: Message three");
     // Sent now, it would still go with the file.
     expect(signs(1)).toEqual([["1", "shot.png"]]);
     expect(
       within(rows()[1]).getByRole("img", { name: "Edit not saved" }),
     ).toBeVisible();
+    await press(user, "Edit: Message two");
+    await user.type(box(), "{Enter}");
+    expect(ops()).toMatchObject([
+      { op: "edit", id: "two", prompt: { attachments: [] } },
+    ]);
+    await answer("changeQueue");
+    expect(button("Edit: Message two")).toBeVisible();
+    expect(rows()[1]).not.toHaveTextContent("Edit not saved");
     await queueIs("one", "two", "three");
     expect(signs(1)).toEqual([]);
   });
+
+  it.each([
+    ["its signs", false, ["one", "two", "three"]],
+    ["their list", true, ["one", "two", "three"]],
+    ["their list while it moves", true, ["three", "two", "one"]],
+  ])(
+    "gives a message the focus from %s when its last file goes",
+    async (_, isOpen, order) => {
+      const { user } = await takeFileOff();
+      const list = () => screen.queryByRole("dialog", { name: "1 file" });
+      const openList = async (of: string) => {
+        act(() => button(`1 file: Message ${of}`).focus());
+        await user.keyboard("{Enter}");
+        await waitFor(() => expect(list()).toContainElement(focused()));
+      };
+      // Base UI remembers what opened this one.
+      await openList("one");
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(list()).toBeNull());
+      await user.type(box(), "{Enter}");
+      if (isOpen) await openList("two");
+      else act(() => button("1 file: Message two").focus());
+      await answer("changeQueue");
+      const queue = order.map((id) =>
+        id === "two" ? queued(id) : withShot(id),
+      );
+      await happens("a", { kind: "queueChanged", queue });
+      await waitFor(() => expect(list()).toBeNull());
+      expect(rows()[1]).toHaveFocus();
+      // When it leaves too, the next message gets the focus itself, not its signs.
+      const next = rows()[2];
+      await happens("a", {
+        kind: "queueChanged",
+        queue: queue.filter(({ id }) => id !== "two"),
+      });
+      expect(next).toHaveFocus();
+    },
+  );
 
   it("keeps the change when another one is edited", async () => {
     const { user } = await edit();

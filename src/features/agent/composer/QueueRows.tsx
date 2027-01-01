@@ -9,7 +9,8 @@ import {
   WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { type RefObject, useRef } from "react";
+import { type RefObject, useLayoutEffect, useRef } from "react";
+import { landFocus } from "@/components/confirm-swap-focus";
 import {
   Popover,
   PopoverContent,
@@ -17,6 +18,7 @@ import {
 } from "@/components/ui/popover";
 import type { Prompt, Queued, QueueOp } from "@/features/agent/contract";
 import { changeQueue } from "@/features/agent/store/actions";
+import { SnapshotMark } from "@/features/diff/snapshot-mark";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { lineOf, RowButton, RowIcon, Rows } from "./Rows";
 import { useIsUnsaved } from "./use-queue-edit";
@@ -146,9 +148,7 @@ export function QueueRows({
                   >
                     {line}
                   </span>
-                  {extras.length > 0 ? (
-                    <Along id={id} line={line} along={along} extras={extras} />
-                  ) : null}
+                  <Along id={id} line={line} along={along} extras={extras} />
                 </span>
               </span>
               {id === editing ? (
@@ -197,7 +197,8 @@ export function QueueRows({
   );
 }
 
-/** The signs of a message: one button that opens what they count, each by name. */
+/** The signs of a message, if it has any: one button that opens what they count, each by
+ *  name. */
 function Along({
   id,
   line,
@@ -210,64 +211,100 @@ function Along({
   extras: ReturnType<typeof extrasIn>;
 }) {
   const openerRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const landedOn = useRef<HTMLElement | null>(null);
+  const isEmpty = extras.length === 0;
+  useLayoutEffect(() => {
+    const row = landedOn.current;
+    landedOn.current = null;
+    if (!row) return;
+    // Once more: React hears no focus event before its own changes, and a row that moves in
+    // them loses focus.
+    row.blur();
+    landFocus(row);
+  });
   return (
-    <Popover
-      onOpenChange={(_, { reason }) => {
-        // Base UI gives focus back after the fade and without a scroll. The next key can
-        // come before that, and the list can have scrolled.
-        if (reason === "escape-key")
-          openerRef.current?.focus({ focusVisible: true });
-      }}
-    >
-      <PopoverTrigger
-        ref={openerRef}
-        data-row-control="along"
-        tabIndex={-1}
-        aria-label={`${along}: ${line}`}
-        // As high as the buttons beside it, without making the row higher.
-        className="-m-1 flex flex-wrap gap-x-2.5 gap-y-0.5 p-1 text-muted-foreground tabular-nums hover:bg-muted hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-muted aria-expanded:text-foreground"
-      >
-        {extras.map(({ icon: KindIcon, count, words, names }) => (
-          <span
-            key={words}
-            title={names.join("\n")}
-            className="flex items-center gap-1"
+    <>
+      <SnapshotMark
+        on={isEmpty ? "none" : "some"}
+        // A saved edit can take them all while the row stays. Focus leaves before they do:
+        // from a list that is gone, Base UI can send it to what opened an earlier one.
+        read={() => {
+          const focused = document.activeElement;
+          if (
+            openerRef.current?.contains(focused) ||
+            listRef.current?.contains(focused)
+          ) {
+            landedOn.current =
+              openerRef.current?.closest<HTMLElement>("[data-row]") ?? null;
+            landedOn.current?.focus({ preventScroll: true });
+          }
+        }}
+      />
+      {isEmpty ? null : (
+        <Popover
+          onOpenChange={(_, { reason }) => {
+            // Base UI gives focus back after the fade and without a scroll. The next key can
+            // come before that, and the list can have scrolled.
+            if (reason === "escape-key")
+              openerRef.current?.focus({ focusVisible: true });
+          }}
+        >
+          <PopoverTrigger
+            ref={openerRef}
+            data-row-control="along"
+            tabIndex={-1}
+            aria-label={`${along}: ${line}`}
+            // As high as the buttons beside it, without making the row higher.
+            className="-m-1 flex flex-wrap gap-x-2.5 gap-y-0.5 p-1 text-muted-foreground tabular-nums hover:bg-muted hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-muted aria-expanded:text-foreground"
           >
-            <KindIcon aria-hidden className="size-3" />
-            {count}
-          </span>
-        ))}
-      </PopoverTrigger>
-      <PopoverContent
-        // Away from the message box, which stands below.
-        side="top"
-        align="start"
-        aria-label={along}
-        // Focus in here is focus in the row: it lands on the next one when the row leaves.
-        data-row={id}
-        data-row-control="along"
-        className="relative max-h-[min(--spacing(60),var(--available-height))] gap-3 overflow-y-auto"
-      >
-        {extras.map(({ icon: KindIcon, words, names }) => (
-          <div key={words} className="flex flex-col gap-1">
-            <p className="flex items-center gap-1.5 font-medium">
-              <KindIcon
-                aria-hidden
-                className="size-3.5 shrink-0 text-muted-foreground"
-              />
-              {words}
-            </p>
-            <ul className="flex flex-col gap-1 pl-5 text-muted-foreground">
-              {names.map((name, index) => (
-                <li key={index} className="wrap-anywhere whitespace-pre-wrap">
-                  {name}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
-      </PopoverContent>
-    </Popover>
+            {extras.map(({ icon: KindIcon, count, words, names }) => (
+              <span
+                key={words}
+                title={names.join("\n")}
+                className="flex items-center gap-1"
+              >
+                <KindIcon aria-hidden className="size-3" />
+                {count}
+              </span>
+            ))}
+          </PopoverTrigger>
+          <PopoverContent
+            ref={listRef}
+            // Away from the message box, which stands below.
+            side="top"
+            align="start"
+            aria-label={along}
+            // Focus in here is focus in the row: it lands on the next one when the row leaves.
+            data-row={id}
+            data-row-control="along"
+            className="relative max-h-[min(--spacing(60),var(--available-height))] gap-3 overflow-y-auto"
+          >
+            {extras.map(({ icon: KindIcon, words, names }) => (
+              <div key={words} className="flex flex-col gap-1">
+                <p className="flex items-center gap-1.5 font-medium">
+                  <KindIcon
+                    aria-hidden
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  {words}
+                </p>
+                <ul className="flex flex-col gap-1 pl-5 text-muted-foreground">
+                  {names.map((name, index) => (
+                    <li
+                      key={index}
+                      className="wrap-anywhere whitespace-pre-wrap"
+                    >
+                      {name}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </PopoverContent>
+        </Popover>
+      )}
+    </>
   );
 }
 
