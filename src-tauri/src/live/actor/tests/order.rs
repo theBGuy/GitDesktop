@@ -7,6 +7,7 @@ use std::task::{Context, Waker};
 use tokio::task::unconstrained;
 
 use super::super::turns::{note_of_files, MessageEnd};
+use super::flagged::question::{edit, OURS};
 use super::steers::{done_holding, started_with};
 use super::*;
 use crate::live::driver::DriverSink;
@@ -2325,6 +2326,156 @@ async fn the_turn_that_read_a_message_says_that_its_file_stays_behind() {
     rig.page.phase(Phase::Idle).await;
     let said = [vec![], vec![], notes(&[FILES_STAY])];
     assert_eq!(rig.file_notes(), said);
+}
+
+/// They are in the user's box with its words, so the next message has those that it brings.
+#[tokio::test]
+async fn a_conversation_no_longer_holds_the_files_of_a_message_that_was_taken_back() {
+    for again in [&[][..], &["f2"]] {
+        let rig = Rig::new(EDIT).await;
+        rig.arrives_with("one", &["f1"]).await;
+        rig.ends_by(turn_done(Outcome::Done)).await;
+        rig.arrives_with("two", &["f2", "f3"]).await;
+        assert_eq!(held(&rig.script, 2).await, ["f1", "f2", "f3"], "{again:?}");
+        rig.edits(true, &[], 2).await;
+        assert_eq!(rig.file_notes(), vec![vec![]; 2], "{again:?}");
+        let (_, files) = rig.arrives_with("again", again).await;
+        assert_eq!(files, rig.all_stored(again), "{again:?}");
+        let holds = [&["f1"], again].concat();
+        assert_eq!(held(&rig.script, 3).await, holds, "{again:?}");
+    }
+}
+
+/// That one isn't in the user's box, and can be why the message was flagged.
+#[tokio::test]
+async fn an_earlier_file_that_went_along_with_a_message_taken_back_stays_behind() {
+    for own in [&[][..], &["f2"]] {
+        let rig = Rig::one_ends("stopped").await;
+        let (_, files) = rig.arrives_with("two", own).await;
+        assert_eq!(files, rig.all_stored(&[own, &["f1"]].concat()), "{own:?}");
+        rig.edits(true, &[], 3).await;
+        let said = [vec![], notes(&[FILES_WAIT]), notes(&[FILES_STAY])];
+        assert_eq!(rig.file_notes(), said, "{own:?}");
+        let (_, files) = rig.arrives_with("three", &[]).await;
+        assert_eq!(files, rig.all_stored(&[]), "{own:?}");
+        assert_eq!(held(&rig.script, 4).await, ["f1"], "{own:?}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_said_of_the_file_of_a_message_sent_into_a_turn_and_taken_back() {
+    // The turn isn't taken back by that, so its own file has the line of every flagged turn.
+    for own in [&[][..], &["f2"]] {
+        let (rig, _) = Rig::after_zero(None).await;
+        rig.arrives_with("one", own).await;
+        let item_id = rig.steered_with("f1").await;
+        let read = item_id.clone();
+        rig.emit(DriverEvent::SteerRead { item_id: read }).await;
+        rig.edits(false, &[&item_id], 2).await;
+        assert!(!rig.logged().turns[1].taken_back, "{own:?}");
+        let note = match own {
+            [] => vec![],
+            _ => notes(&[FILES_STAY]),
+        };
+        assert_eq!(rig.file_notes(), [vec![], note], "{own:?}");
+    }
+
+    // Claude's own turn began with it, and is taken back as a whole.
+    let (rig, _) = Rig::after_zero(None).await;
+    rig.arrives_with("one", &[]).await;
+    let id = rig.steered_with("f1").await;
+    rig.emit(done_holding(&[&id])).await;
+    rig.page.ended(2).await;
+    rig.emit(started_with(&[&id])).await;
+    rig.edits(false, &[&id], 3).await;
+    assert!(rig.logged().turns[2].taken_back);
+    assert_eq!(rig.file_notes(), vec![vec![]; 3]);
+}
+
+#[tokio::test]
+async fn a_file_that_was_read_in_a_turn_taken_back_stays_behind_when_it_didnt_come_back() {
+    for own in [&[][..], &["f2"]] {
+        let (rig, _) = Rig::after_zero(None).await;
+        rig.arrives_with("one", own).await;
+        let item_id = rig.steered_with("f1").await;
+        rig.emit(DriverEvent::SteerRead { item_id }).await;
+        rig.edits(true, &[], 2).await;
+        assert!(rig.logged().turns[1].taken_back, "{own:?}");
+        let said = [vec![], notes(&[FILES_STAY])];
+        assert_eq!(rig.file_notes(), said, "{own:?}");
+    }
+}
+
+/// Only the line of its end takes a turn back, so one that a crash cut off before that has both
+/// sentences, whether anybody drives the session or not.
+#[tokio::test]
+async fn a_flagged_turn_that_was_cut_off_says_once_why_and_once_that_its_files_stay() {
+    for how in ["asked", "edited", "about to end"] {
+        for along in [false, true] {
+            let case = format!("{how}, an earlier file: {along}");
+            let (rig, first) = match along {
+                true => (Rig::one_ends("stopped").await, notes(&[FILES_WAIT])),
+                false => (Rig::after_one().await, vec![]),
+            };
+            let at = rig.logged().turns.len();
+            rig.arrives_with("two", &["f2"]).await;
+            if how == "about to end" {
+                rig.edits(true, &[], at + 1).await;
+            } else {
+                let question = rig.is_asked(true, &[]).await;
+                if how == "edited" {
+                    rig.picks(&question, edit()).await.unwrap();
+                }
+            }
+            let mut is_before = true;
+            let keeps = |line: &&str| {
+                is_before &= !line.contains(r#""takenBack":true"#);
+                is_before
+            };
+            let rig = rig.killed(keeps).await;
+            assert_eq!(rig.logged().turns[at].outcome, None, "{case}");
+
+            let said = |turn: &Turn| {
+                let all = serde_json::to_string(turn).unwrap();
+                let times = [OURS, FILES_STAY.1].map(|text| all.matches(text).count());
+                assert_eq!(times, [1, 1], "{case}: {all}");
+                assert_eq!(turn.error.as_deref(), Some(OURS), "{case}");
+                let items = serde_json::to_value(&turn.items).unwrap();
+                (turn.outcome, turn.withheld, turn.taken_back, items)
+            };
+            let page = Box::new(TestPage::new());
+            let shown = rig.handle.open(98, page).await.unwrap();
+            let shown = said(&shown.turns[at]);
+            assert!(!shown.2, "{case}");
+            rig.configure(json!({ "pinned": true })).await.unwrap();
+            assert_eq!(said(&rig.logged().turns[at]), shown, "{case}");
+            assert_eq!(rig.file_notes()[at - 1], first, "{case}");
+
+            let (_, files) = rig.arrives_with("three", &[]).await;
+            assert_eq!(files, rig.all_stored(&[]), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flagged_message_that_isnt_taken_back_leaves_its_file_and_says_so() {
+    for how in ["skipped", "ran out"] {
+        let (rig, _) = Rig::after_zero(None).await;
+        rig.arrives_with("one", &["f1"]).await;
+        let question = rig.is_asked(true, &[]).await;
+        if how == "skipped" {
+            rig.picks(&question, Reply::Skip).await.unwrap();
+        } else {
+            let request_id = "q".to_string();
+            rig.emit(DriverEvent::RequestGone { request_id }).await;
+        }
+        rig.ends_by(turn_done(Outcome::Failed)).await;
+        assert!(!rig.logged().turns[1].taken_back, "{how}");
+        let said = [vec![], notes(&[FILES_STAY])];
+        assert_eq!(rig.file_notes(), said, "{how}");
+        rig.arrives_with("two", &[]).await;
+        assert_eq!(held(&rig.script, 3).await, ["f1"], "{how}");
+    }
 }
 
 /// The agents of these turns run one turn at a time, and can't go back in their memory.

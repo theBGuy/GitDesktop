@@ -12,7 +12,7 @@ use crate::live::claude::tests::{
 };
 use crate::live::contract::{GoalState, GoalWhy};
 
-mod question;
+pub(super) mod question;
 
 const NONE: &[&str] = &[];
 const LEVEL: &[&str] = &["permission"];

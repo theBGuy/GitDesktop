@@ -3,7 +3,7 @@
 use super::*;
 use crate::live::contract::{Flagged, Question, EDIT_MESSAGE};
 
-const OURS: &str = "Claude's safety check flagged this message.";
+pub(in crate::live::actor::tests) const OURS: &str = "Claude's safety check flagged this message.";
 const SWITCH: &str = "Switch to X";
 
 /// Names what Claude hasn't answered yet, or else the last message it read, by the driver's own
@@ -35,7 +35,7 @@ fn picked(label: &str) -> Reply {
     serde_json::from_value(json!({ "type": "answer", "answers": answers })).unwrap()
 }
 
-fn edit() -> Reply {
+pub(in crate::live::actor::tests) fn edit() -> Reply {
     picked(EDIT_MESSAGE)
 }
 
@@ -67,7 +67,11 @@ const STAYS: Marks = (FAILED, FLAG, false);
 
 impl Rig {
     /// The safety check flags the message, and Claude asks. Gives the question as the page has it.
-    async fn is_asked(&self, own: bool, steers: &[&str]) -> Question {
+    pub(in crate::live::actor::tests) async fn is_asked(
+        &self,
+        own: bool,
+        steers: &[&str],
+    ) -> Question {
         let events = self.page.events();
         let opened = events.iter().filter_map(|(_, event)| about_flagged(event));
         let opened = opened.count();
@@ -78,7 +82,11 @@ impl Rig {
             .await
     }
 
-    async fn picks(&self, question: &Question, reply: Reply) -> AppResult<Replied> {
+    pub(in crate::live::actor::tests) async fn picks(
+        &self,
+        question: &Question,
+        reply: Reply,
+    ) -> AppResult<Replied> {
         let replied = self.handle.reply(question.id.clone(), reply);
         let replied = tokio::time::timeout(HANG_GUARD, replied);
         replied.await.expect("the answer is answered")
@@ -94,7 +102,12 @@ impl Rig {
     }
 
     /// Asks, and the user takes the message back.
-    async fn edits(&self, own: bool, steers: &[&str], times: usize) {
+    pub(in crate::live::actor::tests) async fn edits(
+        &self,
+        own: bool,
+        steers: &[&str],
+        times: usize,
+    ) {
         let question = self.is_asked(own, steers).await;
         assert_eq!(self.picks(&question, edit()).await.unwrap(), Replied::Sent);
         self.ends_after(times, edited()).await;

@@ -906,8 +906,13 @@ impl<H: Host> Actor<H> {
         Ok((files, there))
     }
 
-    fn note_files(&mut self, turn_id: &str, code: &'static str) -> AppResult<()> {
-        let Some(item) = files_note(&self.session.turns, turn_id, code) else {
+    fn note_files(
+        &mut self,
+        turn_id: &str,
+        code: &'static str,
+        is_taken_back: bool,
+    ) -> AppResult<()> {
+        let Some(item) = files_note(&self.session.turns, turn_id, code, is_taken_back) else {
             return Ok(());
         };
         self.record(SessionEvent::ItemUpserted {
@@ -1246,6 +1251,10 @@ impl<H: Host> Actor<H> {
             self.close_connection();
         }
         self.log_unlogged()?;
+        // Before the word about the files, which says nothing of those that came back.
+        if let (Some(edits), Some(Withheld::Flagged)) = (&turn.edits, turn.withheld) {
+            end.taken_back = self.take_back(&turn, edits)?;
+        }
         // Ahead of the turn's end, so that no crash between the two lines loses it.
         let of_files = note_of_files(MessageEnd {
             withheld: turn.withheld,
@@ -1255,13 +1264,10 @@ impl<H: Host> Actor<H> {
             outcome,
         });
         if let Some(code) = of_files {
-            self.note_files(&turn.id, code)?;
+            self.note_files(&turn.id, code, end.taken_back)?;
         }
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
-        if let (Some(edits), Some(Withheld::Flagged)) = (&turn.edits, turn.withheld) {
-            end.taken_back = self.take_back(&turn, edits)?;
-        }
         self.log_meter(&turn.id, end.cost_usd)?;
         // However it was cut off, no agent got a message that a hook held back, and Claude got one
         // that its safety check stopped.
@@ -1502,7 +1508,8 @@ pub(in crate::live) fn was_asked(turn: &Turn) -> bool {
         if detail == NEVER_ASKED)
 }
 
-/// Whether the conversation holds its files. The CLI's own turn brings none.
+/// Whether its message brought its files to the conversation. The CLI's own turn brings none. One
+/// that was taken back did, so it ends the walk of `files_due` as every flagged turn does.
 fn can_bring_files(turn: &Turn) -> bool {
     !turn.hidden && turn.withheld != Some(Withheld::Hook) && turn.trigger != Trigger::Agent
 }
@@ -1585,11 +1592,12 @@ fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
 }
 
 /// The ids of the files that the conversation holds up to `turn_id`'s message, whichever agents
-/// they were for. Those of `files_due` are among them.
+/// they were for. Those of `files_due` are among them. Those of a message that was taken back are
+/// the user's again, and count only once another message brings them.
 fn held_files(turns: &[Turn], turn_id: &str) -> Vec<String> {
     let last = turns.iter().position(|turn| turn.id == turn_id);
     let turns = turns.iter().take(last.map_or(0, |at| at + 1));
-    let files = turns.filter(|turn| can_bring_files(turn));
+    let files = turns.filter(|turn| can_bring_files(turn) && !turn.taken_back);
     let files = files.flat_map(|turn| &turn.prompt.attachments);
     files.map(|file| file.id.clone()).collect()
 }
@@ -1614,13 +1622,19 @@ fn read_a_file(turns: &[Turn], turn_id: &str) -> bool {
 /// stay behind can also have come with a message sent into a turn; `files_due` never brings such a
 /// one, so no line says that it waits. `None` when there are none. One id for each `code`, so that
 /// writing it again changes nothing.
-fn files_note(turns: &[Turn], turn_id: &str, code: &'static str) -> Option<Item> {
+fn files_note(
+    turns: &[Turn],
+    turn_id: &str,
+    code: &'static str,
+    is_taken_back: bool,
+) -> Option<Item> {
     let turn = turns.iter().find(|turn| turn.id == turn_id)?;
-    let has_own = can_bring_files(turn)
-        && !(turn.prompt.attachments.is_empty() && files_due(turns, turn_id).is_empty());
+    // Its own are in the user's box then. The turn itself doesn't say so before its end.
+    let has_own = !is_taken_back && !turn.prompt.attachments.is_empty();
+    let has_any = can_bring_files(turn) && (has_own || !files_due(turns, turn_id).is_empty());
     // The CLI's own turn can begin with such a message, though it brings no file itself.
     let has_read = code == FILES_STAY && !turn.hidden && read_a_file(turns, turn_id);
-    if !has_own && !has_read {
+    if !has_any && !has_read {
         return None;
     }
     let then = match code {
@@ -1658,7 +1672,9 @@ impl LoadedSession {
                 Some(why) => note_when_withheld(why),
                 None => (!is_heard).then_some(FILES_WAIT),
             };
-            let Some(item) = code.and_then(|code| files_note(&self.turns, &turn.id, code)) else {
+            // The line of its end would have taken it back.
+            let note = |code| files_note(&self.turns, &turn.id, code, false);
+            let Some(item) = code.and_then(note) else {
                 continue;
             };
             let turn_id = turn.id.clone();
