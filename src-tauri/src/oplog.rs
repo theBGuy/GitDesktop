@@ -897,9 +897,21 @@ pub(crate) async fn settle_finish_claim(
 /// Closes `id` as failed (`error` Some) or done while it is still pending or paused and
 /// no live claim holds it. A store error is logged and reads `NotUnfinished`.
 pub(crate) async fn close_unfinished(repo: &str, id: &str, error: Option<String>) -> CloseOutcome {
-    let (repo, id) = (repo.to_string(), id.to_string());
+    close_unfinished_as(repo, id, None, error).await
+}
+
+/// [`close_unfinished`], where `seen` is the status that the caller decided on: an entry
+/// with another one by now reads `NotUnfinished`. A pause overwrites a close, so one that
+/// was seen pending and paused since is somebody's to finish.
+pub(crate) async fn close_unfinished_as(
+    repo: &str,
+    id: &str,
+    seen: Option<&str>,
+    error: Option<String>,
+) -> CloseOutcome {
+    let (repo, id, seen) = (repo.to_string(), id.to_string(), seen.map(str::to_string));
     let result = crate::store_lock::locked_store_task(move || {
-        close_unfinished_with(&repo, &id, error, chrono::Utc::now)
+        close_unfinished_as_with(&repo, &id, seen.as_deref(), error, chrono::Utc::now)
     })
     .await;
     result.unwrap_or_else(|e| {
@@ -1104,17 +1116,33 @@ fn close_unfinished_entry(
     close_unfinished_with(repo, id, error, || now)
 }
 
-/// Core of [`close_unfinished`], reading `clock` once the locks are held; a dead claim is
-/// removed with the close.
+/// Core of [`close_unfinished`], reading `clock` once the locks are held.
+#[cfg(test)]
 fn close_unfinished_with(
     repo: &str,
     id: &str,
     error: Option<String>,
     clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
 ) -> AppResult<CloseOutcome> {
+    close_unfinished_as_with(repo, id, None, error, clock)
+}
+
+/// Core of [`close_unfinished_as`], reading `clock` once the locks are held; a dead claim
+/// is removed with the close.
+fn close_unfinished_as_with(
+    repo: &str,
+    id: &str,
+    seen: Option<&str>,
+    error: Option<String>,
+    clock: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+) -> AppResult<CloseOutcome> {
     decide_on_entry(repo, id, |entry| {
         let now = clock();
-        let Some(obj) = entry.filter(|obj| is_unfinished_entry(obj)) else {
+        let is_as_seen = |obj: &Map<String, Value>| {
+            let status = obj.get("status").and_then(Value::as_str);
+            is_unfinished_entry(obj) && (seen.is_none() || seen == status)
+        };
+        let Some(obj) = entry.filter(|obj| is_as_seen(obj)) else {
             return (CloseOutcome::NotUnfinished, false);
         };
         if has_live_claim(obj, now) {
@@ -3033,6 +3061,31 @@ pub(crate) mod tests {
         let unreadable = renew_finish_claim_in(&corrupt, &repo, "fresh", "t", || now);
         assert_eq!(renewal_or_lost(unreadable), ClaimRenewal::LostOrUnknown);
         assert_eq!(std::fs::read(&corrupt).unwrap(), b"not json");
+    }
+
+    /// The status that a caller decided on is compared in the write that closes.
+    #[tokio::test]
+    async fn a_close_leaves_an_entry_that_changed_since_it_was_seen() {
+        let (_dir, repo) = scratch_repo_key("close-as-seen");
+        let at = "2026-01-01T00:00:00.000Z";
+        let ids = ["pending", "paused", "done"];
+        let seed = || seed_entries(&repo, ids.map(|id| pick_record(id, at, id)).to_vec());
+        for (seen, closes) in [("pending", "pending"), ("paused", "paused"), ("done", "")] {
+            seed();
+            for id in ids {
+                let error = Some("abandoned".to_string());
+                let close = close_unfinished_as(&repo, id, Some(seen), error).await;
+                let is_closed = close == CloseOutcome::Closed;
+                assert_eq!(is_closed, id == closes, "{id}, seen {seen}: {close:?}");
+                let expected = if is_closed { "failed" } else { id };
+                assert_eq!(stored_entry(&repo, id)["status"], expected, "seen {seen}");
+            }
+        }
+        // A live claim holds one that reads as seen all the same.
+        seed();
+        claim_finish_at(&repo, "paused", "t", chrono::Utc::now()).unwrap();
+        let close = close_unfinished_as(&repo, "paused", Some("paused"), None).await;
+        assert_eq!(close, CloseOutcome::Claimed);
     }
 
     /// Each claim core reads its clock only while both locks are held, so a time taken

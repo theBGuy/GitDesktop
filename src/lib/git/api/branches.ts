@@ -269,7 +269,8 @@ export interface MergePair {
 export interface BranchMergeState {
   /** `head` is fully merged into `base` (nothing left to merge). */
   merged: boolean;
-  /** The `head` branch still exists locally. */
+  /** The `head` branch still exists locally. True also when git can't read it, since
+   *  false closes the PR and discards its unfinished update. */
   headExists: boolean;
 }
 
