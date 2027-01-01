@@ -1413,6 +1413,81 @@ fn collect_unfinished_start_tips(
     Ok(())
 }
 
+/// An entry as [`filed_entries`] found it.
+#[derive(Debug)]
+pub(crate) struct FiledEntry {
+    /// The checkout it is filed under, as the store spells it.
+    pub(crate) key: String,
+    pub(crate) entry: OpLogEntry,
+    /// A finish claim on it is live.
+    pub(crate) is_claimed: bool,
+    /// One of the asked checkouts filed it.
+    pub(crate) is_ours: bool,
+}
+
+/// The entries of `ops`, in any status, that any of `checkouts` filed, and those with one of
+/// `ids` under any other key. An unreadable store, or one of these in a shape no build writes, is
+/// the `Err`, so that no caller misses one. The same lock as [`read_repo_entries`].
+pub(crate) async fn filed_entries(
+    checkouts: Vec<String>,
+    ids: Vec<String>,
+    ops: &'static [&'static str],
+) -> AppResult<Vec<FiledEntry>> {
+    crate::store_lock::locked_store_task(move || {
+        // One file for all of them, except in tests, where each has its own.
+        let paths = checkouts
+            .iter()
+            .map(|checkout| store_path(checkout))
+            .collect::<AppResult<std::collections::BTreeSet<_>>>()?;
+        let _guard = oplog_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut found = Vec::new();
+        for path in paths {
+            let (store, now) = (read_store(&path)?, chrono::Utc::now());
+            collect_filed_entries(&store, &checkouts, &ids, ops, now, &mut found)?;
+        }
+        Ok(found)
+    })
+    .await
+}
+
+/// [`filed_entries`] over one store already read, at `now`.
+fn collect_filed_entries(
+    store: &Map<String, Value>,
+    checkouts: &[String],
+    ids: &[String],
+    ops: &[&str],
+    now: chrono::DateTime<chrono::Utc>,
+    found: &mut Vec<FiledEntry>,
+) -> AppResult<()> {
+    let odd = || AppError::Command("the opslog store holds an unreadable entry".to_string());
+    for (key, entries) in store {
+        let is_ours = checkouts.iter().any(|checkout| same_repo(key, checkout));
+        let entries = match entries.as_array() {
+            Some(entries) => entries,
+            None if is_ours => return Err(odd()),
+            None => continue,
+        };
+        for value in entries {
+            let id = value.get("id").and_then(Value::as_str);
+            if !is_ours && !ids.iter().any(|asked| id == Some(asked)) {
+                continue;
+            }
+            let entry = value.as_object().ok_or_else(odd)?;
+            let op = entry.get("op").and_then(Value::as_str).ok_or_else(odd)?;
+            if !ops.contains(&op) {
+                continue;
+            }
+            found.push(FiledEntry {
+                key: key.clone(),
+                entry: serde_json::from_value(value.clone()).map_err(|_| odd())?,
+                is_claimed: has_live_claim(entry, now),
+                is_ours,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `repo`'s entries in stored order, read off the async runtime. The read takes no FILE
 /// lock (`atomic_write` already gives it a whole file or none) but it does take
 /// [`OPLOG_LOCK`], which the writers now hold across the store lock's blocking retry — so
@@ -2980,6 +3055,59 @@ pub(crate) mod tests {
             json!({"C:/one": ["text"]}),
             json!({"C:/one": [{"preOpTip": "a"}]}),
             json!({"C:/one": [{"status": "paused", "preOpTip": 5}]}),
+        ] {
+            assert!(read(odd.clone()).is_err(), "{odd}");
+        }
+    }
+
+    /// The entries of the asked kinds under every spelling of the asked checkouts, and an asked id
+    /// under any key, each with its key and whether a claim on it is live.
+    #[test]
+    fn filed_entries_read_every_asked_checkout_and_refuse_an_odd_entry() {
+        let now = claim_now();
+        let read = |store: Value| {
+            let asked = [r"C:\one".to_string(), "C:/linked".to_string()];
+            let (ops, mut found) = (["merge_local_pr", "rebase_edit"], Vec::new());
+            let store = store.as_object().unwrap();
+            let ids = ["e".to_string(), "other".to_string()];
+            collect_filed_entries(store, &asked, &ids, &ops, now, &mut found)?;
+            assert!(found
+                .iter()
+                .all(|f| f.is_ours == !f.key.ends_with("elsewhere")));
+            let told = found.into_iter().map(|f| (f.key, f.entry.id, f.is_claimed));
+            Ok::<_, AppError>(told.collect::<Vec<_>>())
+        };
+        let entry = |id: &str, op: &str, status: &str| {
+            json!({"id": id, "op": op, "label": "l", "status": status, "startedAt": "s",
+                "finishedAt": null, "originalRef": "b", "originalSha": "c", "preOpTip": "c",
+                "error": null, "later": 1})
+        };
+        let merge = |id, status| entry(id, "merge_local_pr", status);
+        let claimed = |at| with_marker(merge("held", "paused"), claim_marker("t", at));
+        let store = json!({
+            "c:/one": [merge("a", "pending"), merge("b", "done"), entry("c", "other", "paused")],
+            "C:/linked": [entry("d", "rebase_edit", "paused"), claimed(now)],
+            "C:/elsewhere": [merge("e", "paused"), merge("f", "paused"), "odd", {"id": "g"}],
+            "C:/odd/elsewhere": "odd",
+        });
+        let told = |key: &str, id: &str, is_claimed| (key.to_string(), id.to_string(), is_claimed);
+        let mut found = read(store).unwrap();
+        found.sort();
+        let linked = |id, is_claimed| told("C:/linked", id, is_claimed);
+        let one = |id| told("c:/one", id, false);
+        let linked = [linked("d", false), linked("held", true)];
+        let other = [told("C:/elsewhere", "e", false)];
+        assert_eq!(found, [&other[..], &linked, &[one("a"), one("b")]].concat());
+        let lapsed = json!({"C:/one": [claimed(now - secs(120))]});
+        assert_eq!(read(lapsed).unwrap(), [told("C:/one", "held", false)]);
+        assert!(read(json!({})).unwrap().is_empty());
+        for odd in [
+            json!({"C:/one": {}}),
+            json!({"C:/one": ["text"]}),
+            json!({"C:/one": [{"op": "merge_local_pr"}]}),
+            json!({"C:/one": [{"op": "merge_local_pr", "status": "paused"}]}),
+            json!({"C:/elsewhere": [{"id": "other"}]}),
+            json!({"C:/elsewhere": [{"id": "other", "op": "merge_local_pr"}]}),
         ] {
             assert!(read(odd.clone()).is_err(), "{odd}");
         }

@@ -216,6 +216,11 @@ mod tests {
             "a folder a test made unreadable, then opened again",
         ),
         (
+            "git/kept_resolves.rs",
+            1,
+            "a test's text file that nothing runs, whose mode is the only edit",
+        ),
+        (
             "git/ops.rs",
             3,
             "a worktree directory made read-only, then restored, and an empty one opened again",

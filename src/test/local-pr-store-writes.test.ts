@@ -3,7 +3,7 @@
 import { QueryObserver } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { clearApproval, setApproval } from "@/lib/pulls/approval";
-import type { LocalPr } from "@/lib/pulls/local";
+import type { LocalPr, PendingMerge, PendingUpdate } from "@/lib/pulls/local";
 import {
   heldFromSaveToRollback,
   putFile,
@@ -1194,5 +1194,186 @@ describe("updateLocalPr", () => {
       "no local PR with id b",
     );
     expect(JSON.parse(file.text ?? "")).toEqual({ [ID]: [PR] });
+  });
+});
+
+describe("createResumedLocalPr", () => {
+  const OTHER = "C:/repos/before/.git";
+  const UPDATE: PendingUpdate = {
+    base: "main",
+    head: "feat",
+    worktreePath: "C:/data/wt/gd-resolve-000000000001",
+    worktreeId: "000000000001",
+    opId: "op-1",
+    journalRepo: REPO,
+    startedAt: "2026-11-02T00:00:00.000Z",
+  };
+  const mergeBy = (strategy: PendingMerge["strategy"]): PendingMerge => ({
+    ...UPDATE,
+    strategy,
+    message: "New\n\nText",
+  });
+  const input = { title: "New", body: "Text", base: "main", head: "feat" };
+  const parsed = (text: string | null) =>
+    JSON.parse(text ?? "") as Record<string, LocalPr[]>;
+
+  it.each([
+    ["update", { pendingUpdate: UPDATE }],
+    ["merge", { pendingMerge: mergeBy("merge") }],
+    ["squash", { pendingMerge: mergeBy("squash") }],
+    ["rebase", { pendingMerge: mergeBy("rebase") }],
+  ] as const)(
+    "writes one open record that carries the %s, ahead of the others, in one save",
+    async (_kind, pending) => {
+      const { file, store } = await opened(fileWith(PR));
+      const answer = await store.createResumedLocalPr(REPO, {
+        ...input,
+        ...pending,
+      });
+      const written = "pr" in answer ? answer.pr : undefined;
+      expect(parsed(file.text)).toEqual({
+        [ID]: [
+          {
+            ...input,
+            id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+            status: "open",
+            approved: false,
+            labels: [],
+            comments: [],
+            createdAt: expect.stringMatching(/^\d{4}-.*Z$/),
+            ...pending,
+          },
+          PR,
+        ],
+      });
+      expect(written).toEqual(parsed(file.text)[ID][0]);
+      expect(file.writes).toEqual([`set ${ID}`, "save"]);
+      expect(h.events).toEqual(["lock local-prs.json", "release"]);
+      expect(store.openPendingUpdate(written)).toEqual(
+        "pendingUpdate" in pending ? UPDATE : undefined,
+      );
+    },
+  );
+
+  const elsewhere = { worktreePath: "C:/elsewhere", opId: "op-else" };
+  const backslashed = UPDATE.worktreePath.replaceAll("/", "\\");
+  it.each([
+    ["an open update's path", { pendingUpdate: { ...UPDATE, opId: "x" } }],
+    [
+      "a closed update's path, spelled with backslashes",
+      { status: "closed", pendingUpdate: { worktreePath: backslashed } },
+    ],
+    [
+      "a merged merge's path",
+      { status: "merged", pendingMerge: { ...mergeBy("merge"), opId: null } },
+    ],
+    [
+      "only the op id, of a closed update",
+      { status: "closed", pendingUpdate: { ...elsewhere, opId: "op-1" } },
+    ],
+    [
+      "only the op id, of a merge",
+      { pendingMerge: { worktreePath: 7, opId: "op-1" } },
+    ],
+  ])(
+    "writes nothing when a record under another key names %s",
+    async (_what, over) => {
+      const text = JSON.stringify({
+        [ID]: [PR],
+        text: "x",
+        [OTHER]: [null, { ...PR, id: "b", ...over }],
+      });
+      const { file, store } = await opened(text);
+      expect(
+        await store.createResumedLocalPr(REPO, {
+          ...input,
+          pendingUpdate: UPDATE,
+        }),
+      ).toEqual({
+        namedBy: {
+          title: PR.title,
+          status: "status" in over ? over.status : PR.status,
+        },
+      });
+      expect(file.writes).toEqual([]);
+      expect(file.text).toBe(text);
+    },
+  );
+
+  it("goes by what another window saved since this one last read", async () => {
+    const { file, store } = await opened(fileWith(PR));
+    file.text = fileWith({ ...PR, pendingUpdate: UPDATE });
+    expect(
+      await store.createResumedLocalPr(REPO, {
+        ...input,
+        pendingUpdate: UPDATE,
+      }),
+    ).toEqual({ namedBy: { title: PR.title, status: "open" } });
+    expect(file.writes).toEqual([]);
+  });
+
+  it("answers the open one of several records that name it", async () => {
+    const named = { ...PR, pendingUpdate: UPDATE };
+    const { store } = await opened(
+      JSON.stringify({
+        [OTHER]: [{ ...named, id: "a", title: "Ended", status: "closed" }],
+        [ID]: [{ ...named, title: "Live" }],
+      }),
+    );
+    expect(
+      await store.createResumedLocalPr(REPO, {
+        ...input,
+        pendingUpdate: UPDATE,
+      }),
+    ).toEqual({ namedBy: { title: "Live", status: "open" } });
+  });
+
+  it("writes beside records that name other work, or nothing that is text", async () => {
+    const { file, store } = await opened(
+      JSON.stringify({
+        [OTHER]: [
+          null,
+          { ...PR, pendingMerge: elsewhere, pendingUpdate: 7 },
+          { ...PR, pendingUpdate: { worktreePath: 7, opId: null } },
+        ],
+        text: "x",
+      }),
+    );
+    const written = await store.createResumedLocalPr(REPO, {
+      ...input,
+      pendingUpdate: UPDATE,
+    });
+    expect(written).toEqual({ pr: parsed(file.text)[ID][0] });
+    expect(parsed(file.text)[ID]).toHaveLength(1);
+  });
+
+  it.each([
+    ["empty", ""],
+    ["missing", null],
+    ["damaged", fileWith(PR).slice(0, -3)],
+  ])(
+    "writes over a file that is %s, and keeps no approval of the other records",
+    async (_name, text) => {
+      const { file, store } = await opened(fileWith(PR));
+      file.text = text;
+      const written = await store.createResumedLocalPr(REPO, {
+        ...input,
+        pendingUpdate: UPDATE,
+      });
+      const { approvedCommit: _, ...unapproved } = { ...PR, approved: false };
+      expect(parsed(file.text)).toEqual({
+        [ID]: ["pr" in written && written.pr, unapproved],
+      });
+    },
+  );
+
+  it("a save that fails leaves no record behind, in memory either", async () => {
+    const { file, store } = await opened(fileWith(PR));
+    file.nextSaves = ["fails"];
+    await expect(
+      store.createResumedLocalPr(REPO, { ...input, pendingUpdate: UPDATE }),
+    ).rejects.toEqual(DISK_FULL);
+    expect(await store.listLocalPrs(REPO)).toEqual([PR]);
+    expect(file.text).toBe(fileWith(PR));
   });
 });

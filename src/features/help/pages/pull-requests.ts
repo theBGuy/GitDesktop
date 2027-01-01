@@ -1197,15 +1197,40 @@ merged, or **Abort** throws the merge away. **Finish merge** asks for no new app
 lands what you approved, with your resolution. **Finish merge** and **Finish update** both
 stop when that worktree has changes that aren't staged, and name the files and the folder.
 
+### Unfinished resolutions without a pull request
+
+A merge or update that stopped on conflicts can outlast its local PR, for example when you
+delete the PR while its merge is paused. GitDesktop keeps that work. A line at the top of
+the pull request list then says how many unfinished conflict resolutions this repository
+has, and **Show** lists them: the files in conflict, what was changed or is new, what the
+merge brought in, what Git ignores, and commits that no branch has.
+**Show unfinished conflict resolutions** in the command palette ({{kbd:command-palette}})
+opens the same list.
+
+- **Continue…** makes a local PR for the same two branches again and opens the conflict
+  editor. For a merge commit or a squash, the title and description you give it become the
+  commit message; a commit that you already made in the folder can keep its own. The
+  button is held, and says why, when the work can't be finished any more, when a branch
+  has moved (newer commits on the branch that is being brought in are fine), when a
+  branch or the folder is gone, when GitDesktop can't read the folder in full, and when
+  it can't tell which merge or update the folder belongs to, as with one that an older
+  version started.
+- **Open folder** shows the files.
+- **Remove…** names what goes and asks first; your branches stay as they are. A folder
+  that GitDesktop can't read in full, that holds another Git repository, or that changed
+  after the list was last read, is not removed. Folders that Git ignores are named, but
+  GitDesktop doesn't look into them.
+
 ### Archive or delete a local PR
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
 merges, closes or publishes the PR): **{{Secondaryclick}}** a local PR to
 **Archive / Unarchive** it (archiving hides it and deselects the detail view) or
 **Delete** it — Delete confirms first and tells you how many comments go with it; the
-branches themselves are never touched. Both are also in the command palette
-({{kbd:command-palette}}) as **Archive pull request** and **Delete pull request**,
-acting on the selected local PR.
+branches themselves are never touched. A paused merge is kept when you delete its PR, and
+an unfinished update is deleted with it; the question says which. Both are also in the
+command palette ({{kbd:command-palette}}) as **Archive pull request** and
+**Delete pull request**, acting on the selected local PR.
 {{ai}}
 ## AI review
 

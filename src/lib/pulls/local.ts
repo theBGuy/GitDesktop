@@ -1,4 +1,5 @@
 import { withAppStoreLock } from "@/lib/app-store-lock";
+import { normPath } from "@/lib/git/path";
 import {
   mergeById,
   moveToIdentityKey,
@@ -15,6 +16,7 @@ import {
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { queryClient } from "@/lib/query-client";
 import { withoutApprovals } from "./approval";
+import { namedIn } from "./named-resolves";
 
 export interface LocalPrComment {
   id: string;
@@ -471,9 +473,29 @@ async function writeAll(key: string, prs: LocalPr[]): Promise<void> {
   await store.save();
 }
 
+interface NewLocalPr {
+  title: string;
+  body: string;
+  base: string;
+  head: string;
+}
+
+const openRecord = ({ title, body, base, head }: NewLocalPr): LocalPr => ({
+  id: crypto.randomUUID(),
+  title,
+  body,
+  base,
+  head,
+  status: "open",
+  approved: false,
+  labels: [],
+  comments: [],
+  createdAt: new Date().toISOString(),
+});
+
 export async function createLocalPr(
   repo: string,
-  input: { title: string; body: string; base: string; head: string },
+  input: NewLocalPr,
 ): Promise<LocalPr> {
   return serialize(async (reach) => {
     const identity = await repoIdentity(repo);
@@ -484,21 +506,69 @@ export async function createLocalPr(
       return writeWithRollback(store, async () => {
         if (isGone(found)) await dropApprovals(store, reach);
         const key = await keyFor(repo, identity);
-        const pr: LocalPr = {
-          id: crypto.randomUUID(),
-          title: input.title,
-          body: input.body,
-          base: input.base,
-          head: input.head,
-          status: "open",
-          approved: false,
-          labels: [],
-          comments: [],
-          createdAt: new Date().toISOString(),
-        };
+        const pr = openRecord(input);
         const all = await readByKey(key);
         await writeAll(key, [pr, ...all]);
         return pr;
+      });
+    });
+  });
+}
+
+/** A record that names the checkout or the journal entry of `work`, under any key and in any
+ *  status, an open one first. The file is untrusted JSON, read as {@link listEveryLocalPr}
+ *  reads it. */
+async function recordNaming(
+  store: LocalPrStore,
+  work: PendingMerge | PendingUpdate,
+): Promise<LocalPr | undefined> {
+  const path = normPath(work.worktreePath);
+  const naming = (await store.entries<unknown>())
+    .flatMap(([, list]): unknown[] => (Array.isArray(list) ? list : []))
+    .filter((pr): pr is LocalPr => typeof pr === "object" && pr !== null)
+    .filter(({ pendingMerge, pendingUpdate }) =>
+      [pendingMerge, pendingUpdate].some(
+        (pending) =>
+          namedIn(pending, "worktreePath").some((p) => normPath(p) === path) ||
+          namedIn(pending, "opId").some((opId) => opId === work.opId),
+      ),
+    );
+  return naming.find((pr) => pr.status === "open") ?? naming[0];
+}
+
+export type ResumedLocalPr =
+  { pr: LocalPr } | { namedBy: Pick<LocalPr, "title" | "status"> };
+
+/** Writes one new open pull request that already carries the paused work. Writes nothing when a
+ *  record under any key names that work by now, and answers which. It writes over a lost file
+ *  too, since that is one way for the work to have lost its record. */
+export async function createResumedLocalPr(
+  repo: string,
+  input: NewLocalPr &
+    ({ pendingMerge: PendingMerge } | { pendingUpdate: PendingUpdate }),
+): Promise<ResumedLocalPr> {
+  return serialize(async (reach) => {
+    const identity = await repoIdentity(repo);
+    return withAppStoreLock(STORE_FILE, async () => {
+      const found = await reloadRaw(reach);
+      const store = await getStore();
+      return writeWithRollback(store, async () => {
+        const work =
+          "pendingMerge" in input
+            ? { pendingMerge: input.pendingMerge }
+            : { pendingUpdate: input.pendingUpdate };
+        const naming = await recordNaming(
+          store,
+          work.pendingMerge ?? work.pendingUpdate,
+        );
+        if (naming)
+          return { namedBy: { title: naming.title, status: naming.status } };
+        if (isGone(found)) await dropApprovals(store, reach);
+        const key = await keyFor(repo, identity);
+        const pr: LocalPr = { ...openRecord(input), ...work };
+        const all = await readByKey(key);
+        await writeAll(key, [pr, ...all]);
+        return { pr };
       });
     });
   });

@@ -12,6 +12,7 @@ import type { LocalPr } from "@/lib/pulls/local";
 import { useDeleteLocalPr, useUpdateLocalPr } from "@/lib/pulls/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { deleteLocalPrBody } from "./delete-local-pr-body";
 
 /**
  * Right-click record-management for a local PR row: Archive/Unarchive and a
@@ -108,17 +109,7 @@ export function LocalPrContextMenu({
         open={confirmDelete}
         onCancel={() => setConfirmDelete(false)}
         title="Delete this local pull request?"
-        body={
-          <>
-            Permanently deletes "{pr.title}"
-            {pr.comments.length > 0
-              ? ` and its ${pr.comments.length} comment${
-                  pr.comments.length === 1 ? "" : "s"
-                }`
-              : ""}
-            . The branches are not affected. This cannot be undone.
-          </>
-        }
+        body={deleteLocalPrBody(pr)}
         confirmLabel="Delete"
         confirmVariant="destructive"
         pending={del.isPending}

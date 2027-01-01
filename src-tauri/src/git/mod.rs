@@ -17,6 +17,7 @@ pub(crate) mod ignored_guard;
 pub mod init_folder;
 pub(crate) mod junction_guard;
 pub(crate) mod junctions;
+pub mod kept_resolves;
 pub(crate) mod nested_git;
 pub(crate) mod nested_worktree;
 pub mod ops;

@@ -326,6 +326,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "Pick up an unfinished local PR merge or update after its pull request is gone: see what is in it, then continue or remove it",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "A local PR's approval is for one commit, so Merge waits when the branch moves on",
   },
   {
