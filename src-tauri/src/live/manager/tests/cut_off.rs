@@ -67,15 +67,14 @@ enum Killed {
 }
 
 /// A repository whose worktrees stop being built at the file `z.txt` once `slow` is on.
-async fn slow_to_build() -> (Rig, PathBuf) {
+async fn slow_to_build() -> Rig {
     let rig = Rig::new().await;
     let at = |name: &str| Path::new(&rig.repo).join(name);
     std::fs::write(at(".gitattributes"), "z.txt filter=slow\n").unwrap();
     std::fs::write(at("z.txt"), "z\n").unwrap();
     git(&rig.repo, &["add", "-A"]).await;
     git(&rig.repo, &["commit", "-m", "slow"]).await;
-    let there = rig.root.path().join("there");
-    (rig.watched().await, there)
+    rig.watched().await
 }
 
 /// Stops a git and all it started, found by the process id that its filter wrote to `pid_file`.
@@ -118,23 +117,18 @@ async fn listed(rig: &Rig, id: &str) -> Option<crate::git::worktree::WorktreeRec
 }
 
 /// A kept session whose Resume was killed.
-async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspace) {
+async fn half_built(rig: &Rig, killed: Killed) -> (String, Workspace) {
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(rig, &id).await;
     rig.manager.keep(&id, false, None).await.unwrap();
-    let there = &there.with_extension(&id);
-    let pid_file = there.with_extension(format!("{id}.pid"));
-    let [pid, mark] = [&pid_file, there].map(|path| {
-        let path = path.to_string_lossy();
-        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
-        format!("'{}'", path.replace('\'', r"'\''"))
-    });
-    let smudge = format!("echo $$ > {pid}; touch {mark}; sleep 600");
+    // Git runs it in the worktree. A whole path could hold what git or the shell reads as its own.
+    let smudge = format!("echo $$ > ../{id}.pid; touch ../{id}.there; sleep 600");
+    let beside = |end: &str| PathBuf::from(format!("{}.{end}", folder.path));
     git(&rig.repo, &["config", "filter.slow.smudge", &smudge]).await;
     let (manager, one) = (rig.manager.clone(), id.clone());
-    let build = begun(there, async move { manager.resume(&one).await }).await;
+    let build = begun(&beside("there"), async move { manager.resume(&one).await }).await;
     #[cfg(unix)]
-    stop_git(&pid_file);
+    stop_git(&beside("pid"));
     ended(build).await;
     git(&rig.repo, &["config", "--unset", "filter.slow.smudge"]).await;
     rig.manager.handle(&id).await.unwrap().shutdown().await;
@@ -191,9 +185,9 @@ const KILLED: [Killed; 9] = [
 
 #[tokio::test]
 async fn a_resume_that_was_killed_can_be_done_again() {
-    let (rig, there) = slow_to_build().await;
+    let rig = slow_to_build().await;
     for killed in KILLED {
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let row = rig.manager.standing(&id).await.unwrap().summary;
         assert_eq!(
             (row.kept, row.removing_by),
@@ -223,9 +217,9 @@ async fn a_resume_that_was_killed_can_be_done_again() {
 
 #[tokio::test]
 async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
-    let (rig, there) = slow_to_build().await;
+    let rig = slow_to_build().await;
     for killed in KILLED {
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let before = tip(&rig, &folder).await;
         rig.manager.keep(&id, true, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists(), "{killed:?}");
@@ -234,7 +228,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         assert!(rig.logged(&id).record.kept);
         rig.manager.resume(&id).await.unwrap();
 
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{killed:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
@@ -244,8 +238,8 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
 
 #[tokio::test]
 async fn what_the_user_did_in_a_half_built_folder_stays() {
-    let (rig, there) = slow_to_build().await;
-    let (id, folder) = half_built(&rig, &there, Killed::BetweenFiles).await;
+    let rig = slow_to_build().await;
+    let (id, folder) = half_built(&rig, Killed::BetweenFiles).await;
     let at = |name: &str| Path::new(&folder.path).join(name);
     std::fs::write(at("mine.txt"), "mine\n").unwrap();
     std::fs::write(at("a.txt"), "changed\n").unwrap();
