@@ -181,6 +181,10 @@ describe("one with line comments", () => {
 it.each<[string, Partial<Snapshot>]>([
   ["waits in the queue", { queue: [queued("m1", PROMPT.text)] }],
   [
+    "waits in the queue with other words",
+    { queue: [queued("m1", "Other words")] },
+  ],
+  [
     "was sent since",
     {
       turns: [
@@ -573,6 +577,14 @@ describe("a flagged message that the user took back", () => {
       ["is kept", { record: session("a", { record: { kept: true } }).record }],
       ["is open in another window", { heldElsewhere: true }],
       ["sent it since", { turns: [back(OWN), since(OWN)] }],
+      ["set the same goal since", { turns: [back(GOAL), since(GOAL)] }],
+      [
+        "has the same message in the queue",
+        {
+          turns: [turn("t1", { items: [steered] })],
+          queue: [{ ...queued("m1"), prompt: PROMPT }],
+        },
+      ],
       [
         "sent it since, with what the engine tells the agent",
         {
@@ -613,6 +625,27 @@ describe("a flagged message that the user took back", () => {
       // Its bubble is there.
       screen.getAllByText("You");
       expect(action()).toBeNull();
+    });
+
+    it.each<[string, Partial<Snapshot>]>([
+      [
+        "a goal when its words alone were sent since",
+        { turns: [back(GOAL), since(words("ship it"))] },
+      ],
+      [
+        "words when a goal of the same words was set since",
+        { turns: [back(words("ship it")), since(GOAL)] },
+      ],
+      [
+        "one that was read when a rewritten copy waits in the queue",
+        {
+          turns: [turn("t1", { items: [steered] })],
+          queue: [queued("m1", "Other words")],
+        },
+      ],
+    ])("is still offered for %s", async (_, change) => {
+      await drawn(change);
+      expect(action()).not.toBeNull();
     });
   });
 

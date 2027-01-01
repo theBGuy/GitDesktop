@@ -9,7 +9,11 @@ import { editInBox } from "@/features/agent/composer/pending";
 import type { Access, Item, Prompt } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import { isSamePrompt } from "@/features/agent/store/drafts";
-import { isInQueue, rowOfReturned } from "@/features/agent/store/index";
+import {
+  asTyped,
+  isInQueue,
+  rowOfReturned,
+} from "@/features/agent/store/index";
 import { openAsked } from "@/features/agent/store/side";
 import { askedSaid, askedState } from "@/features/agent/words/asked";
 import {
@@ -156,7 +160,10 @@ export function PutInBox({
       // The queue sent it since, or the user.
       turns
         .slice(at + 1)
-        .some((one) => !one.hidden && isSamePrompt(one.prompt, prompt))
+        .some(
+          (one) =>
+            !one.hidden && isSamePrompt(asTyped(one.prompt), asTyped(prompt)),
+        )
     );
   });
   return isOver ? null : (

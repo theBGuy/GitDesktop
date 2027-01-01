@@ -1,5 +1,3 @@
-import { render } from "@testing-library/react";
-import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Item,
@@ -1024,35 +1022,6 @@ describe("a flagged message that the user took back", () => {
       const prompt = own({ text: "Other words", attachments: [] });
       return { item, queue: [{ id: "m1", prompt, at: 1 }] };
     };
-    const offers = async (item: ReturnType<typeof steerOf>) => {
-      const { PutInBox } = await import(
-        "@/features/agent/conversation/items/ItemRow"
-      );
-      const { StepScopeContext } = await import(
-        "@/features/agent/conversation/context"
-      );
-      const value = {
-        sessionId: "a",
-        folder: "",
-        folders: [],
-        canStopItem: false,
-        rewindHold: null,
-        forkHold: null,
-        isCommitting: false,
-      };
-      const row = createElement(PutInBox, {
-        turnId: "t1",
-        item,
-        prompt: item.prompt,
-      });
-      const { queryByRole, unmount } = render(
-        createElement(StepScopeContext, { value }, row),
-      );
-      const isThere =
-        queryByRole("button", { name: "Put it in the box" }) !== null;
-      unmount();
-      return isThere;
-    };
 
     it("comes back as it was sent although a rewritten copy waits in the queue", async () => {
       const page = await opened();
@@ -1064,7 +1033,6 @@ describe("a flagged message that the user took back", () => {
       expect(rows(page)).toEqual([steerRow("t1/m1")]);
       expect(draft(page).unsent?.[0].attachments).toEqual([attachment("shot")]);
       expect(page.get().open.a.queue).toEqual(queue);
-      expect(await offers(item)).toBe(true);
     });
 
     it("stays in the queue when the same words wait there", async () => {
@@ -1075,7 +1043,6 @@ describe("a flagged message that the user took back", () => {
       tell(item);
       end({});
       expect(draft(page)).toBeUndefined();
-      expect(await offers(item)).toBe(false);
     });
 
     it("is what the user made of it in the queue when no agent read it", async () => {
@@ -1085,7 +1052,6 @@ describe("a flagged message that the user took back", () => {
       tell(item);
       end({});
       expect(draft(page)).toBeUndefined();
-      expect(await offers(item)).toBe(false);
     });
 
     describe("into a turn that ended before its send was over", () => {
