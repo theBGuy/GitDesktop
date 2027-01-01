@@ -126,13 +126,18 @@ export interface ShownWorktree {
   head: string;
 }
 
+/** Which try a removal is, when a second one follows a first that a file in use stopped.
+ *  Mirrors `RemovalTurn` in `src-tauri/src/git/worktree.rs`. */
+export type RemovalTurn = "first" | "second";
+
 /** Removes a session worktree and (when given) deletes its branch, unless the
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
- *  string, so a caller without a pin sends no `expectedBranchTip`. `secondTry`
- *  finishes a removal whose first try a file in use stopped: over an unlisted folder
- *  with files the backend then asks unless it knows all of it as what the first try left.
+ *  string, so a caller without a pin sends no `expectedBranchTip`. `turn` "second"
+ *  finishes a removal whose "first" one a file in use stopped: over an unlisted folder
+ *  with files the backend then asks unless it knows all of it as what that one left. A
+ *  caller that won't come back sends none.
  *  With `shown`, another worktree that is at `path` by now stays, forced or not, and the
  *  call rejects with `invalidArgument`. The deleted branch's Keep local mark is
  *  normalized like a plain delete's. */
@@ -142,7 +147,7 @@ export const removeWorktree = async (
   branch: string | null,
   force: boolean,
   expectedBranchTip?: string | null,
-  secondTry = false,
+  turn?: RemovalTurn,
   shown?: ShownWorktree,
 ): Promise<WorktreeRemoveOutcome> => {
   const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
@@ -151,7 +156,7 @@ export const removeWorktree = async (
     branch,
     force,
     ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
-    ...(secondTry ? { secondTry } : {}),
+    ...(turn ? { turn } : {}),
     ...(shown ? { shown } : {}),
   });
   const facts = deleteFactsOf({

@@ -679,6 +679,9 @@ describe("a promote reads git's refusal at fire time", () => {
       WT,
       null,
       false,
+      undefined,
+      "first",
+      { branch: BRANCH, head: "" },
     );
     expect(gitCheckoutBranch).toHaveBeenCalledWith(MAIN, BRANCH);
     expect(toast.error).not.toHaveBeenCalled();

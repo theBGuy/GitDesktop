@@ -1974,14 +1974,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   folder itself once git refuses, unless the folder holds a checkout of its own
   or is a bare repository (`holds_checkout`): then it refuses too. So does an
   unforced call while the unlisted folder holds files. The second try
-  (`secondTry`) after a delete that a file in use stopped goes on unasked only
-  while all in the folder is what that delete left (`keep_left_entries`), or
-  while it holds no file. A session's own removal (`Answered`) looks at the
-  files itself. The dialog's Remove and Force send the worktree it showed
-  (`shown`), and another one listed there by then stays. A forced removal always
-  releases first, except over another worktree, forced or not: for a worktree
-  `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
-  elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
+  (`turn: "second"`) after a delete that a file in use stopped goes on unasked
+  only while all in the folder is what that delete left (`keep_left_entries`),
+  or while it holds no file. A session's own removal (`Answered`) looks at the
+  files itself. The dialog's Remove and Force, Promote and Clean up branches
+  send the worktree that the user saw (`shown`) with every try, and another one
+  listed there by then stays. Git's `worktree` commands match a path by
+  `core.ignoreCase`, so a command that names a worktree needs
+  `-c core.ignoreCase=false` while the list holds another one whose path differs
+  in letter case alone. A forced removal always releases first, except over
+  another worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one
+  in the folder, one in git's data for it, or one elsewhere whose record is
+  there), for a submodule `worktreeInsideRefusal` (one
   inside the folder). The worktree dialog offers Force only for the refusals its
   classifier reads (dirty, locked), and git's submodule refusal is not among
   them. Every release first awaits the close of the terminals a previous page

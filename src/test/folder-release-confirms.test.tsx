@@ -672,7 +672,7 @@ describe("DeleteWorktreeDialog over another worktree at the path by now", () => 
     await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
     const { branch, head } = shown;
     expect(vi.mocked(removeWorktree).mock.calls).toStrictEqual([
-      [MAIN, WT, null, false, undefined, false, { branch, head }],
+      [MAIN, WT, null, false, undefined, undefined, { branch, head }],
     ]);
     expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Force remove" })).toBeNull();
@@ -705,8 +705,8 @@ describe("DeleteWorktreeDialog over another worktree at the path by now", () => 
     );
     const { branch, head } = shown;
     expect(vi.mocked(removeWorktree).mock.calls).toStrictEqual([
-      [MAIN, WT, null, false, undefined, false, { branch, head }],
-      [MAIN, WT, null, true, undefined, false, { branch, head }],
+      [MAIN, WT, null, false, undefined, undefined, { branch, head }],
+      [MAIN, WT, null, true, undefined, undefined, { branch, head }],
     ]);
     expect(screen.queryByText(/is locked/)).toBeNull();
     expect(onClose).not.toHaveBeenCalled();

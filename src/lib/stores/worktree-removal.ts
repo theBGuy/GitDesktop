@@ -33,6 +33,7 @@ import {
   listUserWorktrees,
   listWorktrees,
   pruneWorktrees,
+  type RemovalTurn,
   removeWorktree,
   type ShownWorktree,
   touchPromoteWindow,
@@ -581,7 +582,7 @@ async function run({
         null,
         force,
         undefined,
-        false,
+        undefined,
         shown,
       );
       await release.forget();
@@ -636,35 +637,36 @@ async function removeWorktreeFreeingBranch(
   repoPath: string,
   path: string,
   branch: string | null,
+  shown: ShownWorktree,
   expectedBranchTip?: string,
 ): Promise<WorktreeRemoveOutcome> {
   // Once, outside the retry: the second attempt finds the folder released. A
   // caller that can be certain git refuses asks first and never gets here.
   const release = await releaseFolder(path);
-  // The pin rides both attempts; without one, no expectedBranchTip is sent.
-  const attempt = (...secondTry: [true?]) =>
-    expectedBranchTip === undefined && secondTry.length === 0
-      ? removeWorktree(repoPath, path, branch, false)
-      : removeWorktree(
-          repoPath,
-          path,
-          branch,
-          false,
-          expectedBranchTip,
-          ...secondTry,
-        );
+  // The pin and `shown` ride both attempts: another Git client can swap the worktree
+  // before either.
+  const attempt = (turn?: RemovalTurn) =>
+    removeWorktree(
+      repoPath,
+      path,
+      branch,
+      false,
+      expectedBranchTip,
+      turn,
+      shown,
+    );
   // A moved tip removed nothing, so only a removal forgets what ran there.
   const forgetIfRemoved = async (outcome: WorktreeRemoveOutcome) => {
     if (outcome.tipMoved === null) await release.forget();
     return outcome;
   };
   try {
-    return await forgetIfRemoved(await attempt());
+    return await forgetIfRemoved(await attempt("first"));
   } catch (e) {
     // Every `invalidArgument` rethrows: the remove path raises that kind only for
-    // its own checks (a malformed or branchless pin, another worktree inside the
-    // folder, another checkout or a bare repository in its place), which a retry
-    // repeats.
+    // its own checks (a malformed or branchless pin, another worktree than the shown
+    // one or inside the folder, a list of Git's that couldn't be read, another checkout
+    // or a bare repository in its place), none of them the hold that the retry is for.
     // git's Windows "Invalid argument" delete failure is a transient folder hold
     // that arrives as kind `git`, so the message match below still retries it.
     if (isAppError(e) && e.kind === "invalidArgument") throw e;
@@ -678,9 +680,10 @@ async function removeWorktreeFreeingBranch(
       // the removal and the way out, while git finds no changes in that folder.
       const wasDeleting =
         /close any program using that folder.* and try again[.]$/i.test(msg);
+      // Nobody comes back after this one, so it names no turn.
       if (!wasDeleting) return await forgetIfRemoved(await attempt());
       try {
-        return await forgetIfRemoved(await attempt(true));
+        return await forgetIfRemoved(await attempt("second"));
       } catch (second) {
         throw isAppError(second) && isUncommittedRefusal(second) ? e : second;
       }
@@ -775,12 +778,9 @@ async function runPromote(
     });
     markedKey = activeKey;
     // Who is there comes first, since a refusal over another worktree's files would
-    // send the user to those. The removal itself carries no `shown`: its second try
-    // goes by the list of files that only a plain first try leaves.
-    const another = await anotherWorktreeRefusal(mainPath, worktreePath, {
-      branch,
-      head: "",
-    });
+    // send the user to those.
+    const shown = { branch, head: "" };
+    const another = await anotherWorktreeRefusal(mainPath, worktreePath, shown);
     if (another) throw another;
     // Free the branch: remove the worktree but KEEP the branch (null) — we
     // check it out in main next. force=false: the dialog refused a dirty or
@@ -788,7 +788,7 @@ async function runPromote(
     // fire time, and a certain one answers in its own words, stopping nothing.
     const refusal = await certainRemoveRefusal(mainPath, worktreePath);
     if (refusal) throw refusal;
-    await removeWorktreeFreeingBranch(mainPath, worktreePath, null);
+    await removeWorktreeFreeingBranch(mainPath, worktreePath, null, shown);
     removed = true;
     // The removal can run for minutes; restart the window's expiry so the
     // stash and checkout legs still hold MCP branch changes off.
@@ -932,7 +932,8 @@ const OP_IN_PROGRESS_ORDER: [
  *  too). Direct IPC reads, not `fetchQuery`: that joins a fetch already in
  *  flight, whose answer can predate this call. Out of reach: a bisect (op_state
  *  doesn't report it), op_state's quiet answer for an unresolvable git dir, and
- *  anything that changes between these reads and the removal. With no refusal
+ *  an operation that starts, or a change, between these reads and the removal,
+ *  which asks again for another worktree itself. With no refusal
  *  it reports the fresh entry's HEAD as git lists it, the branch's tip. The
  *  list read skips the prune, so a refusal here never unlinks another worktree;
  *  the backend's list drops a prunable entry either way. */
@@ -1166,6 +1167,7 @@ export async function removeWorktreeForCleanup(
       repoPath,
       path,
       then === "delete" ? branch : null,
+      { branch, head: fresh.head },
       then === "delete" ? expectedTip : undefined,
     );
     // Read before branchCleanup: it rides "sparedMoved", and under it nothing
