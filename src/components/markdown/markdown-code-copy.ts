@@ -67,9 +67,10 @@ const PLAIN_ANCESTORS = new Set(
 );
 
 /**
- * Whether a freshly parsed `pre` below `root` shows all its text, and a press in
- * it is its own. The parser reopens a tag the body left open inside our `pre`,
- * attributes (`hidden`) included: ahead of our `code`, or, for a `code`, around it.
+ * Whether a freshly parsed `pre` below `root` shows all its text, to assistive
+ * tech as well, and a press in it is its own. The parser reopens a tag the body
+ * left open inside our `pre`, attributes (`hidden`) included: ahead of our `code`,
+ * or, for a `code`, around it.
  */
 function showsWhole(pre: Element, root: Element): boolean {
   const code = pre.firstElementChild;
@@ -85,6 +86,7 @@ function showsWhole(pre: Element, root: Element): boolean {
     el = el.parentElement
   ) {
     if (!PLAIN_ANCESTORS.has(el.localName)) return false;
+    if (el.getAttribute("aria-hidden") === "true") return false;
     // A task's item is pulled back over its list's indent: without the list, out
     // of the body.
     if (el.localName === "li" && !el.parentElement?.matches("ul, ol"))
@@ -149,13 +151,17 @@ function watchPress(
   inst.press = press;
   const doc = button.ownerDocument;
   const pressedAt = button.getBoundingClientRect();
-  const ends = keydown ? ["keyup"] : ["pointerup", "pointercancel"];
+  // The next press of the same pointer ends one whose release was lost, as where
+  // another window took it.
+  const ends = keydown
+    ? ["keyup"]
+    : ["pointerup", "pointercancel", "pointerdown"];
   const end = (e: Event) => {
     if (sourceOf(e as typeof began) !== sourceOf(began)) return;
     for (const type of ends) doc.removeEventListener(type, end, true);
     if (inst.press !== press) return;
     inst.press = null;
-    if (e.type === "pointercancel" || keydown?.defaultPrevented) return;
+    if (!e.type.endsWith("up") || keydown?.defaultPrevented) return;
     // Gone with its text, or into a drawn diagram's source.
     if (!button.isConnected) return;
     if (e.target instanceof Node && button.contains(e.target)) {

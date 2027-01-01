@@ -1908,6 +1908,36 @@ describe("round zero: keep records", () => {
     rerender(<div />);
     rerender(<Row ids={["edit:new", "edit:a", "edit:b"]} />);
     expect(document.activeElement).toBe(screen.getByText("edit:b"));
+    // Its comment gone: no other comment's.
+    rerender(<div />);
+    rerender(<Row ids={["edit:new", "edit:a"]} />);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("A9: outside a marked comment, on none once its place is gone", () => {
+    const keep = createEditorKeep();
+    const file = build(TEXT);
+    const row = (names: string[]) => (
+      <KeptRow
+        keep={keep}
+        kind="anchor"
+        side="new"
+        line={3}
+        file={file}
+        record="r"
+      >
+        {names.map((name) => (
+          <button key={name} type="button" aria-label="Comment actions">
+            {name}
+          </button>
+        ))}
+      </KeptRow>
+    );
+    const { rerender } = render(row(["a", "b"]));
+    act(() => screen.getByText("b").focus());
+    rerender(<div />);
+    rerender(row(["a"]));
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("A9: and among a comment's own code blocks, on the same one's Copy code", () => {
@@ -1958,6 +1988,9 @@ describe("round zero: keep records", () => {
     act(() => copyOf("edit:b", 1).focus());
     rebuild("same", "same");
     expect(document.activeElement).toBe(copyOf("edit:b", 1));
+    // One of them gone: the other copies what was focused.
+    rebuild("same", "three");
+    expect(document.activeElement).toBe(copyOf("edit:b", 0));
   });
 
   it("A8: a restored edit closed with Cancel takes focus when opened again", async () => {

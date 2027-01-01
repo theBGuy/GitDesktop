@@ -94,6 +94,7 @@ describe("the copy button of a code block", () => {
     ["an indent instead of a fence", "a\n\n    one\n      two", "one\n  two"],
     ["CRLF line ends", "```\r\none\r\ntwo\r\n```\r\n", "one\ntwo"],
     ["blank lines at both ends", "```\n\none\n\n```", "\none\n"],
+    ["colors and a blank last line", "```ts\none\n\n```", "one\n"],
     ["tabs and trailing spaces", "```\n\tone  \n```", "\tone  "],
     ["a place in a list", "- item\n\n  ```sh\n  ls\n  ```", "ls"],
     ["a place in a quote", "> ```\n> one\n> ```", "one"],
@@ -180,6 +181,10 @@ ${readFileSync("src/components/markdown/markdown-code-copy.css", "utf8")}`;
     [
       "a block in a summary",
       "<details><summary>\n\n```\nx\n```\n\n</summary></details>",
+    ],
+    [
+      "a block hidden from assistive tech",
+      '<div aria-hidden="true">\n\n```\nx\n```\n\n</div>',
     ],
     ["a block in a link", '<a href="#x">\n\n```\nx\n```\n\n</a>'],
     // A tag around it can hide a part of it.
@@ -554,6 +559,20 @@ describe("a press that a re-parse interrupts", () => {
     fireEvent.pointerUp(only(root), mouse);
     click(only(root), "mouse");
     expect(copied()).toEqual(["one", "one"]);
+  });
+
+  it("ends a press whose release was lost when the next one begins", () => {
+    const { root, write } = draw(text("a"), true);
+    const button = only(root);
+    button.getBoundingClientRect = () => new DOMRect(100, 50, 24, 24);
+    const at = { clientX: 112, clientY: 62 };
+    const mouse = { pointerType: "mouse", button: 0, ...at };
+    fireEvent.pointerDown(button, mouse);
+    write(text("a b"), true);
+    // Another window took the release; what stands there now is pressed next.
+    fireEvent.pointerDown(document.body, mouse);
+    fireEvent.pointerUp(document.body, at);
+    expect(copied()).toEqual([]);
   });
 
   it("copies nothing for a press the browser cancels", () => {

@@ -160,13 +160,15 @@ function markOf(node: Element, el: HTMLElement, label: string): FocusMark {
 }
 
 /** The element a mark names in `node`, none when its comment, or the code it
- *  copies, is gone. */
+ *  copies, is gone. Where a diagram of that very code took its button away, the
+ *  place is one too many, and the last that copies it will do. */
 function findMark(
   node: Element,
   mark: FocusMark,
   field: boolean,
 ): HTMLElement | undefined {
-  return peers(node, mark, field)[mark.index];
+  const all = peers(node, mark, field);
+  return all[mark.index] ?? (mark.code === null ? undefined : all.at(-1));
 }
 
 function plainLine(
