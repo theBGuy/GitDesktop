@@ -143,6 +143,8 @@ export interface SessionRecord {
   removingSince?: number;
   /** Why; there exactly while `removingSince` is. */
   removingBy?: RemovingBy;
+  /** The name GitDesktop is giving its branch, from before git does it until the record has it. */
+  renamingTo?: string;
   pinned: boolean;
   settledAt?: number;
   /** 0 = until it needs you. */
@@ -824,6 +826,52 @@ export interface SessionSummary {
   goal?: GoalSummary;
   unread: boolean;
   heldElsewhere: boolean;
+}
+
+// ---------------------------------------------------------------- the session's branch
+
+/** What a commit says: its first line, and what stands under it. */
+export interface CommitWords {
+  title: string;
+  description: string;
+}
+
+/** What Keep, Create PR and Push want of a session's branch. */
+export interface BranchWish {
+  /** The name it gets. */
+  branch?: string;
+  /** What the one commit says that its commits become; absent = they stay as they are. */
+  join?: CommitWords;
+}
+
+export interface BranchDone {
+  /** Its name now. */
+  branch: string;
+  head: string;
+  joined: boolean;
+  warning: string | null;
+}
+
+/** The commits on a session's branch. Every id is a full one, and empty where the branch is gone. */
+export interface SessionCommits {
+  branch: string;
+  tip: string;
+  /** Where those begin that nobody else has: the session's base, or its upstream's tip. */
+  from: string;
+  /** From `from` to `tip`. */
+  count: number;
+  /** They can become one. */
+  canJoin: boolean;
+  /** Null while they can. */
+  whyNot: "nothing" | "shared" | "unknown" | null;
+  /** Of the one commit, when `count` is 1 and `canJoin`. */
+  words: CommitWords | null;
+  /** From the session's base to `tip`. */
+  all: number;
+  /** Of the branch's one commit, when `all` is 1. */
+  only: CommitWords | null;
+  /** The title that one commit of several starts with. */
+  subject: string;
 }
 
 // ---------------------------------------------------------------- capabilities

@@ -7,6 +7,8 @@ import { say } from "@/features/agent/composer/pending";
 import type {
   Agent,
   Attachment,
+  BranchDone,
+  BranchWish,
   ConfigureResult,
   Delivery,
   ForkInput,
@@ -15,11 +17,11 @@ import type {
   Reply,
   SessionSummary,
 } from "@/features/agent/contract";
+import { DISCARD_NAMED, KEEP_THIS } from "@/features/agent/words/branch";
 import {
   type Beside,
   COMMIT_REFUSED,
   changedDiscard,
-  changedKeep,
   DISCARD_CHANGED,
   DISCARD_SIDE_CHAT,
   discardAskedPrompt,
@@ -28,10 +30,7 @@ import {
   type EndPrompt,
   type Ignored,
   KEEP_REFUSED,
-  keepOverPrompt,
-  keepPrompt,
   namedDiscard,
-  ONLY_SQUASHED,
   othersStayed,
   quotedTitle,
   removePrompt,
@@ -50,9 +49,12 @@ import {
 } from "@/features/terminal/session-shells";
 import { presentError } from "@/lib/error-summary";
 import { gitOpState, gitStatus } from "@/lib/git/api";
+import { branchesOptions, followLocalRename } from "@/lib/git/queries";
+import { isSessionBranchName } from "@/lib/git/ref-name";
 import type { FileEntry, RepoOp, RepoOpState } from "@/lib/git/types";
 import { isUncommittedRefusal } from "@/lib/git/worktree";
 import { isWindows } from "@/lib/hotkeys/binding";
+import { queryClient } from "@/lib/query-client";
 import { useConfirm } from "@/lib/stores/confirm";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
@@ -63,6 +65,7 @@ import {
   isAppError,
 } from "@/lib/tauri/invoke";
 import { toastComposedError, toastError } from "@/lib/toast";
+import { type KeepAsk, useAgentDialogs } from "./dialogs";
 import {
   hasContent,
   linksOf,
@@ -98,7 +101,7 @@ import {
   takeUnsent,
   useAgentStore,
 } from "./index";
-import { promptAhead, promptClosed } from "./prompt-closed";
+import { openAgentDialog, promptAhead, promptClosed } from "./prompt-closed";
 import {
   askedBy,
   askedOf,
@@ -116,6 +119,7 @@ import type {
   UnsentWhy,
 } from "./types";
 import { trackSend } from "./unread";
+import { rereadCommits } from "./use-commits";
 
 const { getState: get, setState: set } = useAgentStore;
 
@@ -132,8 +136,15 @@ async function attempt(write: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
-const setBusy = (id: string, kind: BusyKind) =>
+/** For the owner of a press whose second half is called something else. */
+export const setBusy = (id: string, kind: BusyKind) =>
   set((s) => ({ busy: { ...s.busy, [id]: kind } }));
+
+const clearBusy = (id: string) =>
+  set((s) => {
+    const { [id]: _, ...busy } = s.busy;
+    return { busy };
+  });
 
 /** Runs one write that holds the session's other actions; a second one is refused. */
 async function whileBusy(
@@ -149,10 +160,24 @@ async function whileBusy(
     toastError(error);
     return false;
   } finally {
-    set((s) => {
-      const { [id]: _, ...busy } = s.busy;
-      return { busy };
-    });
+    clearBusy(id);
+  }
+}
+
+/** The same for a press whose caller shows its outcome: an error is thrown on, not toasted.
+ *  Undefined = something else held the session, so nothing ran. What `run` calls takes no
+ *  busy mark of its own: it would find this one and do nothing. */
+export async function ownBusy<T>(
+  id: string,
+  kind: BusyKind,
+  run: () => Promise<T>,
+): Promise<T | undefined> {
+  if (get().busy[id]) return undefined;
+  setBusy(id, kind);
+  try {
+    return await run();
+  } finally {
+    clearBusy(id);
   }
 }
 
@@ -755,7 +780,10 @@ const isCommitRefused = (error: unknown): boolean =>
   isAppError(error) && error.kind === "git" && error.code === 1;
 
 /** Why the engine refuses what the user agreed to: it isn't what they were asked about. */
-const isRefusedAs = (error: unknown, code: AgentSessionRefusal): boolean =>
+export const isRefusedAs = (
+  error: unknown,
+  code: AgentSessionRefusal,
+): boolean =>
   isAppError(error) && error.kind === "agentSession" && error.code === code;
 
 /** For the engine to compare with, once nobody else can work in the session. An engine
@@ -763,8 +791,8 @@ const isRefusedAs = (error: unknown, code: AgentSessionRefusal): boolean =>
 const seenOf = ({ turns, lastTurnId }: SessionSummary) =>
   turns === undefined ? undefined : { turns, lastTurnId: lastTurnId ?? null };
 
-/** A session as it was when a prompt counted it. */
-interface Counted {
+/** A session as it was when a prompt or the Keep dialog counted it. */
+export interface Counted {
   summary: SessionSummary;
   did: string;
   /** What the user was told of its worktree. */
@@ -795,7 +823,7 @@ function isAsCounted({ summary: { id }, did }: Counted): boolean {
 
 /** The `key` tells apart what the names don't: only the first files are named, and two can be
  *  shown alike. */
-type Looked = Ignored & { id: string; key: string };
+export type Looked = Ignored & { id: string; key: string };
 
 /** Only a worktree of its own goes with a session. */
 const lookForIgnored = (
@@ -813,20 +841,20 @@ const lookForIgnored = (
   );
 
 /** One answer for all of them; a name that several have counts once. */
-const allIgnored = (looked: Looked[]): Ignored => ({
+export const allIgnored = (looked: Looked[]): Ignored => ({
   names: [...new Set(looked.flatMap(({ names }) => names))],
   more: looked.reduce((sum, { more }) => sum + more, 0),
   isUnsure: looked.some(({ isUnsure }) => isUnsure),
 });
 
-/** Whether a session is known to have other files than a prompt made from `said` spoke of. Of
+/** Whether a session is known to have other files than a question made from `said` spoke of. Of
  *  one it wasn't sure about it said that any file goes. */
 function hasOthers({ id, key, isUnsure }: Looked, said: Looked[]): boolean {
   const was = said.find((one) => one.id === id);
   return !isUnsure && !was?.isUnsure && key !== "" && key !== was?.key;
 }
 
-/** Whether a prompt made from `said` holds for all that is there now. */
+/** Whether a question made from `said` holds for all that is there now. */
 const isSaid = (now: Looked[], said: Looked[]): boolean =>
   now.every(
     (one) =>
@@ -853,92 +881,51 @@ const goneWith = (
     ? { nothing, ignored: toldOf(looked, id) }
     : undefined;
 
-/** What the user agreed to for a Keep. */
-interface Agreed {
-  /** The others to discard. */
-  others: Counted[];
-  /** The ignored files they know of. */
-  said: Looked[];
-  /** False = there was nothing to ask about. */
-  wasAsked: boolean;
-  /** Those of the session itself. Undefined = nobody could look. */
-  told: api.ToldIgnored | undefined;
+/** What is there now of what a Keep would delete. Of the others it leaves out those that no
+ *  longer rest as they did. */
+async function lookOver(
+  summary: SessionSummary,
+  counted: Counted[],
+): Promise<Omit<KeepAsk, "wasAsked" | "isNews" | "filesOnly">> {
+  const { id } = summary;
+  const arms = counted.map((one) => one.summary);
+  const [looked, aside] = await Promise.all([
+    lookForIgnored(summary, ...arms),
+    findSetAside(...arms),
+  ]);
+  const others = counted.filter(isAsCounted);
+  const ids = others.map((one) => one.summary.id);
+  return {
+    others,
+    said: looked.filter((one) => one.id === id || ids.includes(one.id)),
+    told: toldOf(looked, id),
+    ignored: allIgnored(looked.filter((one) => one.id === id)),
+    aside,
+    beside: besideCounts(...ids),
+  };
 }
 
-/** Asks before a Keep that deletes something no commit has, again when a look after the
- *  answer finds other files than the prompt was about. `before` = what they agreed to
- *  already. Asks only while `repoPath` is the open repository. Null = no Keep. */
-async function askToKeep(
-  id: string,
-  { discardOthers = false, commits }: KeepOptions,
-  before: Agreed | null,
-  repoPath: string | null,
-): Promise<Agreed | null> {
-  const summary = keepable(id);
+/** What the Keep dialog has to ask about. Null = there is no such session to keep. Says
+ *  nothing: a session that went back to work is still looked at. */
+export async function lookToKeep(id: string): Promise<KeepAsk | null> {
+  const isThere = () => {
+    const now = sessionAt(id);
+    return now?.workspace.mode === "worktree" && !now.kept ? now : null;
+  };
+  const summary = isThere();
   if (!summary) return null;
-  let others =
-    before?.others ??
-    (discardOthers ? restingArms(get(), summary).map(counted) : []);
-  let said: Looked[] | null = before?.said ?? null;
-  let wasAsked = before?.wasAsked ?? false;
-  for (;;) {
-    const arms = others.map((one) => one.summary);
-    const [looked, aside] = await Promise.all([
-      lookForIgnored(summary, ...arms),
-      findSetAside(...arms),
-    ]);
-    if (!keepable(id)) return null;
-    const still = others.filter(isAsCounted);
-    const ids = still.map((one) => one.summary.id);
-    const found = looked.filter((one) => one.id === id || ids.includes(one.id));
-    const ignored = allIgnored(found);
-    const told = toldOf(found, id);
-    if (said && isSaid(found, said)) {
-      // One that changed since isn't in `found`, so nobody agreed to what it has now.
-      const known = [
-        ...found,
-        ...said.filter((one) => !found.some((now) => now.id === one.id)),
-      ];
-      return {
-        others: others.map((one) => ({
-          ...one,
-          told: goneWith(one.summary, false, known),
-        })),
-        said,
-        wasAsked,
-        told,
-      };
+  // One whose folder is only partly there is kept by itself.
+  const others =
+    cutOffBy(summary) === null ? restingArms(get(), summary).map(counted) : [];
+  const found = await lookOver(summary, others);
+  return (
+    isThere() && {
+      ...found,
+      wasAsked: false,
+      isNews: false,
+      filesOnly: false,
     }
-    if (still.length === 0) {
-      if (discardOthers && !said) return null;
-      if (ignored.names.length === 0 && !ignored.isUnsure)
-        return { others: [], said: found, wasAsked, told };
-    }
-    const ahead = promptAhead();
-    if (ahead) {
-      await ahead;
-      continue;
-    }
-    if (useUiStore.getState().repoPath !== repoPath) return null;
-    others = still;
-    const name = isInSight(id) ? undefined : quotedTitle(summary);
-    const prompt =
-      still.length > 0
-        ? keepOverPrompt(
-            still.length,
-            besideCounts(...ids),
-            aside,
-            ignored,
-            commits,
-            name,
-          )
-        : keepPrompt(ignored, name);
-    const known = said ?? [];
-    const isNews = wasAsked && found.some((one) => hasOthers(one, known));
-    if (!(await askFor(isNews ? changedKeep(prompt) : prompt))) return null;
-    wasAsked = true;
-    said = found;
-  }
+  );
 }
 
 /** Whoever wrote to a file called `nul` meant to keep nothing of it, so the engine lets it go;
@@ -1005,82 +992,243 @@ async function certainKeepRefusal(
 const isRename = ({ staged, unstaged }: FileEntry): boolean =>
   staged === "renamed" || unstaged === "renamed";
 
-export interface KeepOptions {
-  squash: boolean;
-  discardOthers?: boolean;
-  /** How many become one, for the prompt about the others. */
-  commits?: number;
+export interface KeepHow {
+  wish: BranchWish;
+  /** Then discards the others that the dialog counted. */
+  discardOthers: boolean;
 }
 
-/** Frees the worktree and keeps its branch. `discardOthers` then discards the resting
- *  sessions that did the same task. */
-export async function keep(id: string, options: KeepOptions): Promise<boolean> {
-  // Read at the press: a second try's question belongs to this repository too.
-  const { repoPath } = useUiStore.getState();
-  let others: Counted[] = [];
-  const keepAs = async (
-    { squash, ...rest }: KeepOptions,
-    before: Agreed | null = null,
-  ): Promise<boolean> => {
+export type KeepAnswer =
+  | { type: "kept"; branch: string }
+  /** It isn't what the user was asked about any more. Nothing was deleted. */
+  | { type: "asksAgain"; ask: KeepAsk }
+  /** `error` null = nothing to say, or it was said. `underName` = it is about the name. */
+  | { type: "refused"; error: unknown | null; underName: boolean };
+
+const NOT_KEPT: KeepAnswer = { type: "refused", error: null, underName: false };
+
+/** What a branch that got another name owes the app's own stores. */
+function noteRename(repoPath: string, was: string, now: string | undefined) {
+  if (now !== undefined && now !== was)
+    followLocalRename(queryClient, repoPath, { oldName: was, newName: now });
+}
+
+const rereadBranches = (repoPath: string) =>
+  queryClient.invalidateQueries({
+    queryKey: branchesOptions(repoPath).queryKey,
+  });
+
+/** Frees the worktree and keeps its branch, as `how` wants it. `before` = what the user was
+ *  asked about; where that isn't so any more it deletes nothing and answers with what is
+ *  there now. `openedIn` = the repository on screen at the press, for a caller that has waited
+ *  since. Takes no busy mark: its caller owns the press. */
+export async function keep(
+  id: string,
+  { wish, discardOthers }: KeepHow,
+  before: KeepAsk | null,
+  openedIn = useUiStore.getState().repoPath,
+): Promise<KeepAnswer> {
+  try {
     const pressed = keepable(id);
-    if (!pressed) return false;
-    // Before the question, which would ask about a deletion that can't happen.
+    if (!pressed) return NOT_KEPT;
+    const repoPath = openedIn ?? pressed.repoPath;
     const nested = await refusalOverNested(pressed);
-    // In another repository neither try asks, but a Keep with nothing to ask goes on. A first
-    // one says nothing either. A second one says why it stopped: the session may be squashed.
-    const isAway = !before && useUiStore.getState().repoPath !== repoPath;
-    if (nested) {
-      if (isAway || !keepable(id)) return false;
-      throw nested;
-    }
-    const agreed = await askToKeep(id, { squash, ...rest }, before, repoPath);
-    if (!agreed) return false;
-    others = agreed.others;
+    const session = keepable(id);
+    if (!session) return NOT_KEPT;
+    if (nested) throw nested;
+    const asked =
+      before?.others ??
+      (discardOthers ? restingArms(get(), session).map(counted) : []);
+    const look = await lookOver(session, asked);
     const summary = keepable(id);
-    if (!summary) return false;
+    if (!summary) return NOT_KEPT;
+    // Those that stay are nothing the user has to agree to.
+    const found = look.said.filter((one) => one.id === id || discardOthers);
+    const askAgain = (
+      now: typeof look,
+      said: Looked[],
+      filesOnly: boolean,
+    ): KeepAnswer => {
+      const wasAsked = before?.wasAsked ?? false;
+      const isNews = wasAsked && now.said.some((one) => hasOthers(one, said));
+      return {
+        type: "asksAgain",
+        ask: { ...now, wasAsked, isNews, filesOnly },
+      };
+    };
+    const said = before?.said ?? [];
+    if (
+      !isSaid(found, said) ||
+      (discardOthers && (!before || look.others.length < asked.length))
+    )
+      return askAgain(look, said, before?.filesOnly ?? false);
+    const others = discardOthers
+      ? look.others.map((one) => ({
+          ...one,
+          told: goneWith(one.summary, false, found),
+        }))
+      : [];
     const { workspace } = summary;
     // A certain refusal answers before anything is stopped for it. In a folder that is only
     // partly there git counts what is missing as edits, so git isn't asked.
     const refusal =
       cutOffBy(summary) === null
-        ? await certainKeepRefusal(summary, squash)
+        ? await certainKeepRefusal(summary, wish.join !== undefined)
         : await refusalOverNested(summary);
-    if (!keepable(id)) return false;
+    if (!keepable(id)) return NOT_KEPT;
     if (refusal) throw refusal;
-    let written: boolean;
+    const answer: { done?: BranchDone } = {};
     try {
-      written = await withFolderReleased(
+      await withFolderReleased(
         workspace.path,
         () => keepable(id) !== null,
-        () => api.keepSession(id, squash, agreed.told),
+        async () => {
+          answer.done = await api.keepSessionAs(id, wish, look.told);
+        },
       );
     } catch (error) {
-      // A hook of the squash can leave a file behind. The commits are one by then.
-      if (!before && isRefusedAs(error, "ignoredLeft")) {
-        const again = { ...rest, squash: false, commits: undefined };
-        let isKept = false;
-        try {
-          isKept = await keepAs(again, agreed);
-        } finally {
-          if (squash && !isKept) toast.info(ONLY_SQUASHED);
-        }
-        return isKept;
-      }
-      if (!squash || !isCommitRefused(error)) throw error;
-      toastComposedError({
-        title: COMMIT_REFUSED,
-        description: presentError(error).summary,
-        errors: [error],
-      });
-      return false;
+      // A hook of the join can leave a file behind. The branch has its name and its one commit
+      // by then.
+      const isLeft = isRefusedAs(error, "ignoredLeft");
+      noteRename(
+        repoPath,
+        workspace.branch,
+        isLeft ? wish.branch : sessionAt(id)?.workspace.branch,
+      );
+      void rereadBranches(repoPath);
+      await rereadCommits(queryClient);
+      if (!isLeft || before?.filesOnly) throw error;
+      return askAgain(
+        await lookOver(summary, discardOthers ? look.others : []),
+        look.said,
+        true,
+      );
     }
-    if (written) toast.success(`Kept on branch ${workspace.branch}`);
-    return written;
+    const { done } = answer;
+    if (!done) return NOT_KEPT;
+    toast.success(`Kept on branch ${done.branch}`);
+    if (done.warning) toast.info(done.warning);
+    noteRename(repoPath, workspace.branch, done.branch);
+    void afterKeep(id, repoPath, others);
+    return { type: "kept", branch: done.branch };
+  } catch (error) {
+    return {
+      type: "refused",
+      error,
+      underName: isRefusedAs(error, "branchName"),
+    };
+  }
+}
+
+/** Gives the branch its name and its commits their words, as `wish` has them, while the session
+ *  stays as it is; an empty one commits what is left over. Takes no busy mark and throws on: its
+ *  caller owns the press and shows its outcome. */
+export async function nameBranch(
+  id: string,
+  wish: BranchWish,
+): Promise<BranchDone> {
+  const was = sessionAt(id);
+  const repoPath = useUiStore.getState().repoPath ?? was?.repoPath ?? "";
+  const reread = async (now: string | undefined) => {
+    if (was) noteRename(repoPath, was.workspace.branch, now);
+    void rereadBranches(repoPath);
+    await rereadCommits(queryClient);
   };
-  const kept = await whileBusy(id, "keep", () => keepAs(options));
-  if (kept) void saySetAside(id);
-  if (kept) await discardCounted(others);
-  return kept;
+  try {
+    const done = await api.setSessionBranch(id, wish);
+    if (done.warning) toast.info(done.warning);
+    void reread(done.branch);
+    return done;
+  } catch (error) {
+    // It can have joined the commits before it failed, and a dialog goes on with them.
+    await reread(sessionAt(id)?.workspace.branch);
+    throw error;
+  }
+}
+
+/** What a Keep leaves to do, once its press is over and its dialog closes. */
+async function afterKeep(id: string, repoPath: string, others: Counted[]) {
+  await new Promise((resolve) => setTimeout(resolve));
+  void rereadBranches(repoPath);
+  void rereadCommits(queryClient);
+  void saySetAside(id);
+  await discardCounted(others);
+}
+
+/** Whether it was the one commit of `join` that Git said no to. */
+const isJoinRefused = ({ join }: BranchWish, error: unknown) =>
+  join !== undefined && isCommitRefused(error);
+
+/** What a dialog says of a press that failed. `refused` = what didn't happen where Git refused
+ *  the one commit, whose own words can be a hook's alone. */
+export function failedText(
+  refused: string,
+  wish: BranchWish,
+  error: unknown,
+): string {
+  const { summary } = presentError(error);
+  return isJoinRefused(wish, error) ? `${refused} ${summary}` : summary;
+}
+
+/** The same where no dialog is left to show it. */
+export function toastFailed(refused: string, wish: BranchWish, error: unknown) {
+  if (isJoinRefused(wish, error))
+    toastComposedError({
+      title: refused,
+      description: presentError(error).summary,
+      errors: [error],
+    });
+  else toastError(error);
+}
+
+/** Names the session when the user can't see which one it is about. */
+export const keepTitle = (id: string): string => {
+  const summary = sessionAt(id);
+  return !summary || isInSight(id) ? KEEP_THIS : `Keep ${quotedTitle(summary)}`;
+};
+
+/** Every way to keep a session: its dialog, or the Keep itself where the branch has its name
+ *  and nothing is there to ask about. */
+export async function askKeep(id: string): Promise<void> {
+  const { repoPath } = useUiStore.getState();
+  if (repoPath === null) return;
+  const isHere = () => useUiStore.getState().repoPath === repoPath;
+  const canPress = () =>
+    isHere() &&
+    useAgentDialogs.getState().dialog === null &&
+    !get().busy[id] &&
+    keepable(id) !== null;
+  if (!canPress()) return;
+  for (let ahead = promptAhead(); ahead; ahead = promptAhead()) {
+    await ahead;
+    if (!canPress()) return;
+  }
+  const open = (shown?: KeepAsk) =>
+    openAgentDialog(
+      { kind: "keep", id, repoPath, shown },
+      keepTitle(id),
+      canPress,
+    );
+  const summary = sessionAt(id);
+  if (!summary) return;
+  if (
+    isSessionBranchName(summary.workspace.branch) ||
+    restingArms(get(), summary).length > 0
+  ) {
+    await open();
+    return;
+  }
+  const shown = await ownBusy(id, "keep", async () => {
+    const look = await lookToKeep(id);
+    if (!look || look.others.length > 0 || !isSaid(look.said, [])) return look;
+    const how: KeepHow = { wish: {}, discardOthers: false };
+    const answer = await keep(id, how, look, repoPath);
+    if (answer.type === "asksAgain") return answer.ask;
+    if (answer.type === "refused" && answer.error !== null)
+      toastFailed(COMMIT_REFUSED, how.wish, answer.error);
+    return null;
+  });
+  if (shown && canPress()) await open(shown);
 }
 
 /** A failed look stays quiet here: nothing of it is deleted, and the prompt that would do it
@@ -1110,7 +1258,7 @@ async function findSetAside(
   };
 }
 
-/** Discards those that still are what the prompt counted, and says how many aren't. */
+/** Discards those that still are what the dialog counted, and says how many aren't. */
 async function discardCounted(others: Counted[]) {
   let stayed = 0;
   for (const one of others) {
@@ -1208,15 +1356,25 @@ export const discard = (
       setBusy(id, "discard");
       let isRefused = false;
       const told = goneWith(summary, !hasWork, looked);
-      const isGone = await discardNow({ ...asked, told }, () => {
-        isRefused = true;
-      });
+      const isGone = await discardNow(
+        { ...asked, told },
+        () => {
+          isRefused = true;
+        },
+        branchThatStays(summary),
+      );
       if (isGone) return true;
       refusals = isRefused ? refusals + 1 : 0;
       if (refusals > 1) return sayStayed();
       setBusy(id, "discardLook");
     }
   });
+
+/** A branch under a name of the app's goes along; any other name is the user's. */
+const branchThatStays = ({
+  workspace: { mode, branch },
+}: SessionSummary): string | null =>
+  mode === "worktree" && !isSessionBranchName(branch) ? branch : null;
 
 function promptToDiscard(
   summary: SessionSummary,
@@ -1228,14 +1386,17 @@ function promptToDiscard(
   const { id, workspace } = summary;
   const { summaries } = get();
   const prompt = (() => {
-    if (sideParentOf(summary, summaries) === null)
+    if (sideParentOf(summary, summaries) === null) {
+      const stays = branchThatStays(summary);
       return discardPrompt(
         workspace.mode,
         hasWork,
         besideCounts(id),
         aside,
         ignored,
+        stays === null ? undefined : DISCARD_NAMED(stays),
       );
+    }
     const asker = askedBy(summary);
     if (asker === null) return DISCARD_SIDE_CHAT;
     const isCopy = from !== undefined && from !== asker;
@@ -1246,10 +1407,11 @@ function promptToDiscard(
 
 /** Discards a session that still is what the user was asked about, read again after every
  *  wait. `onChanged` = the engine found that it isn't, from a turn or a file that this page
- *  hasn't heard of. */
+ *  hasn't heard of. `saidStays` = the branch that the question said stays. */
 async function discardNow(
   asked: Counted,
   onChanged: () => void,
+  saidStays: string | null = null,
 ): Promise<boolean> {
   const { id, workspace } = asked.summary;
   const { mode, path, branch } = workspace;
@@ -1265,7 +1427,7 @@ async function discardNow(
       seenOf(asked.summary),
       asked.told,
     );
-    const note = outcome && discardNote(outcome, branch);
+    const note = outcome && discardNote(outcome, branch, saidStays);
     if (note) toast.info(note);
   };
   try {

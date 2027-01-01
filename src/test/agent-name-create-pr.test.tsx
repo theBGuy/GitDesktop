@@ -1,0 +1,1553 @@
+// Create PR from a session's header, and the dialog that names its branch first, over the real
+// store and the api that answers when told. What opens next is read from the ui store.
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import type { SessionSummary } from "@/features/agent/contract";
+import { Header } from "@/features/agent/conversation/Header";
+import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
+import { useAgentStore } from "@/features/agent/store";
+import { useAgentDialogs } from "@/features/agent/store/dialogs";
+import { useGoneFolders } from "@/features/agent/store/folders";
+import { createAiClient } from "@/lib/ai/client";
+import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
+import {
+  forgeStatus,
+  gitBranchAhead,
+  gitBranchDiff,
+  gitBranches,
+  gitRecentCommits,
+  gitRemoteBranches,
+  gitRemotes,
+  readRepoInstructions,
+} from "@/lib/git/api";
+import type { ForgeStatus } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import type { PrAudit } from "@/lib/pulls/audit";
+import { queryClient } from "@/lib/query-client";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
+import { useUiStore } from "@/lib/stores/ui";
+import { type Feed, feedingClient } from "./ai-feed-client";
+import {
+  callsOf,
+  commitsAre,
+  fake,
+  freshFake,
+  settle,
+} from "./fixtures/agent/store-harness";
+import {
+  OTHER_REPO,
+  REPO,
+  summary,
+  worktree,
+} from "./fixtures/agent/summaries";
+
+const { settings, audits, asked } = vi.hoisted(() => ({
+  settings: { provider: undefined as string | undefined },
+  audits: new Map<string, unknown>(),
+  asked: [] as unknown[][],
+}));
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
+vi.mock("@/features/terminal/session-shells", () => ({
+  endSessionShell: async () => undefined,
+  releaseFolder: async () => ({
+    forget: async () => undefined,
+    done: () => undefined,
+  }),
+}));
+vi.mock("@/lib/stores/worktree-removal", () => ({
+  certainRemoveRefusal: async () => null,
+}));
+vi.mock("@/lib/pulls/audit", async (original) => ({
+  ...(await original<typeof import("@/lib/pulls/audit")>()),
+  usePrAuditByBranch: (...args: unknown[]) => {
+    asked.push(args);
+    return audits;
+  },
+}));
+vi.mock("@/lib/settings/api", async (original) => ({
+  ...(await original<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(async () => ({
+    ...structuredClone(DEFAULT_SETTINGS),
+    ai: { ...DEFAULT_SETTINGS.ai, provider: "ollama" },
+    recentRepos: settings.provider
+      ? [{ path: "C:/repos/shop", provider: settings.provider }]
+      : [],
+  })),
+}));
+vi.mock("@/lib/settings/queries", async (original) => ({
+  ...(await original<typeof import("@/lib/settings/queries")>()),
+  useAiEnabled: () => true,
+  useAiConfigured: () => true,
+}));
+vi.mock("@/lib/branch-rules/queries", async (original) => ({
+  ...(await original<typeof import("@/lib/branch-rules/queries")>()),
+  useEffectiveBranchRules: () => EMPTY_BRANCH_RULES,
+}));
+vi.mock("@/lib/ai/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ai/client")>()),
+  createAiClient: vi.fn(),
+}));
+vi.mock("@/lib/ai/ignore", async (original) => ({
+  ...(await original<typeof import("@/lib/ai/ignore")>()),
+  aiExcludePatterns: vi.fn(async () => []),
+  filterPathsByAiIgnore: vi.fn(async () => ({
+    paths: [],
+    excluded: 0,
+    unreadable: 0,
+  })),
+}));
+vi.mock("@/lib/git/repo-identity", async (original) => ({
+  ...(await original<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (path: string) => path,
+}));
+vi.mock("@/lib/git/api", async (original) => ({
+  ...(await original<typeof import("@/lib/git/api")>()),
+  forgeStatus: vi.fn(),
+  gitBranches: vi.fn(),
+  gitRemotes: vi.fn(),
+  gitRemoteBranches: vi.fn(),
+  gitBranchAhead: vi.fn(),
+  gitBranchDiff: vi.fn(),
+  gitRecentCommits: vi.fn(),
+  readRepoInstructions: vi.fn(),
+}));
+vi.mock("sonner", () => ({
+  toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
+}));
+
+const WORDS = { title: "Retry uploads", description: "Three times." };
+const TIP = "c".repeat(40);
+const NAMED = "fix/upload";
+const done = (branch: string, more: object = {}) => ({
+  branch,
+  head: TIP,
+  joined: false,
+  warning: null,
+  ...more,
+});
+
+const status = (over: Partial<ForgeStatus>): ForgeStatus => ({
+  provider: "github",
+  installed: true,
+  authenticated: true,
+  repo: "me/shop",
+  host: "github.com",
+  login: "me",
+  capabilities: {} as ForgeStatus["capabilities"],
+  implemented: { mrCreate: true } as ForgeStatus["implemented"],
+  ...over,
+});
+const OUT = { authenticated: false, login: null };
+/** What the backend answers when gh is missing or signed out, or for a host nobody knows. */
+const NO_PROVIDER: Partial<ForgeStatus> = {
+  provider: null,
+  repo: null,
+  host: null,
+  implemented: { mrCreate: false } as ForgeStatus["implemented"],
+};
+
+/** Its work is in its commits. */
+const CLEAN = { files: 0, additions: 0, deletions: 0 };
+const session = (change: Partial<SessionSummary> = {}) =>
+  summary("a", {
+    title: "Retry failed uploads",
+    changes: CLEAN,
+    workspace: { ...worktree("a"), base: "a".repeat(40) },
+    ...change,
+  });
+const named = (change: Partial<SessionSummary> = {}) =>
+  session({ workspace: { ...worktree("a"), branch: NAMED }, ...change });
+const upsert = (...sessions: SessionSummary[]) =>
+  useAgentStore.setState(({ summaries }) => ({
+    summaries: {
+      ...summaries,
+      ...Object.fromEntries(sessions.map((one) => [one.id, one])),
+    },
+  }));
+
+const LOCALS = [
+  { name: "main", upstream: "origin/main", upstreamGone: false },
+  { name: "develop", upstream: null, upstreamGone: false },
+  { name: "gd/session/a", upstream: null, upstreamGone: false },
+];
+const branchesAre = (...more: object[]) =>
+  vi.mocked(gitBranches).mockResolvedValue([...LOCALS, ...more] as never);
+
+// Its first load can take longer than a query waits.
+beforeAll(() => import("@/features/agent/dialogs/AgentDialogs"));
+
+let feeds: Feed[] = [];
+beforeEach(() => {
+  vi.clearAllMocks();
+  feeds = [];
+  settings.provider = undefined;
+  audits.clear();
+  asked.length = 0;
+  queryClient.clear();
+  Object.assign(fake, freshFake());
+  fake.answers = {};
+  commitsAre({ words: WORDS, only: WORDS });
+  useUiStore.setState({
+    repoPath: REPO,
+    repoName: "shop",
+    repoTab: "agent",
+    view: "repo",
+    localPrCreate: null,
+    forgePrCreate: null,
+  });
+  useAgentStore.setState({
+    summaries: {},
+    open: {},
+    busy: {},
+    activeId: "a",
+    sideId: null,
+  });
+  useConfirm.setState((s) => ({
+    request: null,
+    closesCompleted: s.closesCompleted + 1,
+  }));
+  useAgentDialogs.setState((s) => ({
+    dialog: null,
+    isSubmitting: false,
+    closes: s.closes + 1,
+  }));
+  useGoneFolders.setState({ paths: new Set() });
+  branchesAre({ name: NAMED, upstream: null, upstreamGone: false });
+  vi.mocked(forgeStatus).mockResolvedValue(status({}));
+  vi.mocked(gitRemotes).mockResolvedValue(["origin", "team/fork"]);
+  vi.mocked(gitRemoteBranches).mockResolvedValue([]);
+  vi.mocked(gitBranchAhead).mockResolvedValue([
+    { subject: "Retry uploads" },
+  ] as never);
+  vi.mocked(gitRecentCommits).mockResolvedValue([]);
+  vi.mocked(readRepoInstructions).mockResolvedValue(null as never);
+  vi.mocked(gitBranchDiff).mockResolvedValue({
+    text: "diff --git a/a.ts b/a.ts\n+x\n",
+    truncated: false,
+    files: [{ path: "a.ts", additions: 1, deletions: 0 }],
+    excludedFiles: 0,
+    unreadableFiles: 0,
+  } as never);
+  vi.mocked(createAiClient).mockImplementation(async () =>
+    feedingClient(
+      () => undefined,
+      (feed) => void feeds.push(feed),
+    ),
+  );
+});
+afterEach(() => {
+  act(() => useAgentDialogs.setState({ dialog: null, isSubmitting: false }));
+});
+
+function Page({ narrow }: { narrow: boolean }) {
+  const one = useAgentStore((s): SessionSummary | undefined => s.summaries.a);
+  return (
+    <>
+      <div data-agent-screen="" tabIndex={-1}>
+        {one && <Header repoPath={REPO} summary={one} narrow={narrow} />}
+        <textarea
+          data-agent-composer-input=""
+          aria-label="Message"
+          readOnly={one?.kept}
+        />
+      </div>
+      <AgentDialogsHost />
+      <ConfirmDialogHost />
+    </>
+  );
+}
+
+/** The session's header, once every read behind it has answered. */
+async function draw(one: SessionSummary, { narrow = false } = {}) {
+  upsert(one);
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <Page narrow={narrow} />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve));
+  });
+  return user;
+}
+type User = Awaited<ReturnType<typeof draw>>;
+
+const trigger = () => screen.getByRole("button", { name: "Create PR" });
+const noTrigger = () =>
+  expect(screen.queryByRole("button", { name: "Create PR" })).toBeNull();
+const items = async () =>
+  (await screen.findAllByRole("menuitem")).map((one) => one.textContent);
+const pick = async (user: User, name: string | RegExp) => {
+  await user.click(trigger());
+  await user.click(await screen.findByRole("menuitem", { name }));
+};
+const GITHUB = "GitHub pull request";
+const LOCAL = "Local pull request";
+
+const dialog = () =>
+  screen.queryByRole("dialog", { name: "Name the branch first" });
+const button = (name: string) => screen.getByRole("button", { name });
+const nameField = () => screen.getByLabelText("Branch name");
+const title = () => screen.findByLabelText("Commit title");
+/** Opens the dialog by the forge's way, or the local one. */
+async function openName(
+  one = session(),
+  way = GITHUB,
+  options?: Parameters<typeof draw>[1],
+) {
+  const user = await draw(one, options);
+  await pick(user, way);
+  await waitFor(() => expect(dialog()).not.toBeNull());
+  return user;
+}
+async function goOn(user: User, times = 1) {
+  await waitFor(() =>
+    expect(button("Continue")).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  await user.click(button("Continue"));
+  await waitFor(() => expect(namings()).toHaveLength(times));
+}
+const namings = () => callsOf("setSessionBranch").map(({ args }) => args);
+const answer = (at: number, how: "resolve" | "reject", value: unknown) =>
+  act(async () => {
+    await callsOf("setSessionBranch")[at][how](value);
+    await settle();
+  });
+const forgeSeed = () => useUiStore.getState().forgePrCreate;
+const localSeed = () => useUiStore.getState().localPrCreate;
+const opened = (seed: () => object | null) =>
+  waitFor(() => expect(seed()).not.toBeNull());
+/** Long enough for anything that still had a mind to open. */
+const wait = () =>
+  act(async () => {
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+  });
+
+describe("the ways it offers", () => {
+  it.each<[string, Partial<ForgeStatus>, string]>([
+    ["GitHub", {}, "GitHub pull request"],
+    ["GitLab", { provider: "gitlab" }, "GitLab merge request"],
+    ["Bitbucket", { provider: "bitbucket" }, "Bitbucket pull request"],
+    [
+      "gh missing",
+      { ...OUT, ...NO_PROVIDER, installed: false },
+      "Remote pull request (not connected)",
+    ],
+    [
+      "gh signed out",
+      { ...OUT, ...NO_PROVIDER },
+      "Remote pull request (not connected)",
+    ],
+    ["a host nobody knows", NO_PROVIDER, "Remote pull request (not connected)"],
+    [
+      "glab signed out",
+      { ...OUT, provider: "gitlab" },
+      "GitLab merge request (not signed in)",
+    ],
+    [
+      "glab missing",
+      { ...OUT, provider: "gitlab", installed: false },
+      "GitLab merge request (CLI not installed)",
+    ],
+    [
+      "Bitbucket not connected",
+      { ...OUT, provider: "bitbucket" },
+      "Bitbucket pull request (not connected)",
+    ],
+  ])("names the host's and the local one: %s", async (_, over, label) => {
+    vi.mocked(forgeStatus).mockResolvedValue(status(over));
+    const user = await draw(named());
+    await user.click(trigger());
+    expect(await items()).toEqual([label, LOCAL]);
+    const [host, local] = screen.getAllByRole("menuitem");
+    if (label.endsWith(")"))
+      expect(host).toHaveAttribute("aria-disabled", "true");
+    else expect(host).not.toHaveAttribute("aria-disabled", "true");
+    await user.click(local);
+    await waitFor(() => expect(namings()).toEqual([["a", {}]]));
+    await answer(0, "resolve", done(NAMED));
+    await opened(localSeed);
+  });
+
+  it.each<[string, string | undefined, string]>([
+    ["nothing is known of it", undefined, "Remote pull request"],
+    ["it was GitLab before", "gitlab", "GitLab merge request"],
+  ])(
+    "waits for the host, and the local one doesn't: %s",
+    async (_, saved, label) => {
+      settings.provider = saved;
+      vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+      const user = await draw(named());
+      await user.click(trigger());
+      expect(await items()).toEqual([`${label} (checking the host)`, LOCAL]);
+    },
+  );
+
+  it("says that the host wasn't reached", async () => {
+    vi.mocked(forgeStatus).mockRejectedValue(new Error("offline"));
+    const user = await draw(named());
+    await waitFor(
+      async () => {
+        await user.click(trigger());
+        expect(await items()).toEqual([
+          "Remote pull request (host not reached)",
+          LOCAL,
+        ]);
+      },
+      { timeout: 4000 },
+    );
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "the repository has no remote",
+      () => vi.mocked(gitRemotes).mockResolvedValue([]),
+    ],
+    [
+      "the app can't create one on its host",
+      () =>
+        vi.mocked(forgeStatus).mockResolvedValue(
+          status({
+            provider: "bitbucket",
+            implemented: { mrCreate: false } as ForgeStatus["implemented"],
+          }),
+        ),
+    ],
+  ])("is the local one alone, without a menu, when %s", async (_, before) => {
+    before();
+    const user = await draw(named({ kept: true }));
+    expect(trigger()).not.toHaveAttribute("aria-haspopup");
+    await user.click(trigger());
+    await opened(localSeed);
+  });
+
+  it("says what its items create in the narrow menu", async () => {
+    const user = await draw(named(), { narrow: true });
+    await user.click(button("More actions"));
+    expect(await items()).toEqual([
+      "Discard",
+      "Keep",
+      "Create GitHub pull request",
+      "Create local pull request",
+      "Rename branch",
+    ]);
+    await user.click(
+      screen.getByRole("menuitem", { name: "Create local pull request" }),
+    );
+    await waitFor(() => expect(namings()).toEqual([["a", {}]]));
+  });
+});
+
+describe("its key", () => {
+  const press = () => act(async () => void dispatchAction("agent-create-pr"));
+
+  it.each([
+    ["the host's", {}, false, GITHUB],
+    ["the local one where that is held", OUT, false, LOCAL],
+    ["the host's in the narrow menu", {}, true, "Create GitHub pull request"],
+  ])("opens the menu on %s", async (_, over, narrow, name) => {
+    vi.mocked(forgeStatus).mockResolvedValue(status(over));
+    const user = await draw(named(), { narrow });
+    await press();
+    await waitFor(() =>
+      expect(screen.getByRole("menuitem", { name })).toHaveFocus(),
+    );
+    expect(namings()).toEqual([]);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await press();
+    await screen.findByRole("menu");
+  });
+
+  it("forgets what it asked for once the button has gone", async () => {
+    await draw(named());
+    await press();
+    await screen.findByRole("menu");
+    audits.set(NAMED, { state: "open", label: "#128" });
+    act(() => upsert(named({ costUsd: 1 })));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    audits.clear();
+    act(() => upsert(named({ costUsd: 2 })));
+    trigger();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("is the local door where there is no menu", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue([]);
+    await draw(named({ kept: true }));
+    await press();
+    await opened(localSeed);
+  });
+
+  it("says why it is held, once", async () => {
+    await draw(named({ phase: "running", changes: { ...CLEAN, files: 1 } }));
+    await press();
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      ["The agent is still working."],
+    ]);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+});
+
+describe("when it shows", () => {
+  const remote = (
+    state: PrAudit["state"],
+    headSha: string | null = null,
+  ): PrAudit => ({
+    state,
+    label: "#128",
+    pull: { kind: "remote", number: 128, lens: "origin", headSha },
+  });
+  const local = (state: PrAudit["state"]): PrAudit => ({
+    state,
+    label: "local",
+    pull: { kind: "local", id: "l", headSha: null },
+  });
+
+  it.each<[string, PrAudit, boolean]>([
+    ["hides Create PR under an open pull request", remote("open"), false],
+    ["hides it under a draft", remote("draft"), false],
+    ["hides it under an open local one", local("open"), false],
+    [
+      "hides it once that was merged with the newest commit",
+      remote("merged", TIP),
+      false,
+    ],
+    [
+      "hides it for a commit named by a short id",
+      remote("merged", TIP.slice(0, 12)),
+      false,
+    ],
+    [
+      "offers it again for commits after the merge",
+      remote("merged", "d".repeat(40)),
+      true,
+    ],
+    [
+      "offers it again after one was closed with an older commit",
+      remote("closed", "d".repeat(40)),
+      true,
+    ],
+    ["offers it again when nobody knows the commit", remote("merged"), true],
+    [
+      "offers Create PR again after a local pull request was merged",
+      local("merged"),
+      true,
+    ],
+    ["offers it again after a local one was closed", local("closed"), true],
+  ])("%s", async (_, audit, shows) => {
+    audits.set(NAMED, audit);
+    await draw(named());
+    if (shows) trigger();
+    else noTrigger();
+    act(() => upsert(named({ kept: true })));
+    await wait();
+    if (shows) trigger();
+    else noTrigger();
+  });
+
+  it("waits for the newest commit before it comes back", async () => {
+    fake.answers = {};
+    audits.set(NAMED, remote("merged", "d".repeat(40)));
+    await draw(named({ kept: true }));
+    noTrigger();
+    commitsAre({ tip: TIP });
+    await act(() =>
+      callsOf("sessionCommits")[0].resolve(fake.answers.sessionCommits),
+    );
+    await waitFor(trigger);
+  });
+
+  it.each<[string, SessionSummary, object | null]>([
+    ["has no changes", session(), { all: 0, count: 0, only: null }],
+    [
+      "has no folder",
+      session({ workspace: { ...worktree("a"), mode: "none" } }),
+      null,
+    ],
+    [
+      "is only partly there",
+      session({ removingSince: 1, removingBy: "keep" }),
+      {},
+    ],
+  ])("offers none for a session that %s", async (_, one, commits) => {
+    commitsAre(commits);
+    await draw(one);
+    await wait();
+    noTrigger();
+  });
+
+  it("looks for one of the branch, in the fork's parent too, once it has a name or is kept", async () => {
+    await draw(session());
+    expect(asked.at(-1)).toEqual([REPO, false, { parentOf: "gd/session/a" }]);
+    act(() => upsert(named()));
+    expect(asked.at(-1)).toEqual([REPO, true, { parentOf: NAMED }]);
+    act(() => upsert(session({ kept: true })));
+    expect(asked.at(-1)).toEqual([REPO, true, { parentOf: "gd/session/a" }]);
+  });
+
+  it("leads the buttons in Keep's place", async () => {
+    branchesAre({
+      name: NAMED,
+      upstream: `origin/${NAMED}`,
+      upstreamGone: false,
+      upstreamRemote: "origin",
+      upstreamAhead: 0,
+    });
+    await draw(named());
+    expect(trigger()).toHaveClass("bg-primary");
+    expect(button("Keep")).not.toHaveClass("bg-primary");
+    act(() => audits.set(NAMED, remote("open")));
+    act(() => upsert(named({ costUsd: 1 })));
+    noTrigger();
+    expect(button("Keep")).toHaveClass("bg-primary");
+  });
+
+  const RUNS = "Something the agent started is still running. Stop it first.";
+  it.each<[string, object, string | null]>([
+    [
+      "holds Create PR while something still runs and nothing is committed",
+      { all: 0, count: 0, only: null },
+      RUNS,
+    ],
+    ["offers it beside that with a commit", {}, null],
+  ])("%s", async (_, commits, why) => {
+    commitsAre(commits);
+    await draw(
+      named({ background: true, changes: undefined, notCommitted: "no" }),
+    );
+    if (why === null)
+      expect(trigger()).not.toHaveAttribute("aria-disabled", "true");
+    else expect(trigger()).toHaveAccessibleDescription(why);
+  });
+});
+
+describe("a branch that has its name", () => {
+  it("is found and committed first, then opens the host's dialog with its one commit's words", async () => {
+    const user = await draw(named());
+    await pick(user, GITHUB);
+    await waitFor(() => expect(namings()).toEqual([["a", {}]]));
+    expect(useAgentStore.getState().busy).toEqual({ a: "name" });
+    expect(trigger()).toHaveAccessibleDescription("Updating the branch…");
+    expect(forgeSeed()).toBeNull();
+    await answer(0, "resolve", done(NAMED));
+    await opened(forgeSeed);
+    expect(dialog()).toBeNull();
+    expect(forgeSeed()).toStrictEqual({
+      head: NAMED,
+      base: undefined,
+      title: "Retry uploads",
+      body: "Three times.",
+      creates: true,
+    });
+    expect(useAgentStore.getState().busy).toEqual({});
+    expect(useUiStore.getState().repoTab).toBe("agent");
+  });
+
+  it("has nothing to write once it is kept", async () => {
+    const user = await draw(named({ kept: true }));
+    await pick(user, LOCAL);
+    await opened(localSeed);
+    expect(namings()).toEqual([]);
+  });
+
+  it("says why it couldn't be prepared, and opens nothing", async () => {
+    const user = await draw(named());
+    await pick(user, GITHUB);
+    await waitFor(() => expect(namings()).toHaveLength(1));
+    const reads = callsOf("sessionCommits").length;
+    fake.answers = {};
+    void callsOf("setSessionBranch")[0].reject({
+      kind: "command",
+      message: "It is on another branch.",
+    });
+    // Read again after a failure too.
+    await waitFor(() =>
+      expect(callsOf("sessionCommits").length).toBeGreaterThan(reads),
+    );
+    await act(() => callsOf("sessionCommits").at(-1)?.reject());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    await wait();
+    expect(forgeSeed()).toBeNull();
+    expect(useAgentStore.getState().busy).toEqual({});
+  });
+
+  it("goes by the name that the engine found", async () => {
+    branchesAre({ name: "moved", upstream: null, upstreamGone: false });
+    const user = await draw(named());
+    await pick(user, LOCAL);
+    await waitFor(() => expect(namings()).toHaveLength(1));
+    await answer(0, "resolve", done("moved", { warning: "A note." }));
+    await opened(localSeed);
+    expect(localSeed()?.defaultHead).toBe("moved");
+    expect(toast.info).toHaveBeenCalledWith("A note.");
+  });
+
+  it("opens one dialog for two presses", async () => {
+    const reads: ((rows: unknown) => void)[] = [];
+    const user = await draw(named({ kept: true }));
+    vi.mocked(gitBranches).mockImplementation(
+      () => new Promise((resolve) => reads.push(resolve as never)),
+    );
+    await pick(user, GITHUB);
+    await pick(user, LOCAL);
+    await wait();
+    await act(async () => {
+      for (const read of reads) read(LOCALS);
+      await settle();
+    });
+    await opened(forgeSeed);
+    await wait();
+    expect(localSeed()).toBeNull();
+  });
+});
+
+describe("what the create dialog starts with", () => {
+  const row = (upstream: string | null, upstreamGone = false) => ({
+    name: NAMED,
+    upstream,
+    upstreamGone,
+  });
+  const seeds = async () => {
+    const user = await draw(named({ kept: true }));
+    await pick(user, GITHUB);
+    await opened(forgeSeed);
+    return forgeSeed();
+  };
+
+  it.each<[string, object[], boolean]>([
+    [
+      "tells the forge dialog that the push creates the branch",
+      [row(null)],
+      true,
+    ],
+    [
+      "does so for one that went from the remote",
+      [row("origin/x", true)],
+      true,
+    ],
+    ["doesn't for one that is there", [row(`origin/${NAMED}`)], false],
+  ])("%s", async (_, rows, creates) => {
+    branchesAre(...rows);
+    expect(await seeds()).toMatchObject({ head: NAMED, creates });
+  });
+
+  it("guards the first push of a branch that isn't listed", async () => {
+    branchesAre();
+    const user = await draw(named());
+    await pick(user, GITHUB);
+    await waitFor(() => expect(namings()).toHaveLength(1));
+    await answer(0, "resolve", done(NAMED));
+    await opened(forgeSeed);
+    expect(forgeSeed()).toMatchObject({ head: NAMED, creates: true });
+  });
+
+  it("guards the first push when the branch list couldn't be read", async () => {
+    branchesAre(row(`origin/${NAMED}`));
+    const user = await draw(
+      named({
+        kept: true,
+        workspace: {
+          ...worktree("a"),
+          branch: NAMED,
+          startedFrom: "develop",
+        },
+      }),
+    );
+    vi.mocked(gitBranches).mockRejectedValue(new Error("no list"));
+    await pick(user, GITHUB);
+    await opened(forgeSeed);
+    // The base comes from the list that was read before.
+    expect(forgeSeed()).toMatchObject({ creates: true, base: "develop" });
+  });
+
+  it("has no words where several commits are sent", async () => {
+    commitsAre({ all: 2, count: 2, words: null, only: null });
+    const seed = await seeds();
+    expect(seed).toMatchObject({ head: NAMED });
+    expect([seed?.title, seed?.body]).toEqual([undefined, undefined]);
+  });
+
+  it("stays on the session after a local pull request", async () => {
+    const user = await draw(named({ kept: true }));
+    await pick(user, LOCAL);
+    await opened(localSeed);
+    expect(localSeed()).toStrictEqual({
+      defaultHead: NAMED,
+      defaultBase: undefined,
+      title: "Retry uploads",
+      body: "Three times.",
+      stays: true,
+    });
+  });
+});
+
+describe("the dialog that names the branch", () => {
+  const STAYS = "The session stays open, so you can go on working in it.";
+  const MERGE = "GitLab merge request";
+  it.each<[string, Partial<ForgeStatus>, boolean, string, string?]>([
+    [
+      "an open session",
+      {},
+      false,
+      `The pull request is made from this branch. ${STAYS}`,
+    ],
+    ["a kept one", {}, true, "The pull request is made from this branch."],
+    [
+      "an open one on GitLab",
+      { provider: "gitlab" },
+      false,
+      `The merge request is made from this branch. ${STAYS}`,
+      MERGE,
+    ],
+    [
+      "a kept one on GitLab",
+      { provider: "gitlab" },
+      true,
+      "The merge request is made from this branch.",
+      MERGE,
+    ],
+    [
+      "an open one on GitLab, for a local one",
+      { provider: "gitlab" },
+      false,
+      `The pull request is made from this branch. ${STAYS}`,
+    ],
+    [
+      "a kept one on GitLab, for a local one",
+      { provider: "gitlab" },
+      true,
+      "The pull request is made from this branch.",
+    ],
+  ])("says what it is for: %s", async (_, over, kept, text, way = LOCAL) => {
+    vi.mocked(forgeStatus).mockResolvedValue(status(over));
+    await openName(session({ kept }), way);
+    expect(dialog()).toHaveAccessibleDescription(text);
+    await waitFor(() => expect(nameField()).toHaveFocus());
+    expect(nameField()).toHaveValue("retry-failed-uploads");
+    await wait();
+    if (kept) expect(screen.queryByLabelText("Commit title")).toBeNull();
+    else expect(await title()).toHaveValue("Retry uploads");
+  });
+
+  it("names it, closes, and only then opens the host's dialog, on the same page", async () => {
+    const user = await draw(session());
+    const opener = trigger();
+    await pick(user, GITHUB);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.clear(nameField());
+    await user.type(nameField(), "fix/my upload");
+    await goOn(user);
+    expect(namings()).toEqual([["a", { branch: "fix/my-upload" }]]);
+    expect(useAgentStore.getState().busy).toEqual({ a: "name" });
+    act(() => useUiStore.setState({ forgePrCreate: null }));
+    let wasOpenAt: boolean | undefined;
+    const stop = useUiStore.subscribe((s) => {
+      if (s.forgePrCreate) wasOpenAt ??= dialog() !== null;
+    });
+    // The list hears of it first, and the commits are counted anew under that name.
+    branchesAre({ name: "fix/my-upload", upstream: null, upstreamGone: false });
+    act(() =>
+      upsert(
+        session({ workspace: { ...worktree("a"), branch: "fix/my-upload" } }),
+      ),
+    );
+    await answer(0, "resolve", done("fix/my-upload"));
+    await opened(forgeSeed);
+    stop();
+    expect(wasOpenAt).toBe(false);
+    expect(trigger()).toBe(opener);
+    expect(opener).toHaveFocus();
+    expect(forgeSeed()).toStrictEqual({
+      head: "fix/my-upload",
+      base: undefined,
+      title: "Retry uploads",
+      body: "Three times.",
+      creates: true,
+    });
+    expect(useUiStore.getState().repoTab).toBe("agent");
+    expect(useConfirm.getState().request).toBeNull();
+  });
+
+  it.each<[string, Partial<SessionSummary>, object, object]>([
+    ["one commit as it is", {}, {}, {}],
+    [
+      "one beside uncommitted work, joined",
+      { notCommitted: "It can't commit." },
+      {},
+      { join: WORDS },
+    ],
+    [
+      "several as one, untouched",
+      {},
+      { count: 3, all: 3, words: null, subject: "Retry the uploads" },
+      { join: { title: "Retry the uploads", description: "" } },
+    ],
+    ["nothing of them for a kept one", { kept: true }, { count: 3 }, {}],
+  ])("sends %s", async (_, change, commits, join) => {
+    commitsAre({ words: WORDS, only: WORDS, ...commits });
+    const user = await openName(session(change));
+    await goOn(user);
+    expect(namings()).toEqual([
+      ["a", { branch: "retry-failed-uploads", ...join }],
+    ]);
+  });
+
+  it("moves what the app keeps for the branch, only for another name", async () => {
+    const moves = vi.fn();
+    const { migrateCommitDraft } = useUiStore.getState();
+    useUiStore.setState({ migrateCommitDraft: moves });
+    const user = await openName();
+    await goOn(user);
+    await answer(0, "resolve", done("retry-failed-uploads"));
+    await opened(forgeSeed);
+    expect(moves.mock.calls).toEqual([
+      [REPO, "gd/session/a", "retry-failed-uploads"],
+    ]);
+    act(() => useUiStore.setState({ forgePrCreate: null }));
+    moves.mockClear();
+    act(() => upsert(named()));
+    await pick(user, GITHUB);
+    await waitFor(() => expect(namings()).toHaveLength(2));
+    await answer(1, "resolve", done(NAMED));
+    await opened(forgeSeed);
+    expect(moves).not.toHaveBeenCalled();
+    useUiStore.setState({ migrateCommitDraft });
+  });
+
+  it("opens the pull request dialog without words when the commits can't be read", async () => {
+    const user = await openName();
+    await goOn(user);
+    commitsAre(null);
+    await answer(0, "resolve", done("retry-failed-uploads"));
+    await opened(forgeSeed);
+    expect(forgeSeed()).toMatchObject({
+      head: "retry-failed-uploads",
+      creates: true,
+    });
+    expect(forgeSeed()?.title).toBeUndefined();
+  });
+
+  it("closes nothing, keeps the fields and is busy once while it runs", async () => {
+    const user = await openName();
+    await title();
+    await goOn(user);
+    const running = screen.getByRole("button", { name: /Continue$/ });
+    for (const one of [running, button("Cancel")])
+      expect(one).toHaveAccessibleDescription("Updating the branch…");
+    expect(running).toHaveFocus();
+    expect(nameField()).toHaveAttribute("readonly");
+    await user.keyboard("{Escape}");
+    await user.click(button("Close"));
+    await user.click(button("Cancel"));
+    await user.keyboard("{Control>}g{/Control}");
+    expect(useAgentDialogs.getState().dialog).not.toBeNull();
+    expect(useConfirm.getState().request).toBeNull();
+    expect(createAiClient).not.toHaveBeenCalled();
+    for (const one of screen.getAllByRole("button", { name: /^Generate from/ }))
+      expect(one).toHaveAccessibleDescription("The branch is being named.");
+  });
+
+  it("keeps the Name dialog through its own rename", async () => {
+    const user = await openName();
+    await goOn(user);
+    act(() => upsert(named()));
+    expect(useAgentDialogs.getState().dialog).not.toBeNull();
+    expect(nameField()).toHaveValue("retry-failed-uploads");
+    expect(nameField()).not.toHaveAccessibleDescription();
+    await answer(0, "resolve", done(NAMED));
+    await opened(forgeSeed);
+  });
+
+  it("puts the engine's name refusal under the field, with everything typed still there", async () => {
+    const user = await openName();
+    await user.type(await title(), " again");
+    await goOn(user);
+    await answer(0, "reject", {
+      kind: "agentSession",
+      code: "branchName",
+      message: "A branch named retry-failed-uploads already exists.",
+    });
+    await waitFor(() => expect(nameField()).toHaveFocus());
+    expect(nameField()).toHaveAccessibleDescription(
+      "A branch named retry-failed-uploads already exists.",
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(await title()).toHaveValue("Retry uploads again");
+    await wait();
+    expect(forgeSeed()).toBeNull();
+    await user.type(nameField(), "-2");
+    await goOn(user, 2);
+    expect(namings()[1][1]).toMatchObject({
+      branch: "retry-failed-uploads-2",
+      join: { title: "Retry uploads again", description: "Three times." },
+    });
+  });
+
+  const HOOK = {
+    kind: "git",
+    code: 1,
+    message: "hook: refused",
+    stderr: "hook: refused",
+  };
+  const NOT_NAMED = "The branch wasn't named: Git refused the commit.";
+  it.each<[string, string, object, string]>([
+    [
+      "when Git refuses the one commit",
+      " again",
+      HOOK,
+      `${NOT_NAMED} hook: refused`,
+    ],
+    ["not when nothing was joined", "", HOOK, "hook: refused"],
+    [
+      "not of another failure",
+      " again",
+      { ...HOOK, code: 128 },
+      "hook: refused",
+    ],
+  ])("says that the branch wasn't named, %s", async (_, typed, error, text) => {
+    const user = await openName();
+    if (typed) await user.type(await title(), typed);
+    await title();
+    await goOn(user);
+    await answer(0, "reject", error);
+    expect((await screen.findByRole("alert")).textContent).toBe(text);
+    expect(nameField()).toHaveValue("retry-failed-uploads");
+  });
+
+  it("says so without the dialog, too", async () => {
+    const user = await openName();
+    await user.type(await title(), " again");
+    await goOn(user);
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    await answer(0, "reject", HOOK);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(NOT_NAMED);
+  });
+
+  it("says another failure above the buttons, once the commits are counted again", async () => {
+    const user = await openName();
+    await title();
+    await goOn(user);
+    fake.answers = {};
+    const before = callsOf("sessionCommits").length;
+    await act(async () => {
+      void callsOf("setSessionBranch")[0].reject({
+        kind: "command",
+        message: "It is on another branch.",
+      });
+      await settle();
+    });
+    expect(useAgentDialogs.getState().isSubmitting).toBe(true);
+    await act(() => callsOf("sessionCommits")[before].reject());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "It is on another branch.",
+    );
+    expect(button("Continue")).toHaveFocus();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<SessionSummary>, string]>([
+    ["works", { phase: "running" }, "The agent is still working."],
+    [
+      "is in another window",
+      { heldElsewhere: true },
+      "This session is open in another window.",
+    ],
+  ])(
+    "waits while the session %s, and not for what runs behind it",
+    async (_, change, why) => {
+      const user = await openName();
+      await user.type(await title(), " again");
+      act(() => upsert(session(change)));
+      expect(button("Continue")).toHaveAccessibleDescription(why);
+      act(() => upsert(session({ background: true })));
+      await waitFor(() =>
+        expect(button("Continue")).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      expect(await title()).toHaveValue("Retry uploads again");
+    },
+  );
+
+  it("Enter doesn't submit under a running generation", async () => {
+    const user = await openName();
+    await user.click(await title());
+    await user.keyboard("{Control>}g{/Control}");
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    expect(button("Continue")).toHaveAccessibleDescription(
+      "Wait for the suggestion, or cancel it.",
+    );
+    await user.keyboard("{Enter}");
+    await settle();
+    expect(namings()).toEqual([]);
+    await act(async () => {
+      feeds[0].push("feat: retry\n\nWhy.");
+      feeds[0].end();
+    });
+    await waitFor(async () => expect(await title()).toHaveValue("feat: retry"));
+  });
+
+  it("asks before a typed name is dropped, and not for the one it gave", async () => {
+    const user = await openName();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(useConfirm.getState().request).toBeNull();
+    await pick(user, GITHUB);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.type(nameField(), "-x");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    expect(useAgentDialogs.getState().dialog).not.toBeNull();
+    expect(namings()).toEqual([]);
+  });
+
+  it("shows itself as the kept one's when another window keeps the session", async () => {
+    const user = await openName();
+    await title();
+    await user.type(nameField(), "-x");
+    act(() => upsert(session({ kept: true })));
+    expect(dialog()).toHaveAccessibleDescription(
+      "The pull request is made from this branch.",
+    );
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    expect(nameField()).toHaveValue("retry-failed-uploads-x");
+  });
+
+  it("closes without a write when the branch gets its name elsewhere", async () => {
+    await openName();
+    act(() => upsert(named()));
+    await waitFor(() => expect(dialog()).toBeNull());
+    await wait();
+    expect([namings(), forgeSeed(), localSeed()]).toEqual([[], null, null]);
+  });
+
+  it("says that the branch wasn't named when the repository changes", async () => {
+    await openName();
+    await act(async () => {
+      useUiStore.setState({ repoPath: OTHER_REPO });
+      await settle();
+    });
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(vi.mocked(toast.info).mock.calls[0][0]).toMatch(
+      /^Didn't name the branch in shop/,
+    );
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "the repository changed",
+      () => useUiStore.setState({ repoPath: OTHER_REPO }),
+    ],
+    ["the session is gone", () => useAgentStore.setState({ summaries: {} })],
+  ])("keeps the name and opens nothing once %s", async (_, moves) => {
+    const user = await openName();
+    await goOn(user);
+    const names: { value: string; resolve: () => void }[] = [];
+    vi.mocked(gitBranches).mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          names.push({ value: "", resolve: () => resolve([] as never) }),
+        ),
+    );
+    await answer(0, "resolve", done("retry-failed-uploads"));
+    await waitFor(() => expect(dialog()).toBeNull());
+    await wait();
+    await act(async () => {
+      moves();
+      for (const one of names) one.resolve();
+      await settle();
+    });
+    await wait();
+    expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("opens nothing over a question that came first", async () => {
+    const user = await openName();
+    await goOn(user);
+    void act(() => {
+      void useConfirm.getState().ask({ title: "Sure?", body: "b" } as never);
+    });
+    await answer(0, "resolve", done("retry-failed-uploads"));
+    await wait();
+    await screen.findByRole("dialog", { name: "Sure?" });
+    expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+  });
+
+  it("is opened by a narrow menu too, and gives the focus back to it", async () => {
+    const user = await draw(session(), { narrow: true });
+    await user.click(button("More actions"));
+    await user.click(
+      await screen.findByRole("menuitem", {
+        name: "Create GitHub pull request",
+      }),
+    );
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    await user.click(within(dialog() as HTMLElement).getByText("Cancel"));
+    await waitFor(() => expect(button("More actions")).toHaveFocus());
+  });
+});
+
+describe("its menu, opened by the key", () => {
+  const press = () => act(async () => void dispatchAction("agent-create-pr"));
+  const isShut = () =>
+    waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+  it.each([
+    ["wide", false],
+    ["narrow", true],
+  ])("stays shut once the session has worked: %s", async (_, narrow) => {
+    await draw(named(), { narrow });
+    await press();
+    await screen.findByRole("menu");
+    act(() => upsert(named({ phase: "running" })));
+    await isShut();
+    act(() => upsert(named()));
+    await wait();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it.each([
+    ["wide", false, LOCAL, GITHUB],
+    ["narrow", true, "Create local pull request", "Create GitHub pull request"],
+  ])(
+    "leaves the focus where it put it when the host answers: %s",
+    async (_, narrow, local, github) => {
+      let connect: (answer: ForgeStatus) => void = () => undefined;
+      vi.mocked(forgeStatus).mockReturnValue(
+        new Promise((resolve) => {
+          connect = resolve;
+        }),
+      );
+      settings.provider = "github";
+      await draw(named(), { narrow });
+      await press();
+      await waitFor(() =>
+        expect(screen.getByRole("menuitem", { name: local })).toHaveFocus(),
+      );
+      await act(async () => {
+        connect(status({}));
+        await settle();
+      });
+      await wait();
+      expect(
+        screen.getByRole("menuitem", { name: github }),
+      ).not.toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("menuitem", { name: local })).toHaveFocus();
+    },
+  );
+});
+
+describe("a branch renamed here alone", () => {
+  const OLD = "fix/old";
+  const tracks = (over: object = {}) => ({
+    name: NAMED,
+    upstream: `origin/${OLD}`,
+    upstreamGone: false,
+    upstreamRemote: "origin",
+    upstreamRemoteRef: `refs/heads/${OLD}`,
+    upstreamAhead: 0,
+    upstreamBehind: 0,
+    renamedFromUpstream: true,
+    ...over,
+  });
+  const pull = (number: number, state: PrAudit["state"] = "open"): PrAudit => ({
+    state,
+    label: `#${number}`,
+    pull: { kind: "remote", number, lens: "origin", headSha: TIP },
+  });
+
+  it.each<[string, Partial<SessionSummary>]>([
+    ["while it is open", {}],
+    // Without a base nothing else of it reads the branch list.
+    [
+      "once it is kept",
+      { kept: true, workspace: { ...worktree("a"), branch: NAMED, base: "" } },
+    ],
+  ])("keeps the pull request that has its old name %s", async (_, change) => {
+    branchesAre(tracks());
+    audits.set(OLD, pull(128));
+    const user = await draw(named(change), { narrow: true });
+    await wait();
+    expect(screen.getByText("#128 open")).toBeVisible();
+    await user.click(button("More actions"));
+    const all = await items();
+    expect(all).toContain("Open pull request #128");
+    expect(all.join()).not.toContain("Create");
+    const was = useUiStore.getState().openPr;
+    const openPr = vi.fn();
+    act(() => useUiStore.setState({ openPr }));
+    await act(async () => void dispatchAction("agent-open-pr"));
+    act(() => useUiStore.setState({ openPr: was }));
+    expect(openPr).toHaveBeenCalledWith(
+      expect.objectContaining({ ref: "128" }),
+    );
+  });
+
+  it("looks for that one in the fork's parent too, and only then", async () => {
+    branchesAre(tracks());
+    await draw(named());
+    await wait();
+    expect(asked).toContainEqual([REPO, true, { parentOf: OLD }]);
+    asked.length = 0;
+    branchesAre(
+      tracks({
+        upstreamRemoteRef: `refs/heads/${NAMED}`,
+        renamedFromUpstream: false,
+      }),
+    );
+    await act(() => queryClient.invalidateQueries());
+    await wait();
+    expect(asked.slice(-2)).toEqual([
+      [REPO, false, { parentOf: null }],
+      [REPO, true, { parentOf: NAMED }],
+    ]);
+  });
+
+  it("goes by its own name's where both have one", async () => {
+    branchesAre(tracks());
+    audits.set(OLD, pull(128));
+    audits.set(NAMED, pull(200, "merged"));
+    await draw(named());
+    await wait();
+    expect(screen.getByText("#200 merged")).toBeVisible();
+  });
+
+  it.each<[string, object]>([
+    ["gone from origin", { upstreamGone: true }],
+    ["another remote's", { upstreamRemote: "fork" }],
+  ])("takes none from a name that is %s", async (_, over) => {
+    branchesAre(tracks(over));
+    audits.set(OLD, pull(128));
+    await draw(named());
+    await wait();
+    expect(screen.queryByText("#128 open")).toBeNull();
+    trigger();
+  });
+
+  it("doesn't count a local one of that name", async () => {
+    branchesAre(tracks());
+    audits.set(OLD, {
+      state: "open",
+      label: "local",
+      pull: { kind: "local", id: "l", headSha: null },
+    });
+    await draw(named());
+    await wait();
+    expect(screen.queryByText("Local PR open")).toBeNull();
+    trigger();
+  });
+
+  it.each([false, undefined])(
+    "takes none from a branch that it only tracks: %s",
+    async (renamedFromUpstream) => {
+      branchesAre(
+        tracks({
+          upstream: "origin/main",
+          upstreamRemoteRef: "refs/heads/main",
+          renamedFromUpstream,
+        }),
+      );
+      audits.set("main", pull(99));
+      const user = await draw(named({ kept: true }));
+      await wait();
+      expect(screen.queryByText("#99 open")).toBeNull();
+      await pick(user, GITHUB);
+      await opened(forgeSeed);
+      // Its own name can be on origin already, where a plain push overwrites nothing either.
+      expect(forgeSeed()).toMatchObject({ head: NAMED, creates: false });
+    },
+  );
+
+  it("guards the first push of its new name", async () => {
+    branchesAre(tracks());
+    const user = await draw(named({ kept: true }));
+    await pick(user, GITHUB);
+    await opened(forgeSeed);
+    expect(forgeSeed()).toMatchObject({ head: NAMED, creates: true });
+  });
+});
+
+describe("the header while the session is being kept", () => {
+  const shownButtons = () =>
+    screen
+      .getAllByRole("button")
+      .map((one) => one.textContent)
+      .filter(Boolean);
+
+  it("keeps its buttons until that is over", async () => {
+    await draw(named());
+    await wait();
+    const before = shownButtons();
+    expect(before).toEqual(expect.arrayContaining(["Keep", "Create PR"]));
+    act(() => useAgentStore.setState({ busy: { a: "keep" } }));
+    expect(shownButtons()).toEqual(before);
+    act(() =>
+      upsert(
+        named({ phase: "committing", removingSince: 1, removingBy: "keep" }),
+      ),
+    );
+    expect(shownButtons()).toEqual(before);
+    act(() => upsert(named({ kept: true })));
+    expect(shownButtons()).toEqual(before.filter((label) => label !== "Open"));
+    act(() => useAgentStore.setState({ busy: {} }));
+    expect(shownButtons()).toEqual(["Delete", "Create PR"]);
+  });
+
+  it("shows what a stopped one needs once nothing runs", async () => {
+    await draw(named());
+    act(() => useAgentStore.setState({ busy: { a: "discard" } }));
+    act(() => upsert(named({ removingSince: 1, removingBy: "discard" })));
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    act(() => useAgentStore.setState({ busy: {} }));
+    button("Resume");
+  });
+
+  it("leaves no focus on the button that goes with it", async () => {
+    const user = await draw(session());
+    await user.click(button("Keep"));
+    await waitFor(() => expect(screen.getByRole("dialog")).toBeInTheDocument());
+    const press = within(screen.getByRole("dialog")).getByRole("button", {
+      name: "Keep",
+    });
+    await waitFor(() =>
+      expect(press).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(press);
+    await waitFor(() => expect(callsOf("keepSessionAs")).toHaveLength(1));
+    await act(async () => {
+      upsert(named({ kept: true }));
+      await callsOf("keepSessionAs")[0].resolve(done(NAMED));
+      await settle();
+    });
+    await waitFor(() =>
+      expect(document.querySelector("[data-agent-screen]")).toHaveFocus(),
+    );
+  });
+});
+
+describe("a kept session whose branch is gone", () => {
+  const OFFERED = ["Create PR", "Rename branch", "#128 open"];
+  const offers = () =>
+    OFFERED.filter((name) => screen.queryByRole("button", { name }));
+  const list = async (rows: object[] | Error) => {
+    if (rows instanceof Error) vi.mocked(gitBranches).mockRejectedValue(rows);
+    else branchesAre(...rows);
+    await act(() => queryClient.invalidateQueries());
+    await wait();
+  };
+  const mine = { name: NAMED, upstream: null, upstreamGone: false };
+
+  it("offers nothing for the branch until it is back", async () => {
+    branchesAre();
+    await draw(named({ kept: true }));
+    await wait();
+    expect(offers()).toEqual([]);
+    button("Delete");
+    await act(async () => {
+      for (const id of [
+        "agent-create-pr",
+        "agent-rename-branch",
+        "agent-open-pr",
+      ] as const)
+        dispatchAction(id);
+    });
+    expect([forgeSeed(), useAgentDialogs.getState().dialog]).toEqual([
+      null,
+      null,
+    ]);
+    await list([mine]);
+    expect(offers()).toEqual(["Create PR", "Rename branch"]);
+  });
+
+  it("shows its pull request without a way to it", async () => {
+    audits.set(NAMED, {
+      state: "open",
+      label: "#128",
+      pull: { kind: "remote", number: 128, lens: "origin", headSha: TIP },
+    });
+    await draw(named({ kept: true }));
+    expect(offers()).toEqual(["Rename branch", "#128 open"]);
+    await list([]);
+    expect(offers()).toEqual([]);
+    screen.getByText("#128 open");
+  });
+
+  it("counts one with the app's own name too", async () => {
+    vi.mocked(gitBranches).mockResolvedValue(LOCALS.slice(0, 2) as never);
+    await draw(session({ kept: true }));
+    await wait();
+    expect(offers()).toEqual([]);
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "isn't read",
+      () =>
+        vi.mocked(gitBranches).mockReturnValue(new Promise(() => undefined)),
+    ],
+    [
+      "can't be read",
+      () => vi.mocked(gitBranches).mockRejectedValue(new Error("no list")),
+    ],
+    ["has its mark", () => branchesAre({ ...mine, name: "x", session: "a" })],
+  ])("offers all of it while the list %s", async (_, set) => {
+    set();
+    await draw(named({ kept: true }));
+    await wait();
+    expect(offers()).toEqual(["Create PR", "Rename branch"]);
+  });
+});
+
+describe("the create dialog's last checks", () => {
+  it.each(["settings", "help"] as const)(
+    "opens nothing behind another view: %s",
+    async (view) => {
+      const user = await draw(named());
+      await pick(user, GITHUB);
+      await waitFor(() => expect(namings()).toHaveLength(1));
+      useUiStore.setState({ view });
+      await answer(0, "resolve", done(NAMED));
+      await wait();
+      act(() => useUiStore.setState({ view: "repo" }));
+      expect(forgeSeed()).toBeNull();
+    },
+  );
+
+  it("never proposes the session's own branch as the base", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "fork"]);
+    const user = await draw(
+      named({
+        kept: true,
+        workspace: {
+          ...worktree("a"),
+          branch: NAMED,
+          startedFrom: `fork/${NAMED}`,
+        },
+      }),
+    );
+    await pick(user, GITHUB);
+    await opened(forgeSeed);
+    expect(forgeSeed()).toMatchObject({ head: NAMED, base: undefined });
+  });
+});

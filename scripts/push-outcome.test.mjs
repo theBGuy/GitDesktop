@@ -158,6 +158,8 @@ function functionBody(src, signature) {
 
 const SYNC_CONTROLS = "src/features/repository/SyncControls.tsx";
 const BRANCH_SWITCHER = "src/features/repository/BranchSwitcher.tsx";
+/** The hook that holds the branch menu's push, runPushBranch. */
+const PUSH_HOOK = "src/features/repository/use-push-branch.ts";
 
 function syncProblems(text) {
   const problems = [];
@@ -201,7 +203,7 @@ function syncProblems(text) {
   return problems;
 }
 
-function switcherProblems(text) {
+function pushHookProblems(text) {
   const problems = [];
   const run = functionBody(text, "async function runPushBranch(");
   if (run === null) return ["runPushBranch not found"];
@@ -219,26 +221,26 @@ function switcherProblems(text) {
 
 test("the live sources toast through pushSuccessCopy", () => {
   assert.deepEqual(syncProblems(source(SYNC_CONTROLS)), []);
-  assert.deepEqual(switcherProblems(source(BRANCH_SWITCHER)), []);
+  assert.deepEqual(pushHookProblems(source(PUSH_HOOK)), []);
 });
 
 test("mutants restoring the old labels are caught", () => {
   const sync = source(SYNC_CONTROLS);
-  const switcher = source(BRANCH_SWITCHER);
-  const run = functionBody(switcher, "async function runPushBranch(");
-  const switcherMutants = [
-    switcher.replace(
+  const hook = source(PUSH_HOOK);
+  const run = functionBody(hook, "async function runPushBranch(");
+  const hookMutants = [
+    hook.replace(
       run,
       `${run}\n    const publishing = willPublish(branch);\n    toast.success(publishing ? "a" : "b");`,
     ),
-    switcher.replace(
+    hook.replace(
       "`Pushed ${branch.name} to ${pushedTo}${away}`",
       "`Pushed ${branch.name} to ${pushedTo}`",
     ),
   ];
-  for (const mutant of switcherMutants) {
-    assert.notEqual(mutant, switcher);
-    assert.notDeepEqual(switcherProblems(mutant), []);
+  for (const mutant of hookMutants) {
+    assert.notEqual(mutant, hook);
+    assert.notDeepEqual(pushHookProblems(mutant), []);
   }
   const syncMutants = [
     sync.replace("`Force pushed${away}`", '"Force pushed"'),
@@ -324,8 +326,8 @@ function decidedProblems(route, body, decision) {
 }
 
 /** Each landedIn( read follows its own push await: the i-th read sits between
- *  the i-th and the (i+1)-th `await push.mutateAsync(`. */
-function landedProblems(route, body) {
+ *  the i-th and the (i+1)-th `await <write>.mutateAsync(`. */
+function landedProblems(route, body, write = "push") {
   if (body === null) return [`${route} not found`];
   const at = (needle) => {
     const out = [];
@@ -333,7 +335,7 @@ function landedProblems(route, body) {
       out.push(i);
     return out;
   };
-  const pushes = at("await push.mutateAsync(");
+  const pushes = at(`await ${write}.mutateAsync(`);
   const reads = at("landedIn(");
   if (pushes.length === 0 || reads.length !== pushes.length)
     return [
@@ -346,7 +348,7 @@ function landedProblems(route, body) {
     : [];
 }
 
-function routeProblems(sync, switcher) {
+function routeProblems(sync, switcher, hook) {
   const problems = [
     ...decidedProblems(
       "beginPush",
@@ -393,7 +395,7 @@ function routeProblems(sync, switcher) {
       "willPublish: false, create: undefined, presence: undefined"
   )
     problems.push("doPushBranch: not the plain pushed outcome");
-  const run = fnBody(switcher, "runPushBranch");
+  const run = fnBody(hook, "runPushBranch");
   if (
     run === null ||
     !norm(run).includes("const pushedIn = repoPath; try {") ||
@@ -406,13 +408,17 @@ function routeProblems(sync, switcher) {
     ["pushFromMenu", sync],
   ])
     problems.push(...landedProblems(route, fnBody(src, route)));
-  problems.push(...landedProblems("runPushBranch", run));
+  problems.push(...landedProblems("runPushBranch", run, "pushMutation"));
   return problems;
 }
 
 test("each route passes pushOutcome its own decision, and reads landedIn late", () => {
   assert.deepEqual(
-    routeProblems(source(SYNC_CONTROLS), source(BRANCH_SWITCHER)),
+    routeProblems(
+      source(SYNC_CONTROLS),
+      source(BRANCH_SWITCHER),
+      source(PUSH_HOOK),
+    ),
     [],
   );
 });
@@ -420,6 +426,7 @@ test("each route passes pushOutcome its own decision, and reads landedIn late", 
 test("mutants over-claiming the outcome or reading landedIn early are caught", () => {
   const sync = source(SYNC_CONTROLS);
   const switcher = source(BRANCH_SWITCHER);
+  const hook = source(PUSH_HOOK);
   /** `src` with `from` replaced by `to` inside the named function only. */
   const inFn = (src, name, from, to) => {
     const body = fnBody(src, name);
@@ -479,8 +486,10 @@ test("mutants over-claiming the outcome or reading landedIn early are caught", (
       "                presence: undefined,",
       "                presence: false,",
     ),
+  ];
+  const hookMutants = [
     inFn(
-      switcher,
+      hook,
       "runPushBranch",
       "      const { away } = landedIn(pushedIn);\n",
       "",
@@ -502,10 +511,14 @@ test("mutants over-claiming the outcome or reading landedIn early are caught", (
   switcherMutants.push(pastInnerBlock(switcher));
   for (const mutant of syncMutants) {
     assert.notEqual(mutant, sync);
-    assert.notDeepEqual(routeProblems(mutant, switcher), []);
+    assert.notDeepEqual(routeProblems(mutant, switcher, hook), []);
   }
   for (const mutant of switcherMutants) {
     assert.notEqual(mutant, switcher);
-    assert.notDeepEqual(routeProblems(sync, mutant), []);
+    assert.notDeepEqual(routeProblems(sync, mutant, hook), []);
+  }
+  for (const mutant of hookMutants) {
+    assert.notEqual(mutant, hook);
+    assert.notDeepEqual(routeProblems(sync, switcher, mutant), []);
   }
 });

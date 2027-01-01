@@ -817,6 +817,7 @@ describe("deleting the checked-out branch while it pushes", () => {
         tip: "a".repeat(40),
         keptLocal: false,
         upstream: null,
+        session: null,
       });
       vi.mocked(gitBranchTips).mockResolvedValue({ feat: "a".repeat(40) });
       const { user, queryClient } = renderSwitcher();

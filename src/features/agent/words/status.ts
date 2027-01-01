@@ -31,6 +31,9 @@ import type { PrAudit, PrAuditState } from "@/lib/pulls/audit";
 /** What the page itself is doing to a session, until the backend answers. */
 export type BusyKind =
   | "keep"
+  /** Names the branch, or writes its commits anew. */
+  | "name"
+  | "push"
   /** Finds out what a discard would delete, and asks. */
   | "discardLook"
   | "discard"
@@ -70,6 +73,8 @@ export interface StatusContext {
 
 const BUSY_NOTE: Record<BusyKind, string> = {
   keep: "Keeping",
+  name: "Updating the branch",
+  push: "Pushing",
   discardLook: "Checking",
   discard: "Discarding",
   resume: "Resuming",

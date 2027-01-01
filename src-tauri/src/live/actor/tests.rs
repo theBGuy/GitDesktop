@@ -305,7 +305,7 @@ impl Host for TestHost {
         })
     }
 
-    async fn restore(&self, place: Place, to: String) -> AppResult<()> {
+    async fn restore(&self, place: Place, to: String) -> AppResult<BranchNote> {
         let gate = self.world(|world| {
             world.restored.push((place, to));
             world.move_gate.clone()
@@ -313,7 +313,7 @@ impl Host for TestHost {
         pass(gate).await;
         match self.world(|world| world.restore_error.clone()) {
             Some(error) => Err(AppError::Command(error)),
-            None => Ok(()),
+            None => Ok(BranchNote::default()),
         }
     }
 
@@ -343,7 +343,11 @@ impl Host for TestHost {
     }
 
     async fn before(&self, place: Place) -> Before {
-        Ok((place.mode != WorkspaceMode::None).then(|| format!("before-{}", place.turn_index)))
+        let is_somewhere = place.mode != WorkspaceMode::None;
+        Ok(Began {
+            before: is_somewhere.then(|| format!("before-{}", place.turn_index)),
+            ..Began::default()
+        })
     }
 
     async fn guarded(&self, _: Place) -> Option<Stamps> {

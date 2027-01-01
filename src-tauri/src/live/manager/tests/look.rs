@@ -310,8 +310,13 @@ async fn an_index_like_the_last_turns_takes_no_later_commit_away() {
     let Workspace {
         path, branch, base, ..
     } = &case.folder;
+    // As if a squash had stopped just before its end, and the user went on from there.
+    for (name, to) in [("joining", &last), ("joining-from", base)] {
+        let hidden = format!("refs/gitdesktop/checkpoints/{}/{name}", case.id);
+        git(path, &["update-ref", &hidden, to]).await;
+    }
     let state = case.rig.host.state();
-    crate::git::worktree::undo_cut_off_squash(state, path, branch, base, &last)
+    crate::git::worktree::undo_cut_off_squash(state, path, branch, &case.id, &last, "keep it")
         .await
         .unwrap();
     assert_eq!(tip(&case.rig, &case.folder).await, later);
@@ -1982,8 +1987,8 @@ async fn a_half_removed_folder_somebody_works_in_is_made_whole() {
     }
     case.write("a.txt", "mine\n");
     let refused = why(case.keep().await);
-    // The squash takes along what is staged.
-    assert!(refused.starts_with("1 file isn't committed"), "{refused}");
+    // Nobody asks for one commit there, which would take along what is staged.
+    assert!(refused.starts_with("2 files aren't committed"), "{refused}");
     for (file, text) in [
         ("a.txt", "mine\n"),
         ("b.txt", "new\n"),

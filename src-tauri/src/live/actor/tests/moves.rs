@@ -471,6 +471,91 @@ async fn a_plan_goes_on_in_a_worktree() {
     assert_eq!(rig.logged().record.workspace.path, folder);
 }
 
+/// The branch can get another name while an agent is still asked what it can do.
+#[tokio::test]
+async fn editing_keeps_a_name_that_the_branch_got_meanwhile() {
+    for is_first in [true, false] {
+        let rig = Rig::new(Shape {
+            mode: WorkspaceMode::Worktree,
+            access: Access::Plan,
+        })
+        .await;
+        let gate = Arc::new(Semaphore::new(0));
+        rig.host
+            .world(|world| world.preview_gate = Some(Arc::clone(&gate)));
+        let handle = rig.handle.clone();
+        let editing =
+            tokio::spawn(async move { handle.start_editing(NewWorkspace::None, None).await });
+        let asked = || rig.host.world.lock().unwrap().previewed.pop();
+        until(&rig.host.changed, "the look at the agent", asked).await;
+        let renamed = || {
+            rig.handle.note_branch(BranchNote {
+                branch: Some("feat/x".into()),
+                settles: true,
+                ..BranchNote::default()
+            })
+        };
+        if is_first {
+            renamed().await.unwrap();
+        }
+        gate.add_permits(1);
+        editing.await.unwrap().unwrap();
+        if !is_first {
+            renamed().await.unwrap();
+        }
+        let record = rig.logged().record;
+        assert_eq!(record.access, Access::Edit);
+        assert_eq!(record.workspace.branch, "feat/x", "{is_first}");
+        assert_eq!(record.workspace.base, "base");
+    }
+}
+
+/// A power cut must take none of what leads to a session's branch and its commits.
+#[test]
+fn what_leads_to_the_branch_is_on_the_disk_at_once() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const SYNCED: &str = "a patch of the workspace or of a rename is synced";
+    const NOTED: &str = "a new head is synced after it is logged";
+    const HANDLED: &str = "the command logs by that";
+    let check = |scan: &Scan| {
+        let macros = scan.macros("matches");
+        let text: String = match macros.first() {
+            Some(one) => one.src().split_whitespace().collect(),
+            None => String::new(),
+        };
+        let fields = ["workspace:Some(_)", "renaming_to:Some(_)"];
+        let is_there = fields.iter().all(|field| text.contains(field));
+        first_failing(&[(is_there && scan.methods("sync").len() == 1, SYNCED)])
+    };
+    let scan = Scan::of_fn("actor.rs", include_str!("../../actor.rs"), "record");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to) in [
+        ("workspace: Some(_)", "title: Some(_)"),
+        ("renaming_to: Some(_)", "title: Some(_)"),
+        ("log.sync()", "log.flush()"),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), to, SYNCED);
+    }
+
+    let commands = include_str!("../commands.rs");
+    let check = |scan: &Scan| {
+        let (logs, syncs) = (scan.methods("record"), scan.methods("sync"));
+        let is_ordered = logs.len() == 1 && syncs.len() == 1 && scan.ordered(&[&logs, &syncs]);
+        first_failing(&[(is_ordered, NOTED)])
+    };
+    let scan = Scan::of_fn("commands.rs", commands, "note_branch");
+    assert_eq!(check(&scan), Ok(()));
+    let mutant = open_text(&scan).replacen("log.sync()", "Ok(())", 1);
+    flips(&check, &scan, &mutant, "no sync", NOTED);
+
+    let check = |scan: &Scan| first_failing(&[(scan.methods("note_branch").len() == 1, HANDLED)]);
+    let scan = Scan::of_fn("commands.rs", commands, "command");
+    assert_eq!(check(&scan), Ok(()));
+    let mutant = open_text(&scan).replacen("self.note_branch(", "self.forget(", 1);
+    flips(&check, &scan, &mutant, "another call", HANDLED);
+}
+
 #[tokio::test]
 async fn an_agent_that_cant_follow_is_told_what_was_said() {
     let rig = Rig::new(PLAN).await;

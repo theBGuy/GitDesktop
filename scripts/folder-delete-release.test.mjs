@@ -2,7 +2,7 @@
 // what runs inside it first. The eight entry points are `removeWorktree`,
 // `removeWorktreeForCleanup`, `deleteRepoFolder`, `gitSubmoduleRemove`
 // (`api.gitSubmoduleRemove(` included), `moveUserWorktree` and the agent
-// engine's `keepSession`, `discardSession` and `resumeSession` (which first
+// engine's `keepSessionAs`, `discardSession` and `resumeSession` (which first
 // deletes what is left of a partly-there folder). Rule A (census,
 // over every .ts/.tsx under src outside src/test): each call of one of them
 // sits inside the body of a ROSTER site in the same file that names that
@@ -63,7 +63,7 @@ const CLEANUP = "src/features/repository/CleanupBranchesDialog.tsx";
 const WORKTREES = "src/lib/git/queries/worktrees.ts";
 
 const CENSUS =
-  /(?<![\w$])(removeWorktree|removeWorktreeForCleanup|deleteRepoFolder|gitSubmoduleRemove|moveUserWorktree|keepSession|discardSession|resumeSession)\s*\(/g;
+  /(?<![\w$])(removeWorktree|removeWorktreeForCleanup|deleteRepoFolder|gitSubmoduleRemove|moveUserWorktree|keepSessionAs|discardSession|resumeSession)\s*\(/g;
 const RELEASE = /(?<![\w$])await releaseFolder\(/;
 const FREEING = /(?<![\w$])removeWorktreeFreeingBranch\s*\(/g;
 const FINALLY = /(?<![\w$])finally\s*\{/g;
@@ -121,7 +121,7 @@ const SITES = [
     name: "keep",
     head: /\bexport async function keep\(/g,
     params: true,
-    callee: "keepSession",
+    callee: "keepSessionAs",
     count: 1,
     proof: "released",
   },
@@ -490,14 +490,14 @@ const MUTANTS = {
       once(
         once(
           body,
-          "() => api.keepSession(id, squash, agreed.told),",
-          "async () => {},",
+          "answer.done = await api.keepSessionAs(id, wish, look.told);",
+          "",
         ),
-        "    if (written) ",
-        "    await api.keepSession(id, squash);\n    if (written) ",
+        "    if (!done) ",
+        "    await api.keepSessionAs(id, wish);\n    if (!done) ",
       ),
     ),
-    expected: [`${STORE} · keep · keepSession`],
+    expected: [`${STORE} · keep · keepSessionAs`],
   },
   "m12: discard writes ahead of the hand-over": {
     file: STORE,

@@ -21,6 +21,10 @@ import {
 import { useCloseSettled } from "@/features/repository/publish-confirm";
 import { SwitchWithChangesDialog } from "@/features/repository/SwitchWithChangesDialog";
 import {
+  branchSessionNow,
+  sessionSwitchHold,
+} from "@/features/repository/session-branch";
+import {
   reserveRepoOpenOrder,
   useOpenWorktree,
 } from "@/features/repository/useOpenRepoByPath";
@@ -352,7 +356,13 @@ function Asked({
         over();
         return;
       }
-      if (branches.some((b) => b.name === branch)) {
+      const row = branches.find((b) => b.name === branch);
+      if (row !== undefined) {
+        const sessionHold = sessionSwitchHold(branch, branchSessionNow(row));
+        if (sessionHold !== null) {
+          fail(sessionHold);
+          return;
+        }
         const holder = worktrees.find(
           (w) => w.branch === branch && !sameOpenCheckout(w.path, repoPath),
         );

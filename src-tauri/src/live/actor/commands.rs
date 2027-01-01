@@ -155,6 +155,7 @@ impl<H: Host> Actor<H> {
                 Err(e) => refuse(answer, e),
             },
             Command::Lend { saves, answer } => match self.own().await {
+                Ok(()) if self.borrowed.is_some() => refuse(answer, has_its_branch()),
                 Ok(()) if self.is_busy() || !self.configures.is_empty() => {
                     refuse(answer, still_running())
                 }
@@ -168,9 +169,42 @@ impl<H: Host> Actor<H> {
                 }
                 Err(e) => refuse(answer, e),
             },
+            Command::Borrow { saves, answer } => {
+                match self.own().await.and_then(|()| self.folder_stays()) {
+                    Ok(()) if !self.is_still() || self.forking > 0 => {
+                        refuse(answer, still_running())
+                    }
+                    Ok(()) if !self.configures.is_empty() => refuse(answer, still_running()),
+                    Ok(()) => {
+                        // What runs beside it may be in the middle of a file.
+                        let is_alone = !self.session.record.kept && !self.has_background();
+                        if saves && is_alone && self.has_folder().is_ok() {
+                            self.jobs.extend(self.leftover());
+                        }
+                        let (held, gone) = oneshot::channel();
+                        self.borrowed = Some(Borrowing {
+                            answer: Some((answer, held)),
+                            gone,
+                        });
+                        Ok(())
+                    }
+                    Err(e) => refuse(answer, e),
+                }
+            }
+            Command::Branch { note, answer } => {
+                if self.log.is_none() {
+                    if let Err(e) = self.own().await {
+                        return refuse(answer, e);
+                    }
+                }
+                if let Err(e) = self.note_branch(*note) {
+                    return Err(tell(Some(answer), e));
+                }
+                let _ = answer.send(Ok(()));
+                Ok(())
+            }
             Command::Note {
                 patch,
-                head,
                 gives_back,
                 answer,
             } => {
@@ -180,11 +214,7 @@ impl<H: Host> Actor<H> {
                     }
                 }
                 if gives_back {
-                    self.lent = None;
-                }
-                let squashed = head.and_then(|head| squashed_into(&self.session, head));
-                if let Some(Err(e)) = squashed.map(|event| self.record(event)) {
-                    return Err(tell(Some(answer), e));
+                    (self.lent, self.borrowed) = (None, None);
                 }
                 self.patch(*patch, answer)
             }
@@ -219,6 +249,23 @@ impl<H: Host> Actor<H> {
         }
         let _ = answer.send(Ok(()));
         Ok(())
+    }
+
+    /// On the disk when this returns: after a power cut nothing else would lead to a branch that
+    /// has another name, or say which commit is the session's.
+    pub(super) fn note_branch(&mut self, note: BranchNote) -> AppResult<()> {
+        let joined = note.head.clone().map(|made| (self.last_head(), made));
+        let has_head = joined.is_some();
+        for event in noted_branch(&self.session, note) {
+            self.record(event)?;
+        }
+        if let Some((old, made)) = joined {
+            self.joined.note(old, made);
+        }
+        match &mut self.log {
+            Some(log) if has_head => log.sync(),
+            _ => Ok(()),
+        }
     }
 
     /// Without the lock, whether another window has it, and what it wrote. `always` = read the
@@ -399,6 +446,9 @@ impl<H: Host> Actor<H> {
 
     /// Nobody is taking the folder away, from this session or from the one it shares it with.
     pub(super) fn folder_stays(&self) -> AppResult<()> {
+        if self.borrowed.is_some() {
+            return Err(has_its_branch());
+        }
         let why = if self.lent.is_some() {
             "GitDesktop is putting this session away. Try again in a moment."
         } else if self.lent_folders.borrow().holds(&self.cwd()) {
@@ -824,7 +874,7 @@ impl<H: Host> Actor<H> {
         if result.is_ok() && self.log.is_some() {
             result = self.give_back(self.unread(), true);
         }
-        self.lent = None;
+        (self.lent, self.borrowed) = (None, None);
         self.configures.clear();
         self.asides.clear();
         _ = self.give_up_forgetting();
@@ -840,12 +890,45 @@ impl<H: Host> Actor<H> {
     }
 }
 
+fn has_its_branch() -> AppError {
+    refusal(
+        AgentSessionRefusal::Running,
+        "GitDesktop is changing this session's branch. Try again in a moment.",
+    )
+}
+
+/// What logs `note`: nothing for what the log knows already. Whoever can't say what came of a
+/// rename notes nothing while one may be under way.
+pub(in crate::live) fn noted_branch(
+    session: &LoadedSession,
+    note: BranchNote,
+) -> Vec<SessionEvent> {
+    let SessionRecord {
+        workspace,
+        renaming_to,
+        ..
+    } = &session.record;
+    if renaming_to.is_some() && !note.settles {
+        return Vec::new();
+    }
+    let branch = note.branch.filter(|branch| *branch != workspace.branch);
+    let patch = SessionPatch {
+        workspace: branch.map(|branch| Workspace {
+            branch,
+            ..workspace.clone()
+        }),
+        renaming_to: note.renaming_to.filter(|to| to != renaming_to),
+        ..SessionPatch::default()
+    };
+    let squashed = note.head.and_then(|head| squashed_into(session, head));
+    let is_changed = patch != SessionPatch::default();
+    let patched = is_changed.then_some(SessionEvent::SessionPatched { patch });
+    squashed.into_iter().chain(patched).collect()
+}
+
 /// The last turn's commit is `head` now, so the next one is measured from there. `None` = no
 /// turn has a commit.
-pub(in crate::live) fn squashed_into(
-    session: &LoadedSession,
-    head: String,
-) -> Option<SessionEvent> {
+fn squashed_into(session: &LoadedSession, head: String) -> Option<SessionEvent> {
     let mut turns = session.turns.iter().rev().filter(|turn| !turn.hidden);
     turns.find_map(|turn| {
         let mut checkpoint = turn.checkpoint.clone()?;

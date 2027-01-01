@@ -65,7 +65,8 @@ const R = "features/repository/";
 
 /** Route files -> exactly the roster hooks each names. */
 const ROUTES = {
-  [`${R}BranchSwitcher.tsx`]: ["useDeleteRemoteBranch", "usePush"],
+  [`${R}BranchSwitcher.tsx`]: ["useDeleteRemoteBranch"],
+  [`${R}use-push-branch.ts`]: ["usePush"],
   [`${R}SyncControls.tsx`]: ["usePush"],
   [`${R}ForkPrPublishGuard.tsx`]: ["usePush"],
   [`${R}RenameBranchDialog.tsx`]: ["useRenameBranchOnRemote"],
@@ -149,6 +150,11 @@ const EXCLUDED = {
     reason:
       "a Vitest harness whose publish never reaches the backend; it starts one only to test the header Publish control's held, folded form",
   },
+  "test/use-push-branch.test.tsx": {
+    hooks: ["usePublishRepo"],
+    reason:
+      "a Vitest harness whose publish never reaches the backend; it starts one only to test the push hook's publish hold",
+  },
   "test/branch-row-remote-rename.test.tsx": {
     hooks: ["usePush", "useRenameBranchOnRemote"],
     reason:
@@ -190,7 +196,7 @@ const HANDLERS = [
   { file: `${R}BranchSwitcher.tsx`, name: "doPushBranch", refusals: 1 },
   { file: `${R}BranchSwitcher.tsx`, name: "beginPublishBranch", refusals: 1 },
   {
-    file: `${R}BranchSwitcher.tsx`,
+    file: `${R}use-push-branch.ts`,
     name: "runPushBranch",
     refusals: 1,
     // The row reads "Publishing" only for a push its starter recorded creating.
@@ -919,7 +925,7 @@ test("a second remote resolve host, or a stale harness entry, fails the check", 
 });
 
 test("stripping runPushBranch's publish refusal fails the check", () => {
-  const file = `${R}BranchSwitcher.tsx`;
+  const file = `${R}use-push-branch.ts`;
   const sources = mutate(realSources(), file, (text) => {
     const h = HANDLERS.find(
       (x) => x.file === file && x.name === "runPushBranch",
@@ -1097,7 +1103,7 @@ test("the push and publish copy pins fail on their old spellings", () => {
   assert.deepEqual(checkPublishHoldRoutes(quiet), []);
   // A starter that stops recording the create, one handler at a time.
   for (const [file, name] of [
-    [`${R}BranchSwitcher.tsx`, "runPushBranch"],
+    [`${R}use-push-branch.ts`, "runPushBranch"],
     [`${R}SyncControls.tsx`, "doPush"],
     [`${R}SyncControls.tsx`, "pushFromMenu"],
   ])
@@ -1160,12 +1166,12 @@ test("a missing roster file fails closed", () => {
 
 test("a roster write outside every pinned handler fails the check", () => {
   const file = `${R}BranchSwitcher.tsx`;
-  const plain = mutate(realSources(), file, (text) =>
+  const plain = mutate(realSources(), `${R}use-push-branch.ts`, (text) =>
     text.concat(
-      "\nasync function quickPush() {\n  await push.mutateAsync({ setUpstream: false });\n}\n",
+      "\nasync function quickPush() {\n  await pushMutation.mutateAsync({ setUpstream: false });\n}\n",
     ),
   );
-  failsWith(plain, "push.mutateAsync( outside every pinned handler");
+  failsWith(plain, "pushMutation.mutateAsync( outside every pinned handler");
   const picked = mutate(realSources(), file, (text) =>
     text.concat(
       "\nasync function quickDelete() {\n  await (true ? deleteRemoteBranch : other).mutateAsync({});\n}\n",

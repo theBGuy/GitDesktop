@@ -41,6 +41,7 @@ import {
   gitObjectsPresent,
   gitOrphanedStashes,
   gitSetBranchKeepLocal,
+  gitSetBranchSession,
   gitStashList,
   gitStatus,
 } from "@/lib/git/api";
@@ -61,6 +62,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitCreateBranch: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
+  gitSetBranchSession: vi.fn(async () => undefined),
 }));
 const identity = vi.hoisted(() => ({
   strict: (path: string): Promise<string> => Promise.resolve(`${path}/.git`),
@@ -104,6 +106,7 @@ function entry(
     deletedAt: Date.parse("2026-11-10T10:00:00Z"),
     keptLocal: false,
     upstream: null,
+    session: null,
     ...over,
   };
 }
@@ -377,6 +380,19 @@ describe("Recover lost work: deleted branches", () => {
     expect(footer()).toBe(button);
     expect(held(button)).toBe(false);
     expect(document.activeElement).toBe(button);
+  });
+
+  it("gives a session's branch its mark back", async () => {
+    disk = [entry("1", "feat/a", TIP_A, { session: "s1" })];
+    const { user } = mount();
+    await waitFor(() => expect(row("feat/a")).toBeTruthy());
+    await user.click(footer());
+    await waitFor(() =>
+      expect(success).toHaveBeenCalledWith("Restored feat/a", undefined),
+    );
+    expect(vi.mocked(gitSetBranchSession).mock.calls).toEqual([
+      [REPO, "feat/a", "s1"],
+    ]);
   });
 
   it("lands focus on the section when the last row is restored", async () => {

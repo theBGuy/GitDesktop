@@ -6,6 +6,7 @@ use super::fork::start_of_edits;
 use super::turns::was_asked;
 use super::*;
 use crate::agent_sandbox::NO_CHECKOUT;
+use crate::git::branches::set_branch_session;
 use crate::live::manager::plain;
 
 /// What an agent does with its own memory of a conversation that isn't open.
@@ -110,7 +111,7 @@ impl<H: Host> Actor<H> {
                 let agent = agent.unwrap_or(record.agent);
                 let (isolation, permission) = (record.isolation, record.permission);
                 let own = record.workspace.clone();
-                let repo_path = record.repo_path.clone();
+                let (repo_path, id) = (record.repo_path.clone(), record.id.clone());
                 let sessions = self.dir.parent();
                 let read = sessions.and_then(|all| start_of_edits(all, record));
                 Some(Box::pin(async move {
@@ -128,6 +129,8 @@ impl<H: Host> Actor<H> {
                                 let made = host.new_worktree(&repo_path, start, isolation);
                                 let (made, failed) = made.await?;
                                 hook = failed;
+                                // Its mark names the folder, whose name isn't this session's id.
+                                let _ = set_branch_session(&repo_path, &made.branch, &id).await;
                                 match read {
                                     None => made,
                                     Some((_, of)) => Workspace {
@@ -170,13 +173,15 @@ impl<H: Host> Actor<H> {
                     .collect();
                 let cwd = self.cwd();
                 Some(Box::pin(async move {
+                    let mut noted = BranchNote::default();
                     if let Some((place, commit)) = restore {
                         let restored = match commit {
                             Ok(commit) => host.restore(place, commit).await,
                             Err(e) => Err(e),
                         };
-                        if let Err(e) = restored {
-                            return Done::Moved(Moved::Back(Err(e)));
+                        match restored {
+                            Ok(found) => noted = found,
+                            Err(e) => return Done::Moved(Moved::Back(Err(e))),
                         }
                     }
                     let _alone = alone.lock().await;
@@ -189,7 +194,7 @@ impl<H: Host> Actor<H> {
                         }
                         left.push((agent, memory));
                     }
-                    Done::Moved(Moved::Back(Ok(left)))
+                    Done::Moved(Moved::Back(Ok((noted, left))))
                 }))
             }
             Move::Forget { agent, to, .. } => {
@@ -207,7 +212,8 @@ impl<H: Host> Actor<H> {
                         }
                         None => starts_anew.then_some((agent, None)),
                     };
-                    Done::Moved(Moved::Back(Ok(left.into_iter().collect())))
+                    let left = left.into_iter().collect();
+                    Done::Moved(Moved::Back(Ok((BranchNote::default(), left))))
                 }))
             }
         }
@@ -322,9 +328,11 @@ impl<H: Host> Actor<H> {
                 Move::Back {
                     to, restore_files, ..
                 },
-                Moved::Back(Ok(left)),
-            ) => self.went_back(to, restore_files, left),
-            (Move::Forget { .. }, Moved::Back(Ok(left))) => self.remembers(left),
+                Moved::Back(Ok((noted, left))),
+            ) => self
+                .note_branch(noted)
+                .and_then(|()| self.went_back(to, restore_files, left)),
+            (Move::Forget { .. }, Moved::Back(Ok((_, left)))) => self.remembers(left),
             _ => Ok(()),
         };
         match logged {
@@ -378,6 +386,12 @@ impl<H: Host> Actor<H> {
         }
         let agent = agent.filter(|agent| *agent != self.session.record.agent);
         let own_default = agent.map(|_| String::new());
+        // The move read it a while ago, and its branch can have got another name since.
+        let own = &self.session.record.workspace;
+        let workspace = match own.path.is_empty() {
+            true => workspace,
+            false => own.clone(),
+        };
         self.record(SessionEvent::SessionPatched {
             patch: SessionPatch {
                 workspace: Some(workspace),
@@ -397,7 +411,7 @@ impl<H: Host> Actor<H> {
         &mut self,
         to: Option<String>,
         restored_files: bool,
-        left: Vec<(Agent, Option<Point>)>,
+        left: MemoriesLeft,
     ) -> AppResult<()> {
         // First, so that no agent remembers a turn that is hidden.
         self.remembers(left)?;
@@ -405,6 +419,7 @@ impl<H: Host> Actor<H> {
             to_turn_id: to,
             restored_files,
         })?;
+        self.joined.forget();
         let hidden = self.session.turns.iter().filter(|turn| turn.hidden);
         let hidden: HashSet<String> = hidden.map(|turn| turn.id.clone()).collect();
         self.close_requests(ClosedBy::Agent, |request| {
@@ -417,7 +432,7 @@ impl<H: Host> Actor<H> {
     }
 
     /// Each agent's own memory is what `left` says from now on.
-    fn remembers(&mut self, left: Vec<(Agent, Option<Point>)>) -> AppResult<()> {
+    fn remembers(&mut self, left: MemoriesLeft) -> AppResult<()> {
         let mut conversations = self.session.record.conversations.clone();
         for (agent, memory) in left {
             if let Some(conversation) = conversations.get_mut(&agent) {

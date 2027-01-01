@@ -1,0 +1,1012 @@
+// The two hoisted create dialogs as an agent session opens them: over the Agent
+// tab, for a branch of its own, with a title and a description handed in, and
+// without leaving the session. The host below wires them as RepositoryView does
+// (create-pr-hoist.test.tsx holds it to that).
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
+import { ForgePrCreateHost } from "@/features/pulls/CreatePrDialog";
+import { TabPanel } from "@/features/repository/TabPanel";
+import { createAiClient } from "@/lib/ai/client";
+import { track } from "@/lib/analytics";
+import {
+  forgeStatus,
+  gitBranchAhead,
+  gitBranchDiff,
+  gitBranches,
+  gitDefaultBranch,
+  gitRemoteBranches,
+  gitRemotes,
+  gitStatus,
+} from "@/lib/git/api";
+import type {
+  Branch,
+  CommitSummary,
+  ForgeStatus,
+  RemoteBranch,
+  RepoStatus,
+} from "@/lib/git/types";
+import { createLocalPr } from "@/lib/pulls/local";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
+import { consumeLastFailed, usePrCreateStore } from "@/lib/stores/pr-create";
+import { type ForgePrSeed, useUiStore } from "@/lib/stores/ui";
+import { invoke } from "@/lib/tauri/invoke";
+import { unmockedCommands } from "./setup";
+
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+vi.mock("@/lib/analytics", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/analytics")>()),
+  track: vi.fn(),
+}));
+vi.mock("@/lib/ai/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/client")>()),
+  createAiClient: vi.fn(),
+  resolveModel: vi.fn(async () => ({})),
+}));
+// The create's push api is spied, never imported: only useCreatePr may name it
+// (scripts/publish-hold-routes.test.mjs).
+const { forgePrCreate, wrapper } = vi.hoisted(() => ({
+  forgePrCreate: vi.fn(),
+  // The real wrapper, for the case that reads what reaches the backend.
+  wrapper: { send: null as ((...args: never[]) => unknown) | null },
+}));
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return { ...actual, invoke: vi.fn(actual.invoke) };
+});
+vi.mock("@/lib/git/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/git/api")>();
+  wrapper.send = actual.forgePrCreate;
+  return {
+    ...actual,
+    gitBranchAhead: vi.fn(),
+    gitBranchDiff: vi.fn(),
+    gitBranches: vi.fn(),
+    gitRemotes: vi.fn(),
+    forgeStatus: vi.fn(),
+    gitRemoteBranches: vi.fn(),
+    gitStatus: vi.fn(),
+    gitDefaultBranch: vi.fn(),
+    gitFetchRemote: vi.fn(async () => undefined),
+    forgePrCreate,
+    forgePrComment: vi.fn(async () => ({ failedAttachments: [] })),
+    gitRemoteDefaultBranch: vi.fn(async () => "main"),
+    forgePrsForBranch: vi.fn(async () => []),
+    forgeIssueList: vi.fn(async () => []),
+    forgeRepoLabels: vi.fn(async () => []),
+    readRepoInstructions: vi.fn(async () => null),
+    pathIsDir: vi.fn(async () => true),
+    gitRemoteUrl: vi.fn(() => new Promise(() => undefined)),
+    forgeRepoWriteAccess: vi.fn(() => new Promise(() => undefined)),
+  };
+});
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentity: async (p: string) => p,
+  repoIdentityStrict: async (p: string) => p,
+  repoIdentityUnmemoized: async (p: string) => p,
+}));
+vi.mock("@/lib/attachments/use-attachment-support", () => ({
+  useAttachmentSupport: () => null,
+}));
+vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
+  aiExcludePatterns: vi.fn(async () => []),
+}));
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(() => new Promise(() => undefined)),
+}));
+vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
+  loadRepoLens: vi.fn(async () => "origin"),
+}));
+vi.mock("@/lib/jira/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/jira/store")>()),
+  getJiraLink: vi.fn(async () => null),
+}));
+vi.mock("@/lib/review-notes/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/review-notes/store")>()),
+  getReviewNote: vi.fn(async () => null),
+  deleteReviewNote: vi.fn(async () => undefined),
+}));
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  createLocalPr: vi.fn(),
+}));
+vi.mock("@/lib/automations/runner", () => ({ triggerAutomations: vi.fn() }));
+vi.mock("@/lib/stores/pr-create-handoff", () => ({
+  armPrCreateHandOff: vi.fn(),
+}));
+
+const REPO = "C:/repo";
+const REPO_B = "C:/repo-b";
+
+const COMMIT = {
+  hash: "a".repeat(40),
+  shortHash: "aaaaaaa",
+  subject: "feature work",
+} as unknown as CommitSummary;
+
+const GITHUB = {
+  provider: "github",
+  installed: true,
+  authenticated: true,
+  repo: "me/project",
+  host: "github.com",
+  login: "me",
+  capabilities: {},
+  implemented: {},
+} as unknown as ForgeStatus;
+
+const DIFF = {
+  text: "diff --git a/a.ts b/a.ts\n+x\n",
+  truncated: false,
+  files: [{ path: "a.ts", additions: 1, deletions: 0 }],
+  excludedFiles: 0,
+  unreadableFiles: 0,
+};
+
+const FEAT: ForgePrSeed = {
+  head: "feat",
+  base: "main",
+  title: "Parse dates",
+  body: "Reads every format.",
+  creates: true,
+};
+const DEV: ForgePrSeed = {
+  head: "dev",
+  base: "main",
+  title: "Dev words",
+  body: "Dev body.",
+  creates: true,
+};
+
+const branch = (name: string, over: Partial<Branch> = {}) =>
+  ({
+    name,
+    archived: false,
+    upstream: null,
+    upstreamGone: false,
+    ...over,
+  }) as Branch;
+
+const ui = () => useUiStore.getState();
+const settle = (ms = 50) => act(() => new Promise((r) => setTimeout(r, ms)));
+
+const setRepoTab = vi.fn();
+const selectPrWithAlign = vi.fn();
+const real = {
+  setRepoTab: ui().setRepoTab,
+  selectPrWithAlign: ui().selectPrWithAlign,
+};
+
+/** Flips what the page beside the dialogs shows; set by the mounted Page. */
+let page: (next: { visible?: boolean; opener?: boolean }) => void;
+
+function Page({ marked }: { marked: boolean }) {
+  const [shown, setShown] = useState({ visible: true, opener: true });
+  page = (next) => act(() => setShown((s) => ({ ...s, ...next })));
+  const repoPath = useUiStore((s) => s.repoPath) ?? REPO;
+  const local = useUiStore((s) => s.localPrCreate);
+  const closeLocal = useUiStore((s) => s.closeLocalPrCreate);
+  return (
+    <>
+      <div style={{ display: "none" }}>
+        {marked ? (
+          <textarea aria-label="Hidden box" data-create-pr-return="" />
+        ) : null}
+      </div>
+      {shown.opener ? <button type="button">Create PR</button> : null}
+      {marked ? (
+        // A box that takes focus itself, over a control that could.
+        <section aria-label="Session" tabIndex={-1} data-create-pr-return="">
+          <button type="button">In the session</button>
+        </section>
+      ) : null}
+      <TabPanel active={shown.visible}>
+        <CreateLocalPrDialog
+          repoPath={repoPath}
+          defaultHead={local?.defaultHead}
+          defaultBase={local?.defaultBase}
+          seedText={local ?? undefined}
+          stays={local?.stays}
+          open={local !== null}
+          onOpenChange={(o) => {
+            if (!o) closeLocal();
+          }}
+        />
+        <ForgePrCreateHost repoPath={repoPath} />
+      </TabPanel>
+      <ConfirmDialogHost />
+    </>
+  );
+}
+
+async function mount(opts: { marked?: boolean } = {}) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <Page marked={opts.marked ?? false} />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+  await settle();
+  return { client, user: userEvent.setup() };
+}
+
+type User = ReturnType<typeof userEvent.setup>;
+
+const dialog = () =>
+  screen.queryByRole("dialog", { name: /pull request$/, hidden: true });
+const inDialog = () => within(dialog() as HTMLElement);
+const titleBox = () => screen.getByLabelText("Title") as HTMLInputElement;
+const bodyBox = () =>
+  inDialog().getByRole("textbox", { name: "Description", hidden: true });
+const createButton = () => inDialog().getByRole("button", { name: /^Create / });
+const prompt = () => screen.queryByRole("dialog", { name: /^Discard/ });
+
+async function open(how: () => void) {
+  act(how);
+  await settle();
+  expect(dialog()).not.toBeNull();
+}
+const openForge = (seed: ForgePrSeed) =>
+  open(() => ui().openForgePrCreate(seed));
+async function close(user: User) {
+  await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(dialog()).toBeNull());
+}
+async function pickHead(user: User, name: string) {
+  await user.click(screen.getByRole("combobox", { name: "Merge" }));
+  await user.click(await screen.findByRole("option", { name }));
+}
+async function create(user: User) {
+  await waitFor(() => expect(createButton()).toBeEnabled());
+  await user.click(createButton());
+}
+const sentCreates = (call = 0) => forgePrCreate.mock.calls[call][11];
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** A generation whose draft waits for `finish`. */
+function heldDraft() {
+  const gate = deferred<void>();
+  vi.mocked(createAiClient).mockResolvedValue({
+    stream: () =>
+      (async function* () {
+        await gate.promise;
+        yield "Written words\n\nWritten body";
+      })(),
+    testConnection: async () => ({ ok: true }),
+  } as never);
+  return () => act(async () => gate.resolve());
+}
+
+/** Starts a generation, closes over it and lets it land: the draft waits. */
+async function draftWaits(user: User) {
+  const finish = heldDraft();
+  await waitFor(() =>
+    expect(inDialog().getByRole("button", { name: "Generate" })).toBeEnabled(),
+  );
+  await user.click(inDialog().getByRole("button", { name: "Generate" }));
+  await waitFor(() =>
+    expect(inDialog().getAllByRole("button", { name: "Cancel" })).toHaveLength(
+      2,
+    ),
+  );
+  const buttons = inDialog().getAllByRole("button", { name: "Cancel" });
+  await user.click(buttons[buttons.length - 1]);
+  await waitFor(() => expect(dialog()).toBeNull());
+  await finish();
+  await settle();
+}
+
+type ToastCall = [string, { action?: { label: string; onClick: () => void } }];
+const readyView = () => {
+  const call = vi
+    .mocked(toast.success)
+    .mock.calls.findLast(([t]) => String(t).endsWith("ready")) as
+    | ToastCall
+    | undefined;
+  if (!call?.[1].action) throw new Error("no ready toast with a View");
+  return call[1].action.onClick;
+};
+
+const realAsk = useConfirm.getState().ask;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.spyOn(toast, "success");
+  vi.spyOn(toast, "error");
+  vi.spyOn(toast, "info");
+  useConfirm.setState({ request: null, requestHold: null, ask: realAsk });
+  useUiStore.setState({
+    view: "repo",
+    repoPath: REPO,
+    repoName: "repo",
+    localPrCreate: null,
+    forgePrCreate: null,
+    setRepoTab,
+    selectPrWithAlign,
+  });
+  usePrCreateStore.setState({ byRepo: {} });
+  vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(gitStatus).mockResolvedValue({
+    branch: { name: "main" },
+    entries: [],
+  } as unknown as RepoStatus);
+  vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+  vi.mocked(gitBranches).mockResolvedValue(
+    ["feat", "dev", "main"].map((name) => branch(name)),
+  );
+  vi.mocked(gitRemoteBranches).mockResolvedValue([
+    { name: "main", remote: "origin", lastCommitDate: "" },
+  ] as RemoteBranch[]);
+  vi.mocked(gitBranchAhead).mockResolvedValue([COMMIT]);
+  vi.mocked(gitBranchDiff).mockResolvedValue(DIFF as never);
+  vi.mocked(forgeStatus).mockResolvedValue(GITHUB);
+  vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+  forgePrCreate.mockReset();
+  forgePrCreate.mockResolvedValue({
+    number: 7,
+    url: "https://github.com/me/project/pull/7",
+  });
+  vi.mocked(createLocalPr).mockImplementation(async (_repo, input) => ({
+    id: "pr-1",
+    ...input,
+    status: "open",
+    approved: false,
+    labels: [],
+    comments: [],
+    createdAt: new Date().toISOString(),
+  }));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  // The page is still mounted here.
+  act(() => useUiStore.setState(real));
+  for (const head of ["feat", "dev"]) consumeLastFailed(REPO, head);
+});
+
+afterAll(() => expect(unmockedCommands).toEqual([]));
+
+describe("the forge dialog's seeded words", () => {
+  it("start the title and the description, and an untouched close asks nothing", async () => {
+    const { user } = await mount();
+    expect(dialog()).toBeNull();
+    await openForge(FEAT);
+    expect(titleBox()).toHaveValue("Parse dates");
+    expect(bodyBox()).toHaveValue("Reads every format.");
+    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+      "feat",
+    );
+    await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+    await settle();
+    expect(prompt()).toBeNull();
+    expect(ui().forgePrCreate).toBeNull();
+    await waitFor(() => expect(dialog()).toBeNull());
+  });
+
+  it("ask after an edit, and a confirmed discard starts from them again", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await user.type(titleBox(), " again");
+    await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(prompt()).not.toBeNull());
+    expect(ui().forgePrCreate).not.toBeNull();
+    await user.click(screen.getByRole("button", { name: "Discard draft" }));
+    await waitFor(() => expect(dialog()).toBeNull());
+    await openForge(FEAT);
+    expect(titleBox()).toHaveValue("Parse dates");
+  });
+
+  it("are left out by an opener that hands none in", async () => {
+    await mount();
+    await openForge({ head: "feat" });
+    expect(titleBox()).toHaveValue("");
+    expect(bodyBox()).toHaveValue("");
+  });
+
+  it("survive a hide and a show of the page, edits included", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await user.type(titleBox(), " again");
+    page({ visible: false });
+    await settle();
+    page({ visible: true });
+    await settle();
+    expect(titleBox()).toHaveValue("Parse dates again");
+  });
+});
+
+describe("the forge dialog's claim on a new branch", () => {
+  it("goes out for the seeded, unpublished branch", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates()).toBe(true);
+  });
+
+  it.each([
+    [true, true],
+    [undefined, false],
+  ])("creates %s reaches the backend as %s", async (asked, sent) => {
+    if (wrapper.send === null) throw new Error("no wrapper");
+    forgePrCreate.mockImplementationOnce(wrapper.send);
+    vi.mocked(invoke).mockResolvedValueOnce({ number: 7, url: "" });
+    const { user } = await mount();
+    await openForge({ ...FEAT, creates: asked });
+    const before = vi.mocked(invoke).mock.calls.length;
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(invoke).mock.calls[before]).toEqual([
+      "forge_pr_create",
+      {
+        repoPath: REPO,
+        base: "main",
+        head: "feat",
+        title: "Parse dates",
+        body: "Reads every format.",
+        draft: false,
+        reviewers: null,
+        labels: null,
+        assignees: null,
+        lens: "origin",
+        attachments: null,
+        creates: sent,
+      },
+    ]);
+  });
+
+  it("another head picked in the dialog sends no creates", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await pickHead(user, "dev");
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(forgePrCreate.mock.calls[0][2]).toBe("dev");
+    expect(sentCreates()).toBeUndefined();
+  });
+
+  it("an opener that doesn't ask for it sends no creates", async () => {
+    const { user } = await mount();
+    await openForge({ ...FEAT, creates: false });
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates()).toBeUndefined();
+  });
+
+  it("a retry after the branch was pushed sends no creates", async () => {
+    forgePrCreate.mockRejectedValueOnce(new Error("create failed"));
+    const { user } = await mount();
+    await openForge(FEAT);
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", { upstream: "origin/feat" }),
+      branch("main"),
+    ]);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates(0)).toBe(true);
+    await settle();
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(2));
+    expect(sentCreates(1)).toBeUndefined();
+  });
+
+  it("a branch renamed here alone sends creates, and a retry after its push doesn't", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", {
+        upstream: "origin/old",
+        upstreamRemoteRef: "refs/heads/old",
+        renamedFromUpstream: true,
+      }),
+      branch("main"),
+    ]);
+    forgePrCreate.mockRejectedValueOnce(new Error("create failed"));
+    const { user } = await mount();
+    await openForge(FEAT);
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", {
+        upstream: "origin/feat",
+        upstreamRemoteRef: "refs/heads/feat",
+      }),
+      branch("main"),
+    ]);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates(0)).toBe(true);
+    await settle();
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(2));
+    expect(sentCreates(1)).toBeUndefined();
+  });
+
+  it("a branch that only tracks another one sends no creates", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", {
+        upstream: "origin/main",
+        upstreamRemoteRef: "refs/heads/main",
+        renamedFromUpstream: false,
+      }),
+      branch("main"),
+    ]);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledOnce());
+    expect(sentCreates(0)).toBeUndefined();
+  });
+
+  it("a branch whose upstream is gone still sends creates", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", { upstream: "origin/feat", upstreamGone: true }),
+      branch("main"),
+    ]);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates()).toBe(true);
+  });
+
+  it("a branch the list doesn't hold still sends creates", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([branch("dev"), branch("main")]);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(sentCreates()).toBe(true);
+  });
+});
+
+describe("the forge dialog's kept draft", () => {
+  it("an open for another head drops the kept draft", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await draftWaits(user);
+    await openForge(DEV);
+    expect(titleBox()).toHaveValue("Dev words");
+    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+      "dev",
+    );
+  });
+
+  it("an open for the same head keeps it whole, over the seeded words", async () => {
+    const { user } = await mount();
+    await openForge({ ...FEAT, base: "dev" });
+    await user.click(screen.getByRole("combobox", { name: "Base" }));
+    await user.click(await screen.findByRole("option", { name: "main" }));
+    await draftWaits(user);
+    await openForge({ ...FEAT, base: "dev" });
+    expect(titleBox()).toHaveValue("Written words");
+    expect(screen.getByRole("combobox", { name: "Base" })).toHaveTextContent(
+      "main",
+    );
+  });
+
+  it("View shows the draft that was generated for another head", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await pickHead(user, "dev");
+    await draftWaits(user);
+    await open(readyView());
+    expect(titleBox()).toHaveValue("Written words");
+    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+      "dev",
+    );
+  });
+
+  it("a press for the seeded head shows the draft of the head picked since", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await pickHead(user, "dev");
+    await draftWaits(user);
+    await openForge(FEAT);
+    expect(titleBox()).toHaveValue("Written words");
+  });
+
+  it("View opens nothing in another repository, and the draft waits in its own", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await draftWaits(user);
+    const view = readyView();
+    act(() => ui().openRepo({ root: REPO_B, name: "repo-b" }));
+    await settle();
+    act(view);
+    await settle();
+    expect(ui().forgePrCreate).toBeNull();
+    expect(toast.info).toHaveBeenCalledWith(
+      "Waiting in repo — switch back to see it.",
+    );
+    act(() => ui().openRepo({ root: REPO, name: "repo" }));
+    await settle();
+    await open(view);
+    expect(titleBox()).toHaveValue("Written words");
+  });
+});
+
+describe("the forge dialog over a running create", () => {
+  const PR = { number: 7, url: "https://github.com/me/project/pull/7" };
+
+  it("gives another head its own draft, which the first create's end leaves alone", async () => {
+    const first = deferred<typeof PR>();
+    forgePrCreate.mockReturnValueOnce(first.promise);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    await close(user);
+    await openForge(DEV);
+    expect(titleBox()).toHaveValue("Dev words");
+    await waitFor(() => expect(createButton()).toBeEnabled());
+    await user.type(titleBox(), " more");
+    await act(async () => first.resolve(PR));
+    await settle();
+    expect(ui().forgePrCreate).toEqual(DEV);
+    expect(titleBox()).toHaveValue("Dev words more");
+    expect(createButton()).toBeEnabled();
+  });
+
+  it("counts a written description for the draft it sent, not the one that took the form", async () => {
+    const first = deferred<typeof PR>();
+    forgePrCreate.mockReturnValueOnce(first.promise);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await draftWaits(user);
+    await open(readyView());
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    await close(user);
+    await openForge(DEV);
+    await act(async () => first.resolve(PR));
+    await settle();
+    const sent = vi
+      .mocked(track)
+      .mock.calls.find(([event]) => event.name === "pull_request_created");
+    expect(sent?.[0]).toMatchObject({
+      properties: { has_ai_description: true },
+    });
+  });
+
+  it("closes on success without moving the tab or the selection", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(ui().forgePrCreate).toBeNull();
+    expect(setRepoTab).not.toHaveBeenCalled();
+    expect(selectPrWithAlign).not.toHaveBeenCalled();
+  });
+
+  it("writes nothing of the repository switched to, and its toast names the first", async () => {
+    const first = deferred<typeof PR>();
+    forgePrCreate.mockReturnValueOnce(first.promise);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    act(() => ui().openRepo({ root: REPO_B, name: "repo-b" }));
+    await settle();
+    expect(ui().forgePrCreate).toBeNull();
+    await openForge(DEV);
+    expect(titleBox()).toHaveValue("Dev words");
+    const epoch = ui().interactionEpoch;
+    await act(async () => first.resolve(PR));
+    await settle();
+    expect(ui().forgePrCreate).toEqual(DEV);
+    expect(titleBox()).toHaveValue("Dev words");
+    expect(ui().interactionEpoch).toBe(epoch);
+    expect(
+      vi.mocked(toast.success).mock.calls.map(([title]) => title),
+    ).toContain("Opened pull request #7 in repo");
+  });
+});
+
+describe("the forge dialog across repositories and forks", () => {
+  it("closes on a switch, and the next open there holds none of the text", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await user.type(titleBox(), " again");
+    act(() => ui().openRepo({ root: REPO_B, name: "repo-b" }));
+    expect(ui().forgePrCreate).toBeNull();
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(prompt()).toBeNull();
+    await openForge({ head: "feat" });
+    expect(titleBox()).toHaveValue("");
+    expect(bodyBox()).toHaveValue("");
+  });
+
+  it("starts on the parent with its default base, and takes the handed base on the fork", async () => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { name: "main", remote: "upstream", lastCommitDate: "" },
+      { name: "release", remote: "upstream", lastCommitDate: "" },
+    ] as RemoteBranch[]);
+    const { user } = await mount();
+    await openForge({ ...FEAT, base: "dev" });
+    expect(screen.getByRole("button", { name: "Parent" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    const base = () => screen.getByRole("combobox", { name: "Base" });
+    await waitFor(() => expect(base()).toHaveTextContent("main"));
+    await user.click(base());
+    await user.click(await screen.findByRole("option", { name: "release" }));
+    await user.click(screen.getByRole("button", { name: "Fork" }));
+    await waitFor(() => expect(base()).toHaveTextContent("dev"));
+  });
+});
+
+const SESSION_LOCAL = {
+  defaultHead: "feat",
+  defaultBase: "main",
+  title: "Parse dates",
+  body: "Reads every format.",
+  stays: true,
+};
+const COMPARE_LOCAL = { defaultHead: "feat", defaultBase: "main" };
+
+describe("the local dialog's seeds", () => {
+  it("start the title and the description, and only an edit asks", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    expect(titleBox()).toHaveValue("Parse dates");
+    expect(bodyBox()).toHaveValue("Reads every format.");
+    await close(user);
+    expect(prompt()).toBeNull();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await user.type(titleBox(), " again");
+    await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(prompt()).not.toBeNull());
+  });
+
+  it("leave the store's field as exactly the object passed", () => {
+    ui().openLocalPrCreate(COMPARE_LOCAL);
+    expect(ui().localPrCreate).toBe(COMPARE_LOCAL);
+    ui().openLocalPrCreate();
+    expect(ui().localPrCreate).toEqual({});
+  });
+
+  it("an open that stays drops a draft seeded for another head", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await draftWaits(user);
+    await open(() =>
+      ui().openLocalPrCreate({ ...SESSION_LOCAL, defaultHead: "dev" }),
+    );
+    expect(titleBox()).toHaveValue("Parse dates");
+    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+      "dev",
+    );
+  });
+
+  it("any other open keeps a waiting draft as before", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await draftWaits(user);
+    await open(() =>
+      ui().openLocalPrCreate({ defaultHead: "dev", defaultBase: "main" }),
+    );
+    expect(titleBox()).toHaveValue("Written words");
+  });
+});
+
+describe("where a local create lands", () => {
+  const landed = async () => {
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(dialog()).toBeNull());
+  };
+  const expectStayed = () => {
+    expect(setRepoTab).not.toHaveBeenCalled();
+    expect(selectPrWithAlign).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.success).mock.lastCall?.[0]).toMatch(
+      /^Created local PR: /,
+    );
+  };
+  const expectMoved = () => {
+    expect(setRepoTab).toHaveBeenCalledWith("pulls");
+    expect(selectPrWithAlign).toHaveBeenCalledWith({
+      kind: "local",
+      id: "pr-1",
+    });
+  };
+
+  it("a create that stays leaves the tab and the selection", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await create(user);
+    await landed();
+    expectStayed();
+    expect(ui().localPrCreate).toBeNull();
+  });
+
+  it("an Agent opening over a kept draft of the same head stays", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await draftWaits(user);
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    expect(titleBox()).toHaveValue("Written words");
+    await create(user);
+    await landed();
+    expectStayed();
+  });
+
+  it("Compare's opening over a draft that stays moves", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await draftWaits(user);
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    expect(titleBox()).toHaveValue("Written words");
+    await create(user);
+    await landed();
+    expectMoved();
+  });
+
+  it("View's reopen keeps a draft that stays", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await draftWaits(user);
+    await open(readyView());
+    expect(titleBox()).toHaveValue("Written words");
+    await create(user);
+    await landed();
+    expectStayed();
+  });
+
+  it("a plain open after a closed one that stayed moves", async () => {
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "feat" },
+      entries: [],
+    } as unknown as RepoStatus);
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await close(user);
+    await open(() => ui().openLocalPrCreate());
+    expect(titleBox()).toHaveValue("");
+    await user.type(titleBox(), "Mine");
+    await create(user);
+    await landed();
+    expectMoved();
+  });
+
+  it("a later opening doesn't move a create already sent", async () => {
+    const sent = deferred<void>();
+    const make = vi.mocked(createLocalPr).getMockImplementation();
+    vi.mocked(createLocalPr).mockImplementationOnce(async (...args) => {
+      await sent.promise;
+      if (!make) throw new Error("no create");
+      return make(...args);
+    });
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await create(user);
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledTimes(1));
+    await close(user);
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await act(async () => sent.resolve());
+    await settle();
+    expectStayed();
+    expect(ui().localPrCreate).toBe(COMPARE_LOCAL);
+  });
+});
+
+describe("where focus lands after a close", () => {
+  const session = () => screen.getByRole("region", { name: "Session" });
+  const opener = () => screen.getByRole("button", { name: "Create PR" });
+  const openings = [
+    ["the forge dialog", () => ui().openForgePrCreate(FEAT)],
+    [
+      "the forge dialog, untitled",
+      () => ui().openForgePrCreate({ head: "feat" }),
+    ],
+    ["the local dialog", () => ui().openLocalPrCreate(SESSION_LOCAL)],
+  ] as const;
+
+  async function openFrom(how: () => void) {
+    act(() => opener().focus());
+    await open(how);
+    await waitFor(() =>
+      expect(dialog()?.contains(document.activeElement)).toBe(true),
+    );
+  }
+
+  it.each(openings)("%s: on the opener while it is there", async (_, how) => {
+    const { user } = await mount({ marked: true });
+    await openFrom(how);
+    await close(user);
+    await settle();
+    expect(document.activeElement).toBe(opener());
+  });
+
+  // Also the hidden panel's case: its marked box comes first in the document.
+  it.each(openings)(
+    "%s: on the marked element, past a hidden one, when the opener is gone",
+    async (_, how) => {
+      const { user } = await mount({ marked: true });
+      await openFrom(how);
+      page({ opener: false });
+      await close(user);
+      await settle();
+      expect(document.activeElement).toBe(session());
+    },
+  );
+
+  it("an Enter still held from Cancel presses nothing in the marked element", async () => {
+    const { user } = await mount({ marked: true });
+    await openFrom(openings[0][1]);
+    page({ opener: false });
+    act(() => inDialog().getByRole("button", { name: "Cancel" }).focus());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(document.activeElement).toBe(session()));
+    const held = new KeyboardEvent("keydown", {
+      key: "Enter",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    session().dispatchEvent(held);
+    expect(held.defaultPrevented).toBe(true);
+  });
+
+  it("on the marked element when nothing had focus at the open", async () => {
+    const { user } = await mount({ marked: true });
+    expect(document.activeElement).toBe(document.body);
+    await open(openings[0][1]);
+    await close(user);
+    await settle();
+    expect(document.activeElement).toBe(session());
+  });
+
+  it("stays where it went while the dialog faded", async () => {
+    await mount({ marked: true });
+    await openFrom(openings[0][1]);
+    page({ opener: false });
+    const elsewhere = screen.getByText("In the session");
+    act(() => ui().closeForgePrCreate());
+    act(() => elsewhere.focus());
+    expect(dialog()).not.toBeNull();
+    await waitFor(() => expect(dialog()).toBeNull());
+    await settle();
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  it("Compare's local opening leaves the mark alone", async () => {
+    const { user } = await mount({ marked: true });
+    await openFrom(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    page({ opener: false });
+    await close(user);
+    await settle();
+    expect(document.activeElement).not.toBe(session());
+  });
+});

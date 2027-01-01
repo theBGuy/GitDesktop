@@ -44,6 +44,7 @@ import {
   waitingAsked,
 } from "@/features/agent/store/side";
 import { askedName } from "@/features/agent/store/use-asked";
+import { useBranchFollow } from "@/features/agent/store/use-branch-follow";
 import { agentShown } from "@/features/agent/words/copy";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { SnapshotMark } from "@/features/diff/snapshot-mark";
@@ -143,6 +144,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
   const ids = rows.map(({ id }) => id);
 
   useReconcileLocalPrs(repoPath);
+  useBranchFollow(repoPath);
   const audits = usePrAuditByBranch(
     repoPath,
     groups.some(({ rows }) =>

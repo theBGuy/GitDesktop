@@ -20,12 +20,12 @@ import type {
   Request,
   SessionSummary,
 } from "@/features/agent/contract";
+import { notKeptBut, othersGo } from "@/features/agent/words/branch";
 import {
   besideGoes,
   discardNote,
   discardPrompt,
-  keepOverPrompt,
-  keepPrompt,
+  keepLoss,
   needsYouLabel,
   removePrompt,
   sessionLabel,
@@ -562,57 +562,99 @@ describe("other words", () => {
   });
 
   it("names three at most of what a Keep deletes", () => {
-    const ask = (names: string[], more = 0) => {
-      const { title, body } = keepPrompt({ names, more, isUnsure: false });
-      return `${title} ${body}`;
-    };
+    const goes = (names: string[], more = 0) =>
+      keepLoss({ names, more, isUnsure: false });
     const END = "with this session's folder. This can't be undone.";
-    expect(ask(["draft.local"])).toBe(
-      `Keep the session and delete this file? Git ignores draft.local, so no commit has it, and it goes ${END}`,
+    expect(goes([])).toBe("");
+    expect(goes(["draft.local"])).toBe(
+      `Git ignores draft.local, so no commit has it, and it goes ${END}`,
     );
-    expect(ask(["drafts/"])).toBe(
-      `Keep the session and delete these files? Git ignores drafts/, so no commit has it, and it goes ${END}`,
+    expect(goes(["drafts/"])).toBe(
+      `Git ignores drafts/, so no commit has it, and it goes ${END}`,
     );
-    expect(ask(["a", "b", "c"])).toBe(
-      `Keep the session and delete these files? Git ignores a, b and c, so no commit has them, and they go ${END}`,
+    expect(goes([".env.local", "uploads/"])).toBe(
+      `Git ignores .env.local and uploads/, so no commit has them, and they go ${END}`,
     );
-    expect(ask(["a", "b", "c", "d", "e"], 7)).toContain(
+    expect(goes(["a", "b", "c", "d", "e"], 7)).toContain(
       "Git ignores a, b, c and 9 more, so",
     );
+    expect(keepLoss({ names: ["a"], more: 0, isUnsure: false }, true)).toBe(
+      `Files that Git ignores changed after you were asked, so nothing was deleted yet. Git ignores a, so no commit has it, and it goes ${END}`,
+    );
   });
 
-  it("asks about a folder it couldn't look through", () => {
-    expect(keepPrompt({ names: [], more: 0, isUnsure: true })).toEqual({
-      title: "Keep, and delete this session's folder?",
-      body: "GitDesktop couldn't check this session's folder for files Git ignores. They are in no commit, so any in there go with the folder. This can't be undone.",
-      confirmLabel: "Keep and delete",
-    });
+  it("speaks of a folder it couldn't look through", () => {
+    expect(keepLoss({ names: [], more: 0, isUnsure: true })).toBe(
+      "GitDesktop couldn't check this session's folder for files Git ignores. They are in no commit, so any in there go with the folder. This can't be undone.",
+    );
   });
 
-  it("speaks of all the folders in the prompt that discards others", () => {
-    const body = (names: string[], isUnsure: boolean, commits?: number) =>
-      keepOverPrompt(
-        2,
-        { sideChats: 0, asked: 0 },
-        { folders: [], isUnsure: false },
-        { names, more: 0, isUnsure },
-        commits,
-      ).body;
+  it("says what goes with the others on the task, and what stays", () => {
+    const text = ({
+      count = 2,
+      names = [] as string[],
+      isUnsure = false,
+      hasNamed = false,
+      sideChats = 0,
+      folders = [] as string[],
+      isNews = false,
+      isAsideUnsure = false,
+    } = {}) =>
+      othersGo({
+        count,
+        hasNamed,
+        beside: { sideChats, asked: 0 },
+        aside: { folders, isUnsure: isAsideUnsure },
+        ignored: { names, more: 0, isUnsure },
+        isNews,
+      });
     const START =
-      "Deletes the worktree, branch and conversation of the other sessions on this task, throwing away their work.";
+      "Deletes their worktrees, branches and conversations, throwing away their work.";
     const END = "A session that still works stays. This can't be undone.";
     const NAMED =
       "This also deletes files Git ignores, which are in no commit: .env and a.";
-    expect(body([], false)).toBe(`${START} ${END}`);
-    expect(body([], false, 3)).toBe(
-      `Its 3 commits become one. ${START} ${END}`,
+    const UNSURE =
+      "GitDesktop couldn't check all of the folders for files Git ignores. They are in no commit, so any in there go too.";
+    expect(text()).toBe(`${START} ${END}`);
+    expect(text({ count: 1 })).toBe(
+      `Deletes its worktree, branch and conversation, throwing away its work. ${END}`,
     );
-    expect(body([".env", "a"], false)).toBe(`${START} ${NAMED} ${END}`);
-    expect(body([], true)).toBe(
-      `${START} GitDesktop couldn't check all of the folders for files Git ignores. They are in no commit, so any in there go too. ${END}`,
+    expect(text({ names: [".env", "a"] })).toBe(`${START} ${NAMED} ${END}`);
+    expect(text({ isUnsure: true })).toBe(`${START} ${UNSURE} ${END}`);
+    expect(text({ names: [".env", "a"], isUnsure: true })).toBe(
+      `${START} ${NAMED} ${UNSURE} ${END}`,
     );
-    expect(body([".env", "a"], true)).toBe(
-      `${START} ${NAMED} GitDesktop couldn't check all of the folders for files Git ignores. They are in no commit, so any in there go too. ${END}`,
+    expect(
+      text({ hasNamed: true, sideChats: 2, folders: ["C:/x"], isNews: true }),
+    ).toBe(
+      `Files that Git ignores changed after you were asked, so nothing was deleted yet. ${START} A branch you named stays. Their 2 side chats go too. The repository one of the agents made in its folder, set aside at C:/x, goes too. ${END}`,
+    );
+    const ONE =
+      "Deletes its worktree, branch and conversation, throwing away its work.";
+    expect(text({ count: 1, isUnsure: true })).toBe(
+      `${ONE} GitDesktop couldn't check all of its folder for files Git ignores. They are in no commit, so any in there go too. ${END}`,
+    );
+    expect(text({ count: 1, folders: ["C:/x"] })).toBe(
+      `${ONE} The repository the other session's agent made in its folder, set aside at C:/x, goes too. ${END}`,
+    );
+    expect(text({ count: 1, folders: ["C:/x", "C:/y"] })).toBe(
+      `${ONE} The repositories the other session's agent made in its folder, set aside at C:/x and C:/y, go too. ${END}`,
+    );
+    expect(text({ count: 1, isAsideUnsure: true })).toBe(
+      `${ONE} GitDesktop couldn't check whether the other session's agent left a repository of its own in its folder. ${END}`,
+    );
+  });
+
+  it("says what a Keep that wasn't one did to the branch", () => {
+    expect(notKeptBut({ joined: false })).toBe("");
+    expect(notKeptBut({ named: "x", joined: false })).toBe(
+      "The session wasn't kept, but its branch is named x now.",
+    );
+    expect(notKeptBut({ joined: true })).toBe(
+      "The session wasn't kept, but its commits are one now.",
+    );
+    expect(notKeptBut({ named: "x", joined: true })).toBe(
+      "The session wasn't kept, but its branch is named x and its commits are one now.",
     );
   });
 
@@ -622,7 +664,11 @@ describe("other words", () => {
     const note = (
       branchCleanup: "deleted" | "sparedUnreadable",
       folderStayed: string | null,
-    ) => discardNote({ branchCleanup, folderStayed }, "gd/session/a");
+    ) =>
+      discardNote(
+        { branchCleanup, folderStayed, branchStayed: null },
+        "gd/session/a",
+      );
     expect(note("deleted", null)).toBe("");
     expect(note("deleted", "C:/w/a")).toBe(`Session discarded. ${FOLDER}`);
     expect(note("sparedUnreadable", "C:/w/a")).toBe(

@@ -18,6 +18,18 @@ export function willPublish(b: {
   return b.setUpstream === true || !b.upstream || b.upstreamGone;
 }
 
+/** Whether the push ahead of a pull request's create makes the branch's own name on the remote,
+ *  which that push goes by. A branch renamed here alone was never there under it: its upstream
+ *  keeps the old one. Any other upstream of another name says nothing of its own, which can be
+ *  there already. */
+export function createsOwnName(b: {
+  upstream: string | null;
+  upstreamGone: boolean;
+  renamedFromUpstream?: boolean;
+}): boolean {
+  return willPublish(b) || b.renamedFromUpstream === true;
+}
+
 /** Whether the push would CREATE the branch on the destination, the one
  *  confirm decision. `remoteHasSameName`: whether refs/remotes/<dest>/<name>
  *  exists as of the last fetch; undefined (the list is unknown) reads as a

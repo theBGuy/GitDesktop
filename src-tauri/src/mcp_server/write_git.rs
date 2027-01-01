@@ -1465,6 +1465,8 @@ impl GitDesktopMcp {
                        the full commit id the branch pointed at, and create_branch with `from` \
                        set to that id restores the branch (its upstream and settings are not \
                        restored); commits only that branch held stay until git prunes them. \
+                       The result also says when an agent session worked on the branch, which \
+                       can't be resumed without it. \
                        Optional expectedTip: delete only while the branch still points at that \
                        full commit id, otherwise nothing is deleted and the error names where \
                        the branch is now. Refuses to delete a GitDesktop agent-session branch \
@@ -1483,6 +1485,8 @@ impl GitDesktopMcp {
         let expected_tip = full_commit_id("expectedTip", args.expected_tip)?;
         let _promote = self.promote_gate().await?;
         let name = args.name;
+        // git deletes the mark with the branch. One that can't be read adds nothing.
+        let marked = crate::git::branches::branch_session(&self.repo, &name).await;
         let outcome = crate::git::branches::git_delete_branch_core(
             &self.state,
             self.repo.clone(),
@@ -1492,10 +1496,18 @@ impl GitDesktopMcp {
         .await
         .map_err(app_err)?;
         match outcome {
-            DeleteBranchOutcome::Deleted { tip, .. } => ok_text(format!(
-                "branch deleted: {name} (was {tip}) — create_branch with `from` set to that id \
-                 restores it"
-            )),
+            DeleteBranchOutcome::Deleted { tip, .. } => {
+                let session = match marked {
+                    Ok(Some(_)) => {
+                        ". An agent session worked on this branch, and can't be resumed without it."
+                    }
+                    _ => "",
+                };
+                ok_text(format!(
+                    "branch deleted: {name} (was {tip}) — create_branch with `from` set to that \
+                     id restores it{session}"
+                ))
+            }
             // A caller-supplied precondition failed, the class the session-branch refusal uses.
             DeleteBranchOutcome::TipMoved { expected, actual } => Err(McpError::invalid_params(
                 format!(
@@ -2803,6 +2815,37 @@ mod tests {
         assert!(text.contains("branch deleted: feat"), "{text}");
         assert!(text.contains(&format!("(was {a})")), "{text}");
         assert_eq!(branch_tip(&repo, "feat").await, None);
+    }
+
+    #[tokio::test]
+    async fn delete_branch_tool_says_when_the_branch_was_a_sessions() {
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-mark-").await;
+        for name in ["marked", "other"] {
+            git(&repo, &["branch", name, &a]).await;
+        }
+        crate::git::branches::set_branch_session(&repo, "marked", "s1")
+            .await
+            .unwrap();
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+        for (name, more) in [
+            (
+                "marked",
+                ". An agent session worked on this branch, and can't be resumed without it.",
+            ),
+            ("other", ""),
+        ] {
+            let result = h
+                .delete_branch(Parameters(delete_args(name)))
+                .await
+                .expect("the delete runs");
+            let content = serde_json::to_value(&result.content).unwrap();
+            let text = format!(
+                "branch deleted: {name} (was {a}) — create_branch with `from` set to that id \
+                 restores it{more}"
+            );
+            assert_eq!(content[0]["text"], text);
+            assert_eq!(branch_tip(&repo, name).await, None);
+        }
     }
 
     /// Both spellings of the pin reach the core: a stale one refuses as invalid params

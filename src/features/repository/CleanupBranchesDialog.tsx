@@ -105,6 +105,12 @@ import {
   selectionStep,
   settledPreCheck,
 } from "./cleanup-selection";
+import {
+  isKeptSession,
+  isOpenSession,
+  keptSessionsDeleteNote,
+  useBranchSessions,
+} from "./session-branch";
 
 type Mode = "archive" | "delete";
 
@@ -147,6 +153,8 @@ interface Candidate {
   /** The worktree a batch removes before acting on this branch; null for a
    *  plain row. */
   worktree: WorktreeFact | null;
+  /** A kept agent session needs this branch to be resumed. */
+  keptSession: boolean;
 }
 
 const branchNoun = (n: number) => (n === 1 ? "branch" : "branches");
@@ -540,6 +548,8 @@ interface ConfirmBatch {
   /** Branch → the full object id a delete is pinned to: the content verdict's
    *  measured head, else the listed tip. A name missing here is not deleted. */
   tips: ReadonlyMap<string, string>;
+  /** The branches that a kept agent session needs to be resumed. */
+  keptSessions: readonly string[];
 }
 
 const CONFIRM_TITLE: Record<ConfirmKind, (batch: ConfirmBatch) => string> = {
@@ -881,6 +891,7 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
     count === 1
       ? "It has"
       : `${batch.changes} of the branches ${batch.changes === 1 ? "has" : "have"}`;
+  const sessionNote = keptSessionsDeleteNote(batch.keptSessions, count);
   const lead =
     worktrees > 0
       ? `Removes ${pluralWorktrees(worktrees)} and deletes ${branches}`
@@ -900,6 +911,7 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
         worktrees > 0 ? worktreeNoun(worktrees) : null,
         DELETED_BRANCHES_CAP,
       )}
+      {sessionNote !== null && ` ${sessionNote}`}
       <StoppedTaskSentences worktreePaths={batch.worktreePaths} />
     </>
   );
@@ -912,7 +924,8 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
  * **closed** without merging, or **idle** past the selected window — and lets
  * the user Archive (reversible hide via the `gitdesktopArchived` flag) or Delete
  * (`git branch -D`) the selected set in one pass. The current branch, the
- * default branch and `gd/session/*` branches are never candidates. A branch
+ * default branch, `gd/session/*` branches and the branch of an open agent session
+ * are never candidates. A branch
  * checked out in a linked worktree is listed only under the worktree opt-in,
  * which removes that worktree first (never forced), except one whose worktree
  * is already being removed: Archive lists it as a plain row whatever the opt-in
@@ -920,7 +933,8 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
  * rule-protected ones.
  *
  * Pre-checks stay safety-first: ancestry-merged rows seed checked; idle and
- * pull-request rows wait for their content verdict; worktree rows never seed.
+ * pull-request rows wait for their content verdict; worktree rows and branches that
+ * carry an agent session's mark never seed.
  */
 export function CleanupBranchesDialog({
   repoPath,
@@ -1154,7 +1168,9 @@ export function CleanupBranchesDialog({
 
   // Branches matching an enabled criterion, before the per-mode exclusions.
   // Never the current or default branch, never the app-internal session
-  // branches.
+  // branches, never one an open session has in its folder, which no worktree
+  // read here names.
+  const sessionOf = useBranchSessions();
   const stale = useMemo(() => {
     const out: Candidate[] = [];
     if (defaultFailed) return out;
@@ -1166,6 +1182,8 @@ export function CleanupBranchesDialog({
         isSessionBranchName(b.name)
       )
         continue;
+      const session = sessionOf(b);
+      if (isOpenSession(session)) continue;
       const ts = Date.parse(b.lastCommitDate);
       const ageDays = Number.isFinite(ts) ? Math.floor((now - ts) / DAY_MS) : 0;
       const merged = mergedSet.has(b.name);
@@ -1187,6 +1205,7 @@ export function CleanupBranchesDialog({
           ageDays,
           old,
           worktree: null,
+          keptSession: isKeptSession(session),
         });
     }
     return out;
@@ -1200,6 +1219,7 @@ export function CleanupBranchesDialog({
     now,
     prClosedByBranch,
     prMergedByBranch,
+    sessionOf,
     windowDays,
   ]);
 
@@ -1303,11 +1323,12 @@ export function CleanupBranchesDialog({
       .map((c) => c.branch.name),
   );
   // Pre-checked at seed: the rows this repo's own history proves are done
-  // with. A worktree row never seeds, and the opt-in must not move this set.
+  // with. A worktree row or a session's never seeds, and the opt-in must not move
+  // this set. The mark alone counts: with AI features hidden no list names the session.
   const autoSelectNames = useMemo(
     () =>
       candidates
-        .filter((c) => c.merged && !c.worktree)
+        .filter((c) => c.merged && !c.worktree && !c.branch.session)
         .map((c) => c.branch.name),
     [candidates],
   );
@@ -1362,14 +1383,14 @@ export function CleanupBranchesDialog({
   // The user's own controls; a batch's refetch changes none of them.
   const selectionContext = `${mode}\n${windowDays}\n${criteria.merged ? 1 : 0}${criteria.closed ? 1 : 0}${criteria.idle ? 1 : 0}\n${includeWorktrees ? 1 : 0}`;
   // Rows a settled verdict pre-checks: idle and pull-request rows, never a
-  // worktree row. The fallback stands in when the check is unsupported or a
-  // verdict comes back unknown, never while one is pending, and idleness counts
-  // only while Idle is on: a row listed through a pull request alone starts
-  // unchecked.
+  // worktree row or a session's. The fallback stands in when the check is
+  // unsupported or a verdict comes back unknown, never while one is pending, and
+  // idleness counts only while Idle is on: a row listed through a pull request
+  // alone starts unchecked.
   const shouldCheckKey = selectionKey(
     candidates
       .filter((c) => {
-        if (c.worktree || c.merged) return false;
+        if (c.worktree || c.merged || c.branch.session) return false;
         const fallback = criteria.idle && c.old;
         if (check.status === "unsupported") return fallback;
         const v = check.verdicts.get(c.branch.name);
@@ -1479,17 +1500,19 @@ export function CleanupBranchesDialog({
     for (const n of want) autoCheckedRef.current.add(n);
     setSelected((prev) => applySettledChecks(prev, touchedRef.current, want));
   }, [shouldCheckKey, running, holdingReads]);
-  // A worktree row stays checked only by the user's hand: a row checked
-  // automatically while it was plain loses that check when a worktree read
-  // shows a checkout holding it, since removing its folder was never chosen.
-  const worktreeRowKey = selectionKey(
-    candidates.filter((c) => c.worktree !== null).map((c) => c.branch.name),
+  // A worktree row, or a session's, stays checked only by the user's hand: a
+  // row checked automatically while it was plain loses that check when a read
+  // shows what holds or needs it, since that cost was never chosen.
+  const handOnlyKey = selectionKey(
+    candidates
+      .filter((c) => c.worktree !== null || c.branch.session)
+      .map((c) => c.branch.name),
   );
   useEffect(() => {
-    if (running || worktreeRowKey === "") return;
-    const rows = new Set(namesOfKey(worktreeRowKey));
+    if (running || handOnlyKey === "") return;
+    const rows = new Set(namesOfKey(handOnlyKey));
     setSelected((prev) => dropUntouched(prev, rows, touchedRef.current));
-  }, [worktreeRowKey, running]);
+  }, [handOnlyKey, running]);
 
   const noCriteria = !criteria.merged && !criteria.closed && !criteria.idle;
   // Pull requests feed only the Merged and Closed PR criteria, so their read
@@ -1818,6 +1841,9 @@ export function CleanupBranchesDialog({
       listed.relist(name, actual);
       toast.info(SKIPPED_TOAST.moved(name));
     };
+    const marks = new Map(
+      candidates.map((c) => [c.branch.name, c.branch.session]),
+    );
     const restorable: DeletedBranchEntry[] = [];
     // Entries whose record write failed; the rest were recorded, in order.
     const failedIds = new Set<string>();
@@ -1827,7 +1853,7 @@ export function CleanupBranchesDialog({
     // the delete's lock.
     const recordDeleted = async (
       name: string,
-      facts: { tip: string; keptLocal: boolean; upstream: string | null },
+      facts: Omit<Parameters<typeof mintDeletedBranch>[0], "name">,
     ) => {
       const entry = mintDeletedBranch({ name, ...facts });
       if (await recordDeletedBranches(repoPath, [entry])) recorded.push(entry);
@@ -1907,7 +1933,12 @@ export function CleanupBranchesDialog({
             if (out.movedTo !== undefined) keepMoved(name, out.movedTo);
             else fails.set(name, out.reason);
           } else {
-            if (out.deleted !== null) await recordDeleted(name, out.deleted);
+            // The removal's answer names no session: the listed mark does.
+            if (out.deleted !== null)
+              await recordDeleted(name, {
+                ...out.deleted,
+                session: marks.get(name) ?? null,
+              });
             const keptReason = KEPT_BRANCH_REASON[out.branch];
             if (keptReason !== null) {
               fails.set(name, keptReason);
@@ -1933,6 +1964,7 @@ export function CleanupBranchesDialog({
                 tip: out.tip,
                 keptLocal: out.keptLocal,
                 upstream: out.upstream,
+                session: out.session,
               });
           }
         }
@@ -2085,6 +2117,7 @@ export function CleanupBranchesDialog({
           return tip === undefined ? [] : [[n, tip] as const];
         }),
       ),
+      keptSessions: names.filter((n) => rowByName.get(n)?.keptSession),
     };
     if (mode === "delete") openConfirm({ kind: "delete", ...snapshot });
     else if (worktreePaths.size > 0)

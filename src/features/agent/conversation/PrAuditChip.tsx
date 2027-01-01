@@ -1,30 +1,42 @@
-import { PR_AUDIT_LABEL, PR_AUDIT_TONE, type PrAudit } from "@/lib/pulls/audit";
+import { pullShown } from "@/features/agent/words/branch";
+import { PR_AUDIT_TONE, type PrAudit } from "@/lib/pulls/audit";
 import { PR_AUDIT_ICON } from "@/lib/pulls/pr-state";
 import { cn } from "@/lib/utils";
 
-/**
- * A compact pull-request state chip for the agent audit — **PR open** / **PR
- * closed** / **Merged** / **PR draft**. Icon + text carry the meaning (never color
- * alone, per the WCAG-AA rule); the tone just reinforces it. Shown on plan and
- * session rows and on the session canvas header so a branch's PR/merge state is
- * visible wherever you act on the session.
- */
-export function PrAuditChip({ audit }: { audit: PrAudit }) {
+/** The pull request on a session's branch, and the way to it. Icon and text carry its state,
+ *  never the color alone. */
+export function PrAuditChip({
+  audit,
+  open,
+}: {
+  audit: PrAudit;
+  /** Null = there is none to open. */
+  open: { label: string; run: () => void } | null;
+}) {
   const Icon = PR_AUDIT_ICON[audit.state];
-  return (
-    <span
+  const look = cn(
+    "inline-flex shrink-0 items-center gap-1 font-medium whitespace-nowrap",
+    PR_AUDIT_TONE[audit.state],
+  );
+  const shown = (
+    <>
+      <Icon aria-hidden weight="bold" className="size-3" />
+      {pullShown(audit)}
+    </>
+  );
+  return open ? (
+    <button
+      type="button"
+      title={open.label}
+      onClick={open.run}
       className={cn(
-        "inline-flex shrink-0 items-center gap-1 font-medium",
-        PR_AUDIT_TONE[audit.state],
+        look,
+        "cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring",
       )}
-      title={
-        audit.label === "local"
-          ? "Local pull request"
-          : `Pull request ${audit.label}`
-      }
     >
-      <Icon weight="bold" className="size-3" />
-      {PR_AUDIT_LABEL[audit.state]}
-    </span>
+      {shown}
+    </button>
+  ) : (
+    <span className={look}>{shown}</span>
   );
 }

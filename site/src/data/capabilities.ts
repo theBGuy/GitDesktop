@@ -1251,6 +1251,12 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
+      "Open a pull request on GitHub, GitLab or Bitbucket (or a local one) from a session, with a branch name and commit message you pick, and push more commits as it goes on",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
       "Sessions can go on by themselves after a restart or an update (can be turned off)",
   },
   {

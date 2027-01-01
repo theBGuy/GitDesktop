@@ -38,6 +38,7 @@ import { ActionsPanel } from "@/features/actions/ActionsPanel";
 import { RunDetailView } from "@/features/actions/RunDetailView";
 import { RunSlots } from "@/features/actions/run-slots";
 import { ciRunNoun, RUN_PANE_EMPTY } from "@/features/actions/status";
+import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
 import {
   NeedsYouBadge,
   useNeedsYou,
@@ -66,6 +67,7 @@ import { LocalIssueView } from "@/features/issues/LocalIssueView";
 import { RemoteIssueView } from "@/features/issues/RemoteIssueView";
 import { ProjectsBoardPanel } from "@/features/projects/ProjectsBoardPanel";
 import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
+import { ForgePrCreateHost } from "@/features/pulls/CreatePrDialog";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
@@ -1231,11 +1233,15 @@ export function RepositoryView({ stay = 0 }: { stay?: number }) {
         repoPath={repoPath}
         defaultHead={localPrCreate?.defaultHead}
         defaultBase={localPrCreate?.defaultBase}
+        seedText={localPrCreate ?? undefined}
+        stays={localPrCreate?.stays}
         open={localPrCreate !== null}
         onOpenChange={(o) => {
           if (!o) closeLocalPrCreate();
         }}
       />
+      <ForgePrCreateHost repoPath={repoPath} />
+      {aiEnabled && <AgentDialogsHost />}
       {/* Hoisted: the commit path that outlives the inline box. A collapsed
           sidebar hides the aside's panels, so CommitBox's <Activity> tears down
           its effects and its `commit` hotkey with them. */}

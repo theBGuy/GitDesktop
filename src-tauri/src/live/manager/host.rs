@@ -206,10 +206,11 @@ impl Outside for LiveHost {
         repo_path: &str,
         path: &str,
         branch: &str,
+        session: &str,
         isolation: Isolation,
     ) -> AppResult<Option<String>> {
         let contained = is_contained(isolation);
-        resume_session_worktree(self.state(), repo_path, path, branch, contained).await
+        resume_session_worktree(self.state(), repo_path, path, branch, session, contained).await
     }
 
     async fn stop_test_container(&self, worktree: &str) {

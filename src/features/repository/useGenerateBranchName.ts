@@ -26,7 +26,10 @@ import { branchesOptions } from "@/lib/git/queries";
 import { isSessionBranchName, sanitizeRefName } from "@/lib/git/ref-name";
 import type { FileEntry } from "@/lib/git/types";
 import { branchNameEmptyMessage } from "./branch-name-empty";
-import { resolveCommittedNameSource } from "./committed-name-source";
+import {
+  type CommittedNameBase,
+  resolveCommittedNameSource,
+} from "./committed-name-source";
 
 /** What a generated name was built from: the in-progress changes, or the named
  *  ref's committed work. */
@@ -42,7 +45,8 @@ const RAW_DIFF_MAX_BYTES = 200_000;
  *  detached; keying on the ref keeps a branch switch from serving the previous
  *  branch's commits, and the full form keeps a same-named tag from capturing
  *  the rev), the target branch when renaming. `base` is the default branch's
- *  SHORT name, for copy only; `baseRev` is the same ref spelled in full, which
+ *  SHORT name (or the label of the base a caller gave), for copy only;
+ *  `baseRev` is the same ref or commit spelled in full, which
  *  the diff takes so it reads the range the subjects came from (a short
  *  `origin/main` resolves to a same-named tag first). */
 export interface CommittedNameSource {
@@ -77,6 +81,10 @@ export function useGenerateBranchName(repoPath: string) {
       /** The ref being named, in rev form; null when the host suppresses its
        *  committed work (a create whose base isn't the branch you're on). */
       committedRev: string | null;
+      /** What the committed work is compared with, in place of the default
+       *  branch: `rev` is a FULL commit id, `label` is what the empty-result
+       *  toasts call it. */
+      base?: CommittedNameBase;
       /** Whether the branch's commit subjects accompany the WORKING-TREE prompt:
        *  only when they describe the same work as the in-progress changes
        *  (renaming the checked-out branch) — in the create dialog they describe
@@ -110,6 +118,7 @@ export function useGenerateBranchName(repoPath: string) {
                 repoPath,
                 opts.committedRev,
                 wait,
+                opts.base,
               );
         const exclude = await aiExcludePatterns(repoPath, settings);
 
@@ -162,8 +171,9 @@ export function useGenerateBranchName(repoPath: string) {
         }
 
         // No usable working tree: name the branch from what it has already
-        // committed — the three-dot diff vs the default branch, the same set a
-        // PR would show, taken against the ref actually being named.
+        // committed — the three-dot diff vs the default branch (the same set a
+        // PR would show) or the caller's base, taken against the ref actually
+        // being named.
         const fallback = await committedSource;
         if (signal.aborted) return null;
         const committed = fallback

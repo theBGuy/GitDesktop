@@ -65,9 +65,9 @@ const KEPT_IDS = [
   "agent-toggle-list-tab",
 ];
 const NEW_IDS = [
-  "agent-keep-one-commit",
-  "agent-keep-all-commits",
-  "agent-keep-discard-others",
+  "agent-push-branch",
+  "agent-rename-branch",
+  "agent-open-pr",
   "agent-stop-session",
   "agent-continue-session",
   "agent-pin-session",

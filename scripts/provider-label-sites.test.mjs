@@ -57,7 +57,8 @@ const REVIEWED = {
   "src/features/actions/RunContextMenu.tsx": `${SETTLED_ONLY} (ActionsPanel rows render past the pending skeleton and ForgeNotReady)`,
   "src/features/mywork/MyWorkScreen.tsx":
     "every provider is a non-null ForgeProvider; a null LegError takes the length-1 branches",
-  "src/features/agent/conversation/use-end-actions.ts": `${SETTLED_ONLY} (inside forgeFeatureReady issueCreate)`,
+  "src/features/agent/conversation/use-end-actions.ts":
+    "two gates: the issue's name stands inside forgeFeatureReady issueCreate; the pull request's names the shown provider (saved while the probe runs) and only a non-null one",
   "src/features/issues/CreateIssueDialog.tsx": `${SETTLED_ONLY} (IssuesPanel openers gate on issueCreate; the sub-issue opener never reads the label)`,
   "src/features/issues/PromoteLocalIssueDialog.tsx": `${SETTLED_ONLY} (every use needs canPublishForge = issueCreate)`,
   "src/features/issues/OtherRepoLink.tsx": `${SETTLED_ONLY} (renders only beside an href, which needs an answered GitHub or GitLab status)`,
@@ -69,6 +70,8 @@ const REVIEWED = {
     "no pending window: the label reads the saved provider, and a held item takes it",
   "src/features/repository/RepoList.tsx":
     "no pending window: providers persist with the owner that gates the item",
+  "src/features/repository/use-push-branch.ts":
+    "no pending window: remotePlaceName names a provider only for origin once the status answered with a non-null one, else the remote's own name",
   "src/features/repository/RenameBranchDialog.tsx":
     "no pending window: names the provider of a completed open-request lookup, never the forge probe",
   "src/features/accounts/SessionExpiryNotice.tsx": TYPED,

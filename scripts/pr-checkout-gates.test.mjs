@@ -25,7 +25,7 @@ const SOURCE = readFileSync(
 
 const EXPECTED = {
   palette:
-    'isSelectedPr && !detailsStale && loadedViewPainted && pr?.state === "OPEN" && canCheckout && checkoutPlan.state !== "pending"',
+    'isSelectedPr && !detailsStale && loadedViewPainted && pr?.state === "OPEN" && canCheckout && checkoutPlan.state !== "pending" && checkoutSessionHold === null',
   frame: "rowOpen && canCheckout",
   loaded: "isOpen && canCheckout",
   checkoutVars: "{ number, lens }",

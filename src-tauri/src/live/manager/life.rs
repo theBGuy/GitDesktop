@@ -1,22 +1,33 @@
-//! How a session begins and ends: create, copy, keep, resume, discard and remove.
+//! How a session begins and ends: create, copy, keep, resume, discard and remove. And what its branch
+//! is called.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::files::copy_out;
 use super::standing::{users_of, Edits, Need};
 use super::*;
-use crate::git::branches::{current_branch_name, exact_branch_tip};
+use crate::git::branches::{
+    cleaned_message, clear_branch_session, current_branch_name, exact_branch_tip,
+    find_session_branch, has_message, is_session_branch_name, join_facts, join_facts_from,
+    local_prs_left_at, message_of, name_in_the_way, names_of_ours, refuse_while_publishing,
+    rename_session_branch, set_branch_session, split_message, validate_branch_name, FolderLock,
+    InTheWay, Lookup, NoJoin, SessionAt,
+};
 use crate::git::container_worktree::set_aside_for;
 use crate::git::nested_worktree::{refusal_of, refuse_nested};
+use crate::git::update_marker::refuse_if_branch_updating;
 use crate::git::worktree::{
-    canonical_wt_path, delete_session_branch, is_about_rights, let_change, no_access,
-    refuse_off_session_branch, remove_worktree_after, undo_cut_off_squash, Answered, BranchCleanup,
+    canonical_wt_path, cut_off_squash, delete_session_branch, forget_cut_off_squash,
+    is_about_rights, is_staged, let_change, no_access, open_elsewhere, refuse_off_session_branch,
+    remove_worktree_after, undo_cut_off_squash, undo_cut_off_squash_without_folder, Answered,
+    BranchCleanup, CutOff, OpenElsewhere,
 };
-use crate::live::actor::{new_id, not_offered, refusal, use_start_editing, Lent};
-use crate::live::checkpoint;
+use crate::live::actor::{first_prompt, new_id, not_offered, refusal, use_start_editing, Lent};
+use crate::live::checkpoint::{self, BranchNote};
 use crate::live::contract::{
-    ForkInput, ForkKind, ForkWorkspace, Link, NewSession, Phase, RemovingBy, ResearchStyle, Seen,
-    SessionSummary, TitleSource, ToldGone, Trigger, Workspace, WorkspaceMode,
+    BranchDone, BranchWish, CommitWords, ForkInput, ForkKind, ForkWorkspace, Link, NewSession,
+    Phase, RemovingBy, ResearchStyle, Seen, SessionCommits, SessionSummary, TitleSource, ToldGone,
+    Trigger, WhyNot, Workspace, WorkspaceMode,
 };
 use crate::live::goal;
 use crate::live::ignored::{self, Ignored, Told};
@@ -42,10 +53,10 @@ pub(super) enum Act {
 }
 
 impl Act {
-    fn verb(self) -> &'static str {
+    fn retry(self) -> &'static str {
         match self {
-            Self::Keep => "keep",
-            Self::Resume => "resume",
+            Self::Keep => "keep it",
+            Self::Resume => "resume it",
         }
     }
 
@@ -76,6 +87,8 @@ pub(crate) struct DiscardOutcome {
     /// The folder at the session's path, when it isn't the session's any more and so wasn't
     /// deleted.
     pub(crate) folder_stayed: Option<String>,
+    /// The session's branch, when it has a name of the user's and so wasn't deleted.
+    pub(crate) branch_stayed: Option<String>,
 }
 
 impl From<BranchCleanup> for DiscardOutcome {
@@ -83,6 +96,72 @@ impl From<BranchCleanup> for DiscardOutcome {
         Self {
             branch_cleanup,
             folder_stayed: None,
+            branch_stayed: None,
+        }
+    }
+}
+
+/// What a page wants of a session's branch, in words that can be used.
+struct Wish {
+    branch: Option<String>,
+    /// Of the one commit that its commits become, cleaned.
+    message: Option<String>,
+}
+
+impl Wish {
+    fn of(how: BranchWish) -> AppResult<Self> {
+        if let Some(name) = &how.branch {
+            if validate_branch_name(name).is_err() {
+                return Err(no_branch_name(name));
+            }
+            if is_session_branch_name(name) {
+                let why = "Names under gd/session/ are reserved for agent sessions.";
+                return Err(refusal(AgentSessionRefusal::BranchName, why));
+            }
+        }
+        let message = how
+            .join
+            .map(|CommitWords { title, description }| cleaned_message(&title, &description));
+        Ok(Self {
+            branch: how.branch,
+            message: message.transpose()?,
+        })
+    }
+}
+
+fn no_branch_name(name: &str) -> AppError {
+    let why = format!("{name} isn't a valid branch name.");
+    refusal(AgentSessionRefusal::BranchName, &why)
+}
+
+/// What a wish has changed for good, whatever fails after it.
+#[derive(Default)]
+struct Changed {
+    /// The session's commits became one.
+    are_one: bool,
+    warning: Option<String>,
+}
+
+impl Changed {
+    /// `head` = the branch's tip, or what failed.
+    fn done(self, head: AppResult<String>, record: &SessionRecord) -> AppResult<BranchDone> {
+        let warning = self.warning.as_deref();
+        let head = head.map_err(|error| with_what_changed(error, self.are_one, warning))?;
+        Ok(BranchDone {
+            branch: record.workspace.branch.clone(),
+            head,
+            joined: self.are_one,
+            warning: self.warning,
+        })
+    }
+}
+
+impl From<NoJoin> for WhyNot {
+    fn from(why: NoJoin) -> Self {
+        match why {
+            NoJoin::Nothing => Self::Nothing,
+            NoJoin::Shared => Self::Shared,
+            NoJoin::Unknown => Self::Unknown,
         }
     }
 }
@@ -293,6 +372,7 @@ impl<O: Outside> Manager<O> {
             kept: false,
             removing_since: None,
             removing_by: None,
+            renaming_to: None,
             pinned: false,
             settled_at: None,
             snoozed_until: None,
@@ -448,6 +528,8 @@ impl<O: Outside> Manager<O> {
         };
         let id = id_for(workspace.as_ref().unwrap_or(&no_workspace()));
         let mut record = forked.record(&input, id.clone(), self.host().now_ms(), workspace)?;
+        // The parent's branch is getting that name, not the copy's.
+        record.renaming_to = None;
         if input.r#as == ForkKind::Fork {
             let all = self.list().standings().into_iter().map(|row| row.summary);
             let taken: Vec<String> = all.map(|row| row.title).collect();
@@ -532,9 +614,16 @@ impl<O: Outside> Manager<O> {
         self.they_leave(&users).await
     }
 
-    /// Frees a session's worktree. Its branch holds the work, and `resume` brings the folder
-    /// back. Other ignored files than the user was `told` of refuse it.
-    pub(crate) async fn keep(&self, id: &str, squash: bool, told: Option<Told>) -> AppResult<()> {
+    /// Frees a session's worktree, once its branch is as the user wants it. That holds the work,
+    /// and `resume` brings the folder back. Other ignored files than the user was `told` of refuse
+    /// it.
+    pub(crate) async fn keep_as(
+        &self,
+        id: &str,
+        how: BranchWish,
+        told: Option<Told>,
+    ) -> AppResult<BranchDone> {
+        let wish = Wish::of(how)?;
         let _moving = self.begin_move().await?;
         let away = self.put_away(id).await?;
         let summary = away.row();
@@ -552,87 +641,107 @@ impl<O: Outside> Manager<O> {
         holds_something(&summary.workspace.path)?;
         self.others_leave(summary).await?;
         let handle = self.handle(id).await?;
-        let lent = handle.lend(true).await?;
+        let mut lent = handle.lend(true).await?;
         let was_adrift = rest::is_adrift(&summary.workspace.path);
-        let result = match self.nobody_came(summary).await {
-            Ok(()) => {
-                self.free_worktree(&handle, &lent, squash, told.as_ref())
-                    .await
-            }
+        let may_go = match self.find_its_branch(&handle, &mut lent).await {
+            Ok(()) => self.nobody_came(summary).await,
             refused => refused,
+        };
+        let result = match may_go {
+            Ok(()) => {
+                let freeing = self.free_worktree(&handle, &mut lent, &wish, told.as_ref());
+                Box::pin(freeing).await
+            }
+            Err(refused) => Err(refused),
         };
         let patch = SessionPatch {
             kept: result.is_ok().then_some(true),
             ..self.way_out(&lent.record, was_adrift, &result).await
         };
-        self.give_back(&handle, id, patch).await?;
-        if result.is_ok() && lent.record.imported_from.is_some() {
+        let given_back = self.give_back(&handle, id, patch).await;
+        let done = came_to(result, given_back)?;
+        if lent.record.imported_from.is_some() {
             self.host().kept_an_import(id).await;
         }
-        result
+        Ok(done)
     }
 
     async fn free_worktree(
         &self,
         handle: &Handle,
-        lent: &Lent,
-        squash: bool,
+        lent: &mut Lent,
+        wish: &Wish,
         told: Option<&Told>,
-    ) -> AppResult<()> {
-        let mut are_one = false;
-        let freeing = self.squash_and_free(handle, lent, squash, told, &mut are_one);
-        let freed = Box::pin(freeing).await;
-        freed.map_err(|error| match are_one {
-            true => with_one_commit(error),
-            false => error,
-        })
+    ) -> AppResult<BranchDone> {
+        let mut changed = Changed::default();
+        let freed = async {
+            let preparing = self.prepare(handle, lent, wish, &mut changed);
+            let is_a_rest = Box::pin(preparing).await?;
+            // Read while a failure still leaves the session as it is.
+            let head = self.has_branch(&lent.record).await?;
+            self.free(handle, &lent.record, is_a_rest, told).await?;
+            Ok(head)
+        };
+        let freed = freed.await;
+        changed.done(freed, &lent.record)
     }
 
-    /// `are_one` = the session's commits became one, which stays so whatever fails after it.
-    async fn squash_and_free(
+    /// Everything of a Keep that comes before the folder goes, the looks that can refuse it ahead
+    /// of what changes the branch. Whether the folder is only the rest of one.
+    async fn prepare(
         &self,
         handle: &Handle,
-        lent: &Lent,
-        squash: bool,
-        told: Option<&Told>,
-        are_one: &mut bool,
-    ) -> AppResult<()> {
+        lent: &mut Lent,
+        wish: &Wish,
+        changed: &mut Changed,
+    ) -> AppResult<bool> {
         let record = &lent.record;
-        let Workspace {
-            path, branch, base, ..
-        } = &record.workspace;
+        let Workspace { path, branch, .. } = &record.workspace;
         self.has_branch(record).await?;
-        if self.is_a_rest(record, Act::Keep).await? {
-            return self.clear(handle, record, Act::Keep, told).await;
+        if at_of(record).folder.is_none() {
+            // Where it fails the commits stay with what the join noted, for the next try.
+            let _ = self.put_back_without_folder(handle, lent).await;
         }
-        if Path::new(path).is_dir() {
+        let is_a_rest = self.is_a_rest(record, Act::Keep).await?;
+        let has_folder = !is_a_rest && Path::new(path).is_dir();
+        let wants_one = wish.message.is_some();
+        if has_folder {
             if record.isolation == Isolation::Container {
                 // It has the folder mounted.
                 self.host().stop_test_container(path).await;
             }
             self.link(record).await?;
-            let state = self.host().state();
             not_half_way(path, branch).await?;
-            undo_cut_off_squash(state, path, branch, base, &lent.head).await?;
-            // The log knows no commit that the user made by hand, so git says whether there are
-            // any. Without a base nobody can.
-            let squashes = squash && !base.is_empty();
-            nothing_is_lost(path, branch, squashes).await?;
+            self.put_back(handle, lent, "keep it").await?;
+            nothing_is_lost(path, branch, wants_one).await?;
             // The removal looks too, but by then the commits are one.
             refuse_nested(&record.repo_path, path).await?;
-            if squashes {
-                let message = checkpoint::subject(&lent.first_prompt, "Agent session");
-                let made = self.host().squash(path, branch, base, &message).await?;
-                if made.is_some() {
-                    *are_one = true;
-                    // Before anything else can fail or end the app.
-                    let nothing = SessionPatch::default();
-                    self.note(handle, &record.id, nothing, made).await?;
-                }
-                // A hook the squash ran can have left something.
-                nothing_is_lost(path, branch, false).await?;
-            }
         }
+        let new = self.new_name(record, wish).await?;
+        self.join(handle, record, wish, &mut changed.are_one)
+            .await?;
+        if has_folder && wants_one {
+            // A hook the join ran can have left something.
+            nothing_is_lost(path, branch, false).await?;
+        }
+        if let Some(new) = new {
+            self.rename(handle, lent, new, changed).await?;
+        }
+        Ok(is_a_rest)
+    }
+
+    /// Takes the session's folder away.
+    async fn free(
+        &self,
+        handle: &Handle,
+        record: &SessionRecord,
+        is_a_rest: bool,
+        told: Option<&Told>,
+    ) -> AppResult<()> {
+        if is_a_rest {
+            return self.clear(handle, record, Act::Keep, told).await;
+        }
+        let Workspace { path, branch, .. } = &record.workspace;
         self.begins(handle, record, RemovingBy::Keep).await?;
         let (state, repo_path) = (self.host().state(), &record.repo_path);
         let git_may = AtomicBool::new(false);
@@ -664,7 +773,7 @@ impl<O: Outside> Manager<O> {
         };
         if !git_may.load(Ordering::Relaxed) {
             // Nothing was taken. Under the mark a file the user deleted would read as if it was.
-            self.note(handle, &record.id, unmarked(), None).await?;
+            self.note(handle, &record.id, unmarked()).await?;
             return Err(error);
         }
         // Git fails half way over a file that is held, and over some links on Windows.
@@ -681,9 +790,312 @@ impl<O: Outside> Manager<O> {
         Err(error)
     }
 
+    /// Names the session's branch and makes one of its commits while the session stays as it is,
+    /// whatever its agent left running. An empty wish commits what is left over and finds the
+    /// branch.
+    pub(crate) async fn branch(&self, id: &str, how: BranchWish) -> AppResult<BranchDone> {
+        let wish = Wish::of(how)?;
+        let _moving = self.begin_move().await?;
+        has_own_branch(&self.standing(id).await?.summary.workspace)?;
+        let handle = self.handle(id).await?;
+        let mut borrowed = handle.borrow(true).await?;
+        let changing = self.change_branch(&handle, &mut borrowed.lent, &wish);
+        let result = Box::pin(changing).await;
+        // So that a message sent right after the answer is taken. Where this fails `borrowed` ends
+        // it all the same.
+        let nothing = SessionPatch::default();
+        let _ = self.give_back(&handle, id, nothing).await;
+        result
+    }
+
+    async fn change_branch(
+        &self,
+        handle: &Handle,
+        lent: &mut Lent,
+        wish: &Wish,
+    ) -> AppResult<BranchDone> {
+        let mut changed = Changed::default();
+        let head = async {
+            self.find_its_branch(handle, lent).await?;
+            let record = &lent.record;
+            self.has_branch(record).await?;
+            match at_of(record).folder {
+                Some(folder) => {
+                    let (branch, retry) = (&record.workspace.branch, "try again");
+                    self.link(record).await?;
+                    let outcome = "its branch stays as it is";
+                    checkpoint::refuse_half_way(folder, branch, outcome, retry).await?;
+                    refuse_off_session_branch(folder, branch, retry).await?;
+                    self.put_back(handle, lent, retry).await?;
+                }
+                // As in `prepare`.
+                None => _ = self.put_back_without_folder(handle, lent).await,
+            }
+            let new = self.new_name(record, wish).await?;
+            self.join(handle, record, wish, &mut changed.are_one)
+                .await?;
+            if let Some(new) = new {
+                self.rename(handle, lent, new, &mut changed).await?;
+            }
+            self.has_branch(&lent.record).await
+        };
+        let head = head.await;
+        changed.done(head, &lent.record)
+    }
+
+    /// The name `wish` has for the session's branch, when it can be given: a branch that has a name
+    /// of the user's is theirs to rename.
+    async fn new_name(&self, record: &SessionRecord, wish: &Wish) -> AppResult<Option<String>> {
+        let (repo_path, old) = (&record.repo_path, &record.workspace.branch);
+        let Some(new) = wish.branch.as_ref().filter(|new| *new != old) else {
+            return Ok(None);
+        };
+        if own_branch(record).is_none() {
+            return Err(AppError::Command(format!(
+                "This session's branch already has a name, {old}. Rename it from the branch menu."
+            )));
+        }
+        let why = match name_in_the_way(repo_path, new, old).await? {
+            None => {
+                refuse_while_publishing(repo_path, old).await?;
+                refuse_if_branch_updating(self.host().state(), repo_path, old).await?;
+                return Ok(Some(new.clone()));
+            }
+            Some(InTheWay::Invalid) => return Err(no_branch_name(new)),
+            Some(InTheWay::Exists) => format!("A branch named {new} already exists."),
+            Some(InTheWay::Twin(why)) => why,
+            Some(InTheWay::Folder(other)) => {
+                format!("{new} can't be used while a branch named {other} exists.")
+            }
+        };
+        Err(refusal(AgentSessionRefusal::BranchName, &why))
+    }
+
+    /// Makes one commit of the session's own where `wish` has words for it. `are_one` = it did, and
+    /// that stays so whatever fails after it.
+    async fn join(
+        &self,
+        handle: &Handle,
+        record: &SessionRecord,
+        wish: &Wish,
+        are_one: &mut bool,
+    ) -> AppResult<()> {
+        let Some(message) = &wish.message else {
+            return Ok(());
+        };
+        let at = at_of(record);
+        let Some(folder) = at.folder else {
+            return Err(AppError::Command(
+                "This session's folder isn't there, so its commits stay as they are. Resume it first."
+                    .into(),
+            ));
+        };
+        let facts = join_facts(&at).await;
+        if let Some(why) = facts.why_not {
+            // Also the one that an earlier press made, and that a remote has by now.
+            let says_it = facts.all == 1
+                && is_staged(folder, &facts.tip).await?
+                && has_message(folder, &facts.tip, message).await?;
+            return match says_it {
+                true => Ok(()),
+                false => Err(why.refusal()),
+            };
+        }
+        let noted: Noted<'_> = Box::new(|made| {
+            *are_one = true;
+            Box::pin(self.note_head(handle, &record.id, made))
+        });
+        let host = self.host();
+        let joining = host.squash(folder, at.branch, &record.id, at.base, message, noted);
+        joining.await?;
+        Ok(())
+    }
+
+    /// Gives the session's branch the name `new`. The log hears of it before git does: only the
+    /// log can tell a rename that dies half way from a branch that is gone.
+    async fn rename(
+        &self,
+        handle: &Handle,
+        lent: &mut Lent,
+        new: String,
+        changed: &mut Changed,
+    ) -> AppResult<()> {
+        let record = &lent.record;
+        let (id, repo_path) = (record.id.clone(), record.repo_path.clone());
+        let old = record.workspace.branch.clone();
+        set_branch_session(&repo_path, &old, &id)
+            .await
+            .map_err(|e| {
+                AppError::Command(format!(
+                    "GitDesktop couldn't mark {old} as this session's branch, so it wasn't renamed. {e}"
+                ))
+            })?;
+        let begins = BranchNote {
+            renaming_to: Some(Some(new.clone())),
+            settles: true,
+            ..BranchNote::default()
+        };
+        self.note_branch(handle, &id, begins).await?;
+        let state = self.host().state();
+        match rename_session_branch(state, repo_path, &id, old.clone(), new.clone()).await {
+            Ok(renamed) => changed.warning = renamed.warning,
+            Err(e) => {
+                lent.record.renaming_to = Some(new.clone());
+                let looked = self.find_its_branch(handle, lent).await;
+                if looked.is_err() || lent.record.workspace.branch != new {
+                    return Err(e);
+                }
+                // What follows git's own part didn't run.
+                changed.warning = Some(local_prs_left_at(&old));
+                return Ok(());
+            }
+        }
+        let is_over = BranchNote {
+            branch: Some(new.clone()),
+            renaming_to: Some(None),
+            settles: true,
+            ..BranchNote::default()
+        };
+        self.note_branch(handle, &id, is_over).await?;
+        lent.record.workspace.branch = new;
+        Ok(())
+    }
+
+    /// The commits on the session's branch, as a command that changes it will find them. Changes
+    /// nothing there.
+    pub(crate) async fn commits(&self, id: &str) -> AppResult<SessionCommits> {
+        let session = self.with_branch(id).await?;
+        let record = &session.record;
+        let at = at_of(record);
+        let folder = at.folder.unwrap_or(at.repo_path);
+        let mut facts = join_facts(&at).await;
+        if let Ok(Some((tip, from))) = cut_off_squash(folder, id).await {
+            if facts.tip == from {
+                facts = join_facts_from(&at, Some(tip)).await;
+            }
+        }
+        let (is_one, is_only) = (facts.can_join && facts.count == 1, facts.all == 1);
+        let mut words = None;
+        if is_one || is_only {
+            let message = message_of(folder, &facts.tip).await.ok().flatten();
+            words = message.map(|message| {
+                let (title, description) = split_message(&message);
+                CommitWords { title, description }
+            });
+        }
+        Ok(SessionCommits {
+            branch: at.branch.to_string(),
+            count: facts.count,
+            can_join: facts.can_join,
+            why_not: facts.why_not.map(WhyNot::from),
+            words: words.clone().filter(|_| is_one),
+            all: facts.all,
+            only: words.filter(|_| is_only),
+            subject: checkpoint::subject(&first_prompt(&session.turns), "Agent session"),
+            tip: facts.tip,
+            from: facts.from,
+        })
+    }
+
+    /// The name of the session's branch now, wherever it was renamed.
+    pub(crate) async fn find_branch(&self, id: &str) -> AppResult<String> {
+        Ok(self.with_branch(id).await?.record.workspace.branch)
+    }
+
+    /// The session as its log has it, with the branch that is its own now. Another name is noted,
+    /// as far as the log can take it. A rename under way is for whoever holds the session.
+    async fn with_branch(&self, id: &str) -> AppResult<LoadedSession> {
+        has_own_branch(&self.standing(id).await?.summary.workspace)?;
+        let dir = self.dir(id);
+        let read = blocking(move || reread(&dir, 0)).await?;
+        let mut session = read.ok_or_else(unknown_session)?.session;
+        let record = &mut session.record;
+        let renaming_to = record.renaming_to.as_deref();
+        let found = find_session_branch(&at_of(record), renaming_to, Lookup::Read).await;
+        let Some(found) = found
+            .ok()
+            .filter(|one| one.branch != record.workspace.branch)
+        else {
+            return Ok(session);
+        };
+        let note = BranchNote {
+            branch: Some(found.branch.clone()),
+            ..BranchNote::default()
+        };
+        if let Ok(handle) = self.handle(id).await {
+            let _ = self.note_branch(&handle, id, note).await;
+        }
+        record.workspace.branch = found.branch;
+        Ok(session)
+    }
+
+    /// Gives `lent` the branch that is the session's own now, which its log knows from here on. Only
+    /// for a command that holds it. In doubt the branch stays the one on record; only beside a
+    /// rename of ours that can't be finished is that an error, since no branch may have that name.
+    async fn find_its_branch(&self, handle: &Handle, lent: &mut Lent) -> AppResult<()> {
+        let record = &mut lent.record;
+        if record.workspace.mode != WorkspaceMode::Worktree {
+            return Ok(());
+        }
+        let how = Lookup::Settle {
+            state: self.host().state(),
+            lock: FolderLock::Take,
+        };
+        let renaming_to = record.renaming_to.as_deref();
+        let found = match find_session_branch(&at_of(record), renaming_to, how).await {
+            Ok(found) => found,
+            Err(e) if renaming_to.is_some() => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        let note = BranchNote {
+            branch: Some(found.branch.clone()),
+            renaming_to: found.settled_renaming.then_some(None),
+            head: None,
+            settles: true,
+        };
+        // Where the log doesn't take it, the next look finds the same.
+        let _ = self.note_branch(handle, &record.id, note).await;
+        record.workspace.branch = found.branch;
+        if found.settled_renaming {
+            record.renaming_to = None;
+        }
+        Ok(())
+    }
+
+    /// Puts the session's branch back that a cut-off join left where it began, in its folder.
+    /// `retry`: see `refuse_off_session_branch`.
+    async fn put_back(&self, handle: &Handle, lent: &Lent, retry: &str) -> AppResult<()> {
+        let (record, state) = (&lent.record, self.host().state());
+        let Workspace { path, branch, .. } = &record.workspace;
+        let undone = undo_cut_off_squash(state, path, branch, &record.id, &lent.head, retry);
+        self.note_landed(handle, record, path, undone.await?).await
+    }
+
+    /// The same for a session without a folder.
+    async fn put_back_without_folder(&self, handle: &Handle, lent: &Lent) -> AppResult<()> {
+        let (record, state) = (&lent.record, self.host().state());
+        let at = at_of(record);
+        let undone = undo_cut_off_squash_without_folder(state, &at, &lent.head).await?;
+        self.note_landed(handle, record, at.repo_path, undone).await
+    }
+
+    async fn note_landed(
+        &self,
+        handle: &Handle,
+        record: &SessionRecord,
+        checkout: &str,
+        undone: CutOff,
+    ) -> AppResult<()> {
+        if let CutOff::Landed(made) = undone {
+            self.note_head(handle, &record.id, made.clone()).await?;
+            forget_cut_off_squash(checkout, &record.id, &made).await?;
+        }
+        Ok(())
+    }
+
     /// Without its branch a session's folder is all there is of its work, or nothing is left of
-    /// it: a discard that was cut off, or a repository that is another clone.
-    async fn has_branch(&self, record: &SessionRecord) -> AppResult<()> {
+    /// it: a discard that was cut off, or a repository that is another clone. The branch's tip.
+    async fn has_branch(&self, record: &SessionRecord) -> AppResult<String> {
         let repo_path = &record.repo_path;
         if !Path::new(repo_path).is_dir() {
             return Err(AppError::Command(format!(
@@ -691,12 +1103,15 @@ impl<O: Outside> Manager<O> {
             )));
         }
         let branch = exact_branch_tip(repo_path, &record.workspace.branch).await?;
-        let why = match has_files(&record.workspace.path) {
-            _ if branch.is_some() => return Ok(()),
-            true => "This session's branch is gone from this repository. Its folder still has files: copy what you need, then Discard.",
-            false => "This session's branch is gone from this repository, so there is nothing to keep. Discard removes what is left.",
-        };
-        Err(AppError::Command(why.into()))
+        if let Some(tip) = branch {
+            return Ok(tip);
+        }
+        let branch = &record.workspace.branch;
+        Err(AppError::Command(match has_files(&record.workspace.path) {
+            true => "This session's branch is gone from this repository. Its folder still has files: copy what you need, then Discard.".into(),
+            false if record.kept => format!("This session's branch {branch} is gone from this repository. Bring it back with Recover lost work, or delete the session."),
+            false => "This session's branch is gone from this repository, so there is nothing to keep. Discard removes what is left.".into(),
+        }))
     }
 
     /// Says in the log, down to the disk, that only a part of the folder may be there from now
@@ -712,7 +1127,7 @@ impl<O: Outside> Manager<O> {
             kept: record.kept.then_some(false),
             ..self.mark(by)
         };
-        self.note(handle, &record.id, patch, None).await
+        self.note(handle, &record.id, patch).await
     }
 
     fn mark(&self, by: RemovingBy) -> SessionPatch {
@@ -783,8 +1198,8 @@ impl<O: Outside> Manager<O> {
             Rest::Nothing => return Ok(true),
             Rest::Loose { edits } => (edits, Ok(())),
             Rest::Partly { edits } => {
-                let verb = act.verb();
-                let on = refuse_off_session_branch(folder.path, folder.branch, verb).await;
+                let retry = act.retry();
+                let on = refuse_off_session_branch(folder.path, folder.branch, retry).await;
                 let is_nobodys = edits.is_empty() && on.is_ok();
                 let by = record.removing_by;
                 let had_begun = record.removing_since.is_some() && by != Some(RemovingBy::HalfGone);
@@ -827,7 +1242,7 @@ impl<O: Outside> Manager<O> {
     }
 
     /// Deletes the rest of a session's folder, and makes git forget the worktree. What came into
-    /// it since the last look stays. `told`: see `keep`. A session without a mark gets one.
+    /// it since the last look stays. `told`: see `keep_as`. A session without a mark gets one.
     pub(super) async fn clear(
         &self,
         handle: &Handle,
@@ -842,7 +1257,7 @@ impl<O: Outside> Manager<O> {
             let rest = rest_of(folder).await?;
             let is_partly = matches!(rest, Rest::Partly { .. });
             if is_partly {
-                refuse_off_session_branch(folder.path, folder.branch, act.verb()).await?;
+                refuse_off_session_branch(folder.path, folder.branch, act.retry()).await?;
             }
             let is_free = match rest {
                 Rest::Nothing => true,
@@ -917,21 +1332,45 @@ impl<O: Outside> Manager<O> {
 
     /// Logs what this did to the session, also when its actor went meanwhile: the end of the app
     /// waits for this, but not with the actor.
-    async fn note(
+    async fn note(&self, handle: &Handle, id: &str, patch: SessionPatch) -> AppResult<()> {
+        let result = handle.note(patch.clone()).await;
+        self.unless_over(handle, id, result, patch).await
+    }
+
+    /// The same for what became of its branch.
+    pub(super) async fn note_branch(
         &self,
         handle: &Handle,
         id: &str,
-        patch: SessionPatch,
-        head: Option<String>,
+        note: BranchNote,
     ) -> AppResult<()> {
-        let result = handle.note(patch.clone(), head.clone()).await;
-        self.unless_over(handle, id, result, patch, head).await
+        let result = handle.note_branch(note.clone()).await;
+        if result.is_ok() || !handle.is_over() {
+            return result;
+        }
+        match self.actor_or_seat(id).await? {
+            Holder::Actor(next) => next.note_branch(note).await,
+            Holder::Seat(_seat) => {
+                let change = |session: &LoadedSession| Ok((actor::noted_branch(session, note), ()));
+                self.change_unheld(id, change).await
+            }
+        }
     }
 
-    /// The same, and ends what `Handle::lend` began.
+    /// The commit that took the place of all the session's own.
+    async fn note_head(&self, handle: &Handle, id: &str, head: String) -> AppResult<()> {
+        let note = BranchNote {
+            head: Some(head),
+            settles: true,
+            ..BranchNote::default()
+        };
+        self.note_branch(handle, id, note).await
+    }
+
+    /// Logs `patch` as `note` does, and ends what `Handle::lend` began.
     async fn give_back(&self, handle: &Handle, id: &str, patch: SessionPatch) -> AppResult<()> {
         let result = handle.give_back(patch.clone()).await;
-        self.unless_over(handle, id, result, patch, None).await
+        self.unless_over(handle, id, result, patch).await
     }
 
     async fn unless_over(
@@ -940,19 +1379,14 @@ impl<O: Outside> Manager<O> {
         id: &str,
         result: AppResult<()>,
         patch: SessionPatch,
-        head: Option<String>,
     ) -> AppResult<()> {
         if result.is_ok() || !handle.is_over() {
             return result;
         }
         match self.actor_or_seat(id).await? {
-            Holder::Actor(next) => next.note(patch, head).await,
+            Holder::Actor(next) => next.note(patch).await,
             Holder::Seat(_seat) => {
-                let change = |session: &LoadedSession| {
-                    let squashed = head.and_then(|head| actor::squashed_into(session, head));
-                    let events = squashed.into_iter().chain(patched(patch));
-                    Ok((events.collect(), ()))
-                };
+                let change = |_: &LoadedSession| Ok((patched(patch), ()));
                 self.change_unheld(id, change).await
             }
         }
@@ -981,14 +1415,17 @@ impl<O: Outside> Manager<O> {
         }
         let handle = self.handle(id).await?;
         // The row can be older than what another window or an earlier press did.
-        let record = handle.lend(false).await?.record;
+        let mut lent = handle.lend(false).await?;
+        let found = self.find_its_branch(&handle, &mut lent).await;
+        let record = &lent.record;
         let came = match &away {
+            _ if found.is_err() => found,
             Some(away) => self.nobody_came(away.row()).await,
             None => Ok(()),
         };
         let was_adrift = rest::is_adrift(path);
         let built = match came {
-            Ok(()) => self.rebuild(&handle, &record).await,
+            Ok(()) => self.rebuild(&handle, &lent).await,
             Err(refused) => Err(refused),
         };
         let patch = match &built {
@@ -997,7 +1434,7 @@ impl<O: Outside> Manager<O> {
                 ..unmarked()
             },
             Err(_) => {
-                let half_gone = self.left_half_gone(&record, was_adrift).await;
+                let half_gone = self.left_half_gone(record, was_adrift).await;
                 half_gone.unwrap_or_default()
             }
         };
@@ -1007,7 +1444,8 @@ impl<O: Outside> Manager<O> {
     }
 
     /// The answer: see `Host::new_worktree`.
-    async fn rebuild(&self, handle: &Handle, record: &SessionRecord) -> AppResult<Option<String>> {
+    async fn rebuild(&self, handle: &Handle, lent: &Lent) -> AppResult<Option<String>> {
+        let record = &lent.record;
         let (repo_path, workspace) = (&record.repo_path, &record.workspace);
         let (path, is_marked) = (&workspace.path, record.removing_since.is_some());
         let is_there = Path::new(path).is_dir() && !rest::is_adrift(path);
@@ -1015,17 +1453,24 @@ impl<O: Outside> Manager<O> {
             return Ok(None);
         }
         self.has_branch(record).await?;
-        if self.is_a_rest(record, Act::Resume).await? {
-            self.clear(handle, record, Act::Resume, None).await?;
-        } else if holds_something(path)? {
+        // Before the folder is built, which would be without the files of those commits.
+        self.put_back_without_folder(handle, lent).await?;
+        let is_a_rest = self.is_a_rest(record, Act::Resume).await?;
+        if !is_a_rest && holds_something(path)? {
             return match is_marked || is_a_worktree(repo_path, path).await? {
                 true => Ok(None),
                 false => Err(not_the_sessions(path)),
             };
         }
+        if let Some(open) = open_elsewhere(&at_of(record)).await? {
+            return Err(open_there(&workspace.branch, &open));
+        }
+        if is_a_rest {
+            self.clear(handle, record, Act::Resume, None).await?;
+        }
         self.begins(handle, record, RemovingBy::Resume).await?;
         let (host, branch) = (self.host(), &workspace.branch);
-        let built = host.rebuild_worktree(repo_path, path, branch, record.isolation);
+        let built = host.rebuild_worktree(repo_path, path, branch, &record.id, record.isolation);
         let built = built.await;
         if built.is_err() && !is_marked && holds_something(path).is_ok_and(|holds| !holds) {
             // Nothing came of it, so the session is what it was before.
@@ -1033,7 +1478,7 @@ impl<O: Outside> Manager<O> {
                 kept: record.kept.then_some(true),
                 ..unmarked()
             };
-            let _ = self.note(handle, &record.id, patch, None).await;
+            let _ = self.note(handle, &record.id, patch).await;
         }
         built
     }
@@ -1084,7 +1529,10 @@ impl<O: Outside> Manager<O> {
                 self.give_back(&handle, id, patch).await?;
                 return removed.map(Some);
             }
-            outcome = Some(removed?);
+            outcome = Some(DiscardOutcome {
+                branch_stayed: branch_that_stayed(record).await,
+                ..removed?
+            });
         }
         self.erase_all(&handle, record, sides).await?;
         Ok(outcome)
@@ -1151,7 +1599,7 @@ impl<O: Outside> Manager<O> {
                 last_look,
                 leaves_rest: false,
             };
-            let (state, branch) = (self.host().state(), Some(workspace.branch.clone()));
+            let (state, branch) = (self.host().state(), own_branch(record).map(String::from));
             remove_worktree_after(state, repo_path, path, branch, true, None, Some(answered))
         };
         let mut removed = remove().await;
@@ -1174,7 +1622,7 @@ impl<O: Outside> Manager<O> {
             removed = remove().await;
         }
         if is_anothers() {
-            let _ = self.note(handle, &record.id, unmarked(), None).await;
+            let _ = self.note(handle, &record.id, unmarked()).await;
             return Ok(self.leave_folder(record).await);
         }
         match (removed, linked) {
@@ -1217,7 +1665,7 @@ impl<O: Outside> Manager<O> {
             removing_by: Some(record.removing_by),
             ..SessionPatch::default()
         };
-        let _ = self.note(handle, &record.id, before, None).await;
+        let _ = self.note(handle, &record.id, before).await;
     }
 
     /// Refuses when more would go than the user was `told` of. Nothing was deleted then.
@@ -1240,13 +1688,14 @@ impl<O: Outside> Manager<O> {
     /// What is left to do for a session whose worktree isn't at its path any more.
     async fn leave_folder(&self, record: &SessionRecord) -> DiscardOutcome {
         let (repo_path, workspace) = (&record.repo_path, &record.workspace);
-        let branch_cleanup = match Path::new(repo_path).is_dir() {
-            true => delete_session_branch(self.host().state(), repo_path, &workspace.branch).await,
-            false => BranchCleanup::NotRequested,
+        let branch = own_branch(record).filter(|_| Path::new(repo_path).is_dir());
+        let branch_cleanup = match branch {
+            Some(branch) => delete_session_branch(self.host().state(), repo_path, branch).await,
+            None => BranchCleanup::NotRequested,
         };
         DiscardOutcome {
-            branch_cleanup,
             folder_stayed: Some(workspace.path.clone()),
+            ..branch_cleanup.into()
         }
     }
 
@@ -1347,6 +1796,9 @@ impl<O: Outside> Manager<O> {
         match late.await {
             Ok(late) => {
                 sides.extend(late);
+                let mut lent = lent;
+                // Nothing of a session that goes waits for a rename to be finished.
+                let _ = self.find_its_branch(&handle, &mut lent).await;
                 Ok((handle, lent, sides))
             }
             Err(e) => {
@@ -1366,7 +1818,24 @@ impl<O: Outside> Manager<O> {
         for conversation in record.conversations.values() {
             self.host().forget_conversation(record, conversation).await;
         }
-        if let Err(e) = checkpoint::delete_session_refs(&record.repo_path, id).await {
+        let repo_path = &record.repo_path;
+        let is_worktree = record.workspace.mode == WorkspaceMode::Worktree;
+        let mut is_undone = true;
+        if is_worktree {
+            // Nobody needs to hear of a join that landed any more.
+            let state = self.host().state();
+            let undone = undo_cut_off_squash_without_folder(state, &at_of(record), "").await;
+            is_undone = !matches!(undone, Err(_) | Ok(CutOff::Left));
+        }
+        // The branch of a kept one stays. Where a rename took it, and it couldn't be made again, its
+        // commits have only a hidden ref.
+        let is_found = !record.kept || record.renaming_to.is_none();
+        let branch = &record.workspace.branch;
+        let deleted = match is_undone && is_found {
+            true => checkpoint::delete_session_refs(repo_path, id).await,
+            false => checkpoint::delete_session_refs_but_a_join(repo_path, id, branch).await,
+        };
+        if let Err(e) = deleted {
             eprintln!(
                 "gitdesktop: a deleted agent session's snapshots stay in its repository: {e}"
             );
@@ -1375,8 +1844,10 @@ impl<O: Outside> Manager<O> {
         let dir = self.dir(id);
         let log = dir.clone();
         blocking(move || SessionLog::delete(&log)).await?;
-        if record.workspace.mode == WorkspaceMode::Worktree {
+        if is_worktree {
             actor::forget_folder(&record.workspace.path).await;
+            // A branch that stays belongs to no session any more.
+            let _ = clear_branch_session(repo_path, &record.workspace.branch, id).await;
         }
         self.list().remove(id);
         self.host().door().forget(id);
@@ -1388,10 +1859,11 @@ impl<O: Outside> Manager<O> {
     /// Whether Discard could lose anything. Any doubt is a yes.
     pub(crate) async fn has_work(&self, id: &str) -> AppResult<bool> {
         let before = self.standing(id).await?;
-        let workspace = before.summary.workspace.clone();
+        let mut workspace = before.summary.workspace.clone();
         if workspace.mode != WorkspaceMode::Worktree {
             return Ok(false);
         }
+        workspace.branch = branch_now(&before.summary).await;
         let known = |now: &Standing| {
             now.summary.kept
                 || !now.is_at_rest()
@@ -1486,7 +1958,7 @@ async fn not_half_way(path: &str, branch: &str) -> AppResult<()> {
 /// nobody wants and git's removal minds.
 async fn nothing_is_lost(path: &str, branch: &str, squashes: bool) -> AppResult<Vec<String>> {
     not_half_way(path, branch).await?;
-    refuse_off_session_branch(path, branch, Act::Keep.verb()).await?;
+    refuse_off_session_branch(path, branch, Act::Keep.retry()).await?;
     let left = checkpoint::uncommitted(path).await?;
     // Before the others: whoever is told to commit fails over these.
     if !left.unsavable.is_empty() {
@@ -1545,9 +2017,28 @@ fn ignored_left(mut names: Vec<String>, told: &Told) -> AppError {
     refusal(AgentSessionRefusal::IgnoredLeft, &why)
 }
 
-/// Said with whatever failed after the squash: trying again finds one commit. The page itself
-/// says it of `IgnoredLeft`, once the user was asked again.
-fn with_one_commit(error: AppError) -> AppError {
+/// What a Keep came to. Its last word in the log can fail once all is done, and doesn't hide what
+/// failed before it.
+pub(super) fn came_to(
+    result: AppResult<BranchDone>,
+    given_back: AppResult<()>,
+) -> AppResult<BranchDone> {
+    let done = result?;
+    match given_back {
+        Ok(()) => Ok(done),
+        Err(e) => Err(with_what_changed(e, done.joined, done.warning.as_deref())),
+    }
+}
+
+/// Said with whatever failed after the squash, `are_one`, or after a rename that left a `warning`:
+/// trying again finds both done and says neither. The page itself says it of `IgnoredLeft`, once
+/// the user was asked again.
+fn with_what_changed(error: AppError, are_one: bool, warning: Option<&str>) -> AppError {
+    let one = are_one.then_some("Its commits are one now.");
+    let changed: Vec<&str> = one.into_iter().chain(warning).collect();
+    if changed.is_empty() {
+        return error;
+    }
     let told = |why: &str| {
         let why = why.trim_end();
         let end = if why.ends_with(['.', '!', '?']) {
@@ -1555,7 +2046,7 @@ fn with_one_commit(error: AppError) -> AppError {
         } else {
             "."
         };
-        format!("{why}{end} Its commits are one now.")
+        format!("{why}{end} {}", changed.join(" "))
     };
     match error {
         AppError::AgentSession {
@@ -1622,6 +2113,82 @@ fn with_files(
         why += &format!("\nGitDesktop couldn't put the missing files back: {failed}");
     }
     AppError::Command(why)
+}
+
+fn has_own_branch(workspace: &Workspace) -> AppResult<()> {
+    match workspace.mode {
+        WorkspaceMode::Worktree => Ok(()),
+        _ => Err(invalid(
+            "Only a session with a worktree of its own has a branch.",
+        )),
+    }
+}
+
+/// Where a session's branch and folder are, as its record says.
+fn at_of(record: &SessionRecord) -> SessionAt<'_> {
+    let is_away = record.kept || record.removing_since.is_some();
+    at(&record.id, &record.repo_path, &record.workspace, is_away)
+}
+
+fn at<'a>(
+    session: &'a str,
+    repo_path: &'a str,
+    workspace: &'a Workspace,
+    is_away: bool,
+) -> SessionAt<'a> {
+    let path = workspace.path.as_str();
+    let is_whole = !is_away && Path::new(path).is_dir() && !rest::is_adrift(path);
+    SessionAt {
+        repo_path,
+        path,
+        folder: is_whole.then_some(path),
+        branch: &workspace.branch,
+        base: &workspace.base,
+        session,
+    }
+}
+
+/// The branch a session is on now, by a look that changes nothing. In doubt the one on record.
+pub(super) async fn branch_now(summary: &SessionSummary) -> String {
+    let is_away = summary.kept || summary.removing_since.is_some();
+    let at = at(&summary.id, &summary.repo_path, &summary.workspace, is_away);
+    let found = find_session_branch(&at, None, Lookup::Read).await;
+    found.map_or_else(|_| at.branch.to_string(), |found| found.branch)
+}
+
+/// The session's branch while it has the name GitDesktop gave it. Under any other the branch is the
+/// user's, and nothing here deletes it.
+fn own_branch(record: &SessionRecord) -> Option<&str> {
+    let branch = record.workspace.branch.as_str();
+    let ours = names_of_ours(&record.id, &record.workspace.path);
+    let is_ours = ours.iter().any(|name| name.as_deref() == Some(branch));
+    is_ours.then_some(branch)
+}
+
+/// The branch that a Discard left because it is the user's.
+async fn branch_that_stayed(record: &SessionRecord) -> Option<String> {
+    if own_branch(record).is_some() {
+        return None;
+    }
+    let branch = &record.workspace.branch;
+    let tip = exact_branch_tip(&record.repo_path, branch).await;
+    matches!(tip, Ok(Some(_))).then(|| branch.clone())
+}
+
+/// Git opens a branch in one folder at a time.
+fn open_there(branch: &str, open: &OpenElsewhere) -> AppError {
+    let place = match open.is_main {
+        true => "this repository's folder",
+        false => &open.path,
+    };
+    AppError::Command(match open.is_busy {
+        true => format!(
+            "{branch} is part of a rebase or bisect in {place}. Finish or cancel that, then resume."
+        ),
+        false => format!(
+            "{branch} is open in {place}. Switch that folder to another branch, then resume."
+        ),
+    })
 }
 
 fn folder_of(record: &SessionRecord) -> Folder<'_> {

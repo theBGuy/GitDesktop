@@ -363,6 +363,7 @@ export function MessageBox({
         {...mention.textareaProps}
         ref={inputRef}
         data-agent-composer-input=""
+        data-create-pr-return={tall || aside || readOnly ? undefined : ""}
         aria-label={label}
         aria-describedby={
           [describedBy, notice ? noticeId : null].filter(Boolean).join(" ") ||

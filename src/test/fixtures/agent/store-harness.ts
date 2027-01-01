@@ -5,6 +5,7 @@
 import { vi } from "vitest";
 import type {
   PageEvent,
+  SessionCommits,
   Snapshot,
   SummaryEvent,
 } from "@/features/agent/contract";
@@ -72,6 +73,31 @@ holder.agentFake ??= {
 };
 export const fake: Fake = holder.agentFake;
 
+/** What git answers about every session's commits, one that can become one commit unless `change`
+ *  says otherwise; null = it can't say. Set it after `fake.answers`. */
+export function commitsAre(change: Partial<SessionCommits> | null) {
+  const words = { title: "Work", description: "" };
+  const commits: SessionCommits = {
+    branch: "gd/session/a",
+    tip: "c".repeat(40),
+    from: "a".repeat(40),
+    count: 1,
+    canJoin: true,
+    whyNot: null,
+    words,
+    all: 1,
+    only: words,
+    subject: "Work",
+    ...change,
+  };
+  Object.defineProperty(fake.answers, "sessionCommits", {
+    configurable: true,
+    enumerable: true,
+    get: () =>
+      change === null ? Promise.reject(new Error("no answer")) : commits,
+  });
+}
+
 /** Lets every promise that can go on do so. */
 export async function settle() {
   for (let i = 0; i < 20; i++) await Promise.resolve();
@@ -119,7 +145,10 @@ const COMMANDS = [
   "startEditingSession",
   "rewindSession",
   "forkSession",
-  "keepSession",
+  "keepSessionAs",
+  "setSessionBranch",
+  "sessionCommits",
+  "findSessionBranch",
   "discardSession",
   "resumeSession",
   "removeSession",

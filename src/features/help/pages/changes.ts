@@ -376,7 +376,7 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   commit lands. It's also off at first and remembered per repository. It only updates a
   branch that's already on the remote: it never publishes one and never force pushes. It
   doesn't push after an amend, on a detached HEAD, or while the branch isn't published,
-  is marked **Keep local**{{ai}}, belongs to an agent session{{/ai}} or has commits to
+  is marked **Keep local**{{ai}}, is an agent session's hidden one{{/ai}} or has commits to
   pull first. It also holds back when a plain **Push** wouldn't go to the branch yours
   tracks. Whatever the reason, the option's label gives it in parentheses. Switching to
   another repository while the commit's hooks still run doesn't stop the push. If a push

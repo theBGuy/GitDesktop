@@ -80,7 +80,7 @@ export interface EndPrompt {
   confirmLabel: string;
 }
 
-const NO_WAY_BACK = "This can't be undone.";
+export const NO_WAY_BACK = "This can't be undone.";
 
 /** How many side chats sessions have, and how often their agents asked another one. */
 export interface Beside {
@@ -118,12 +118,15 @@ export interface SetAside {
 }
 const NOTHING_ASIDE: SetAside = { folders: [], isUnsure: false };
 
-/** Said in a prompt about sessions that take these along; "" when there is nothing. */
+/** Said in a prompt about sessions that take these along; "" when there is nothing. "Other" =
+ *  a single one that the prompt isn't about in the first place. */
 export function setAsideGoes(
   { folders, isUnsure }: SetAside,
-  whose: "Its" | "Their",
+  whose: "Its" | "Other" | "Their",
 ): string {
-  const isOne = whose === "Its";
+  const isOne = whose !== "Their";
+  const agent = whose === "Other" ? "the other session's agent" : "the agent";
+  const folder = whose === "Other" ? "its folder" : "this session's folder";
   const at = `set aside at ${folders.join(" and ")}`;
   const goes = (() => {
     switch (folders.length) {
@@ -131,16 +134,16 @@ export function setAsideGoes(
         return "";
       case 1:
         return isOne
-          ? `The repository the agent made in its folder, ${at}, goes too.`
+          ? `The repository ${agent} made in its folder, ${at}, goes too.`
           : `The repository one of the agents made in its folder, ${at}, goes too.`;
       default:
         return isOne
-          ? `The repositories the agent made in its folder, ${at}, go too.`
+          ? `The repositories ${agent} made in its folder, ${at}, go too.`
           : `The repositories the agents made in their folders, ${at}, go too.`;
     }
   })();
   const unsure = isOne
-    ? "GitDesktop couldn't check whether the agent left a repository of its own in this session's folder."
+    ? `GitDesktop couldn't check whether ${agent} left a repository of its own in ${folder}.`
     : "GitDesktop couldn't check whether the agents left repositories of their own in these sessions' folders.";
   return [goes, isUnsure && unsure].filter(Boolean).join(" ");
 }
@@ -183,7 +186,8 @@ function ignoredGoes(ignored: Ignored): string {
   return `Git ignores ${namesOf(ignored)}, which ${isOneOnly(ignored) ? "goes" : "go"} too.`;
 }
 
-const inWords = (...sentences: string[]) => sentences.filter(Boolean).join(" ");
+export const inWords = (...sentences: string[]) =>
+  sentences.filter(Boolean).join(" ");
 
 const endBody = (
   what: string,
@@ -218,69 +222,22 @@ export const KEEP_REFUSED = {
     `This session's folder is on ${on === null ? "no branch" : `the branch ${on}`}, not on ${branch}. Switch it back, then keep it.`,
 };
 
-/** For a Keep that deletes something no commit has, or might. `name` = the session, when it
- *  can't be seen beside the prompt. */
-export function keepPrompt(ignored: Ignored, name?: string): EndPrompt {
-  const confirmLabel = "Keep and delete";
-  if (ignored.isUnsure)
-    return {
-      title: name
-        ? `Keep ${name}, and delete its folder?`
-        : "Keep, and delete this session's folder?",
-      body: inWords(
-        UNSURE_IGNORED,
-        "They are in no commit, so any in there go with the folder.",
-        NO_WAY_BACK,
-      ),
-      confirmLabel,
-    };
+/** What a question about a Keep that comes back begins with, where other files are there. */
+export const IGNORED_CHANGED =
+  "Files that Git ignores changed after you were asked, so nothing was deleted yet.";
+
+/** What a Keep deletes that no commit has, or might; "" when there is nothing. `isNews` = the
+ *  files changed after the user was asked. */
+export function keepLoss(ignored: Ignored, isNews = false): string {
   const isOne = isOneOnly(ignored);
-  const isFile = isOne && !ignored.names[0].endsWith("/");
-  return {
-    title: `Keep ${name ?? "the session"} and delete ${isFile ? "this file" : "these files"}?`,
-    body: inWords(
-      `Git ignores ${namesOf(ignored)}, so no commit has ${isOne ? "it, and it goes" : "them, and they go"} with this session's folder.`,
-      NO_WAY_BACK,
-    ),
-    confirmLabel,
-  };
+  const goes = (() => {
+    if (ignored.isUnsure)
+      return `${UNSURE_IGNORED} They are in no commit, so any in there go with the folder.`;
+    if (ignored.names.length === 0) return "";
+    return `Git ignores ${namesOf(ignored)}, so no commit has ${isOne ? "it, and it goes" : "them, and they go"} with this session's folder.`;
+  })();
+  return goes && inWords(isNews ? IGNORED_CHANGED : "", goes, NO_WAY_BACK);
 }
-
-/** For a Keep that discards the other sessions on the task. `ignored` is of all their
- *  worktrees and of the kept one's, `commits` = how many of its own become one, `name` as in
- *  `keepPrompt`. */
-export function keepOverPrompt(
-  others: number,
-  beside: Beside,
-  aside: SetAside,
-  ignored: Ignored,
-  commits = 0,
-  name = "this one",
-): EndPrompt {
-  const isNamed = ignored.names.length > 0;
-  return {
-    title: `Keep ${name} and discard ${others} other${others === 1 ? "" : "s"}?`,
-    body: inWords(
-      commits > 1 ? `Its ${commits} commits become one.` : "",
-      "Deletes the worktree, branch and conversation of the other sessions on this task, throwing away their work.",
-      besideGoes(beside, "Their"),
-      setAsideGoes(aside, "Their"),
-      isNamed
-        ? `This also deletes files Git ignores, which are in no commit: ${namesOf(ignored)}.`
-        : "",
-      ignored.isUnsure
-        ? "GitDesktop couldn't check all of the folders for files Git ignores. They are in no commit, so any in there go too."
-        : "",
-      "A session that still works stays.",
-      NO_WAY_BACK,
-    ),
-    confirmLabel: "Keep and discard",
-  };
-}
-
-/** Said when the commits became one before a question that ended the Keep. */
-export const ONLY_SQUASHED =
-  "The session wasn't kept, but its commits are one now.";
 
 /** For one that can't be seen beside the prompt. */
 export const namedDiscard = (
@@ -302,13 +259,8 @@ export const changedDiscard = (
   body: `${hasFolder ? "This session or its folder" : "This"} changed after you were asked, so nothing was deleted yet. ${prompt.body}`,
 });
 
-/** The same for a Keep, where other ignored files are there. */
-export const changedKeep = (prompt: EndPrompt): EndPrompt => ({
-  ...prompt,
-  body: `Files that Git ignores changed after you were asked, so nothing was deleted yet. ${prompt.body}`,
-});
-
-/** Said after such a Keep, about those that weren't any more what the prompt counted. */
+/** Said after a Keep that discards others, about those that weren't any more what the dialog
+ *  counted. */
 export const othersStayed = (count: number) =>
   count === 1
     ? "1 other session stayed, because it or its folder changed after you were asked."
@@ -340,12 +292,14 @@ export function discardPrompt(
   beside = NOTHING_BESIDE,
   aside = NOTHING_ASIDE,
   ignored = NOTHING_IGNORED,
+  /** Said of the worktree in place of what the mode says. */
+  what?: string,
 ): EndPrompt {
   const hasIgnored = ignored.isUnsure || ignored.names.length > 0;
   return {
     title: "Discard this session?",
     body: endBody(
-      DISCARD_BODY[mode](hasWork, hasIgnored),
+      what ?? DISCARD_BODY[mode](hasWork, hasIgnored),
       beside,
       aside,
       ignored,
@@ -399,13 +353,21 @@ const KEPT_BRANCH: Partial<Record<BranchCleanup, (branch: string) => string>> =
     sparedUnreadable: (branch) => `Its branch ${branch} was kept.`,
   };
 
-/** Said after a discard that left the branch or the folder behind; "" when neither. */
+/** Said after a discard that left the branch or the folder behind; "" when neither. `saidStays`
+ *  = the branch that the question already said stays. */
 export function discardNote(
-  { branchCleanup, folderStayed }: DiscardOutcome,
+  { branchCleanup, folderStayed, branchStayed }: DiscardOutcome,
   branch: string,
+  saidStays: string | null = null,
 ): string {
+  const ofBranch = () => {
+    if (branchStayed === null) return KEPT_BRANCH[branchCleanup]?.(branch);
+    return branchStayed === saidStays
+      ? undefined
+      : KEPT_BRANCH.sparedUnreadable?.(branchStayed);
+  };
   const left = inWords(
-    KEPT_BRANCH[branchCleanup]?.(branch) ?? "",
+    ofBranch() ?? "",
     folderStayed === null
       ? ""
       : `The folder at ${folderStayed} isn't this session's worktree any more, so it stays.`,

@@ -135,6 +135,7 @@ const CLEARABLE: Record<Clearable, true> = {
   groupId: true,
   removingSince: true,
   removingBy: true,
+  renamingTo: true,
   settledAt: true,
   snoozedUntil: true,
   goal: true,

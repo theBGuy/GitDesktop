@@ -28,6 +28,7 @@ import {
   stopGoal,
   useGoingOut,
 } from "@/features/agent/store/actions";
+import { useBranchRow } from "@/features/agent/store/branch-row";
 import { hasContent } from "@/features/agent/store/drafts";
 import { editUnsent, setTextAside } from "@/features/agent/store/index";
 import { isSideChat, useSideChats } from "@/features/agent/store/side";
@@ -245,6 +246,11 @@ export function SessionComposer({
     answered,
   };
   const view = composerState(input);
+  const isBranchGone = useBranchRow(
+    repoPath,
+    record ?? summary,
+    view.name === "kept",
+  ).isGone;
   /** Said before a message that would leave it behind. */
   const unadded = editing.id === null ? unaddedText(draft.unfinished) : null;
   useEffect(() => {
@@ -597,7 +603,9 @@ export function SessionComposer({
             </DisabledReasonButton>
           }
         >
-          {SESSION_STRIP.kept((record ?? summary)?.workspace.branch ?? "")}
+          {SESSION_STRIP[isBranchGone ? "keptWithoutBranch" : "kept"](
+            (record ?? summary)?.workspace.branch ?? "",
+          )}
         </Strip>
       ) : null}
       {view.name === "cutOff" && cutOff !== null && summary ? (

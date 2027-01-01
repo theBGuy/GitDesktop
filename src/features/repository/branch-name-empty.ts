@@ -68,9 +68,10 @@ export const UNREADABLE_NOTE =
 
 /**
  * The toast for a branch-name run with nothing left to name the branch after.
- * `fallbackBase` is the default branch the committed work was diffed against,
- * null when there was none; `committed` is zero then. The working tree side is
- * zero when it wasn't read (`useWorkingTree: false`).
+ * `fallbackBase` names what the committed work was diffed against (the default
+ * branch, or the caller's own base), null when there was none; `committed` is
+ * zero then. The working tree side is zero when it wasn't read
+ * (`useWorkingTree: false`).
  */
 export function branchNameEmptyMessage(input: {
   tree: SideHidden;

@@ -24,6 +24,7 @@ use crate::git::{
     autostash, branches, commit, conflict, ops, pr_checkout, pull_guard, remote, submodule,
     update_marker, worktree,
 };
+use crate::live::checkpoint::Logged;
 use crate::state::AppState;
 
 /// How a junction stands in the way of what git writes.
@@ -2050,7 +2051,8 @@ async fn commit_by(b: &Bench, way: &str) -> AppResult<()> {
 
 /// Ends a turn of an agent session whose folder is the open checkout.
 async fn turn_in(b: &Bench, head: &str) -> crate::live::checkpoint::Taken {
-    crate::live::checkpoint::commit_worktree(&b.state, &b.repo, "main", head, "turn").await
+    let of = Logged::plain(&b.repo, "main", "s1", head);
+    crate::live::checkpoint::commit_worktree(&b.state, &of, head, "turn").await
 }
 
 #[tokio::test]
@@ -2121,7 +2123,9 @@ async fn a_commit_without_a_stash_to_bring_back_runs_no_git_more() {
         "amend: rev-parse rev-parse rev-parse commit rev-parse",
         "pinned amend: rev-parse rev-parse rev-parse rev-parse commit rev-parse log log rev-parse",
         "dates: rev-parse rev-parse rev-parse rev-parse ls-files rev-parse -c rev-parse",
-        "turn: rev-parse rev-parse rev-parse symbolic-ref -c -c -c rev-parse -c rev-parse diff",
+        // It finds the session's branch first, and looks for a join that was cut off.
+        "turn: rev-parse rev-parse rev-parse for-each-ref config symbolic-ref symbolic-ref \
+         for-each-ref symbolic-ref -c -c -c rev-parse -c rev-parse diff",
     ];
     assert_eq!(runs, expected);
 }
@@ -4583,8 +4587,9 @@ async fn session(b: &Bench) -> (String, String) {
 }
 
 async fn go_back(b: &Bench, wt: &str, to: &str) -> AppResult<()> {
-    let answer =
-        crate::live::checkpoint::restore_worktree(&b.state, wt, SESSION_BRANCH, "s1", 1, to).await;
+    let of = Logged::plain(wt, SESSION_BRANCH, "s1", to);
+    let answer = crate::live::checkpoint::restore_worktree(&b.state, &of, 1, to).await;
+    let answer = answer.map(|_| ());
     b.assert_untouched(&answer);
     answer
 }
@@ -4741,7 +4746,7 @@ async fn going_back_that_cant_move_the_branch_puts_the_junction_back() {
         lock
     };
     let mend = |_: &str, lock: PathBuf| std::fs::remove_file(lock).unwrap();
-    let error = fail_to_go_back(&["update-ref", "HEAD"], lock, mend).await;
+    let error = fail_to_go_back(&["update-ref", "--stdin"], lock, mend).await;
     assert!(matches!(error, AppError::Git { .. }), "{error:?}");
 }
 

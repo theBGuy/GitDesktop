@@ -11,7 +11,8 @@ import { emitNotification } from "./emit";
  * Whether a create failed at pushing its head branch: every create route
  * returns the push's own git error unwrapped and any later failure under a
  * forge kind. A git-kind read before the push (the remote's URL, a config
- * read) lands here too; nothing was pushed then either.
+ * read) lands here too; nothing was pushed then either. A push refusal with a
+ * kind of its own doesn't: its message says by itself what wasn't pushed.
  */
 export function createFailedAtPush(error: unknown): boolean {
   return isAppError(error) && error.kind === "git";

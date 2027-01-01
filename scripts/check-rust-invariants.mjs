@@ -579,12 +579,6 @@ const BARE_REV_ALLOWLIST = [
       "`base` is the stash's own `<spec>^1` parent, never a branch name",
   },
   {
-    file: "git/worktree.rs",
-    fn: "worktree_squash",
-    rationale:
-      "`base` is the agent session's base commit sha (the worktree's `rev-parse HEAD` at creation)",
-  },
-  {
     file: "git/ops.rs",
     fn: "rewrite_commits_with_timeouts",
     rationale:

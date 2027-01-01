@@ -51,6 +51,9 @@ const NAMESPACE_BANNED = [
 
 /** Hook calls per dialog file. */
 const DIALOG_ADOPTERS = {
+  "src/features/agent/dialogs/KeepDialog.tsx": 1,
+  "src/features/agent/dialogs/NameDialog.tsx": 1,
+  "src/features/agent/dialogs/PushDialog.tsx": 1,
   "src/features/conversations/EditTitleBodyDialog.tsx": 1,
   "src/features/discussions/CreateDiscussionDialog.tsx": 1,
   "src/features/history/RewriteDialogs.tsx": 1,

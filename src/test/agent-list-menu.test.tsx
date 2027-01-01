@@ -10,6 +10,7 @@ import type { UserEvent } from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionSummary } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
+import { useAgentDialogs } from "@/features/agent/store/dialogs";
 import { useGoneFolders } from "@/features/agent/store/folders";
 import {
   drawList,
@@ -22,7 +23,7 @@ import {
   searchField,
   upsert,
 } from "./fixtures/agent/list-harness";
-import { callsOf, fake } from "./fixtures/agent/store-harness";
+import { callsOf, commitsAre, fake } from "./fixtures/agent/store-harness";
 import {
   asking,
   DAY,
@@ -39,12 +40,6 @@ vi.mock(
   "@/features/agent/api",
   async () => (await import("./fixtures/agent/store-harness")).fakeApi,
 );
-const git = vi.hoisted(() => ({ count: vi.fn(), files: vi.fn() }));
-vi.mock("@/lib/git/api", async (original) => ({
-  ...(await original<typeof import("@/lib/git/api")>()),
-  gitBranchAheadCount: git.count,
-  gitRangeFiles: git.files,
-}));
 vi.mock("@/features/agent/agentNumber", () => {
   const state = { numbers: {}, ensure: () => undefined };
   return {
@@ -75,9 +70,13 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
 }));
 
 beforeEach(async () => {
-  git.count.mockResolvedValue(0);
-  git.files.mockResolvedValue([{ path: "a" }]);
   await resetList();
+  commitsAre({ all: 0, count: 0, canJoin: false, whyNot: "nothing" });
+  useAgentDialogs.setState((s) => ({
+    dialog: null,
+    isSubmitting: false,
+    closes: s.closes + 1,
+  }));
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -141,7 +140,7 @@ describe("what the menu offers", () => {
       [summary("a")],
       [
         "Open",
-        "Keep",
+        "Keep…",
         "Pin",
         "Snooze",
         "Move to Earlier",
@@ -155,7 +154,7 @@ describe("what the menu offers", () => {
       [
         "Open",
         "Stop",
-        "held: Keep (still working)",
+        "held: Keep… (still working)",
         "Unpin",
         "Snooze",
         "Mark as read",
@@ -167,7 +166,7 @@ describe("what the menu offers", () => {
       [working("a", { phase: "stopping" })],
       [
         "Open",
-        "held: Keep (still working)",
+        "held: Keep… (still working)",
         "Pin",
         "Snooze",
         "Mark as unread",
@@ -179,7 +178,7 @@ describe("what the menu offers", () => {
       [summary("a", { background: true })],
       [
         "Open",
-        "held: Keep (something it started is still running)",
+        "held: Keep… (something it started is still running)",
         "Pin",
         "Snooze",
         "Move to Earlier",
@@ -192,7 +191,7 @@ describe("what the menu offers", () => {
       [summary("a"), side({ phase: "running" })],
       [
         "Open",
-        "held: Keep (a side chat is still working)",
+        "held: Keep… (a side chat is still working)",
         "Pin",
         "Snooze",
         "Move to Earlier",
@@ -210,7 +209,7 @@ describe("what the menu offers", () => {
       [summary("a", CUT), side({ heldElsewhere: true })],
       [
         "Open",
-        "held: Keep (a side chat is in use in another window)",
+        "held: Keep… (a side chat is in use in another window)",
         "Resume",
         "Pin",
         "Snooze",
@@ -251,7 +250,7 @@ describe("what the menu offers", () => {
       [summary("a", { changes: undefined })],
       [
         "Open",
-        "held: Keep (no changes yet)",
+        "held: Keep… (no changes yet)",
         "Pin",
         "Snooze",
         "Move to Earlier",
@@ -262,14 +261,14 @@ describe("what the menu offers", () => {
     [
       "snoozed",
       [summary("a", { snoozedUntil: NOW + HOUR })],
-      ["Open", "Keep", "Pin", "Stop snoozing", "Mark as unread", "Discard…"],
+      ["Open", "Keep…", "Pin", "Stop snoozing", "Mark as unread", "Discard…"],
     ],
     [
       "settled",
       [summary("a", { settledAt: NOW })],
       [
         "Open",
-        "Keep",
+        "Keep…",
         "Pin",
         "Snooze",
         "Move out of Earlier",
@@ -288,7 +287,7 @@ describe("what the menu offers", () => {
       ],
       [
         "Open",
-        "held: Keep (no changes yet)",
+        "held: Keep… (no changes yet)",
         "Pin",
         "Snooze",
         "Mark as unread",
@@ -315,7 +314,7 @@ describe("what the menu offers", () => {
       [summary("a", { ...CUT, changes: undefined })],
       [
         "Open",
-        "Keep",
+        "Keep…",
         "Resume",
         "Pin",
         "Snooze",
@@ -329,7 +328,7 @@ describe("what the menu offers", () => {
       [summary("a", CUT), side({ phase: "running" })],
       [
         "Open",
-        "held: Keep (a side chat is still working)",
+        "held: Keep… (a side chat is still working)",
         "Resume",
         "Pin",
         "Snooze",
@@ -344,7 +343,7 @@ describe("what the menu offers", () => {
       [
         "Open",
         `held: Stop ${ELSEWHERE}`,
-        `held: Keep ${ELSEWHERE}`,
+        `held: Keep… ${ELSEWHERE}`,
         `held: Pin ${ELSEWHERE}`,
         `held: Snooze ${ELSEWHERE}`,
         `held: Mark as unread ${ELSEWHERE}`,
@@ -362,7 +361,7 @@ describe("what the menu offers", () => {
     await openMenu("a");
     expect(items()).toEqual(
       expect.arrayContaining([
-        "held: Keep (keeping)",
+        "held: Keep… (keeping)",
         "held: Resume (keeping)",
         "held: Discard… (keeping)",
       ]),
@@ -373,7 +372,7 @@ describe("what the menu offers", () => {
     await drawList([summary("a")]);
     act(() => useGoneFolders.setState({ paths: new Set(["C:/worktrees/a"]) }));
     await openMenu("a");
-    expect(items().slice(0, 3)).toEqual(["Open", "Keep", "Resume"]);
+    expect(items().slice(0, 3)).toEqual(["Open", "Keep…", "Resume"]);
     act(() => useGoneFolders.setState({ paths: new Set() }));
     await waitFor(() => expect(items()).not.toContain("Resume"));
   });
@@ -395,7 +394,7 @@ describe("what the menu offers", () => {
     await openMenu("a");
     expect(items()).toEqual([
       "Open",
-      "held: Keep (keeping)",
+      "held: Keep… (keeping)",
       "Pin",
       "Snooze",
       "Move to Earlier",
@@ -406,74 +405,61 @@ describe("what the menu offers", () => {
   });
 });
 
-describe("the ways to keep", () => {
-  const keeps = () => items().filter((one) => one.includes("Keep"));
+describe("Keep in the menu", () => {
+  const keeps = () => items().filter((one) => one.includes("Keep…"));
+  const shown = () => useAgentDialogs.getState().dialog;
 
-  it("are the header's own, for a session that was never opened", async () => {
-    git.count.mockResolvedValue(3);
+  it("is one item that opens the dialog, once the menu has gone", async () => {
+    commitsAre({ all: 3, count: 3, words: null });
     const arm = { groupId: "g" };
     const { user } = await drawList([summary("a", arm), summary("b", arm)]);
     await openMenu("a");
+    expect(keeps()).toEqual(["Keep…"]);
+    await pick(user, "Keep…");
     await waitFor(() =>
-      expect(keeps()).toEqual([
-        "Keep as one commit",
-        "Keep all 3 commits",
-        "Keep and discard 1 other",
-      ]),
+      expect(shown()).toMatchObject({ kind: "keep", id: "a", repoPath: REPO }),
     );
-    expect(git.count).toHaveBeenCalledWith(
-      REPO,
-      "aaa111",
-      "refs/heads/gd/session/a",
-    );
-    await pick(user, "Keep and discard 1 other");
-    expect(await screen.findByRole("dialog")).toHaveTextContent(
-      "Its 3 commits become one. Deletes the worktree",
-    );
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(callsOf("keepSessionAs")).toEqual([]);
   });
 
-  it.each([
-    ["Keep as one commit", true],
-    ["Keep all 3 commits", false],
-  ])("%s does what it says", async (name, squash) => {
-    git.count.mockResolvedValue(3);
-    const { user } = await drawList([summary("a")]);
+  it("keeps at once where the branch has its name and nothing is asked", async () => {
+    const workspace = { ...summary("a").workspace, branch: "fix/upload" };
+    const { user } = await drawList([summary("a", { workspace })]);
     await openMenu("a");
-    await pick(user, name);
+    await pick(user, "Keep…");
     await waitFor(() =>
-      expect(callsOf("keepSession").map(({ args }) => args)).toEqual([
-        ["a", squash, { names: [], key: "" }],
+      expect(callsOf("keepSessionAs").map(({ args }) => args)).toEqual([
+        ["a", {}, { names: [], key: "" }],
       ]),
     );
+    expect(shown()).toBeNull();
   });
 
-  it("wait for git's count", async () => {
-    let answer: (count: number) => void = () => undefined;
-    git.count.mockReturnValue(
-      new Promise<number>((resolve) => {
-        answer = resolve;
-      }),
+  it("waits for git's count where nothing else is worth it", async () => {
+    fake.answers = { watch: undefined };
+    await drawList([summary("a", { changes: undefined })]);
+    await openMenu("a");
+    expect(keeps()).toEqual(["held: Keep…"]);
+    commitsAre({ all: 2, count: 2 });
+    await act(() =>
+      callsOf("sessionCommits")[0].resolve(fake.answers.sessionCommits),
     );
+    await waitFor(() => expect(keeps()).toEqual(["Keep…"]));
+  });
+
+  it("doesn't wait for it where the session holds work", async () => {
+    fake.answers = { watch: undefined };
     await drawList([summary("a")]);
     await openMenu("a");
-    expect(keeps()).toEqual(["held: Keep"]);
-    await act(async () => answer(2));
-    await waitFor(() => expect(keeps()).toHaveLength(2));
+    expect(keeps()).toEqual(["Keep…"]);
   });
 
-  it("are one that keeps all commits where the turns undo each other", async () => {
-    git.count.mockResolvedValue(2);
-    git.files.mockResolvedValue([]);
-    await drawList([summary("a", { changes: undefined })]);
-    await openMenu("a");
-    await waitFor(() => expect(keeps()).toEqual(["Keep"]));
-  });
-
-  it("are none without a commit or a change", async () => {
+  it("is held without a commit or a change", async () => {
     await drawList([summary("a", { changes: undefined })]);
     await openMenu("a");
     await waitFor(() =>
-      expect(keeps()).toEqual(["held: Keep (no changes yet)"]),
+      expect(keeps()).toEqual(["held: Keep… (no changes yet)"]),
     );
   });
 });
@@ -592,23 +578,10 @@ describe("a press", () => {
 
   it.each<[string, SessionSummary, string, string]>([
     ["Stop", working("a"), "Stop", "stopSession"],
-    ["Keep", summary("a"), "Keep", "keepSession"],
     ["Resume", summary("a", { kept: true }), "Resume", "resumeSession"],
   ])("runs %s", async (_, session, name, command) => {
     await press([session], name);
     await vi.waitFor(() => expect(callsOf(command)).toHaveLength(1));
-  });
-
-  it("asks before Keep deletes what git ignores, with the focus in the prompt", async () => {
-    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
-    const user = await press([summary("a")], "Keep");
-    const prompt = await screen.findByRole("dialog");
-    expect(prompt).toHaveTextContent("Keep “Session a” and delete this file?");
-    await vi.waitFor(() =>
-      expect(prompt.contains(document.activeElement)).toBe(true),
-    );
-    await user.click(within(prompt).getByRole("button", { name: "Cancel" }));
-    expect(callsOf("keepSession")).toEqual([]);
   });
 
   it.each<[string, SessionSummary, string, object]>([

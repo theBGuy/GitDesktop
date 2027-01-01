@@ -53,11 +53,37 @@ import {
 } from "./store/front";
 import { endSideRequest, isSideChat, useSideChats } from "./store/side";
 import { useAskedName } from "./store/use-asked";
+import { useBranchFollow } from "./store/use-branch-follow";
+import { useCutOff } from "./store/use-cut-off";
 import { useRecount } from "./store/use-recount";
 import { isNews } from "./words/goal";
 
 /** Narrower, one pane shows at a time. */
 const TWO_PANES_PX = 900;
+
+/** What shows of a session. Until the screen is measured, the conversation alone. */
+function panesOf({
+  sessionId,
+  hasFolder,
+  width,
+  panel,
+  front,
+  isMaximized,
+}: {
+  sessionId: string;
+  hasFolder: boolean;
+  width: number | null;
+  panel: PanelState;
+  front: PanelTab | undefined;
+  isMaximized: boolean;
+}) {
+  const isMeasured = width !== null;
+  const isNarrow = isMeasured && width < TWO_PANES_PX;
+  const isOpen = hasFolder ? !panel.closed : panel.openedFor === sessionId;
+  const showsPanel = isMeasured && (isNarrow ? front !== undefined : isOpen);
+  const showsConversation = !showsPanel || (!isNarrow && !isMaximized);
+  return { isMeasured, isNarrow, isOpen, showsPanel, showsConversation };
+}
 
 /** What was said, what needs an answer, and the box to answer in. */
 function Conversation({
@@ -103,6 +129,7 @@ function Conversation({
 export function AgentScreen({ repoPath }: { repoPath: string }) {
   const sessionId = useAgentStore((s) => s.activeId);
   useRecount(sessionId);
+  useBranchFollow(repoPath);
   const screenRef = useRef<HTMLDivElement | null>(null);
   const [measureRef, width] = useContainerWidth<HTMLDivElement>();
   const [panel, setPanel] = useState(FIRST_PANEL);
@@ -113,6 +140,24 @@ export function AgentScreen({ repoPath }: { repoPath: string }) {
   const isLoaded = useAgentStore(
     (s) => sessionId === null || s.open[sessionId] !== undefined,
   );
+  const hasFolder = useAgentStore(
+    (s) =>
+      sessionId !== null &&
+      (s.summaries[sessionId]?.workspace.mode ?? "none") !== "none",
+  );
+  const isLocked = useAgentStore(({ open }) => {
+    const session = sessionId === null ? undefined : open[sessionId];
+    return !session || session.heldElsewhere || session.record.kept;
+  });
+  const isCutOff = useCutOff(sessionId ?? "") !== null;
+  const panes = { hasFolder, width, panel, front, isMaximized };
+  /** The session's own box shows and can be typed in. Else the screen takes the focus that a
+   *  create dialog gives back. */
+  const hasBox =
+    sessionId !== null &&
+    !isLocked &&
+    !isCutOff &&
+    panesOf({ sessionId, ...panes }).showsConversation;
 
   /** The session whose box still has to take the focus the one before it held. */
   const shown = useRef<string | null | undefined>(undefined);
@@ -165,6 +210,7 @@ export function AgentScreen({ repoPath }: { repoPath: string }) {
       }}
       data-agent-screen=""
       data-focus-rescue=""
+      data-create-pr-return={hasBox ? undefined : ""}
       tabIndex={-1}
       className={cn(
         "relative flex h-full min-h-0 min-w-0 flex-col text-xs outline-none",
@@ -184,10 +230,7 @@ export function AgentScreen({ repoPath }: { repoPath: string }) {
         <Session
           repoPath={repoPath}
           sessionId={sessionId}
-          width={width}
-          panel={panel}
-          front={front}
-          isMaximized={isMaximized}
+          {...panes}
           setPanel={setPanel}
         />
       )}
@@ -226,6 +269,7 @@ const shownOn = (
 function Session({
   repoPath,
   sessionId,
+  hasFolder,
   width,
   panel,
   front,
@@ -234,6 +278,7 @@ function Session({
 }: {
   repoPath: string;
   sessionId: string;
+  hasFolder: boolean;
   width: number | null;
   panel: PanelState;
   /** In a narrow window: what stands in front of the conversation. */
@@ -267,13 +312,8 @@ function Session({
   );
 
   const isActive = usePanelActive();
-  // Until it is measured, the conversation alone.
-  const isMeasured = width !== null;
-  const isNarrow = isMeasured && width < TWO_PANES_PX;
-  const hasFolder = (summary?.workspace.mode ?? "none") !== "none";
-  const isOpen = hasFolder ? !panel.closed : panel.openedFor === sessionId;
-  const showsPanel = isMeasured && (isNarrow ? front !== undefined : isOpen);
-  const showsConversation = !showsPanel || (!isNarrow && !isMaximized);
+  const { isMeasured, isNarrow, isOpen, showsPanel, showsConversation } =
+    panesOf({ sessionId, hasFolder, width, panel, front, isMaximized });
   // A side chat whose session is gone has none of its own.
   const wantedTab = (isNarrow && front) || panel.tab;
   const tab = isSide && wantedTab === "side" ? "changes" : wantedTab;

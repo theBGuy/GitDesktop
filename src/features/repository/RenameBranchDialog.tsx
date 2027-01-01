@@ -640,6 +640,7 @@ export function RenameBranchDialog({
   committedFallback,
   committedStatus,
   committedRev,
+  note,
   onOpenSettings,
 }: {
   repoPath: string;
@@ -668,6 +669,8 @@ export function RenameBranchDialog({
   /** `target` in rev form, which a generation's own committed-work lookup
    *  compares. */
   committedRev: string | null;
+  /** One more sentence of the host's, read directly after "Renames X.". */
+  note?: string;
   onOpenSettings: (section: "ai") => void;
 }) {
   const queryClient = useQueryClient();
@@ -740,6 +743,7 @@ export function RenameBranchDialog({
   const shownCommittedStatus = useRetained(committedStatus, target !== null);
   const shownUpstream = useRetained(targetUpstream, target !== null);
   const shownRemoteRename = useRetained(remoteRename, target !== null);
+  const shownNote = useRetained(note, target !== null);
   // Only the checked-out branch's own working tree describes it.
   const targetIsCurrent = shownTarget !== null && shownTarget === currentName;
 
@@ -1389,6 +1393,7 @@ export function RenameBranchDialog({
             <DialogDescription>
               Renames{" "}
               <span className="font-mono wrap-break-word">{shownTarget}</span>.
+              {shownNote !== undefined && ` ${shownNote}`}
               {upstreamShown && (
                 <>
                   {" "}

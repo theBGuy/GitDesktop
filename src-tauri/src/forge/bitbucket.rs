@@ -4692,6 +4692,7 @@ pub async fn create_pr(
     body: &str,
     draft: bool,
     reviewers: &[String],
+    creates: bool,
 ) -> AppResult<PrRef> {
     for b in [base, head] {
         // The shared ref validator (empty / leading `-` / refspec metacharacters);
@@ -4725,12 +4726,13 @@ pub async fn create_pr(
     // working-tree lock must stay free for staging and commits meanwhile. Empty
     // `cred` because the argv above already carries the entries — that also keeps the
     // ambient-auth retry (gated on a non-empty slice) off, as this funnel expects.
-    crate::git::remote::run_git_mutating_with_creds_for_branch(
+    crate::git::remote::leased_run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
         &push_refs,
         crate::git::runner::NETWORK_TIMEOUT,
+        creates,
         head,
     )
     .await?;
@@ -13309,10 +13311,12 @@ definitions:
             let Some(push) = scan.reach("run_git_mutating_with_creds_for_branch").first() else {
                 return Err("no push in reach".into());
             };
-            if push.kind() != Kind::Call || !push.is_named("run_git_mutating_with_creds_for_branch")
+            if push.kind() != Kind::Call
+                || !push.is_named("leased_run_git_mutating_with_creds_for_branch")
             {
                 return Err(
-                    "the first push is not a `run_git_mutating_with_creds_for_branch` call".into(),
+                    "the first push is not a `leased_run_git_mutating_with_creds_for_branch` call"
+                        .into(),
                 );
             }
             if push.chain_names() != ["await", "?"] || !expression_statement(&push.chain()[1]) {
@@ -13449,19 +13453,24 @@ definitions:
             .start;
         let awaited = at - ".await?;".len();
         let unpushed = "the push is not an `.await?` statement";
-        let unnamed = "the first push is not a `run_git_mutating_with_creds_for_branch` call";
-        let spelled = "crate::git::remote::run_git_mutating_with_creds_for_branch(";
+        let unnamed =
+            "the first push is not a `leased_run_git_mutating_with_creds_for_branch` call";
+        let spelled = "crate::git::remote::leased_run_git_mutating_with_creds_for_branch(";
         for (what, mutant, clause) in [
             (
                 "a method-form push",
-                pr.replacen(spelled, "x.run_git_mutating_with_creds_for_branch(", 1),
+                pr.replacen(
+                    spelled,
+                    "x.leased_run_git_mutating_with_creds_for_branch(",
+                    1,
+                ),
                 unnamed,
             ),
             (
                 "a longer-named push",
                 pr.replacen(
                     spelled,
-                    "crate::git::remote::xrun_git_mutating_with_creds_for_branch(",
+                    "crate::git::remote::xleased_run_git_mutating_with_creds_for_branch(",
                     1,
                 ),
                 unnamed,

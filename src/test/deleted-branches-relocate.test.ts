@@ -87,6 +87,7 @@ function entry(n: number): DeletedBranchEntry {
     deletedAt: 1_000 + n,
     keptLocal: false,
     upstream: null,
+    session: null,
   };
 }
 

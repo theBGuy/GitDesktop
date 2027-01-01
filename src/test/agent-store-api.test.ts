@@ -138,8 +138,28 @@ const COMMANDS: [string, Record<string, unknown>, () => unknown][] = [
   ],
   [
     "agent_session_keep",
-    { id: "s1", squash: false, told: { names: ["draft.local"], key: "k" } },
-    () => api.keepSession("s1", false, { names: ["draft.local"], key: "k" }),
+    {
+      id: "s1",
+      how: { branch: "fix/upload", join: { title: "T", description: "D" } },
+      told: { names: ["draft.local"], key: "k" },
+    },
+    () =>
+      api.keepSessionAs(
+        "s1",
+        { branch: "fix/upload", join: { title: "T", description: "D" } },
+        { names: ["draft.local"], key: "k" },
+      ),
+  ],
+  [
+    "agent_session_branch",
+    { id: "s1", how: { branch: "fix/upload" } },
+    () => api.setSessionBranch("s1", { branch: "fix/upload" }),
+  ],
+  ["agent_session_commits", { id: "s1" }, () => api.sessionCommits("s1")],
+  [
+    "agent_session_find_branch",
+    { id: "s1" },
+    () => api.findSessionBranch("s1"),
   ],
   [
     "agent_session_discard",
@@ -218,7 +238,7 @@ describe("the command set", () => {
       (one) => typeof one === "function",
     );
     expect(functions).toHaveLength(COMMANDS.length);
-    expect(new Set(calls.map(({ cmd }) => cmd)).size).toBe(32);
+    expect(new Set(calls.map(({ cmd }) => cmd)).size).toBe(35);
   });
 
   it("sends pasted bytes as numbers", () => {

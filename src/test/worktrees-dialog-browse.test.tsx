@@ -22,8 +22,9 @@ import {
   composePickedPath,
   isAbsolutePath,
 } from "@/features/repository/worktree-paths";
-import { validateRepo } from "@/lib/git/api";
+import { gitBranches, validateRepo } from "@/lib/git/api";
 import { cleanedUserWorktreesOptions, worktreeKey } from "@/lib/git/queries";
+import type { Branch } from "@/lib/git/types";
 import {
   addUserWorktree,
   listUserWorktrees,
@@ -41,6 +42,8 @@ import {
   sameCheckout,
 } from "@/lib/git/worktree-default-path";
 import { queryClient } from "@/lib/query-client";
+import { listSessions } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 import { releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
@@ -551,6 +554,31 @@ describe("a dialog that names a worktree, as another repository lands", () => {
       screen.getByRole("dialog", { name: "Rename worktree" }),
     ).toBeVisible();
     expect(moveUserWorktree).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the branches a new worktree can take", () => {
+  it("leaves out one that an open agent session has in its folder", async () => {
+    const row = (name: string, session: string | null = null) =>
+      ({ name, session }) as Branch;
+    vi.mocked(gitBranches).mockResolvedValue([
+      row("main"),
+      row("plain"),
+      row("opened", "s1"),
+      row("kept", "s2"),
+      row("unknown", "s3"),
+    ]);
+    onTestFinished(() => void vi.mocked(gitBranches).mockResolvedValue([]));
+    listSessions([summary("s1"), summary("s2", { kept: true })]);
+    const { user } = await openCreate();
+    await user.click(screen.getByRole("radio", { name: "Existing branch" }));
+    await user.click(await screen.findByLabelText("Branch"));
+    const options = await screen.findAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual([
+      "plain",
+      "kept",
+      "unknown",
+    ]);
   });
 });
 

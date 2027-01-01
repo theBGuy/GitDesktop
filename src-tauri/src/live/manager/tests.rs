@@ -7,6 +7,7 @@ use tokio::sync::{watch, Semaphore};
 mod again;
 mod asks;
 mod begin;
+mod branch;
 mod contained;
 mod cut_off;
 mod end;
@@ -14,22 +15,25 @@ mod goal;
 mod import;
 mod look;
 mod moved;
+mod named;
 mod nested;
 mod schedules;
 mod sides;
 mod windows;
 
 use super::*;
+use crate::git::branches::set_branch_session;
 use crate::git::container_worktree::{count_known, session_made, LoggedSession};
-use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+use crate::git::runner::{delete_when_free, run_git, TEST_GIT_HANG_GUARD};
 use crate::git::worktree::{add_session_worktree, resume_session_worktree};
 use crate::live::actor::Answer;
 use crate::live::contract::{
-    Checkpoint, ContextBlock, Item, NewSession, Outcome, Phase, Request, ResearchStyle,
-    SessionEvent, SessionSummary, Turn, Workspace, WorkspaceMode,
+    BranchWish, Checkpoint, CommitWords, ContextBlock, Item, NewSession, Outcome, Phase, Request,
+    ResearchStyle, SessionEvent, SessionSummary, Turn, Workspace, WorkspaceMode,
 };
 use crate::live::driver::{DriverEvent, DriverKind, Launch, ResolvedMcp, TurnSettings};
 use crate::live::fake::{self, Call, Script, HANG_GUARD};
+use crate::live::ignored::Told;
 use crate::live::mcp_resolve;
 use crate::live::prompts::Role;
 use crate::state::AppState;
@@ -239,6 +243,7 @@ impl TestHost {
         let added = add_session_worktree(&self.0.state, repo_path, &path, &args, &branch, start);
         let hook_failed = added.await?;
         session_made(&path, repo_path);
+        let _ = set_branch_session(repo_path, &branch, &id).await;
         let made = Workspace {
             mode: WorkspaceMode::Worktree,
             path,
@@ -461,10 +466,12 @@ impl Outside for TestHost {
         repo_path: &str,
         path: &str,
         branch: &str,
+        session: &str,
         isolation: Isolation,
     ) -> AppResult<Option<String>> {
         let contained = host::is_contained(isolation);
-        resume_session_worktree(&self.0.state, repo_path, path, branch, contained).await
+        let state = &self.0.state;
+        resume_session_worktree(state, repo_path, path, branch, session, contained).await
     }
 
     async fn stop_test_container(&self, worktree: &str) {
@@ -760,6 +767,22 @@ impl Rig {
         (id, script)
     }
 
+    /// The same with a second turn, which wrote `c.txt`: a join has something to do then.
+    async fn finished_twice(&self, change: Value, file: &str) -> (String, Script) {
+        let (id, script) = self.finished(change, file).await;
+        self.send(&id, "And c.txt").await.unwrap();
+        script.called("startTurn", 2).await;
+        let folder = self.manager.standing(&id).await.unwrap().summary.workspace;
+        std::fs::write(Path::new(&folder.path).join("c.txt"), "new\n").unwrap();
+        script.emit(done()).await;
+        self.page
+            .row(&id, "the end of the second turn", |row| {
+                row.phase == Phase::Idle
+            })
+            .await;
+        (id, script)
+    }
+
     async fn until(&self, what: &str, is_so: impl Fn(&World) -> bool) {
         let mut changes = self.host.0.changed.subscribe();
         guarded(what, async {
@@ -782,6 +805,23 @@ impl Rig {
 
     async fn shut_down(&self) {
         guarded("the shutdown", self.manager.shutdown()).await;
+    }
+}
+
+impl Manager<TestHost> {
+    /// A Keep as the page asks for it: `squash` = with one commit named after the first message,
+    /// where the session's own can become one.
+    async fn keep(&self, id: &str, squash: bool, told: Option<Told>) -> AppResult<()> {
+        let mut how = BranchWish::default();
+        if squash {
+            let commits = self.commits(id).await;
+            let commits = commits.ok().filter(|commits| commits.can_join);
+            how.join = commits.map(|commits| CommitWords {
+                title: commits.subject,
+                description: String::new(),
+            });
+        }
+        self.keep_as(id, how, told).await.map(|_| ())
     }
 }
 

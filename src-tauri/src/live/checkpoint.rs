@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use super::contract::{Changes, Checkpoint, NoCheckpoint, Turn};
@@ -28,7 +29,9 @@ use super::places::{self, in_folder, Place};
 use super::rest::{links_of, verbatim};
 use super::stamps::Stamps;
 use crate::error::{AppError, AppResult};
-use crate::git::branches::current_branch_name;
+use crate::git::branches::{
+    current_branch_name, exact_branch_tip, find_session_branch, FolderLock, Lookup, SessionAt,
+};
 use crate::git::history::unborn_head;
 use crate::git::junction_guard::{
     adding, put_back_into, refuse_paused, take_out_with, Git, Paused, Writes,
@@ -39,7 +42,9 @@ use crate::git::runner::{
     acquire_repo_lock_unbounded, run_git, run_git_raw_env, run_git_raw_input_env, GitOutput,
     DEFAULT_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
-use crate::git::worktree::unfinished_operation;
+use crate::git::worktree::{
+    cut_off_squash, end_of_join, undo_cut_off_squash_held, unfinished_operation, CutOff,
+};
 use crate::state::AppState;
 
 /// How old an `index.lock` must be before a session's own worktree is freed of it.
@@ -54,10 +59,92 @@ pub(crate) struct CheckpointNote {
     pub text: String,
 }
 
+/// What became of a session's branch that its log doesn't say yet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BranchNote {
+    /// The name it has now.
+    pub branch: Option<String>,
+    /// As in a patch: the name it is about to get, or that this is over.
+    pub renaming_to: Option<Option<String>>,
+    /// The commit that took the place of all the session's own.
+    pub head: Option<String>,
+    /// From whoever may say what came of a rename: the command that holds the session, or a job
+    /// of a turn beside which there is none.
+    pub settles: bool,
+}
+
+/// How a turn found the session's folder.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Began {
+    /// HEAD in a worktree, a snapshot in a checkout.
+    pub before: Option<String>,
+    pub noted: BranchNote,
+}
+
+/// A worktree session as its log has it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Logged<'a> {
+    pub at: SessionAt<'a>,
+    pub renaming_to: Option<&'a str>,
+    /// The last commit the session recorded, else the one it began at.
+    pub head: &'a str,
+    /// See `BranchNote`.
+    pub settles: bool,
+    pub joined: Option<&'a Joined>,
+}
+
+/// The last join that the log took since the actor began: the commit it took the place of, and its
+/// own. Whoever waited for the folder meanwhile has the log from before it.
+#[derive(Debug, Default)]
+pub(crate) struct Joined(Mutex<Option<(String, String)>>);
+
+impl Joined {
+    pub(crate) fn note(&self, old: String, made: String) {
+        *self.0.lock().unwrap() = Some((old, made));
+    }
+
+    /// The session went back behind it, and can be where it began again.
+    pub(crate) fn forget(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn last(&self) -> Option<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl PartialEq for Joined {
+    fn eq(&self, other: &Self) -> bool {
+        self.last() == other.last()
+    }
+}
+
+#[cfg(test)]
+impl<'a> Logged<'a> {
+    /// The session `s1`, say, in `folder`, whose log knows its branch.
+    pub(crate) fn plain(folder: &'a str, branch: &'a str, session: &'a str, head: &'a str) -> Self {
+        Self {
+            at: SessionAt {
+                repo_path: folder,
+                path: folder,
+                folder: Some(folder),
+                branch,
+                base: head,
+                session,
+            },
+            renaming_to: None,
+            head,
+            settles: false,
+            joined: None,
+        }
+    }
+}
+
 /// One attempt at a turn's checkpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Taken {
     pub checkpoint: Checkpoint,
+    pub noted: BranchNote,
     pub note: Option<CheckpointNote>,
     /// The files that `note` says git can't save. `None` = nobody looked.
     pub left_out: Option<Vec<String>>,
@@ -77,6 +164,7 @@ impl From<Checkpoint> for Taken {
     fn from(checkpoint: Checkpoint) -> Self {
         Self {
             checkpoint,
+            noted: BranchNote::default(),
             note: None,
             left_out: None,
             changed: Vec::new(),
@@ -148,7 +236,7 @@ impl Taken {
 
 /// A commit's subject from the prompt that asked for it: its first line, cut.
 pub(crate) fn subject(prompt: &str, fallback: &str) -> String {
-    let line = prompt.lines().next().unwrap_or_default();
+    let line = prompt.split(['\r', '\n']).next().unwrap_or_default();
     let cut: String = line.chars().take(SUBJECT_CHARS).collect();
     match cut.trim() {
         "" => fallback.to_string(),
@@ -276,21 +364,106 @@ pub(crate) async fn worktree_head(worktree: &str) -> AppResult<String> {
     object_id(worktree, "HEAD^{commit}").await
 }
 
+/// The session's branch under the name it has now, with its commits back on it when a join of
+/// them was cut off. The error says why they aren't, while the branch stands where the join began:
+/// a commit there would make the next look take the join for over, and nothing would lead to them
+/// any more. Anything else that fails is doubt, and the turn goes on as if there was nothing. Only
+/// under the folder's working-tree lock.
+async fn look_at_branch(state: &AppState, of: &Logged<'_>) -> (BranchNote, AppResult<()>) {
+    let how = match of.settles {
+        true => Lookup::Settle {
+            state,
+            lock: FolderLock::Held,
+        },
+        false => Lookup::Read,
+    };
+    let mut noted = BranchNote {
+        settles: of.settles,
+        ..BranchNote::default()
+    };
+    if let Ok(found) = find_session_branch(&of.at, of.renaming_to, how).await {
+        noted.branch = Some(found.branch).filter(|branch| branch != of.at.branch);
+        noted.renaming_to = found.settled_renaming.then_some(None);
+    }
+    let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
+    let branch = branch.to_string();
+    let (path, session) = (of.at.path, of.at.session);
+    let undone = undo_cut_off_squash_held(path, &branch, session, of.head, "try again").await;
+    let is_back = match undone {
+        Ok(CutOff::Landed(made)) => {
+            noted.head = Some(made);
+            Ok(())
+        }
+        Err(e) if is_where_a_join_began(&of.at, &branch).await => Err(e),
+        _ => Ok(()),
+    };
+    (noted, is_back)
+}
+
+/// Whether the folder is on `branch`, and that where a join that was cut off began. What the join
+/// noted counts as a yes when it can't be read.
+async fn is_where_a_join_began(at: &SessionAt<'_>, branch: &str) -> bool {
+    let on = current_branch_name(at.path).await;
+    if !on.is_ok_and(|on| on.as_deref() == Some(branch)) {
+        return false;
+    }
+    match cut_off_squash(at.path, at.session).await {
+        Ok(Some((_, from))) => {
+            let head = worktree_head(at.path).await;
+            head.map_or(true, |head| head == from)
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// How a turn finds the session's worktree. The lock keeps it from reading HEAD in the middle of a
+/// join.
+pub(crate) async fn worktree_before(state: &AppState, of: &Logged<'_>) -> Began {
+    let domain = state.working_tree_lock(of.at.path).await;
+    let _guard = acquire_repo_lock_unbounded(&domain, "an agent session").await;
+    let (noted, _) = look_at_branch(state, of).await;
+    Began {
+        before: worktree_head(of.at.path).await.ok(),
+        noted,
+    }
+}
+
 /// Commits what a turn left in the session's worktree, or takes the agent's own commits.
-/// `known_head` is the last commit the session recorded.
+/// `known_head` is the last commit from before the turn.
 ///
 /// Only on the session's own branch: Keep, the comparison and Resume all read that branch, so
 /// a commit on another one would be lost to the session. The branch is read under the lock the
 /// commit is made under; the turn's own processes must be gone by then.
 pub(crate) async fn commit_worktree(
     state: &AppState,
-    worktree: &str,
-    branch: &str,
+    of: &Logged<'_>,
     known_head: &str,
     subject: &str,
 ) -> Taken {
-    let domain = state.working_tree_lock(worktree).await;
+    let domain = state.working_tree_lock(of.at.path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "an agent session commit").await;
+    let (noted, is_back) = look_at_branch(state, of).await;
+    if let Err(e) = is_back {
+        return Taken {
+            noted,
+            changed: differing(of.at.path, known_head).await,
+            ..refused(&e).into()
+        };
+    }
+    let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
+    // A join that landed unseen, or while this waited for the lock, is no work of this turn's.
+    let meanwhile = of.joined.and_then(Joined::last);
+    let known_head = match (&noted.head, &meanwhile) {
+        (Some(landed), _) if known_head == of.head => landed,
+        (_, Some((old, made))) if known_head == old => made,
+        _ => known_head,
+    };
+    let taken = commit_on(of.at.path, branch, known_head, subject).await;
+    Taken { noted, ..taken }
+}
+
+async fn commit_on(worktree: &str, branch: &str, known_head: &str, subject: &str) -> Taken {
     let on = match current_branch_name(worktree).await {
         Ok(on) => on,
         Err(e) => return refused(&e).into(),
@@ -587,15 +760,21 @@ async fn off_branch(worktree: &str, branch: &str, known_head: &str, on: Option<&
 /// made.
 pub(crate) async fn restore_worktree(
     state: &AppState,
-    worktree: &str,
-    branch: &str,
-    session: &str,
+    of: &Logged<'_>,
     turn_index: u32,
     to: &str,
-) -> AppResult<()> {
+) -> AppResult<BranchNote> {
+    let SessionAt {
+        path: worktree,
+        session,
+        ..
+    } = of.at;
     crate::sessions::validate_id(session)?;
     let domain = state.working_tree_lock(worktree).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "going back in an agent session").await;
+    let (noted, is_back) = look_at_branch(state, of).await;
+    is_back?;
+    let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
     refuse_half_way(worktree, branch, "its files stay as they are", "go back").await?;
     if current_branch_name(worktree).await?.as_deref() != Some(branch) {
         return Err(AppError::Command(format!(
@@ -623,6 +802,9 @@ pub(crate) async fn restore_worktree(
     let short: String = now.chars().take(12).collect();
     let kept = format!("refs/gitdesktop/checkpoints/{session}/{turn_index}-replaced-{short}");
     git(&["update-ref", &kept, &now], DEFAULT_TIMEOUT).await?;
+    // What a join noted goes as the branch moves: the next look would take the new place for the
+    // one where that began, and put the commits back that the user went behind.
+    let ends_join = end_of_join(worktree, session, &to).await?;
     if let Some(path) = ignored_in_the_way(worktree, &now, &to).await?.first() {
         return Err(AppError::Command(format!(
             "Going back would replace {path}, which git ignores, so nothing was restored. Move or delete that file first."
@@ -671,8 +853,11 @@ pub(crate) async fn restore_worktree(
     }
     // Only while the branch is where it was: a commit made meanwhile stays.
     let why = format!("reset: moving to {to}");
-    let head = ["update-ref", "-m", &why, "HEAD", &to, &start];
-    if let Err(e) = git(&head, DEFAULT_TIMEOUT).await {
+    let head = [&lead[..], &["update-ref", "-m", &why, "--stdin"]].concat();
+    let moves = format!("update HEAD {to} {start}\n{ends_join}");
+    let (folder, moves) = (Some(worktree), Some(moves.as_str()));
+    let moved = run_git_raw_input_env(folder, &head, moves, &envs, DEFAULT_TIMEOUT).await;
+    if let Err(e) = moved.and_then(GitOutput::exit_verdict) {
         let _ = move_files(&to, &bare).await;
         return Err(put_back_into(taken, e).await);
     }
@@ -684,7 +869,7 @@ pub(crate) async fn restore_worktree(
         return Err(put_back_into(taken, e.into()).await);
     }
     taken.done();
-    Ok(())
+    Ok(noted)
 }
 
 /// Git on a worktree through a copy of its index, which holds what `add -A` staged there.
@@ -1363,13 +1548,33 @@ async fn gone_objects(
 
 /// Deletes a session's hidden refs, and only that session's.
 pub(crate) async fn delete_session_refs(checkout: &str, session: &str) -> AppResult<()> {
+    delete_refs(checkout, session, |_| true).await
+}
+
+/// All but those of a join that was cut off and couldn't be undone, and that of a rename that left
+/// no `branch`: nothing else leads to the session's commits then.
+pub(crate) async fn delete_session_refs_but_a_join(
+    checkout: &str,
+    session: &str,
+    branch: &str,
+) -> AppResult<()> {
+    let has_branch = matches!(exact_branch_tip(checkout, branch).await, Ok(Some(_)));
+    let goes = |name: &str| match name {
+        "joining" | "joining-from" => false,
+        "renaming" => has_branch,
+        _ => true,
+    };
+    delete_refs(checkout, session, goes).await
+}
+
+async fn delete_refs(checkout: &str, session: &str, goes: impl Fn(&str) -> bool) -> AppResult<()> {
     crate::sessions::validate_id(session)?;
     // The closing slash keeps a session whose id only starts with this one out of the list.
     let prefix = format!("refs/gitdesktop/checkpoints/{session}/");
     let args = ["for-each-ref", "--format=%(refname)", &prefix];
     let listed = run_git(Some(checkout), &args, DEFAULT_TIMEOUT).await?;
     for name in listed.stdout_lossy().lines() {
-        let Some(rest) = name.strip_prefix(&prefix) else {
+        let Some(rest) = name.strip_prefix(&prefix).filter(|rest| goes(rest)) else {
             continue;
         };
         let args = [
@@ -1389,10 +1594,16 @@ pub(crate) async fn delete_session_refs(checkout: &str, session: &str) -> AppRes
 mod tests {
     use super::*;
     use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
-    use crate::git::worktree::{refuse_off_session_branch, worktree_squash};
+    use crate::git::worktree::{refuse_off_session_branch, worktree_squash, Squashed};
     use crate::test_exec::write_executable;
 
     const BRANCH: &str = "gd/session/s1";
+
+    /// A join of all of the session's commits since `base`.
+    async fn squash(state: &AppState, folder: &str, base: &str) -> AppResult<Squashed> {
+        let noted = |_| async { Ok(()) };
+        worktree_squash(state, folder, Some(BRANCH), "s1", base, "all", noted).await
+    }
 
     async fn git(folder: &str, args: &[&str]) -> String {
         trimmed(
@@ -1480,7 +1691,8 @@ mod tests {
     }
 
     async fn commit(worktree: &str, known: &str) -> Taken {
-        commit_worktree(&AppState::default(), worktree, BRANCH, known, "do it").await
+        let of = Logged::plain(worktree, BRANCH, "s1", known);
+        commit_worktree(&AppState::default(), &of, known, "do it").await
     }
 
     fn refusal(checkpoint: &Checkpoint) -> &str {
@@ -1580,6 +1792,7 @@ mod tests {
     fn a_subject_is_the_prompts_first_line_cut_to_72() {
         assert_eq!(subject("  fix it \nand more", "Agent turn"), "fix it");
         assert_eq!(subject("\nsecond", "Agent turn"), "Agent turn");
+        assert_eq!(subject("fix it\rand more", "Agent turn"), "fix it");
         assert_eq!(subject("", "Agent session"), "Agent session");
         assert_eq!(subject(&"é".repeat(90), "x"), "é".repeat(72));
     }
@@ -1608,6 +1821,84 @@ mod tests {
             }
         );
         assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).await, "do it");
+    }
+
+    #[tokio::test]
+    async fn a_join_that_landed_unseen_is_no_work_of_the_turns() {
+        let repo = Repo::new().await;
+        let (wt, base) = repo.worktree().await;
+        write(&wt, "a.txt", "two\n");
+        git(&wt, &["commit", "-qam", "the turn's"]).await;
+        let logged = git(&wt, &["rev-parse", "HEAD"]).await;
+        for (name, to) in [("joining", &logged), ("joining-from", &base)] {
+            let hidden = format!("refs/gitdesktop/checkpoints/s1/{name}");
+            git(&wt, &["update-ref", &hidden, to]).await;
+        }
+        git(&wt, &["reset", "--soft", &base]).await;
+        git(&wt, &["commit", "-qm", "joined"]).await;
+        let joined = git(&wt, &["rev-parse", "HEAD"]).await;
+
+        let taken = commit(&wt, &logged).await;
+        assert_eq!(taken.checkpoint, no_changes());
+        assert_eq!(taken.noted.head.as_ref(), Some(&joined));
+
+        write(&wt, "b.txt", "new\n");
+        let taken = commit(&wt, &logged).await;
+        let Checkpoint::Commit { parent, files, .. } = taken.checkpoint else {
+            panic!("{:?}", taken.checkpoint);
+        };
+        assert_eq!((parent, files), (Some(joined), Some(1)));
+    }
+
+    /// A commit there would make the next look take the join for over, and nothing would lead to
+    /// the commits that it took off the branch.
+    #[tokio::test]
+    async fn nothing_is_committed_where_a_join_began_that_cant_be_undone() {
+        let repo = Repo::new().await;
+        let (wt, base) = repo.worktree().await;
+        write(&wt, "a.txt", "two\n");
+        git(&wt, &["commit", "-qam", "the turn's"]).await;
+        let logged = git(&wt, &["rev-parse", "HEAD"]).await;
+        for (name, to) in [("joining", &logged), ("joining-from", &base)] {
+            let hidden = format!("refs/gitdesktop/checkpoints/s1/{name}");
+            git(&wt, &["update-ref", &hidden, to]).await;
+        }
+        git(&wt, &["reset", "--soft", &base]).await;
+        // A hook of the user's that lets nobody move the branch, which a turn's commit doesn't ask.
+        let hook = "reference-transaction";
+        let moves_it = format!("grep -q '/{BRANCH}$'");
+        let body = format!("[ $1 = prepared ] && {moves_it} && exit 1\nexit 0");
+        repo.hook(&[hook], &body);
+        write(&wt, "b.txt", "new\n");
+
+        let taken = commit(&wt, &logged).await;
+        let why = refusal(&taken.checkpoint);
+        assert!(why.contains("hook"), "{why}");
+        assert_eq!(taken.changed, ["b.txt"]);
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await, base);
+        let refused = restore(&wt, &logged).await.unwrap_err().to_string();
+        assert!(refused.contains("hook"), "{refused}");
+        // A turn starts all the same.
+        let of = Logged::plain(&wt, BRANCH, "s1", &logged);
+        let began = worktree_before(&AppState::default(), &of).await;
+        assert_eq!(began.before.as_ref(), Some(&base));
+        // Off its branch the folder says that.
+        git(&wt, &["switch", "-qc", "other"]).await;
+        assert!(commit(&wt, &logged).await.is_elsewhere);
+        git(&wt, &["switch", "-q", BRANCH]).await;
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await, base);
+
+        let hooks = Path::new(&repo.main).join(".git/hooks");
+        std::fs::remove_file(hooks.join(hook)).unwrap();
+        let Checkpoint::Commit { hash, files, .. } = commit(&wt, &logged).await.checkpoint else {
+            panic!("no commit");
+        };
+        assert_eq!(files, Some(1));
+        let range = format!("{base}..{BRANCH}");
+        let commits = git(&wt, &["rev-list", &range]).await;
+        assert_eq!(commits, format!("{hash}\n{logged}"));
+        let hidden = ["for-each-ref", "refs/gitdesktop/checkpoints/s1/joining*"];
+        assert_eq!(git(&wt, &hidden).await, "");
     }
 
     #[tokio::test]
@@ -1704,12 +1995,12 @@ mod tests {
 
         // The same hooks stop a squash.
         let state = AppState::default();
-        let squashed = worktree_squash(&state, &wt, Some(BRANCH), &base, "all").await;
+        let squashed = squash(&state, &wt, &base).await;
         assert!(squashed.is_err());
         assert!(ran().contains("pre-commit"));
         repo.hook(&["pre-commit"], &mark);
-        let squashed = worktree_squash(&state, &wt, Some(BRANCH), &base, "all").await;
-        assert!(squashed.unwrap().is_some());
+        let squashed = squash(&state, &wt, &base).await;
+        assert!(matches!(squashed.unwrap(), Squashed::Made(_)));
         let ran = ran();
         assert!(
             ran.contains("pre-commit") && ran.contains("post-commit"),
@@ -1772,7 +2063,13 @@ mod tests {
         let (wt, base) = repo.worktree().await;
         write(&wt, "turn.txt", "one\n");
         let state = AppState::default();
-        let first = commit_worktree(&state, &wt, BRANCH, &base, "one").await;
+        let first = commit_worktree(
+            &state,
+            &Logged::plain(&wt, BRANCH, "s1", &base),
+            &base,
+            "one",
+        )
+        .await;
         let Checkpoint::Commit { hash: head, .. } = first.checkpoint else {
             panic!("no commit");
         };
@@ -1783,11 +2080,17 @@ mod tests {
             let work = async {
                 match squashes {
                     true => {
-                        let made = worktree_squash(&state, &wt, Some(BRANCH), &base, "all").await;
+                        let made = squash(&state, &wt, &base).await;
                         made.unwrap_err().to_string()
                     }
                     false => {
-                        let taken = commit_worktree(&state, &wt, BRANCH, &head, "two").await;
+                        let taken = commit_worktree(
+                            &state,
+                            &Logged::plain(&wt, BRANCH, "s1", &head),
+                            &head,
+                            "two",
+                        )
+                        .await;
                         refusal(&taken.checkpoint).to_string()
                     }
                 }
@@ -1997,7 +2300,7 @@ mod tests {
                 format!("This turn ended in the middle of a {what}, so it wasn't saved as a commit. Ask the agent to finish or cancel the {what}, or do it yourself.")
             );
             assert_eq!((&taken.note, taken.is_elsewhere), (&None, true), "{what}");
-            let error = refuse_off_session_branch(&wt, BRANCH, "keep").await;
+            let error = refuse_off_session_branch(&wt, BRANCH, "keep it").await;
             assert_eq!(
                 error.unwrap_err().to_string(),
                 format!("This session's folder is on the branch elsewhere, not on {BRANCH}. It is in the middle of a {what}: finish or cancel that first, then keep it.")
@@ -2566,7 +2869,8 @@ mod tests {
 
     async fn restore(worktree: &str, to: &str) -> AppResult<()> {
         let state = AppState::default();
-        restore_worktree(&state, worktree, BRANCH, "s1", 3, to).await
+        let of = Logged::plain(worktree, BRANCH, "s1", to);
+        restore_worktree(&state, &of, 3, to).await.map(|_| ())
     }
 
     fn read(folder: &str, name: &str) -> Option<String> {

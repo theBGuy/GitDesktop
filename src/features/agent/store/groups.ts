@@ -92,7 +92,11 @@ const holdsOldWork = (summary: SessionSummary) =>
   summary.imported && holdsWork(summary);
 
 /** What its worktree has that Keep would save. */
-const holdsWork = ({ workspace, changes, notCommitted }: SessionSummary) =>
+export const holdsWork = ({
+  workspace,
+  changes,
+  notCommitted,
+}: SessionSummary) =>
   workspace.mode === "worktree" &&
   ((changes?.files ?? 0) > 0 || notCommitted !== undefined);
 

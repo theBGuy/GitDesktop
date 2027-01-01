@@ -28,7 +28,9 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::checkpoint::{self, CheckpointNote, SnapshotTurn, Taken};
+use super::checkpoint::{
+    self, Began, BranchNote, CheckpointNote, Joined, Logged, SnapshotTurn, Taken,
+};
 use super::contract::{
     split_message, ApprovalEffect, AttachmentSupport, CapabilityNote, Interrupt, PageEvent,
     QuestionSupport,
@@ -54,12 +56,13 @@ use super::prompts::Role;
 use super::rest::{is_the_sessions, not_the_sessions, Folder};
 use super::stamps::Stamps;
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
+use crate::git::branches::SessionAt;
 use crate::git::runner::DEFAULT_TIMEOUT;
 use crate::git::worktree::{canonical_wt_path, normalize_wt_path, remove_worktree_after, Answered};
 use crate::state::AppState;
 pub(in crate::live) use asks::{Asking, First, Start, ASK, WAIT};
 use asks::{Others, OthersCommand};
-pub(super) use commands::squashed_into;
+pub(super) use commands::noted_branch;
 pub(super) use configure::{changes_the_row_alone, configured_at_rest, use_start_editing};
 use configure::{Has, Marks};
 use events::is_running;
@@ -124,15 +127,24 @@ impl Timer {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Place {
     pub mode: WorkspaceMode,
+    pub repo_path: String,
     pub path: String,
     pub branch: String,
+    /// The commit the session began at.
+    pub base: String,
+    /// The branch's next name, while a rename of ours isn't known to be over.
+    pub renaming_to: Option<String>,
+    /// No command holds the session, so what came of that rename can be said.
+    pub settles: bool,
     pub session: String,
     pub session_dir: PathBuf,
     pub turn_index: u32,
     /// The commit subject of a worktree session's turn.
     pub subject: String,
-    /// Worktree sessions: the last commit the session recorded, else the one it began at.
+    /// Worktree sessions: the last commit from before this turn, and the last of any turn. The one
+    /// the session began at where there is none.
     pub known_head: String,
+    pub last_head: String,
     /// Checkout sessions: this turn's `before`, and the last snapshot of any turn.
     pub before: Option<String>,
     pub previous: Option<String>,
@@ -140,6 +152,7 @@ pub(crate) struct Place {
     pub guarded: Option<Arc<Stamps>>,
     /// An earlier turn's edits couldn't be committed and are still there.
     pub is_dirty: bool,
+    pub joined: Arc<Joined>,
 }
 
 impl Place {
@@ -150,6 +163,23 @@ impl Place {
             session: &self.session,
             index: self.turn_index,
             previous: self.previous.as_deref(),
+        }
+    }
+
+    fn logged(&self) -> Logged<'_> {
+        Logged {
+            at: SessionAt {
+                repo_path: &self.repo_path,
+                path: &self.path,
+                folder: Some(&self.path),
+                branch: &self.branch,
+                base: &self.base,
+                session: &self.session,
+            },
+            renaming_to: self.renaming_to.as_deref(),
+            head: &self.last_head,
+            settles: self.settles,
+            joined: Some(&self.joined),
         }
     }
 }
@@ -288,21 +318,22 @@ pub(crate) trait Host: Send + Sync + 'static {
     ) -> impl Future<Output = AppResult<(DriverKind, Launch)>> + Send;
 
     /// The folder's state as a turn starts: HEAD in a worktree, a snapshot in a checkout.
-    fn before(
-        &self,
-        place: Place,
-    ) -> impl Future<Output = Result<Option<String>, CheckpointNote>> + Send {
+    fn before(&self, place: Place) -> impl Future<Output = Result<Began, CheckpointNote>> + Send {
         async move {
             match place.mode {
                 WorkspaceMode::Worktree => {
                     // A lock it can't clear shows up in the commit, with git's own words.
                     let _ = checkpoint::clear_stale_index_lock(self.state(), &place.path).await;
-                    Ok(checkpoint::worktree_head(&place.path).await.ok())
+                    Ok(checkpoint::worktree_before(self.state(), &place.logged()).await)
                 }
-                WorkspaceMode::Checkout => checkpoint::before_snapshot(place.snapshot())
-                    .await
-                    .map(Some),
-                WorkspaceMode::None | WorkspaceMode::Unknown => Ok(None),
+                WorkspaceMode::Checkout => {
+                    let before = checkpoint::before_snapshot(place.snapshot()).await?;
+                    Ok(Began {
+                        before: Some(before),
+                        ..Began::default()
+                    })
+                }
+                WorkspaceMode::None | WorkspaceMode::Unknown => Ok(Began::default()),
             }
         }
     }
@@ -332,29 +363,25 @@ pub(crate) trait Host: Send + Sync + 'static {
             let _ = checkpoint::clear_stale_index_lock(self.state(), &place.path).await;
             let Place {
                 path,
-                branch,
                 known_head,
                 subject,
                 ..
             } = &place;
-            let state = self.state();
-            let taken = checkpoint::commit_worktree(state, path, branch, known_head, subject).await;
+            let (state, of) = (self.state(), place.logged());
+            let taken = checkpoint::commit_worktree(state, &of, known_head, subject).await;
             taken.only_guarded(path, place.guarded.as_deref()).await
         }
     }
 
     /// Puts a worktree session's folder back to the commit `to`.
-    fn restore(&self, place: Place, to: String) -> impl Future<Output = AppResult<()>> + Send {
+    fn restore(
+        &self,
+        place: Place,
+        to: String,
+    ) -> impl Future<Output = AppResult<BranchNote>> + Send {
         async move {
-            let Place {
-                path,
-                branch,
-                session,
-                turn_index,
-                ..
-            } = &place;
-            checkpoint::restore_worktree(self.state(), path, branch, session, *turn_index, &to)
-                .await
+            let (state, of) = (self.state(), place.logged());
+            checkpoint::restore_worktree(state, &of, place.turn_index, &to).await
         }
     }
 
@@ -425,11 +452,19 @@ impl LentFolders {
 #[derive(Debug, Clone)]
 pub(crate) struct Lent {
     pub record: SessionRecord,
-    /// The first message that wasn't held back, for a commit's subject.
-    pub first_prompt: String,
     /// The last commit the session recorded, else the one it began at.
     pub head: String,
     pub seen: Seen,
+}
+
+/// A session whose branch a command works on while it stays as it is: its connection and what runs
+/// in the background go on, no turn of the user's starts, and this process keeps its lock. Until
+/// `Handle::give_back`, or until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Borrowed {
+    pub lent: Lent,
+    /// Its other end tells the actor.
+    _held: oneshot::Sender<()>,
 }
 
 enum Command {
@@ -502,9 +537,16 @@ enum Command {
         saves: bool,
         answer: Answering<Box<Lent>>,
     },
+    Borrow {
+        saves: bool,
+        answer: Answering<Box<Borrowed>>,
+    },
+    Branch {
+        note: Box<BranchNote>,
+        answer: Answering<()>,
+    },
     Note {
         patch: Box<SessionPatch>,
-        head: Option<String>,
         /// The session is of use again.
         gives_back: bool,
         answer: Answering<()>,
@@ -720,27 +762,34 @@ impl Handle {
         Ok(*lent.await?)
     }
 
-    /// Logs what whoever has the session changed. `head` = the commit that took the place of
-    /// all the session's own.
-    pub(crate) async fn note(&self, patch: SessionPatch, head: Option<String>) -> AppResult<()> {
-        self.noted(patch, head, false).await
+    /// Takes the session for a command that works on its branch. Refuses while a turn runs, not
+    /// while something goes on in the background. `saves`: see `lend`; not beside such work.
+    pub(crate) async fn borrow(&self, saves: bool) -> AppResult<Borrowed> {
+        let borrowed = self.ask(|answer| Command::Borrow { saves, answer });
+        Ok(*borrowed.await?)
     }
 
-    /// Ends what `lend` began, with what it changed.
+    /// Logs what became of the session's branch, whatever runs. The rest of its workspace is the
+    /// record's own by then: the caller's copy can be older than a move that gave it a folder.
+    pub(crate) async fn note_branch(&self, note: BranchNote) -> AppResult<()> {
+        let note = Box::new(note);
+        self.ask(|answer| Command::Branch { note, answer }).await
+    }
+
+    /// Logs what whoever has the session changed.
+    pub(crate) async fn note(&self, patch: SessionPatch) -> AppResult<()> {
+        self.noted(patch, false).await
+    }
+
+    /// Ends what `lend` or `borrow` began, with what it changed.
     pub(crate) async fn give_back(&self, patch: SessionPatch) -> AppResult<()> {
-        self.noted(patch, None, true).await
+        self.noted(patch, true).await
     }
 
-    async fn noted(
-        &self,
-        patch: SessionPatch,
-        head: Option<String>,
-        gives_back: bool,
-    ) -> AppResult<()> {
+    async fn noted(&self, patch: SessionPatch, gives_back: bool) -> AppResult<()> {
         let patch = Box::new(patch);
         self.ask(|answer| Command::Note {
             patch,
-            head,
             gives_back,
             answer,
         })
@@ -809,6 +858,7 @@ pub(crate) fn spawn<H: Host>(
         elsewhere: false,
         read_to: None,
         lent: None,
+        borrowed: None,
         lent_folders,
         leaving: Vec::new(),
         leaves: false,
@@ -841,6 +891,7 @@ pub(crate) fn spawn<H: Host>(
         jobs: VecDeque::new(),
         work: None,
         save_refused: false,
+        joined: Arc::default(),
         guarded: None,
         at_end: None,
         is_unchecked: false,
@@ -938,6 +989,21 @@ pub(super) fn unknown_session() -> AppError {
 }
 
 type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Who has the session for its branch.
+struct Borrowing {
+    /// Goes out once nothing is left to save, with what tells of the end of it.
+    answer: Option<(Answering<Box<Borrowed>>, oneshot::Sender<()>)>,
+    gone: oneshot::Receiver<()>,
+}
+
+/// Comes once whoever borrowed the session is gone, at whatever point that was.
+async fn is_gone(borrowed: &mut Option<Borrowing>) {
+    match borrowed {
+        Some(borrowing) => _ = (&mut borrowing.gone).await,
+        None => std::future::pending().await,
+    }
+}
 
 async fn fired(timer: &mut Option<Pending<()>>) {
     match timer {
@@ -1153,8 +1219,11 @@ enum Moved {
     Editing(AppResult<(Workspace, Capabilities, Option<String>)>),
     /// Each agent whose memory went past the point, with what is left of it. Not one whose
     /// `Move::Forget` failed: its memory is as it was.
-    Back(AppResult<Vec<(Agent, Option<Point>)>>),
+    Back(AppResult<(BranchNote, MemoriesLeft)>),
 }
+
+/// `None` = the agent's conversation starts anew.
+type MemoriesLeft = Vec<(Agent, Option<Point>)>;
 
 /// Where an agent's own memory ends.
 #[derive(Debug, Clone, PartialEq)]
@@ -1184,7 +1253,7 @@ async fn aside(asides: &mut Vec<Pending<Aside>>) -> Aside {
     .await
 }
 
-type Before = Result<Option<String>, CheckpointNote>;
+type Before = Result<Began, CheckpointNote>;
 
 enum Done {
     Checkpoint(Taken),
@@ -1436,6 +1505,8 @@ struct Actor<H> {
     /// Out of use, for as long as this is there. The answer goes out once the connection is
     /// closed.
     lent: Option<Option<Answering<Box<Lent>>>>,
+    /// Somebody has it for its branch, for as long as this is there.
+    borrowed: Option<Borrowing>,
     lent_folders: watch::Receiver<LentFolders>,
     /// Who waits for the connection to be closed.
     leaving: Vec<Answering<()>>,
@@ -1499,6 +1570,7 @@ struct Actor<H> {
     work: Option<Work>,
     /// The last checkpoint was refused. It is tried again before the next turn, not at once.
     save_refused: bool,
+    joined: Arc<Joined>,
     /// The files that can start programs, as the turn of this id found them. `None` = no answer in
     /// time.
     guarded: Option<(String, Option<Arc<Stamps>>)>,
@@ -1575,6 +1647,11 @@ impl<H: Host> Actor<H> {
             let goal_due = self.goal_due();
             let result = tokio::select! {
                 biased;
+                // Ahead of a message that was sent once it was.
+                () = is_gone(&mut self.borrowed) => {
+                    self.borrowed = None;
+                    Ok(())
+                }
                 command = inbox.recv(), if listening => match command {
                     Some(command) => self.command(command).await,
                     None => {
@@ -1702,6 +1779,7 @@ impl<H: Host> Actor<H> {
         let unused = rests && (self.connection.is_some() || self.is_unwatched());
         Self::arm(&self.host, &mut self.idle, Timer::IdleClose, unused);
         self.hand_over();
+        self.answer_borrower();
         self.show_phase();
         self.tell_standing();
         self.tell_first();
@@ -1733,26 +1811,41 @@ impl<H: Host> Actor<H> {
         if self.work.is_some() || !self.jobs.is_empty() {
             return;
         }
-        let Some(answer) = self.lent.as_mut().and_then(Option::take) else {
+        if let Some(answer) = self.lent.as_mut().and_then(Option::take) {
+            let _ = answer.send(Ok(Box::new(self.to_lend())));
+        }
+    }
+
+    /// Answers `borrow` once what was left is saved, whatever the connection does.
+    fn answer_borrower(&mut self) {
+        if self.work.is_some() || !self.jobs.is_empty() {
             return;
-        };
-        let shown = self.session.turns.iter().filter(|turn| !turn.hidden);
-        let head = shown.clone().rev().find_map(|turn| match &turn.checkpoint {
-            Some(Checkpoint::Commit { hash, .. }) => Some(hash.clone()),
+        }
+        let answer = self.borrowed.as_mut().and_then(|one| one.answer.take());
+        if let Some((answer, _held)) = answer {
+            let lent = self.to_lend();
+            // Nobody may wait for it any more: dropped with it, `_held` says so.
+            let _ = answer.send(Ok(Box::new(Borrowed { lent, _held })));
+        }
+    }
+
+    fn to_lend(&self) -> Lent {
+        Lent {
+            record: self.session.record.clone(),
+            head: self.last_head(),
+            seen: Seen::of(&self.session.turns),
+        }
+    }
+
+    /// The last commit the session recorded, else the one it began at.
+    fn last_head(&self) -> String {
+        let shown = self.session.turns.iter().rev().filter(|turn| !turn.hidden);
+        let mut commits = shown.filter_map(|turn| match &turn.checkpoint {
+            Some(Checkpoint::Commit { hash, .. }) => Some(hash),
             _ => None,
         });
-        let record = self.session.record.clone();
-        let _ = answer.send(Ok(Box::new(Lent {
-            // An agent reads in git's log what this becomes.
-            first_prompt: shown
-                .clone()
-                .find(|turn| turn.withheld.is_none() && turn.trigger != Trigger::Continue)
-                .map(|turn| turn.prompt.text.clone())
-                .unwrap_or_default(),
-            head: head.unwrap_or_else(|| record.workspace.base.clone()),
-            seen: Seen::of(&self.session.turns),
-            record,
-        })));
+        let base = &self.session.record.workspace.base;
+        commits.next().unwrap_or(base).clone()
     }
 
     fn tell_standing(&mut self) {
@@ -1818,6 +1911,7 @@ impl<H: Host> Actor<H> {
             && self.held.is_empty()
             && self.moving.is_none()
             && self.lent.is_none()
+            && self.borrowed.is_none()
     }
 
     fn is_ending(&self) -> bool {
@@ -1885,7 +1979,13 @@ impl<H: Host> Actor<H> {
             Some(Outcome::Stopped) if !self.is_free() => Phase::Stopping,
             Some(_) if !self.is_free() => Phase::Committing,
             // A checkpoint taken again once the last background work had settled, or a move.
-            None if working || self.moving.is_some() || self.lent.is_some() => Phase::Committing,
+            None if working
+                || self.moving.is_some()
+                || self.lent.is_some()
+                || self.borrowed.is_some() =>
+            {
+                Phase::Committing
+            }
             None if self.goal_owed() => self.phase_before_goal_turn(),
             _ => Phase::Idle,
         }
@@ -1925,6 +2025,12 @@ impl<H: Host> Actor<H> {
                 | SessionEvent::SessionPatched {
                     patch: SessionPatch {
                         removing_since: Some(_),
+                        ..
+                    } | SessionPatch {
+                        workspace: Some(_),
+                        ..
+                    } | SessionPatch {
+                        renaming_to: Some(_),
                         ..
                     }
                 }
@@ -2097,6 +2203,14 @@ impl<H: Host> Actor<H> {
             seq: session.seq,
         }
     }
+}
+
+/// What a commit of all the session's work is named after: an agent reads in git's log what this
+/// becomes, so no message that was held back.
+pub(super) fn first_prompt(turns: &[Turn]) -> String {
+    let mut shown = turns.iter().filter(|turn| !turn.hidden);
+    let first = shown.find(|turn| turn.withheld.is_none() && turn.trigger != Trigger::Continue);
+    first.map_or_else(String::new, |turn| turn.prompt.text.clone())
 }
 
 fn plain_prompt(text: &str) -> Prompt {

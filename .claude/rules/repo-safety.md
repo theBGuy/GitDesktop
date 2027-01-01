@@ -17,7 +17,8 @@
    the whole crate; `cargo fmt` leaves the vendored `src-tauri/vendor/portable-pty`
    package alone.
 3. **`gd/session/*` branches are filtered from every branch surface** and never deleted —
-   the user dogfoods agent sessions on them; deleting one breaks Resume.
+   the user dogfoods agent sessions on them; deleting one breaks Resume. A session's
+   branch may have a name of the user's instead, which makes it an ordinary branch.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over `src/` AND
    `site/`), never run tree-wide. Check form: `pnpm exec biome check ./src/`; per file,
    `pnpm exec biome ci <files>` (CI runs `biome ci` over `./src/` on every PR and over

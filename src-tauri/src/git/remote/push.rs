@@ -1744,6 +1744,47 @@ fn create_lease_arg(dest: &str) -> String {
     format!("--force-with-lease=refs/heads/{dest}:")
 }
 
+/// [`run_git_mutating_with_creds_for_branch`] for the push ahead of a pull request's create.
+/// `creates`: the caller's own check found no `branch` on the remote, so the push carries
+/// [`create_lease_arg`] and never moves one that somebody made since. Its refusal is named
+/// where one address was pushed to; a second may have taken the branch, so git's text stays.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn leased_run_git_mutating_with_creds_for_branch(
+    state: &AppState,
+    repo_path: &str,
+    cred: &[String],
+    sub: &[&str],
+    timeout: Duration,
+    creates: bool,
+    branch: &str,
+) -> AppResult<GitOutput> {
+    let lease = create_lease_arg(branch);
+    let mut argv = sub.to_vec();
+    // `-c` entries can lead the verb. Without a verb the lease leads, which git refuses.
+    let verb = sub.iter().position(|arg| *arg == "push");
+    let after_verb = verb.map_or(0, |at| at + 1);
+    if creates {
+        argv.insert(after_verb, &lease);
+    }
+    let pushed =
+        run_git_mutating_with_creds_for_branch(state, repo_path, cred, &argv, timeout, branch)
+            .await;
+    // The remote is the first word after the verb that is no flag.
+    let remote = sub[after_verb..].iter().find(|arg| !arg.starts_with('-'));
+    match (pushed, remote) {
+        (Err(AppError::Git { stderr, .. }), Some(remote))
+            if creates && is_stale_lease_rejection(&stderr) && reports_one_destination(&stderr) =>
+        {
+            Err(AppError::PushDestinationExists {
+                branch: branch.to_string(),
+                remote: remote.to_string(),
+                dest: branch.to_string(),
+            })
+        }
+        (pushed, _) => pushed,
+    }
+}
+
 /// `--force-with-lease=refs/heads/<dest>:<sha>`, the lease pinned to an explicit tip.
 fn pinned_lease_arg(dest: &str, sha: &str) -> String {
     format!("--force-with-lease=refs/heads/{dest}:{sha}")
@@ -1898,6 +1939,106 @@ impl NamedPushRouting {
                 branch: route.dest().to_string(),
             },
             Err(_) => NamedPushDestination::Refused,
+        }
+    }
+}
+
+/// A clone whose `feat` is one commit ahead of an older `feat` on its remote.
+#[cfg(test)]
+pub(crate) mod older_branch {
+    use crate::error::{AppError, AppResult};
+    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+
+    pub(crate) struct OlderBranch {
+        _guard: tempfile::TempDir,
+        pub(crate) work: String,
+        remote: String,
+        older: String,
+        newer: String,
+    }
+
+    async fn git(dir: &str, args: &[&str]) -> String {
+        let out = run_git(Some(dir), args, TEST_GIT_HANG_GUARD).await;
+        out.unwrap().stdout_lossy().trim().to_string()
+    }
+
+    impl OlderBranch {
+        /// `origin` and `upstream` read as `url`; what is pushed to `origin` lands in a folder.
+        pub(crate) async fn new(url: &str) -> Self {
+            let guard = tempfile::Builder::new()
+                .prefix("gd-older-branch-")
+                .tempdir()
+                .unwrap();
+            let base = guard.path().to_string_lossy().into_owned();
+            let [work, remote] = ["work", "remote.git"]
+                .map(|name| guard.path().join(name).to_string_lossy().into_owned());
+            git(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]).await;
+            git(&base, &["init", "-q", "-b", "main", "work"]).await;
+            let lands = format!("file://{}", remote.replace('\\', "/"));
+            for (key, value) in [
+                ("user.name", "t"),
+                ("user.email", "t@example.com"),
+                ("remote.origin.url", url),
+                ("remote.origin.pushurl", &lands),
+                ("remote.origin.mirror", "false"),
+                ("remote.upstream.url", url),
+            ] {
+                git(&work, &["config", key, value]).await;
+            }
+            git(&work, &["commit", "-q", "--allow-empty", "-m", "older"]).await;
+            git(&work, &["checkout", "-q", "-b", "feat"]).await;
+            git(&work, &["push", "-q", &lands, "feat"]).await;
+            let older = git(&work, &["rev-parse", "HEAD"]).await;
+            git(&work, &["commit", "-q", "--allow-empty", "-m", "newer"]).await;
+            let newer = git(&work, &["rev-parse", "HEAD"]).await;
+            Self {
+                _guard: guard,
+                work,
+                remote,
+                older,
+                newer,
+            }
+        }
+
+        async fn on_remote(&self) -> String {
+            let refs = ["for-each-ref", "--format=%(objectname)", "refs/heads/feat"];
+            git(&self.remote, &refs).await
+        }
+
+        pub(crate) async fn assert_moved(&self) {
+            assert_eq!(self.on_remote().await, self.newer);
+        }
+
+        pub(crate) async fn assert_stayed(&self, row: &str) {
+            let at = self.on_remote().await;
+            assert_eq!(at, self.older, "{row}: the remote's branch moved");
+        }
+
+        /// The push to `origin` was refused by name, and the remote's branch is where it was.
+        pub(crate) async fn assert_refused<T: std::fmt::Debug>(
+            &self,
+            result: AppResult<T>,
+            row: &str,
+        ) {
+            self.assert_stayed(row).await;
+            let Err(refusal) = result else {
+                panic!("{row}: a refusal, got {result:?}");
+            };
+            assert_eq!(
+                refusal.to_string(),
+                "origin already has a branch named feat, and it points at a different commit, \
+                 so feat wasn't pushed.",
+                "{row}"
+            );
+            let AppError::PushDestinationExists {
+                branch,
+                remote,
+                dest,
+            } = refusal
+            else {
+                panic!("{row}: the named refusal, got {refusal:?}");
+            };
+            assert_eq!([branch, remote, dest], ["feat", "origin", "feat"], "{row}");
         }
     }
 }
@@ -5018,6 +5159,78 @@ mod tests {
             super::pinned_lease_arg("a", "0123"),
             "--force-with-lease=refs/heads/a:0123"
         );
+    }
+
+    /// The push ahead of a create leaves a branch that is there alone when the caller found
+    /// none, wherever its `-c` entries ride; without that word it is a plain push.
+    #[tokio::test]
+    async fn a_creates_push_never_moves_a_branch_that_is_there() {
+        use super::older_branch::OlderBranch;
+        let made = OlderBranch::new("https://forge.invalid/o/r.git").await;
+        let state = AppState::default();
+        let spec = publish_refspec("feat");
+        let plain = ["push", "-u", "origin", spec.as_str()];
+        let led = ["-c", "user.name=push", "push", "-u", "origin", &spec];
+        let push = |sub: &'static str, creates: bool| {
+            let sub: &[&str] = if sub == "led" { &led } else { &plain };
+            super::leased_run_git_mutating_with_creds_for_branch(
+                &state,
+                &made.work,
+                &[],
+                sub,
+                NETWORK_TIMEOUT,
+                creates,
+                "feat",
+            )
+        };
+        made.assert_refused(push("plain", true).await.map(|out| out.code), "plain")
+            .await;
+        made.assert_refused(push("led", true).await.map(|out| out.code), "led")
+            .await;
+        push("plain", false).await.unwrap();
+        made.assert_moved().await;
+        // A second try of a create whose push had landed.
+        push("plain", true).await.unwrap();
+        // A branch that isn't there.
+        run(&made.work, &["push", "-q", "origin", "--delete", "feat"]).await;
+        push("led", true).await.unwrap();
+        made.assert_moved().await;
+    }
+
+    /// "wasn't pushed" would be false of the second address, which had no such branch.
+    #[tokio::test]
+    async fn a_creates_push_to_two_addresses_keeps_gits_words() {
+        let made = super::older_branch::OlderBranch::new("https://forge.invalid/o/r.git").await;
+        let (_guard, base) = temp_base("second-address");
+        let base = base.to_string_lossy().into_owned();
+        run(&base, &["init", "-q", "--bare", "-b", "main", "second.git"]).await;
+        let second = format!("{base}/second.git");
+        let url = format!("file://{}", second.replace('\\', "/"));
+        let also = ["config", "--add", "remote.origin.pushurl", &url];
+        run(&made.work, &also).await;
+        let spec = publish_refspec("feat");
+        let refused = super::leased_run_git_mutating_with_creds_for_branch(
+            &AppState::default(),
+            &made.work,
+            &[],
+            &["push", "-u", "origin", &spec],
+            NETWORK_TIMEOUT,
+            true,
+            "feat",
+        )
+        .await
+        .map(|out| out.code);
+        let Err(AppError::Git { stderr, .. }) = &refused else {
+            panic!("git's own error, got {refused:?}");
+        };
+        assert!(
+            stderr.contains(" ! [rejected]        feat -> feat (stale info)"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("To {url}")), "{stderr}");
+        made.assert_stayed("the first address").await;
+        let taken = tip_of(&second, "refs/heads/feat").await;
+        assert_eq!(taken, tip_of(&made.work, "refs/heads/feat").await);
     }
 
     /// Adds a bare `fork` remote beside `seeded_origin`'s origin; returns its path.

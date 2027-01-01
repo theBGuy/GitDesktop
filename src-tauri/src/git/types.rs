@@ -139,14 +139,17 @@ pub struct Branch {
     /// does not read as false, a junk one included; the last entry wins. One exception:
     /// a junk entry before a final false lists unmarked while the push guard refuses.
     pub keep_local: bool,
+    /// The agent session whose mark (`branch.<name>.gitdesktopSession`) the branch carries.
+    pub session: Option<String>,
     /// The live upstream on a named remote is that remote's default branch: its
     /// `refs/remotes/<remote>/HEAD` symref targets `%(upstream)`. False whenever that is
     /// unknown (no or a dangling HEAD symref), gone, local `.`, or not a branch.
     pub upstream_is_remote_default: bool,
     /// The live upstream has another name, which the branch's reflog shows it was renamed
     /// from, and that upstream is not measured as the remote's default. Read by the
-    /// switcher's PR chip and the header's pull request number; nothing decides a create
-    /// from it.
+    /// switcher's PR chip, the header's pull request number and an agent session's pull
+    /// request. The page's `createsOwnName` decides from it whether the push ahead of a
+    /// session's pull request says that it creates the branch.
     pub renamed_from_upstream: bool,
     /// Where a push of this branch naming no remote lands (remote and branch there, both
     /// set or both None): None when refused or when the routing could not be read.

@@ -21,6 +21,7 @@ mod tests;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -42,7 +43,7 @@ use super::lock::DriverLock;
 use super::log::{load, reread, LoadedSession, SessionLog};
 use super::schedule::Zone;
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
-use crate::git::worktree::worktree_squash;
+use crate::git::worktree::{worktree_squash, Squashed};
 use asks::Asks;
 pub(crate) use files::Source;
 pub(crate) use host::{store_prefix, LiveHost};
@@ -56,6 +57,10 @@ use standing::Standing;
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 type Today = Box<dyn Fn(&str) -> String + Send>;
+/// Takes a new commit down in the log. Boxed: inside a spawned task the compiler can't follow the
+/// lifetimes of a plain closure's future.
+type Noted<'a> = Box<dyn FnOnce(String) -> Noting<'a> + Send + 'a>;
+type Noting<'a> = Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>>;
 type Arrived = Box<dyn FnMut(LoadedSession) + Send>;
 
 /// What the manager needs from outside beyond what its sessions do.
@@ -88,16 +93,19 @@ pub(crate) trait Outside: Host {
 
     fn import(&self, today: Today, arrived: Arrived) -> impl Future<Output = ImportReport> + Send;
 
-    /// Makes one commit of everything after `base` and returns it. `None` = there was nothing
-    /// to do. Refuses off `branch`. After an error the branch is where it was, or the error says that it isn't.
+    /// Makes one commit of a session's own. Refuses off `branch`. After an error the branch is
+    /// where it was, or the error says that it isn't, or it is `noted`'s and the commit stays.
     fn squash(
         &self,
         worktree: &str,
         branch: &str,
+        session: &str,
         base: &str,
         message: &str,
-    ) -> impl Future<Output = AppResult<Option<String>>> + Send {
-        worktree_squash(self.state(), worktree, Some(branch), base, message)
+        noted: Noted<'_>,
+    ) -> impl Future<Output = AppResult<Squashed>> + Send {
+        let state = self.state();
+        worktree_squash(state, worktree, Some(branch), session, base, message, noted)
     }
 
     /// A worktree at `path` again, on the branch it had. `isolation` and the answer: see
@@ -107,6 +115,7 @@ pub(crate) trait Outside: Host {
         repo_path: &str,
         path: &str,
         branch: &str,
+        session: &str,
         isolation: Isolation,
     ) -> impl Future<Output = AppResult<Option<String>>> + Send;
 

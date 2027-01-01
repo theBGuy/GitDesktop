@@ -6,6 +6,7 @@ import {
   gitFindCommitsByPrefix,
   gitObjectsPresent,
   gitSetBranchKeepLocal,
+  gitSetBranchSession,
   tipOf,
 } from "@/lib/git/api";
 import { FULL_OID_RE } from "@/lib/git/oid";
@@ -120,6 +121,15 @@ function restored(forgot: boolean, alreadyBack = false): RestoreOutcome {
   return outcome;
 }
 
+/** Marks the branch that is back as its agent session's again. Best effort: the work is
+ *  restored without it, and the session still finds its branch by name. */
+async function markSessionAgain(repoPath: string, entry: DeletedBranchEntry) {
+  if (entry.session === null) return;
+  await gitSetBranchSession(repoPath, entry.name, entry.session).catch(
+    () => undefined,
+  );
+}
+
 /** Git work + record removal only; no toast, no cache work. Never rejects. */
 export async function restoreDeletedBranch(
   repoPath: string,
@@ -136,6 +146,7 @@ export async function restoreDeletedBranch(
       // by hand), and a hand-made one has no mark: set it before forgetting.
       if (entry.keptLocal)
         await gitSetBranchKeepLocal(repoPath, entry.name, true);
+      await markSessionAgain(repoPath, entry);
       return restored(await forgetDeletedBranch(repoPath, entry.id), true);
     }
     if ((await readTipState(repoPath, entry.tip)) === "pruned")
@@ -148,6 +159,8 @@ export async function restoreDeletedBranch(
     } catch (error) {
       return rollBackFailedCreate(repoPath, entry, error);
     }
+    // After the create, which drops a leftover mark of that name.
+    await markSessionAgain(repoPath, entry);
     return restored(await forgetDeletedBranch(repoPath, entry.id));
   } catch (error) {
     return { status: "failed", error };
@@ -172,6 +185,7 @@ async function rollBackFailedCreate(
   }
   if (state === "absent") return { status: "failed", error };
   if (state === "elsewhere") return { status: "nameExists" };
+  await markSessionAgain(repoPath, entry);
   return restored(await forgetDeletedBranch(repoPath, entry.id));
 }
 

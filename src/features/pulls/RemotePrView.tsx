@@ -112,6 +112,10 @@ import { useFindScope } from "@/features/find/use-find-scope";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
 import { JiraRefRow } from "@/features/issues/JiraRefRow";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import {
+  sessionSwitchHold,
+  useBranchSessions,
+} from "@/features/repository/session-branch";
 import { reachedForgeReadLimit } from "@/lib/ai/forge-diff-limit";
 import {
   aiExcludePatterns,
@@ -221,6 +225,7 @@ import {
   useAbortRemotePrResolve,
   useApplySuggestion,
   useApprovePr,
+  useBranches,
   useCheckoutPr,
   useClosePr,
   useCommentPr,
@@ -1298,6 +1303,13 @@ export function RemotePrView({
       : null;
   const checkoutPlan = usePrCheckoutPlan(repoPath, planTarget, repoStatus);
   const landing = checkoutPlan.state === "answered" ? checkoutPlan.plan : null;
+  const branches = useBranches(repoPath);
+  const sessionOf = useBranchSessions();
+  const landsOnRow = branches.data?.find((b) => b.name === landing?.landsOn);
+  // Holds both halves of Checkout: git would refuse the branch in the session's folder.
+  const checkoutSessionHold = landsOnRow
+    ? sessionSwitchHold(landsOnRow.name, sessionOf(landsOnRow))
+    : null;
   const applySuggestion = useApplySuggestion(repoPath);
   const mergePr = useMergePr(repoPath);
   const closePr = useClosePr(repoPath);
@@ -4038,7 +4050,8 @@ export function RemotePrView({
       loadedViewPainted &&
       pr?.state === "OPEN" &&
       canCheckout &&
-      checkoutPlan.state !== "pending",
+      checkoutPlan.state !== "pending" &&
+      checkoutSessionHold === null,
   );
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const reopenButtonRef = useRef<HTMLButtonElement>(null);
@@ -4833,7 +4846,9 @@ export function RemotePrView({
   );
   const prCheckedOut = landing?.checkedOut === true;
   const planReason =
-    checkoutPlan.state === "pending" ? CHECKING_BRANCH_REASON : undefined;
+    checkoutPlan.state === "pending"
+      ? CHECKING_BRANCH_REASON
+      : (checkoutSessionHold ?? undefined);
   // The per-suggestion Apply, shared by the Conversation thread block and the
   // Files-tab anchors. `stageWhenClean` stages a clean file, like GitHub's
   // "Commit suggestion".

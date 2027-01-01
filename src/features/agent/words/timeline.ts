@@ -375,6 +375,8 @@ export const attachAgain = (names: string[]) =>
 export const SESSION_STRIP = {
   kept: (branch: string) =>
     `Kept on branch ${branch}. Resume it to keep working here.`,
+  keptWithoutBranch: (branch: string) =>
+    `Its branch ${branch} is gone from this repository. Bring it back with Recover lost work, then resume.`,
   interrupted: "The last turn was interrupted before it finished.",
   heldElsewhere: "This session is open in another window.",
 } as const;

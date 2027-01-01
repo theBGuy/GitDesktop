@@ -161,6 +161,24 @@ pub(crate) async fn branch_operation_refusal(
     operation_refusal(repo_path, &records, &dirs, branch, verb).await
 }
 
+/// The checkouts whose rebase or bisect is working on `branch`, or whose
+/// `rebase --update-refs` will move it, in the spelling of `records`, the worktree listing. A
+/// name that differs only in letter case counts, and a marker that can't be read is the `Err`.
+pub(crate) async fn checkouts_busy_with(
+    repo_path: &str,
+    records: &[WorktreeRecord],
+    branch: &str,
+) -> AppResult<Vec<String>> {
+    let dirs = read_git_dirs(repo_path).await?;
+    let mut busy = Vec::new();
+    for (admin, checkout) in operation_admins(records, &dirs.common)? {
+        if !matches!(admin_operation(&admin, branch, &[])?, Scanned::Done(None)) {
+            busy.extend(checkout);
+        }
+    }
+    Ok(busy)
+}
+
 /// What kind of operation an [`OperationHit`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OperationKind {
@@ -687,8 +705,33 @@ pub(super) async fn update_holder_refusal(
     }
 }
 
-/// The refusal for a branch checked out in a linked worktree; a test pins its wording.
+/// Whether `path` is an agent session's folder: one in the app's own data, where only the
+/// hidden checkouts (`gd-…`) are something else.
+pub(super) fn is_session_folder(path: &str) -> bool {
+    use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
+    let Some(data) = crate::git::container_worktree::base_dir() else {
+        return false;
+    };
+    let worktrees = data.join("worktrees").to_string_lossy().into_owned();
+    [canonical_wt_path, normalize_wt_path]
+        .iter()
+        .any(|spelled| {
+            let above = format!("{}/", spelled(&worktrees));
+            let path = spelled(path);
+            let inside = path.strip_prefix(&above);
+            inside.is_some_and(|inside| !inside.split('/').any(|part| part.starts_with("gd-")))
+        })
+}
+
+/// The refusal for a branch checked out in a linked worktree; tests pin its wording. An agent
+/// session's folder is never one to remove by hand: it can hold work that is in no commit.
 pub(super) fn checked_out_elsewhere(name: &str, path: &str) -> AppError {
+    if is_session_folder(path) {
+        return AppError::Command(format!(
+            "{name} is open in an agent session's folder, so it wasn't deleted. Keep or \
+             discard that session in GitDesktop first."
+        ));
+    }
     AppError::Command(format!(
         "{name} is checked out in the worktree at {path} — remove that worktree \
          (or switch it to another branch) before deleting {name}."

@@ -2388,6 +2388,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         let err = tokio::time::timeout(TEST_GIT_HANG_GUARD, switch)

@@ -33,6 +33,7 @@ describe("gitDeleteBranch's outcome facts", () => {
       tip: TIP,
       keptLocal: true,
       upstream: "origin/x",
+      session: null,
     });
   });
 
@@ -48,6 +49,24 @@ describe("gitDeleteBranch's outcome facts", () => {
       tip: TIP,
       keptLocal: false,
       upstream: null,
+      session: null,
+    });
+  });
+
+  it.each([
+    ["s1", "s1"],
+    [null, null],
+    [7, null],
+  ])("reads the session %j as %j", async (session, read) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      status: "deleted",
+      tip: TIP,
+      keptLocal: false,
+      upstream: null,
+      session,
+    });
+    expect(await gitDeleteBranch(REPO, "feat", TIP)).toMatchObject({
+      session: read,
     });
   });
 

@@ -57,6 +57,7 @@ export const MEMBERS = [
   "src/features/pulls/PullRequestsPanel.tsx",
   "src/features/history/HistoryDialogs.tsx",
   "src/features/conversations/useOpenAlign.ts",
+  "src/features/repository/use-push-branch.ts",
 ];
 
 /** What the gate cannot see, printed with every failure. */

@@ -9,7 +9,7 @@ async fn look(rig: &Rig) {
 
 /// Every command of a session that writes. Together with the ones that only read, and those
 /// that aren't about one session, these are all there are.
-const WRITES: [&str; 15] = [
+const WRITES: [&str; 16] = [
     "send",
     "queue",
     "stop",
@@ -21,12 +21,13 @@ const WRITES: [&str; 15] = [
     "rewind",
     "fork",
     "keep",
+    "branch",
     "discard",
     "resume",
     "remove",
     "relocate",
 ];
-const READS: [&str; 8] = [
+const READS: [&str; 10] = [
     "open",
     "recount",
     "close",
@@ -35,6 +36,8 @@ const READS: [&str; 8] = [
     "nested_refusal",
     "search",
     "set_aside",
+    "commits",
+    "find_branch",
 ];
 const OTHERS: [&str; 8] = [
     "watch",
@@ -105,7 +108,7 @@ fn the_page_calls_every_command_by_its_name_and_arguments() {
         .iter()
         .filter(|end| page.contains(end.as_str()))
         .count();
-    assert_eq!(called, 29 + ends);
+    assert_eq!(called, 32 + ends);
     let all = page.matches("(\"agent_").count();
     assert_eq!(all, called, "the page calls a command that isn't there");
 }
@@ -173,6 +176,10 @@ async fn a_session_another_window_runs_can_only_be_read() {
                 manager.fork(input).await.map(|_| ())
             }
             "keep" => manager.keep(&id, false, None).await,
+            "branch" => {
+                let nothing = BranchWish::default();
+                manager.branch(&id, nothing).await.map(|_| ())
+            }
             "discard" => manager.discard(&id, None, None).await.map(|_| ()),
             // Neither is for a session that isn't kept.
             "resume" => {

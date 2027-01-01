@@ -17,6 +17,18 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// load does not fail a fixture step; a wedged child still fails the test.
 #[cfg(test)]
 pub(crate) const TEST_GIT_HANG_GUARD: Duration = Duration::from_secs(120);
+/// Deletes a folder that a git which just ended, or its hook, may hold a moment longer. Windows
+/// refuses to until then.
+#[cfg(test)]
+pub(crate) async fn delete_when_free(path: &str) {
+    let deleting = async {
+        while std::fs::remove_dir_all(path).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let deleted = tokio::time::timeout(TEST_GIT_HANG_GUARD, deleting).await;
+    deleted.unwrap_or_else(|_| panic!("{path} is still in use"));
+}
 /// The env `run_git_spawn` applies to every git child of a test build, so git run
 /// through it discovers no system, global or XDG config. A test that spawns git
 /// itself calls `.test_git_env()` ([`TestGitEnv`]); without it that git reads the

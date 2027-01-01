@@ -355,6 +355,7 @@ impl<O: Outside> Manager<O> {
             kept: false,
             removing_since: None,
             removing_by: None,
+            renaming_to: None,
             pinned: false,
             settled_at: None,
             snoozed_until: None,

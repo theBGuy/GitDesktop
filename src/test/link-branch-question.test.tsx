@@ -41,6 +41,8 @@ import { __resetNavHistoryForTests } from "@/lib/stores/nav-history";
 import { useUiStore } from "@/lib/stores/ui";
 import { useWorktreeRemovalStore } from "@/lib/stores/worktree-removal";
 import { installTransport } from "@/lib/transport";
+import { listSessions, openSentence } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 
 const h = vi.hoisted(() => ({
   emit: undefined as (() => void) | undefined,
@@ -178,6 +180,8 @@ let settings: AppSettings;
 let head: { name: string | null; detached: boolean; oid: string };
 let entries: unknown[];
 let local: string[];
+/** The session each local branch is marked with. */
+let marks: Record<string, string>;
 /** The branches known here from each remote, and those a fetch brings. */
 let known: string[];
 let onRemote: string[];
@@ -290,7 +294,7 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "git_status":
       return { branch: head, entries };
     case "git_branches":
-      return local.map((name) => ({ name }));
+      return local.map((name) => ({ name, session: marks[name] ?? null }));
     case "git_remote_branches":
       return known.map((ref) => {
         const [remote, ...rest] = ref.split("/");
@@ -446,6 +450,7 @@ beforeEach(async () => {
   head = { name: "main", detached: false, oid: OID };
   entries = [];
   local = ["main", "feat/a"];
+  marks = {};
   known = ["origin/main"];
   onRemote = [];
   worktrees = [];
@@ -853,6 +858,35 @@ describe("Switch", () => {
     ]);
     expect(spoken()).toEqual(["Opened widgets.", "Switched to feat/a."]);
     expect(said(info)).toEqual([]);
+  });
+
+  it("says that an open session has the branch, and checks nothing out", async () => {
+    await asked();
+    // Marked since the question came up: the press reads the list again.
+    marks["feat/a"] = "s1";
+    listSessions([summary("s1", { title: "Fix the login" })]);
+    await press("Switch");
+    await waitFor(() =>
+      expect(statusLine()).toHaveTextContent(
+        openSentence("feat/a", "Fix the login"),
+      ),
+    );
+    expectOpen(question);
+    expect(wrote()).toEqual([]);
+    // Kept since: the next press starts over.
+    listSessions([summary("s1", { kept: true })]);
+    await press("Switch");
+    await isOver();
+    expect(ran("git_checkout_branch")).toHaveLength(1);
+  });
+
+  it("checks out a branch whose mark the list doesn't hold", async () => {
+    marks["feat/a"] = "gone";
+    listSessions([summary("s1")]);
+    await asked();
+    await press("Switch");
+    await isOver();
+    expect(ran("git_checkout_branch")).toHaveLength(1);
   });
 
   it("only closes when the branch was checked out meanwhile", async () => {

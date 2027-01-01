@@ -85,6 +85,7 @@ import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { DeleteWorktreeDialog } from "./DeleteWorktreeDialog";
 import { PromoteWorktreeDialog } from "./PromoteWorktreeDialog";
+import { isOpenSession, useBranchSessions } from "./session-branch";
 import { useOpenWorktree } from "./useOpenRepoByPath";
 import {
   composePickedPath,
@@ -877,7 +878,11 @@ function CreateWorktree({
   const branches = (branchesQuery.data ?? []).filter(
     (b) => !isSessionBranchName(b.name),
   );
-  const available = branches.filter((b) => !checkedOut.has(b.name));
+  // An open session's folder is a worktree too, which the list above leaves out.
+  const sessionOf = useBranchSessions();
+  const available = branches.filter(
+    (b) => !checkedOut.has(b.name) && !isOpenSession(sessionOf(b)),
+  );
   const currentBranch = status.data?.branch.name ?? "";
   const newBranchPlaceholder = useMemo(
     () =>

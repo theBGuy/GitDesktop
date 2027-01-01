@@ -61,6 +61,7 @@ fn stayed(folder: &Workspace, branch_cleanup: BranchCleanup) -> Option<DiscardOu
     Some(DiscardOutcome {
         branch_cleanup,
         folder_stayed: Some(folder.path.clone()),
+        branch_stayed: None,
     })
 }
 

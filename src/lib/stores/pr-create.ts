@@ -118,15 +118,15 @@ export const usePrCreateStore = create<PrCreateState>()(() => ({
  *  {@link consumeLastFailed}: it exists only so the dialog that reopens after a
  *  background failure knows not to blank what the user typed. Keyed per HEAD as
  *  well as repo, so a failure on one branch can't preserve its draft in a dialog
- *  opened for another — though CreatePrDialog's two mounts (the Compare and
- *  Pulls tabs, both retained under <Activity>) stay independent here only while
- *  their heads differ; both seed the current branch, so the common case is one
- *  shared key that either mount's read can spend. Two rules bound the set: a
- *  seed retires the key of the draft it destroys, and {@link settlePrCreate}
- *  latches only while the submitting dialog still holds that draft. What gets
- *  past both is one self-consuming entry — a mount torn down mid-flight leaves
- *  one, and the next open for that repo+head spends it, skipping a seed it would
- *  otherwise have run. Only CreatePrDialog latches; see the outcome union on
+ *  opened for another — though CreatePrDialog's mounts (the Compare and Pulls
+ *  tabs', retained under <Activity>, and the hoisted one) stay independent here
+ *  only while their heads differ; the two tabs' seed the current branch, so the
+ *  common case is one shared key that either mount's read can spend. Two rules
+ *  bound the set: a seed retires the key of the draft it destroys, and
+ *  {@link settlePrCreate} latches only while the submitting dialog still holds
+ *  that draft. What gets past both is one self-consuming entry — a mount torn
+ *  down mid-flight leaves one, and the next open for that repo+head spends it,
+ *  skipping a seed it would otherwise have run. Only CreatePrDialog latches; see the outcome union on
  *  {@link settlePrCreate}. Not store state: nothing renders it. */
 const lastFailed = new Set<string>();
 

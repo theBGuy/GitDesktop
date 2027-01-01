@@ -11,12 +11,14 @@ use super::*;
 )]
 pub enum DeleteBranchOutcome {
     /// `tip` is the commit the ref pointed at when it was deleted, the one Restore needs;
-    /// `kept_local` and `upstream` are its Keep local mark and upstream as read under the
-    /// delete's lock (see [`RefDeleteAt::Deleted`]).
+    /// `kept_local`, `upstream` and `session` are its Keep local mark, its upstream and the
+    /// agent session it was marked with, as read under the delete's lock (see
+    /// [`RefDeleteAt::Deleted`]).
     Deleted {
         tip: String,
         kept_local: bool,
         upstream: Option<String>,
+        session: Option<String>,
     },
     TipMoved {
         expected: String,
@@ -105,10 +107,12 @@ pub(crate) async fn git_delete_branch_within(
         RefDeleteAt::Deleted {
             kept_local,
             upstream,
+            session,
         } => Ok(DeleteBranchOutcome::Deleted {
             tip,
             kept_local,
             upstream,
+            session,
         }),
         RefDeleteAt::Moved { actual: None } => Err(not_found()),
         RefDeleteAt::Moved {
@@ -157,12 +161,13 @@ fn upstream_display(full: &str) -> Option<String> {
 /// What [`delete_branch_ref_at`] did with the ref.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RefDeleteAt {
-    /// Its Keep local mark (`true` when the read failed) and its upstream's display form
-    /// (`None` when unset or unreadable), read after the first guard pass and before the
-    /// delete, under the config-write mutex.
+    /// Its Keep local mark (`true` when the read failed), its upstream's display form and
+    /// the agent session it was marked with (`None` when unset or unreadable), read after
+    /// the first guard pass and before the delete, under the config-write mutex.
     Deleted {
         kept_local: bool,
         upstream: Option<String>,
+        session: Option<String>,
     },
     /// The ref no longer pointed at the tip, so nothing was deleted; `None` = it is gone.
     Moved { actual: Option<String> },
@@ -198,9 +203,10 @@ pub(crate) async fn delete_branch_ref_at(
         #[cfg(test)]
         delete_phase(DeletePhase::BeforeDelete).await;
         // What the delete removes, read by name after the guards and under the mutex;
-        // neither read can fail the delete.
+        // none of the reads can fail the delete.
         let kept_local = branch_keep_local(repo_path, name).await.unwrap_or(true);
         let upstream = deleted_branch_upstream(repo_path, &full_ref).await;
+        let session = branch_session(repo_path, name).await.unwrap_or(None);
         let out = run_git_raw(
             Some(repo_path),
             &["update-ref", "--no-deref", "-d", &full_ref, tip],
@@ -223,6 +229,7 @@ pub(crate) async fn delete_branch_ref_at(
                 return Ok(RefDeleteAt::Deleted {
                     kept_local,
                     upstream,
+                    session,
                 });
             }
             // `update-ref -d` leaves `branch.<name>.*` behind, where `branch -D` drops it.
@@ -230,6 +237,7 @@ pub(crate) async fn delete_branch_ref_at(
             return Ok(RefDeleteAt::Deleted {
                 kept_local,
                 upstream,
+                session,
             });
         }
         // A failed delete reads as moved only when the ref really moved; a stale ref
@@ -365,6 +373,45 @@ mod tests {
         assert!(branch_exists(&repo, "victim").await);
     }
 
+    /// What to do about it is in the app, never in the session's folder. A folder of the
+    /// user's own keeps the other words, with the session's mark on the branch too.
+    #[tokio::test]
+    async fn delete_branch_open_in_a_sessions_folder_says_to_keep_or_discard_it() {
+        use crate::git::container_worktree::use_test_base;
+        let (g, repo, _feat, _head) = delete_fixture("del-in-session").await;
+        let data = g.path().join("data");
+        use_test_base(Some(data.clone()));
+        let hash = "0123456789abcdef";
+        let sessions = data.join("worktrees").join(hash).join("a1b2");
+        let own = g.path().join("mine").join(hash).join("a1b2");
+        for (folder, is_sessions) in [(sessions, true), (own, false)] {
+            let folder = folder.to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", &folder, "feat"]).await;
+            let key = "branch.feat.gitdesktopSession";
+            run(&repo, &["config", key, "s1"]).await;
+            let err = delete(&AppState::default(), &repo, "feat", None).await;
+            let said = err.unwrap_err().to_string();
+            if is_sessions {
+                assert_eq!(
+                    said,
+                    "feat is open in an agent session's folder, so it wasn't deleted. Keep or \
+                     discard that session in GitDesktop first."
+                );
+            } else {
+                assert!(
+                    said.starts_with("feat is checked out in the worktree at ")
+                        && said.ends_with(
+                            "mine/0123456789abcdef/a1b2 — remove that worktree (or switch it to \
+                             another branch) before deleting feat."
+                        ),
+                    "{said}"
+                );
+            }
+            run(&repo, &["worktree", "remove", "--force", &folder]).await;
+        }
+        use_test_base(None);
+    }
+
     /// A detached sibling at the deleted tip commits after the delete: the delete is put
     /// back and the refusal says the checkout moved, not that the branch is checked out.
     #[tokio::test]
@@ -464,6 +511,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
@@ -484,6 +532,7 @@ mod tests {
                 tip: feat.clone(),
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         let outcome = delete(&state, &repo, "feat-upper", Some(&feat.to_uppercase())).await;
@@ -493,6 +542,7 @@ mod tests {
                 tip: feat.clone(),
                 kept_local: false,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
@@ -590,6 +640,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
@@ -609,6 +660,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
@@ -631,6 +683,7 @@ mod tests {
                 tip: feat.clone(),
                 kept_local: false,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/alias").await, None);
@@ -785,6 +838,7 @@ mod tests {
                 tip: head,
                 kept_local: false,
                 upstream: None,
+                session: None,
             }
         );
         let listed = listing(repo.clone()).await;
@@ -1608,6 +1662,7 @@ mod tests {
                 tip: feat.clone(),
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         let now = full_ref_tip(&repo, "refs/heads/feat")
@@ -1660,6 +1715,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: Some("origin/feat".into()),
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/feat").await, None);
@@ -1711,11 +1767,50 @@ mod tests {
                     tip: feat.clone(),
                     kept_local,
                     upstream: None,
+                    session: None,
                 },
                 "{name}"
             );
             assert!(!branch_exists(&repo, name).await, "{name}");
         }
+    }
+
+    /// The session's mark the delete removed brings the session back to its branch: set
+    /// again on the branch made anew, it is found there, after a rename too.
+    #[tokio::test]
+    async fn delete_branch_reports_the_session_a_restore_marks_again() {
+        use crate::git::branches::{
+            branch_session, find_session_branch, git_set_branch_session, set_branch_session,
+            Lookup, SessionAt,
+        };
+        let (_g, repo, feat, _head) = delete_fixture("del-facts-session").await;
+        set_branch_session(&repo, "feat", "s1").await.unwrap();
+        let state = AppState::default();
+        assert_eq!(
+            delete(&state, &repo, "feat", None).await.unwrap(),
+            DeleteBranchOutcome::Deleted {
+                tip: feat.clone(),
+                kept_local: true,
+                upstream: None,
+                session: Some("s1".into()),
+            }
+        );
+        run(&repo, &["branch", "feat", &feat]).await;
+        assert_eq!(branch_session(&repo, "feat").await.unwrap(), None);
+        git_set_branch_session(repo.clone(), "feat".into(), "s1".into())
+            .await
+            .unwrap();
+        run(&repo, &["branch", "-m", "feat", "feat-2"]).await;
+        let at = SessionAt {
+            repo_path: &repo,
+            path: "/gone/s1",
+            folder: None,
+            branch: "feat",
+            base: &feat,
+            session: "s1",
+        };
+        let found = find_session_branch(&at, None, Lookup::Read).await;
+        assert_eq!(found.unwrap().branch, "feat-2");
     }
 
     /// The upstream the delete removed, in display form: a remote one with no tracking
@@ -1769,6 +1864,7 @@ mod tests {
                     tip: feat.clone(),
                     kept_local: false,
                     upstream,
+                    session: None,
                 },
                 "{name}"
             );
@@ -1813,6 +1909,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: Some("origin/late".into()),
+                session: None,
             }
         );
     }
@@ -1870,6 +1967,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(full_ref_tip(&repo, "refs/heads/topic/x").await, None);
@@ -2031,6 +2129,7 @@ mod tests {
                 tip: feat,
                 kept_local: true,
                 upstream: None,
+                session: None,
             }
         );
         assert_eq!(
@@ -2094,21 +2193,27 @@ mod tests {
             tip: a.clone(),
             kept_local: true,
             upstream: Some("origin/x".into()),
+            session: Some("s1".into()),
         })
         .unwrap();
         assert_eq!(
             deleted,
-            format!(r#"{{"status":"deleted","tip":"{a}","keptLocal":true,"upstream":"origin/x"}}"#)
+            format!(
+                r#"{{"status":"deleted","tip":"{a}","keptLocal":true,"upstream":"origin/x","session":"s1"}}"#
+            )
         );
         let untracked = serde_json::to_string(&DeleteBranchOutcome::Deleted {
             tip: a.clone(),
             kept_local: false,
             upstream: None,
+            session: None,
         })
         .unwrap();
         assert_eq!(
             untracked,
-            format!(r#"{{"status":"deleted","tip":"{a}","keptLocal":false,"upstream":null}}"#)
+            format!(
+                r#"{{"status":"deleted","tip":"{a}","keptLocal":false,"upstream":null,"session":null}}"#
+            )
         );
         let moved = serde_json::to_string(&DeleteBranchOutcome::TipMoved {
             expected: a.clone(),

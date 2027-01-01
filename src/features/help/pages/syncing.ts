@@ -33,8 +33,9 @@ of commits to push or pull shown right on the **Push** and **Pull** buttons.
   **Pull** menu first. Setups that route pushes elsewhere keep a plain **Push**.
 - On a branch marked **Keep local** (see *Branches & compare*), **Push**, **Publish
   branch** and force push are held with the reason, and so are the Push menu's items;
-  {{kbd:push}} says why instead of pushing.{{ai}} A checked-out agent-session branch is
-  never pushed or published by GitDesktop: its push buttons are held the same way.{{/ai}}
+  {{kbd:push}} says why instead of pushing.{{ai}} An agent session's hidden branch is
+  never pushed or published by GitDesktop: while it is checked out, its push buttons are
+  held the same way.{{/ai}}
 - A push to a **mirror remote** (one set up with \`remote.<name>.mirror\`), including a tag
   push and deleting a branch or tag there, is refused with the reason before Git runs,
   since a mirror push can remove branches on that remote. So is a push of a branch into
@@ -203,7 +204,7 @@ setting is on, **Fetch** reads only the remote of the branch you're on, so with 
 a branch that tracks another one moves up to what was last fetched from there.
 
 The branch you have checked out waits for **Pull**. Branches checked out in any worktree,
-branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
+branches with commits of their own, {{ai}}agent sessions' hidden branches, {{/ai}}and branches that
 track no remote branch, or one with another name, stay where they are, and no file changes. So
 a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
 open **local PR** stays on the commit you approved, so you can merge it, and a local PR's

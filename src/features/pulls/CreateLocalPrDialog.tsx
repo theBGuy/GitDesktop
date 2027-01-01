@@ -82,6 +82,7 @@ import {
   sameLocalPrIdentity,
 } from "./pr-generate-inputs";
 import { ReviewerNotesField } from "./ReviewerNotesField";
+import { useCreatePrReturn } from "./use-create-pr-return";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import {
   BRANCH_PICKER_CLASS,
@@ -100,12 +101,19 @@ export function CreateLocalPrDialog({
   repoPath,
   defaultBase,
   defaultHead,
+  seedText,
+  stays,
   open,
   onOpenChange,
 }: {
   repoPath: string;
   defaultBase?: string;
   defaultHead?: string;
+  /** What a fresh draft's Title and Description start with. */
+  seedText?: { title?: string; body?: string };
+  /** A create leaves the tab and the selection where they are. Belongs to an
+   *  opening that names a head or a base; any other keeps the draft's own. */
+  stays?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -192,6 +200,10 @@ export function CreateLocalPrDialog({
   const [failedClosed, setFailedClosed] = useState(false);
   const [holdsSent, setHoldsSent] = useState(false);
   const [wasOpen, setWasOpen] = useState(open);
+  // The head the form's draft was seeded for, whatever the user picked since.
+  const seededHeadRef = useRef<string | null>(null);
+  // Whether the draft's create stays put, as its latest naming opening said.
+  const [draftStays, setDraftStays] = useState(false);
 
   const currentName = status.data?.branch?.name ?? null;
   // Retained on `open`, not on the values: an unseeded next open must resync to
@@ -289,8 +301,12 @@ export function CreateLocalPrDialog({
           description: originNote,
         });
         if (stillHere) {
-          setRepoTab("pulls");
-          selectPrWithAlign({ kind: "local", id: pr.id });
+          // `draftStays` as the submit's render had it: a later opening doesn't
+          // move this create's landing.
+          if (!draftStays) {
+            setRepoTab("pulls");
+            selectPrWithAlign({ kind: "local", id: pr.id });
+          }
           // The generation pins the DRAFT: a close+reopen in this same repo
           // reseeds the form, and this settle must not close that new draft.
           if (createHold.holds(run.gen)) onOpenChange(false);
@@ -391,10 +407,19 @@ export function CreateLocalPrDialog({
     discardedRef.current = false;
     draftRepoRef.current = repoPath;
     const isNewRequest = defaultHead !== undefined || defaultBase !== undefined;
+    if (isNewRequest) setDraftStays(stays === true);
+    // An opening that stays shows its own branch's draft or a fresh one, never
+    // a draft seeded for another head.
+    const otherHead =
+      stays === true &&
+      defaultHead !== undefined &&
+      seededHeadRef.current !== null &&
+      seededHeadRef.current !== defaultHead;
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the whole draft in form state, which this reset would blank
     // on reopen. After a discard a latch armed since goes with the draft.
     if (discarded) surface.consumeSkipSeed();
+    else if (otherHead) surface.discard();
     else if (
       surface.shouldSkipSeed(generating) ||
       ((sameRepoInFlight || keptFailure) && !isNewRequest)
@@ -414,19 +439,21 @@ export function CreateLocalPrDialog({
       defaultBranch: defaultBranch.data,
       parentTarget: false,
     });
+    seededHeadRef.current = seeded.head;
+    setDraftStays(stays === true);
+    const text = { title: seedText?.title ?? "", body: seedText?.body ?? "" };
     form.reset(
       {
         head: seeded.head,
         base: seeded.base,
-        title: "",
-        body: "",
+        ...text,
         // Cleared on open; ReviewerNotesField re-seeds from the head branch's
         // deposit (if any) once its query resolves.
         notes: "",
       },
       { keepDefaultValues: true },
     );
-    baseline.mark({ title: "", body: "" });
+    baseline.mark(text);
     const side = unchosenSide(seeded.head, seeded.base);
     if (side !== null) focusPicker(side);
   });
@@ -617,6 +644,8 @@ export function CreateLocalPrDialog({
   useLandStrandedFocus(titleId);
 
   const expand = useExpandableEditor(open);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const finalFocus = useCreatePrReturn(popupRef, open, draftStays);
   // Owned notes that differ from the head's cached deposit, emptied ones
   // included: the deposit is what a reopen on that head seeds again, and the
   // field's Clear empties it too.
@@ -652,6 +681,8 @@ export function CreateLocalPrDialog({
   return (
     <Dialog open={open} onOpenChange={guard.onOpenChange}>
       <DialogContent
+        ref={popupRef}
+        finalFocus={finalFocus}
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
           expand.contentClass,
