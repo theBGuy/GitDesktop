@@ -6,15 +6,16 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::contract::{Access, Item, PlanState};
+use super::old_links::without_local_file_links;
 
 // ----------------------------------------------------------------- text helpers
 
 /// What JavaScript's `trim` and `\s` take as space, so both sides cut the same text.
-fn is_space(c: char) -> bool {
+pub(super) fn is_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'
 }
 
-fn trim(text: &str) -> &str {
+pub(super) fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
@@ -387,11 +388,12 @@ pub(crate) fn words_before_stored(item: &Item, earlier: &str, final_text: &str) 
     let (Item::Plan { markdown, .. } | Item::Report { markdown, .. }) = item else {
         return None;
     };
-    let start = stored_start(&format!("{earlier}{text}"), trim(markdown))?;
+    let is_plan = matches!(item, Item::Plan { .. });
+    let start = stored_start(&format!("{earlier}{text}"), trim(markdown), is_plan)?;
     let Some(start) = start.checked_sub(earlier.len()) else {
         return Some(String::new());
     };
-    let words = if matches!(item, Item::Plan { .. }) {
+    let words = if is_plan {
         // Its title stood on the line ahead of it.
         let ahead = text[..start].trim_end_matches(is_space);
         let line = ahead.rfind('\n').map_or(0, |end| end + 1);
@@ -404,260 +406,38 @@ pub(crate) fn words_before_stored(item: &Item, earlier: &str, final_text: &str) 
     Some(trim(&words).to_owned())
 }
 
-/// Where the end of `text` begins that was stored as `stored`. v0.18.1 took off the fence that an
-/// answer ended in, also one that closed a block of code. It knew no fence of `~`.
-fn stored_start(text: &str, stored: &str) -> Option<usize> {
-    let cut = text
-        .strip_suffix("```")
-        .map(|text| text.trim_end_matches(is_space));
-    let as_it_was = |text: &str| {
-        let start = text.strip_suffix(stored)?.len();
-        let ahead = text[..start].trim_end_matches([' ', '\t']);
-        // It took only letters for the language of a block that an answer began with.
-        let language = trim(ahead).strip_prefix("```");
-        let is_opener = language.is_some_and(|name| name.chars().all(|c| c.is_ascii_alphabetic()));
-        (ahead.is_empty() || ahead.ends_with(is_break) || is_opener).then_some(start)
-    };
-    as_it_was(text)
-        .or_else(|| as_it_was(cut?))
-        .or_else(|| unlinked_start(text, stored))
-        .or_else(|| unlinked_start(cut?, stored))
-}
-
-/// `stored_start`, for a text whose links to local files v0.18.1 turned into words. It kept every
-/// line but those that define such a link. Empty lines don't count.
-fn unlinked_start(text: &str, stored: &str) -> Option<usize> {
-    let words_of = |text| -> Vec<&str> {
-        str::lines(text)
-            .map(trim)
-            .filter(|line| !line.is_empty())
-            .collect()
-    };
-    let kept = words_of(stored);
-    // In code they stay.
-    let own: HashSet<_> = kept.iter().collect();
-    let defined: Vec<_> = words_of(text)
-        .into_iter()
-        .filter_map(defined_link)
-        .collect();
-    let mut lines = words_of(text);
-    lines.retain(|line| own.contains(line) || defined_link(line).is_none());
-    let lines = &lines[lines.len().checked_sub(kept.len())?..];
-    let start = lines.first()?.as_ptr() as usize - text.as_ptr() as usize;
-    may_become(&lines.join("\n"), &kept.join("\n"), &defined).then_some(start)
-}
-
-/// Whether v0.18.1 can have made `kept` of `text`: each link to a local file as it was, which it is
-/// in code, or as its words, and everything else the same.
-fn may_become(text: &str, kept: &str, defined: &[(String, &str)]) -> bool {
-    // Where what was read so far can end in `kept`.
-    let (mut ends, mut at) = (vec![0], 0);
-    while at < text.len() && !ends.is_empty() {
-        let rest = &text[at..];
-        let link = link_at(rest, defined);
-        // Up to where the next one can begin.
-        let plain = rest
-            .char_indices()
-            .skip(1)
-            .find(|(_, c)| matches!(c, '[' | '!' | '<' | 'f' | 'F'));
-        let length = link
-            .as_ref()
-            .map_or(plain.map_or(rest.len(), |(at, _)| at), |link| link.length);
-        let mut forms = link.map_or_else(Vec::new, |link| link.words());
-        forms.push(rest[..length].to_owned());
-        let next = ends.iter().flat_map(|end| {
-            let after = &kept[*end..];
-            let fits = forms.iter().filter(|form| after.starts_with(form.as_str()));
-            fits.map(move |form| end + form.len())
-        });
-        let mut next: Vec<usize> = next.collect();
-        next.sort_unstable();
-        next.dedup();
-        (ends, at) = (next, at + length);
+/// Where in `text` begins what was stored as `stored`: the part that v0.18.1 took, without its links
+/// to local files or, from a version before v0.18.0, with them. An early build stored the whole
+/// answer, so an unchanged end of it counts too.
+fn stored_start(text: &str, stored: &str, is_plan: bool) -> Option<usize> {
+    if stored.is_empty() {
+        return None;
     }
-    ends.contains(&kept.len())
-}
-
-/// Whether an address is one of a local file. With a space after it, `file:` is a word.
-fn is_file_url(url: &str) -> bool {
-    let scheme = url
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
-    scheme && url[5..].starts_with(|c| !is_space(c))
-}
-
-/// The name and the address in `[name]: file:///…`, with a title or nothing after it. `[^1]:` is a
-/// footnote.
-fn defined_link(line: &str) -> Option<(String, &str)> {
-    let (name, to) = line.split_once("]:")?;
-    let name = name.trim_start_matches(['>', ' ']).strip_prefix('[')?;
-    let to = trim(to);
-    let (to, title) = match to.strip_prefix('<') {
-        Some(to) => to.split_once('>')?,
-        None => to.split_once(is_space).unwrap_or((to, "")),
-    };
-    let is_title = trim(title).is_empty() || trim(title).starts_with(['"', '\'', '(']);
-    let is_link = !name.starts_with('^') && is_file_url(to) && is_title;
-    is_link.then(|| (link_name(name), to))
-}
-
-/// The name of a link as Markdown compares it.
-fn link_name(name: &str) -> String {
-    let words: Vec<_> = name.split_whitespace().collect();
-    words.join(" ").to_lowercase()
-}
-
-/// A link to a local file that a text begins with.
-struct FileLink<'a> {
-    length: usize,
-    label: &'a str,
-    url: &'a str,
-}
-
-fn link_at<'a>(text: &'a str, defined: &[(String, &'a str)]) -> Option<FileLink<'a>> {
-    let opened = text.strip_prefix('!').unwrap_or(text).strip_prefix('[');
-    let Some(rest) = opened else {
-        // An address on its own, `<file:///…>` or bare.
-        let url = text.strip_prefix('<').unwrap_or(text);
-        if !is_file_url(url) {
-            return None;
-        }
-        let marks = 2 * usize::from(text.starts_with('<'));
-        let is_end = |c: char| match marks {
-            0 => is_space(c) || matches!(c, '<' | '>' | '"' | '`' | '|'),
-            _ => matches!(c, '<' | '>' | '\n'),
-        };
-        let url = cut_utf16(url, 1_000);
-        let url = &url[..url.find(is_end).unwrap_or(url.len())];
-        // A parenthesis around a bare one and the marks of its sentence aren't its own.
-        let url = if marks == 0 {
-            let end = closing(url, '(', ')').unwrap_or(url.len());
-            url[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', '~'])
-        } else {
-            url
-        };
-        let length = url.len() + marks;
-        let is_whole = marks == 0 || text[1 + url.len()..].starts_with('>');
-        return is_whole.then_some(FileLink {
-            length,
-            label: "",
-            url,
-        });
-    };
-    let label = &rest[..closing(rest, '[', ']')?];
-    let (ahead, after) = (
-        text.len() - rest.len() + label.len() + 1,
-        &rest[label.len() + 1..],
-    );
-    if let Some(inner) = after.strip_prefix('(') {
-        let to = &inner[..closing(inner, '(', ')')?];
-        let length = ahead + to.len() + 2;
-        let to = trim(to);
-        let url = match to.strip_prefix('<') {
-            Some(to) => to.split_once('>')?.0,
-            // A title in quotes can stand after it.
-            None => to.split_once(" \"").map_or(to, |(url, _)| url),
-        };
-        return is_file_url(url).then_some(FileLink { length, label, url });
+    let body = stored_body(text, is_plan);
+    if body == stored || trim(&without_local_file_links(body)) == stored {
+        return Some(body.as_ptr() as usize - text.as_ptr() as usize);
     }
-    // `[words][name]`, `[name][]` or `[name]`.
-    let name = after
-        .strip_prefix('[')
-        .and_then(|name| name.split_once(']'))
-        .map(|(name, _)| name);
-    let length = ahead + name.map_or(0, |name| name.len() + 2);
-    let name = link_name(name.filter(|name| !name.is_empty()).unwrap_or(label));
-    let (_, url) = defined.iter().find(|(own, _)| *own == name)?;
-    Some(FileLink { length, label, url })
+    let start = text.strip_suffix(stored)?.len();
+    let ahead = text[..start].trim_end_matches([' ', '\t']);
+    (ahead.is_empty() || ahead.ends_with(is_break)).then_some(start)
 }
 
-/// Where the mark stands that closes one opened right before `text`. It looks no further than
-/// 1,000 characters, which keeps the time in bounds.
-fn closing(text: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0;
-    let found = text.char_indices().take(1_000).find(|(_, c)| {
-        depth += i32::from(*c == open) - i32::from(*c == close);
-        depth < 0
+/// The part of an answer that v0.18.1 took for its plan or report. It took off the fence that an
+/// answer ended in, also one that closed a block of code. It knew no fence of `~`, and only letters
+/// for a language.
+fn stored_body(text: &str, is_plan: bool) -> &str {
+    let text = trim(text);
+    let inside = text.strip_prefix("```").map_or(text, |rest| {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        rest.strip_prefix('\n').unwrap_or(rest)
     });
-    found.map(|(at, _)| at)
-}
-
-impl FileLink<'_> {
-    /// What v0.18.1 can have left of it: its label, without the folders of one that is a path, or
-    /// the file's name for none, and the lines that the address names after it.
-    fn words(&self) -> Vec<String> {
-        let (path, anchor) = self.url.split_once('#').unwrap_or((self.url, ""));
-        let path = path.split('?').next().unwrap_or_default();
-        // The name of a home folder is the account's, and became `~`.
-        let file_name = |path: &str| {
-            let mut parts = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']);
-            let name = parts.next().unwrap_or_default();
-            let is = |part: &str, name: &str| part.eq_ignore_ascii_case(name);
-            let in_homes = parts
-                .next()
-                .is_some_and(|part| is(part, "users") || is(part, "home"));
-            let at_root = parts
-                .next()
-                .is_some_and(|part| part.is_empty() || part.ends_with(':'));
-            let name = if in_homes && at_root { "~" } else { name };
-            name.to_owned()
-        };
-        let label = trim(self.label);
-        let mut words = vec![self.label.to_owned()];
-        if label.is_empty() {
-            words = vec![file_name(&decoded(path))];
-        }
-        let is_mark = |c: char| matches!(c, '*' | '_' | '`' | '~');
-        let inner = label.trim_start_matches(is_mark);
-        let (marks, inner) = (
-            &label[..label.len() - inner.len()],
-            inner.trim_end_matches(is_mark),
-        );
-        let is_drive = inner.as_bytes().get(1) == Some(&b':');
-        if inner.starts_with(['/', '\\']) || is_drive || is_file_url(inner) {
-            let after = &label[marks.len() + inner.len()..];
-            words.push(format!("{marks}{}{after}", file_name(inner)));
-        }
-        // `#L5` and `#L5-L8`, with columns or not.
-        let line = |part: &str| -> Option<String> {
-            let digits = part.trim_start_matches(['L', 'l']);
-            let digits = &digits[..digits
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(digits.len())];
-            (!digits.is_empty()).then(|| digits.to_owned())
-        };
-        let lines: Vec<_> = anchor.split('-').filter_map(line).collect();
-        if anchor.starts_with(['L', 'l']) && !lines.is_empty() {
-            let named: Vec<_> = words
-                .iter()
-                .map(|word| format!("{word}:{}", lines.join("-")))
-                .collect();
-            words.extend(named);
-        }
-        words
+    let text = trim(inside.strip_suffix("```").unwrap_or(inside));
+    if is_plan {
+        return trim(split_title(text).map_or(text, |(_, body)| body));
     }
-}
-
-/// `path` with its `%20` and the like as what they stand for, or as it is when one stands for nothing.
-fn decoded(path: &str) -> String {
-    let (mut bytes, mut rest) = (Vec::new(), path.as_bytes());
-    while let Some((first, after)) = rest.split_first() {
-        if *first != b'%' {
-            bytes.push(*first);
-            rest = after;
-            continue;
-        }
-        let digits = after
-            .get(..2)
-            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit));
-        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
-        let Some(byte) = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok()) else {
-            return path.to_owned();
-        };
-        bytes.push(byte);
-        rest = &after[2..];
-    }
-    String::from_utf8(bytes).unwrap_or_else(|_| path.to_owned())
+    let mut starts = lines_of(text).map(|line| line.start);
+    let start = starts.find(|at| is_heading(&text[*at..]));
+    trim(&text[start.unwrap_or(0)..])
 }
 
 // ----------------------------------------------------------------- the blocks of a report
@@ -705,6 +485,8 @@ struct Fence<'a> {
     line: Range<usize>,
     mark: char,
     length: usize,
+    /// How many columns stand before it.
+    column: usize,
     /// The words after it.
     info: &'a str,
     is_markdown: bool,
@@ -713,9 +495,11 @@ struct Fence<'a> {
 }
 
 impl Fence<'_> {
-    /// A shorter one, or one of the other mark, is text in the block of `opener`.
+    /// A shorter one, one of the other mark, or one four columns further in is text in the block of
+    /// `opener`.
     fn counts_in(&self, opener: &Fence) -> bool {
-        self.mark == opener.mark && self.length >= opener.length
+        let is_near = self.column < opener.column + 4;
+        self.mark == opener.mark && self.length >= opener.length && is_near
     }
 
     fn closes(&self, opener: &Fence) -> bool {
@@ -735,12 +519,16 @@ fn fence_on(text: &str, line: Range<usize>) -> Option<Fence<'_>> {
     let mark = fence.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let info = fence.trim_start_matches(mark);
     let length = fence.len() - info.len();
+    let start = fence.as_ptr() as usize - text.as_ptr() as usize;
+    let ahead = text[line.start..start].chars();
+    let column = ahead.map(|c| if c == '\t' { 4 } else { 1 }).sum();
     // Backticks with another one after them are code within a line.
     let is_fence = length >= 3 && (mark == '~' || !info.contains('`'));
     is_fence.then_some(Fence {
         line,
         mark,
         length,
+        column,
         info: trim(info),
         is_markdown: is_markdown(info),
         is_listed: fence.len() < words.len(),
@@ -787,9 +575,9 @@ impl<'a> Answer<'a> {
         Self::read(text, false)
     }
 
-    /// By the pairs that fit the empty lines around the fences best. Of equals the ones that make
-    /// sense come first, then the ones with fewer `hollow` blocks, then the ones that show a
-    /// heading, and the earlier one.
+    /// By the pairs that don't contradict the text; of those, by the ones that fit the empty lines
+    /// around the fences best. Of equals the ones that leave nothing in doubt come first, then the
+    /// ones with fewer `hollow` blocks, then the ones that show a heading, and the earlier one.
     /// `is_wrapped`: the first fence is a wrapper's.
     fn read(text: &'a str, is_wrapped: bool) -> Self {
         let read = |pairs| {
@@ -798,9 +586,21 @@ impl<'a> Answer<'a> {
             // Only its own lines make a wrapper of a block that doesn't say Markdown.
             let is_guess = |block: &Block| !answer.fences[block.open].is_markdown;
             let in_guess = start.is_some_and(|start| answer.around(start).any(is_guess));
-            let is_odd = !makes_sense || in_guess;
+            // An answer that was cut off leaves one open, but not an answer that ends in a fence.
+            let is_open = answer.blocks.iter().any(|block| block.close.is_none());
+            let last = answer.fences.last().map(|last| &text[last.line.end..]);
+            let ends_in_fence = last.is_some_and(|below| trim(below).is_empty());
+            let is_wrong = !makes_sense || (is_open && ends_in_fence);
             let (fit, hollow) = (answer.fit(), answer.hollow());
-            ((-fit, is_odd, hollow, start.is_none(), start), answer)
+            let order = (
+                is_wrong,
+                -fit,
+                in_guess || is_open,
+                hollow,
+                start.is_none(),
+                start,
+            );
+            (order, answer)
         };
         let mut best = read(Pairs::Wide);
         for pairs in [Pairs::Plain, Pairs::Nested] {
@@ -859,8 +659,8 @@ impl<'a> Answer<'a> {
         self.blocks.iter().filter(is_hollow).count()
     }
 
-    /// Finds the blocks. The pairs make sense when each block has its end and, where code holds no
-    /// blocks, none without a language holds a line that would open one with a language.
+    /// Finds the blocks. The pairs make sense when, where code holds no blocks, none without a
+    /// language holds a line that would open one with a language.
     ///
     /// In a wrapper a fence with words opens a block, which takes the next bare one: models wrap a
     /// report in a fence no longer than those of its own blocks.
@@ -910,7 +710,6 @@ impl<'a> Answer<'a> {
                 blocks[open[depth]].close = Some(at);
                 for block in open.drain(depth..).skip(1) {
                     blocks[block].end = at;
-                    makes_sense &= !blocks[block].is_code;
                 }
                 inner.clear();
             } else if code.is_none() {
@@ -924,7 +723,6 @@ impl<'a> Answer<'a> {
                 });
             }
         }
-        makes_sense &= open.is_empty();
         (self.blocks, self.closes) = (blocks, closes);
         makes_sense
     }
@@ -959,7 +757,7 @@ impl<'a> Answer<'a> {
             let part = self.below(last);
             let lines = lines_of(part).map(|line| &part[line]);
             for line in lines.filter(|line| !trim(line).is_empty()) {
-                if has_heading && is_section(line) {
+                if has_heading && line.starts_with("##") && is_heading(line) {
                     return true;
                 }
                 if !has_heading && !is_heading(line) {
@@ -1055,8 +853,9 @@ impl<'a> Answer<'a> {
     /// The text from `place` on, without the fences that close the blocks around it.
     fn report_from(&self, place: usize) -> String {
         let mut end = self.fences.len();
-        let closes = self.around(place).filter_map(|block| {
-            let close = self.last_close(block, end).or(block.close)?;
+        let closes = self.around(place).enumerate().filter_map(|(depth, block)| {
+            let last = (depth < Self::MOST).then(|| self.last_close(block, end));
+            let close = last.flatten().or(block.close)?;
             end = close;
             Some(close)
         });
@@ -1928,7 +1727,8 @@ mod tests {
             "```sh\n# a\n## b\n```",
             "```\nls\n# a\n## b\n```",
             "```\n## a\n```",
-            "```\n# a\n### b\n~~~\n## c\n~~~\n```",
+            "```\n# a\nls\n# b\n##c\n```",
+            "```\n# a\nls\n~~~\n## c\n~~~\n```",
             "```text\n# a\n- ~~~\n## b\n  ~~~\n```",
             "```text\n# a\n~~~\n- ~~~\n## b\n~~~\n```",
         ] {
@@ -2390,6 +2190,51 @@ mod tests {
                 "Here:".to_owned(),
                 "# r\nx\n```\nls\n# c\n```\n## s\ny\n```sh",
             ),
+            // Sections of a lower level.
+            (
+                "Here:\n\n```\n# r\n\n### s\n\n- x\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n\n### s\n\n- x",
+            ),
+            // The bare block of a wrapper in a wrapper.
+            (
+                "Here:\n```md\n~~~md\n# r\n~~~\n\nls\n~~~\n~~~\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n~~~\n\nls\n~~~",
+            ),
+            // An answer in a block as a whole, with a bare block ahead of the heading.
+            (
+                "```text\nHere.\n\n```\n# a\nls\n```\n\n# r\n\n## s\n\nx\n```".to_owned(),
+                "Here.\n\n```\n# a\nls\n```".to_owned(),
+                "# r\n\n## s\n\nx",
+            ),
+            (
+                "```\nHere.\n```md\nUse it.\n```\n# r\n## s\n```".to_owned(),
+                "Here.\n```md\nUse it.\n```".to_owned(),
+                "# r\n## s",
+            ),
+            // A quote that ends in an empty line, with none around what follows.
+            (
+                "Here:\n~~~md\nUse it.\n\n~~~\n# r\n~~~sh\n# a\nls\n~~~".to_owned(),
+                "Here:\n~~~md\nUse it.\n\n~~~".to_owned(),
+                "# r\n~~~sh\n# a\nls\n~~~",
+            ),
+            // A fence four columns further in than the one that opened a block is text in it.
+            (
+                "I ran:\n```sh\ncat <<EOF\n    ```\n# a\nEOF\n```\n# r".to_owned(),
+                "I ran:\n```sh\ncat <<EOF\n    ```\n# a\nEOF\n```".to_owned(),
+                "# r",
+            ),
+            (
+                "I ran:\n```py\n\t```\n# a\n```\n# r".to_owned(),
+                "I ran:\n```py\n\t```\n# a\n```".to_owned(),
+                "# r",
+            ),
+            (
+                "I ran:\n```sh\nls\n   ```\n- ```sh\n  # a\n     ```\n# r".to_owned(),
+                "I ran:\n```sh\nls\n   ```\n- ```sh\n  # a\n     ```".to_owned(),
+                "# r",
+            ),
         ] {
             assert_eq!(parse_report(&text), pair("r", report), "{text:?}");
             assert_eq!(said_and_reported(&text).0, before, "{text:?}");
@@ -2456,25 +2301,8 @@ mod tests {
         let close = "```\nx\n".repeat(10_000);
         let text = format!("{open}{half}~~~\n{}\n{close}# r", "x".repeat(1_000_000));
         assert_eq!(parse_report(&text).unwrap().0, "r");
-        assert!(start.elapsed().as_secs() < 15);
-    }
-
-    #[test]
-    fn a_stored_text_of_many_marks_is_looked_for_in_time() {
-        let start = std::time::Instant::now();
-        for part in [
-            "[",
-            "[a](",
-            "f",
-            "file:///a",
-            "file:///a)",
-            "[a](file:///a) ",
-        ] {
-            let text = part.repeat(20_000);
-            let item = made_plan("", &format!("{text}b"));
-            let words = words_before_stored(&item, "", &format!("{text}c"));
-            assert_eq!(words, None);
-        }
+        let text = format!("Look.\n{open}{open}# r\n{}", "```\n".repeat(60_000));
+        assert_eq!(parse_report(&text).unwrap().0, "r");
         assert!(start.elapsed().as_secs() < 15);
     }
 
@@ -2596,10 +2424,15 @@ mod tests {
                 "# c\nls\n```",
                 Some("Look.\nA"),
             ),
-            // No report of its own, but any end of an answer may be asked for: one that begins
-            // inside the line of a fence, which opens a block or closes it.
-            ("Look.\n  ```\nls\n```", "```\nls", Some("Look.")),
+            // The end of an answer, from inside the line of a fence on.
+            ("Look.\n  ```\nls", "```\nls", Some("Look.")),
             ("~~~\nls\n  ~~~\nx", "~~~\nx", Some("~~~\nls")),
+            // v0.17.0 left the links in it.
+            (
+                "Look.\n# r\n[a](file:///C:/a.md)\n```\nls\n```",
+                "# r\n[a](file:///C:/a.md)\n```\nls",
+                Some("Look."),
+            ),
             ("Look.\n# r\nx", "# other", None),
         ] {
             let item = Item::Report {
@@ -2616,117 +2449,115 @@ mod tests {
     }
 
     /// v0.18.1 stored a plan without the fence that closed its last block, and took the links to
-    /// local files out of plans and reports. Each pair comes from its code.
+    /// local files out of plans and reports. What it stored of each answer comes from its code.
     #[test]
     fn a_plan_or_report_that_an_older_version_changed_is_found_in_its_answer() {
-        let code = ("## S\n```sh\nls\n```", "## S\n```sh\nls");
-        for (text, stored) in [
-            code,
-            (
-                "## S\nSee [a.md](file:///C:/a.md#L5) b",
-                "## S\nSee a.md:5 b",
-            ),
-            ("## S\n- <file:///C:/a.md>\n- c", "## S\n- a.md\n- c"),
-            (
-                "## S\n[a b](file:///C:/a.md)\n```\nls\n```",
-                "## S\na b\n```\nls",
-            ),
-            ("## S\n![a](file:///C:/a.md) b (c)", "## S\na b (c)"),
-            (
-                "## S\nSee [the\nlong name](file:///C:/a.md) b",
-                "## S\nSee the\nlong name b",
-            ),
-            ("## S\nSee file:///C:/%C3%BC.md. b", "## S\nSee ü.md. b"),
-            (
-                "## S\n[a](file:///C:/a.md \"t\") and [b](https://c.d/e)",
-                "## S\na and [b](https://c.d/e)",
-            ),
-            ("## S\n[a (b)](file:///C:/a(1).md), b", "## S\na (b), b"),
-            ("## S\n[a](file:///C:/a.md \"t\") b", "## S\na b"),
-            ("## S\n[a](FILE:///C:/a.md) b", "## S\na b"),
-            ("## S\nSee [1]: file:///C:/a.md", "## S\nSee [1]: a.md"),
-            (
-                "## S\na[^1]\n\n[^1]: file:///C:/a.md#L5",
-                "## S\na[^1]\n\n[^1]: a.md:5",
-            ),
-            (
-                "## S\n[a][1] b\n\n[1]: <file:///C:/a b.md> (t)",
-                "## S\na b\n\n",
-            ),
-            // The line that defines a link went as a whole, its line number to the words.
-            (
-                "## S\nSee [a][1] b\n\n[1]: file:///C:/a.md#L5 \"t\"",
-                "## S\nSee a:5 b\n\n",
-            ),
-            ("## S\n[1]: file:///C:/a.md and b", "## S\n[1]: a.md and b"),
-            (
-                "## S\n[a][1]\n\n[1]: file:///C:/a.md\n\nb",
-                "## S\na\n\n\nb",
-            ),
-            ("## S\n[a][1]\n\n[1]: file:///C:/a.md", "## S\na\n\n"),
-            ("## S\n[a][] [A] b\n[a]: file:///C:/a.md", "## S\na A b\n"),
-            ("## S\n[](file:///C:/a%20b.md#L5-L8)", "## S\na b.md:5-8"),
-            ("## S\n[](file:///C:/a.md \"t\")", "## S\na.md"),
-            ("## S\n[](file:///C:/a.md?x=1#l5)", "## S\na.md:5"),
-            ("## S\n<file:///C:/a b/c.md>", "## S\nc.md"),
-            ("## S\n<file:///C:/c_>", "## S\nc_"),
-            ("## S\nfile:///C:/a%+5.md", "## S\na%+5.md"),
-            ("## S\nfile:///C:/100%a%20b.md", "## S\n100%a%20b.md"),
-            (
-                "## S\nfile:///C:/Users/me, [/home/me](file:///home/me) file:///C:/a/Users/me",
-                "## S\n~, ~ me",
-            ),
-            ("## S\nSee FILE:///C:/a.md b", "## S\nSee a.md b"),
-            ("## S\nSee file:///C:/a.md#L5.", "## S\nSee a.md:5."),
-            ("## S\n(file:///C:/a.md#L5), c", "## S\n(a.md:5), c"),
-            ("## S\n<file:///C:/a).md>", "## S\na).md"),
-            ("## S\nSee <file:///C:/a.md b", "## S\nSee <a.md b"),
-            (
-                "## S\n<file:///C:/b.md>\n~~~\n[1]: file:///C:/a.md\n~~~\nb",
-                "## S\nb.md\n~~~\n[1]: file:///C:/a.md\n~~~\nb",
-            ),
-            (
-                "## S\n[`C:\\x\\a.md`](file:///C:/x/a.md) (file:///C:/b.md)",
-                "## S\n`a.md` (b.md)",
-            ),
-            (
-                "## S\n[file:///C:/a.md](file:///C:/a.md), `[a](file:///C:/a.md)`",
-                "## S\na.md, `[a](file:///C:/a.md)`",
-            ),
-        ] {
-            for is_wrapped in [false, true] {
-                let (open, close) = if is_wrapped {
-                    ("```md\n", "\n```")
-                } else {
-                    ("", "")
-                };
-                // In a block, that block's fence is the one that went.
-                let has_code = is_wrapped && text.ends_with("```");
-                let stored = format!("{stored}{}", if has_code { "\n```" } else { "" });
-                let plan = format!("Look.\n\n{open}Title: t\n\n{text}{close}");
-                let before = words_before_stored(&made_plan("t", &stored), "", &plan);
-                assert_eq!(before.as_deref(), Some("Look."), "{plan:?}");
-                let report = plan.replace("Title:", "#");
-                let item = Item::Report {
-                    id: "r".into(),
-                    title: "t".into(),
-                    markdown: format!("# t\n\n{stored}"),
-                };
-                let before = words_before_stored(&item, "", &report);
-                assert_eq!(before.as_deref(), Some("Look."), "{report:?}");
+        let report = |markdown: &str| Item::Report {
+            id: "r".into(),
+            title: "t".into(),
+            markdown: markdown.into(),
+        };
+        let item = |is_plan: bool, stored: &str| {
+            if is_plan {
+                made_plan("t", stored)
+            } else {
+                report(stored)
             }
-        }
-        // No plan by its shape, and the end of one.
-        for (text, stored, before) in [
+        };
+        // What the turn said earlier, its answer, and whether that holds a plan.
+        for (earlier, text, is_plan, stored, before) in [
             (
-                "Look.\nTitle: t\n\nSee [a](file:///C:/a) b",
-                "See a b",
+                "",
+                "Look.\n\nTitle: t\n\n## S\nSee [a.md](file:///C:/a.md#L5) b",
+                true,
+                "## S\nSee a.md:5 b",
                 "Look.",
             ),
+            (
+                "",
+                "Look.\n\n# t\n\n## S\nSee [a.md](file:///C:/a.md#L5) b",
+                false,
+                "# t\n\n## S\nSee a.md:5 b",
+                "Look.",
+            ),
+            (
+                "",
+                "Look.\n\nTitle: t\n## S\n```sh\nls\n```",
+                true,
+                "## S\n```sh\nls",
+                "Look.",
+            ),
+            (
+                "",
+                "Look.\n\n# t\n[a](file:///C:/a.md)\n```\nls\n```",
+                false,
+                "# t\na\n```\nls",
+                "Look.",
+            ),
+            (
+                "",
+                "```md\nTitle: t\n## S\n[a][1] b\n\n[1]: file:///C:/a.md\n```",
+                true,
+                "## S\na b\n\n",
+                "",
+            ),
+            (
+                "",
+                "Look.\n```md\n# t\n\n[a][1] b\n\n[1]: file:///C:/a.md#L5 \"t\"\n```",
+                false,
+                "# t\n\na:5 b\n\n",
+                "Look.",
+            ),
+            (
+                "",
+                "Look.\nTitle: t\nSee [a](file:///C:/a.md) b\n# c",
+                true,
+                "See a b\n# c",
+                "Look.",
+            ),
+            (
+                "",
+                "```md\nSee [a](file:///C:/a.md) b\n```",
+                true,
+                "See a b",
+                "",
+            ),
+            (
+                "I look.\n\n",
+                "So:\n# t\n[a](file:///C:/a.md)",
+                false,
+                "# t\na",
+                "So:",
+            ),
+            (
+                "I.\n\n# a\nb\n\n",
+                "# r\n[a](file:///C:/a.md)\nx",
+                false,
+                "# a\nb\n\n# r\na\nx",
+                "",
+            ),
+            (
+                "# a\n[b](file:///C:/a.md)\n\n",
+                "# r",
+                false,
+                "# a\nb\n\n# r",
+                "",
+            ),
+            (
+                "Title: t\n\n",
+                "## S\n<file:///C:/a.md>",
+                true,
+                "## S\na.md",
+                "",
+            ),
+        ] {
+            let words = words_before_stored(&item(is_plan, stored), earlier, text);
+            assert_eq!(words.as_deref(), Some(before), "{text:?}");
+        }
+        // The end of an answer, which isn't what this version's own reading takes for the plan.
+        for (text, stored, before) in [
             ("Title: t\n## P\nx\n## Q\ny", "## Q\ny", "Title: t\n## P\nx"),
-            ("Look.\nTitle: t\nfile:///C:/a.md", "a.md", "Look."),
             ("Look.\nTitle: t\u{2028}  1. a\n2. b", "1. a\n2. b", "Look."),
-            ("Title: t\n## P\n```\nx\n```", "```\nx", "Title: t\n## P"),
         ] {
             let words = words_before_stored(&made_plan("t", stored), "", text);
             assert_eq!(words.as_deref(), Some(before), "{text:?}");
@@ -2761,84 +2592,54 @@ mod tests {
                 "I look.\n\nNo heading.\n```\nls",
                 Some(""),
             ),
-            (
-                "I.\n\n# a\nb\n\n",
-                "# r\n[a](file:///C:/a.md)\nx",
-                "# a\nb\n\n# r\na\nx",
-                Some(""),
-            ),
-            (
-                "# a\n[b](file:///C:/b.md)\n\n",
-                "# r",
-                "# a\nb\n\n# r",
-                Some(""),
-            ),
             ("I look.\n\n", "So:\n# r\nx", "# r\nx", Some("So:")),
             // The last words of another text, and of one that it doesn't go on from.
             ("", "safe.", "# a\nunsafe.", None),
             ("", "safe.", "# a\n\nsafe.", None),
             ("I look.\n\n", "x", "# a\n\nx", None),
+            ("", "Look.", "", None),
+            ("", "", "", None),
         ] {
-            let item = Item::Report {
-                id: "r".into(),
-                title: "t".into(),
-                markdown: stored.into(),
-            };
-            for item in [item, made_plan("", stored)] {
-                let words = words_before_stored(&item, earlier, text);
+            for is_plan in [false, true] {
+                let words = words_before_stored(&item(is_plan, stored), earlier, text);
                 assert_eq!(words.as_deref(), before, "{text:?}");
             }
         }
         // Another text, with a link or something like one in the answer.
         for (text, stored) in [
-            ("# t\nSee [a](file:///C:/a.md), but not me", "# t\nSee a"),
-            ("# t\nSee file:///C:/a.md, but not me", "# t\nSee a.md"),
+            ("# t\n[ref]: file:///C:/a.md (draft) Do not deploy", "# t"),
             (
-                "# t\n[a](file:///C:/a.md)\n\n[b]: https://c.d",
-                "# t\na\n\n",
+                "# t\n[a](file:///C:/a.md)\n```py\nif x:\n    y()\n```\nz",
+                "# t\na\n```py\nif x:\ny()\n```\nz",
             ),
-            ("# t\nSee [a](file:///C:/a.md) b\nc", "# t\nSee a b\nc d"),
-            ("# t\nSee [a](file:///C:/a.md) b, not c", "# t\nSee a b"),
+            ("# t\n[a](file:///C:/a.md#L5)", "# t\na"),
+            ("# t\nSee [a](file:///C:/a.md), but not me", "# t\nSee a"),
             ("# t\nDon't [a](file:///C:/a.md) b", "# t\na b"),
-            ("# t\n[a](file:///C:/a.md)\nx", "# t\nz\nx"),
-            ("# t\nSee [a](https://a.b) b", "# t\nSee a b"),
-            ("In this file:\n# t\n1. [a] Add it", "# t\n1. a Add it"),
             (
                 "# t\n[a](file:///C:/a.md)\n- [ ] Add it, but ask",
                 "# t\na\n- [ ] Add it",
             ),
-            ("```\n# t\nunsafe.", "safe."),
-            ("# t\n[a](file: b)", "# t\na"),
-            // What isn't a link stays as it is to the letter, and a link has few other forms.
             (
                 "# t\nSee file:///C:/a.md\n- [x] Do",
                 "# t\nSee a.md\n- [ ] Do",
             ),
-            ("# t\n[a](file:///C:/a.md) [1] b", "# t\na [2] b"),
             (
-                "# t\n[a](file:///C:/a.md) 5 [b](file:///C:/b.md)",
-                "# t\na 6 b",
-            ),
-            (
-                "# t\n[a](file:///C:/a.md) no [b](file:///C:/b.md)",
+                "# t\n[a](file:///C:/a.md) no [b](file:///C:/a.md)",
                 "# t\na b",
             ),
-            ("# t\n[a b](file:///C:/a.md)", "# t\na"),
-            ("# t\n[and/or](file:///C:/a.md)", "# t\nor"),
-            ("# t\n[a](file:///C:/a.md#L5)", "# t\na:6"),
-            ("# t\n[](file:///C:/a.md)", "# t\nC:/a.md"),
+            ("# t\nSee [a](https://a.b) b", "# t\nSee a b"),
+            ("```\n# t\nunsafe.", "safe."),
         ] {
-            let item = Item::Report {
-                id: "r".into(),
-                title: "t".into(),
-                markdown: stored.into(),
-            };
-            assert_eq!(words_before_stored(&item, "", text), None, "{text:?}");
+            assert_eq!(
+                words_before_stored(&report(stored), "", text),
+                None,
+                "{text:?}"
+            );
         }
         // A plan of this version is found as it is, or not at all.
         let text = "Title: t\n## S\nSee [a](file:///C:/a.md) b\n```\nls\n```";
         for stored in [
-            "## S\nSee a b\n```\nls\n```",
+            "## S\nSee a b\n```\nls",
             "## S\nSee [a](file:///C:/a.md) b\n```\nls",
         ] {
             assert!(words_before_stored(&made_plan("t", stored), "", text).is_some());
