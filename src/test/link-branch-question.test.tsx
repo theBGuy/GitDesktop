@@ -288,7 +288,8 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
       );
     }
     case "git_repo_identity":
-      return `${at}/.git`;
+      // LINKED and TWIN are worktrees of WIDGETS.
+      return `${at === LINKED || at === TWIN ? WIDGETS : at}/.git`;
     case "git_worktree_list_user":
       return worktrees;
     case "git_status":

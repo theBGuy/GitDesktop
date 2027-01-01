@@ -27,7 +27,10 @@ import {
   notifyRepoChanged,
   repoNameFromPath,
 } from "@/lib/stores/notifications";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  discardsEndedIn,
+  useStashReapplyMarker,
+} from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { errorToastAction, toastErrorWithNote } from "@/lib/toast";
@@ -71,6 +74,8 @@ export interface AutostashContext {
   operationLabel: string;
   detail?: string;
   detailPreposition?: string;
+  /** `discardsEndedIn(repoPath)`, read right before the compound started. */
+  endedBefore: number;
 }
 
 /** The affordance `toastError` gives a thrown error, for stderr that arrives as
@@ -237,15 +242,18 @@ function toastOutcome(
         !outcome.lostStash &&
         useUiStore.getState().repoPath === context.repoPath
       ) {
-        useStashReapplyMarker.getState().record({
-          repoPath: context.repoPath,
-          stashSha: outcome.stashSha,
-          holdsStaged: outcome.holdsStaged,
-          operationLabel: context.operationLabel,
-          detail: context.detail,
-          detailPreposition: context.detailPreposition,
-          recordedAt: Date.now(),
-        });
+        useStashReapplyMarker.getState().record(
+          {
+            repoPath: context.repoPath,
+            stashSha: outcome.stashSha,
+            holdsStaged: outcome.holdsStaged,
+            operationLabel: context.operationLabel,
+            detail: context.detail,
+            detailPreposition: context.detailPreposition,
+            recordedAt: Date.now(),
+          },
+          context.endedBefore,
+        );
       } else {
         useStashReapplyMarker.getState().clearFor(context.repoPath);
       }
@@ -476,12 +484,14 @@ export function useStashReapplyRecovery(repoPath: string) {
       reapplied: req.reappliedMessage,
       plain: req.plainMessage,
     };
+    const endedBefore = discardsEndedIn(repoPath);
     try {
       reportAutostashOutcome(await runCompound(req.run), copy, {
         repoPath,
         operationLabel: req.operationLabel,
         detail: req.detail,
         detailPreposition: req.detailPreposition,
+        endedBefore,
       });
     } catch (e) {
       if (!req.onUnhandledError?.(e)) toastErrorFrom(repoPath, e);

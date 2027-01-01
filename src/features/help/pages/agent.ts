@@ -42,8 +42,9 @@ While you write:
   \`/goal\` keeps the agent going until something is true (see *Goals*).
 - **Files and pictures** come in by pasting, by dropping them on the window or with the
   **Attach files** button, up to 50 MB each. opencode takes text files up to 256 KB and
-  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. An agent that runs one turn at a time,
-  as every agent does in a container, takes none.
+  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. When a message is cut off before the
+  agent starts to answer, its files go along with your next one, and the conversation
+  says so.
 
 The agent opens on your **Default agent** from **Settings → AI**. The model box lists
 what the agent's CLI reports. You can type another id, though Copilot and Antigravity
@@ -114,11 +115,12 @@ The level is in a menu under the message box of a session, so you can go from re
 to a plan to edits, or back, at any time. When a change has to wait, the page says **from
 the next turn** beside it.
 
-Research and Plan are held to reading by the agent's own rules. Codex and Antigravity
-can also read files outside the repository at these levels, and settings, rules, hooks
-or plugins of the agent, yours or the repository's, can let some actions run without
-asking. The page says so for the agent you picked. Look at what a repository brings
-along before you start an agent in one you don't trust.
+Research and Plan are held to reading by the agent's own rules. In a container, Codex is
+held by a folder it can't write to. Codex and Antigravity can also read files outside the
+repository at these levels, and settings, rules, hooks or plugins of the agent, yours or
+the repository's, can let some actions run without asking. The page says so for the agent
+you picked. Look at what a repository brings along before you start an agent in one you
+don't trust.
 
 ## Where it works
 
@@ -143,17 +145,22 @@ outside the session's folder once they are allowed to run.
 
 **In a container.** With Docker or Podman, a session on any agent but Antigravity can
 edit inside a container that confines it and its commands. It needs a new worktree, not
-your current checkout. **Settings → AI** builds the image and sets the default. Research
-and Plan only read, so they run on this computer whatever the default is. The page says
-what is missing when a container can't start, with a way to **Set up in Settings…** where
-that helps. An agent there runs one turn at a time:
+your current checkout. **Settings → AI** builds the image and sets the default. A new
+session at Research or Plan only reads, so it runs on this computer whatever the default
+is. The page says what is missing when a container can't start, with a way to
+**Set up in Settings…** where that helps. An agent there runs one turn at a time:
 
 - It can't ask, so at Edit the one permission on offer is **Never asks**, and you have
   to pick it yourself.
 - It can't read a message while it works, so what you send waits for the next turn.
-- After going back or forking it starts from a summary of the conversation.
+- It can read the files you attached in its conversation, but it can't change them, and
+  it sees nothing else of the folders they came from.
+- After going back or forking it starts from a summary of the conversation, without the
+  files of messages it has answered. Attach one again if it's needed.
 - Settings, skills and commands it leaves for itself outside the session's folder are
   gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
+- When you switch it to Research or Plan it can only read, but Codex's commands can use
+  the network there.
 
 GitDesktop keeps your repository's Git hooks from running on what an agent in a
 container wrote, because the agent can edit hook files:

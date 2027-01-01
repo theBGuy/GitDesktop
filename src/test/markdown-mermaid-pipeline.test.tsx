@@ -139,7 +139,7 @@ describe("parse and detection", () => {
     },
   );
 
-  it("is marked's default block plus the marker, escaping included", () => {
+  it("is marked's default block plus the markers, escaping included", () => {
     const plain = new Marked({ gfm: true });
     for (const doc of [
       '```mermaid\ngraph TD\n  A["it\'s"] --> B & C <x>\n```',
@@ -147,9 +147,12 @@ describe("parse and detection", () => {
     ]) {
       parsed.length = 0;
       renderWithClient(<Markdown streaming>{doc}</Markdown>);
-      expect(lastParsed()?.replace("<pre data-mermaid-source>", "<pre>")).toBe(
-        plain.parse(doc),
-      );
+      expect(
+        lastParsed()?.replace(
+          '<pre data-code-block="" data-mermaid-source>',
+          "<pre>",
+        ),
+      ).toBe(plain.parse(doc));
       cleanup();
     }
     expect(lastParsed()).toContain('<code class="language-mermaid"></code>');
@@ -160,7 +163,9 @@ describe("parse and detection", () => {
       <Markdown>{"```\nplain\n```\n\n```mermaidx\nx\n```"}</Markdown>,
     );
     expect(lastParsed()).not.toContain("data-mermaid-source");
-    expect(lastParsed()).toContain("<pre><code>plain\n</code></pre>");
+    expect(lastParsed()).toContain(
+      '<pre data-code-block=""><code>plain\n</code></pre>',
+    );
   });
 
   it("never sends a mermaid fence to the highlighter's lazy upgrade", () => {

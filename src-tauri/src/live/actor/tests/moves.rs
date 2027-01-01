@@ -1071,7 +1071,7 @@ async fn a_side_chat_is_told_what_its_parent_waits_for_and_why() {
     let parent = rig.root.path().join("s1");
     let told = |last: &str| {
         let (turns, asks, _) = crate::live::actor::fork::turns_until(&parent, last);
-        let digest = crate::live::digest::build(&forked.parent, Agent::Claude, &turns, None, &asks);
+        let digest = digest::build(&forked.parent, reads(Agent::Claude), &turns, None, &asks);
         match digest.unwrap() {
             ContextBlock::Digest { body, .. } => body,
             other => panic!("{other:?}"),

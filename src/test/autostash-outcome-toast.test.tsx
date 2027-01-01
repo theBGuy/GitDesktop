@@ -1,19 +1,34 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactElement } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LinkBranchQuestion } from "@/features/launch/LinkBranchQuestion";
+import { useLinkQuestion } from "@/features/launch/link-question";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
 import {
   type AutostashCopy,
   reportAutostashOutcome,
+  type StashReapplyRecovery,
   toastLostStash,
+  useStashReapplyRecovery,
 } from "@/features/repository/useStashReapplyRecovery";
 import type { AutostashOutcome } from "@/lib/git/api";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  discardsEndedIn,
+  useStashReapplyMarker,
+  withoutDropOffer,
+} from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { getTransport, installTransport } from "@/lib/transport";
 
@@ -27,9 +42,13 @@ vi.mock("sonner", () => ({
   }),
 }));
 
+const own = vi.hoisted(() => ({ settings: {} }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
-  loadSettings: async () => structuredClone(DEFAULT_SETTINGS),
+  loadSettings: async () => ({
+    ...structuredClone(DEFAULT_SETTINGS),
+    ...own.settings,
+  }),
 }));
 
 const REPO = "C:/repos/a";
@@ -94,6 +113,7 @@ const report = (
   reportAutostashOutcome(outcome, copy, {
     repoPath: REPO,
     operationLabel: "pull",
+    endedBefore: discardsEndedIn(REPO),
   });
 
 /** The usual toast's text, whichever style it has. */
@@ -127,18 +147,27 @@ const press = (options: ToastOptions) => {
 };
 
 const markFor = (repoPath: string) =>
-  useStashReapplyMarker.getState().record({
-    repoPath,
-    stashSha: "a".repeat(40),
-    holdsStaged: false,
-    operationLabel: "pull",
-    recordedAt: 1,
-  });
+  useStashReapplyMarker.getState().record(
+    {
+      repoPath,
+      stashSha: "a".repeat(40),
+      holdsStaged: false,
+      operationLabel: "pull",
+      recordedAt: 1,
+    },
+    discardsEndedIn(repoPath),
+  );
 
 beforeEach(() => {
   vi.clearAllMocks();
   useUiStore.setState({ repoPath: REPO });
-  useStashReapplyMarker.setState({ marker: null });
+  useStashReapplyMarker.setState({
+    marker: null,
+    held: null,
+    discards: new Map(),
+    ended: new Map(),
+  });
+  own.settings = {};
 });
 
 it("says the changes are back and where their staged versions are", () => {
@@ -668,7 +697,7 @@ it("retires the earlier backup's offer for that repository alone", () => {
   expect(useStashReapplyMarker.getState().marker).toBeNull();
 });
 
-describe("the branch switcher's Stash and switch", () => {
+describe("the surfaces that stash and put back", () => {
   const transport = getTransport();
   // jsdom lays nothing out, and the virtualized list paints rows by these.
   const CLIENT_SIZE = { clientWidth: 800, clientHeight: 600 };
@@ -681,10 +710,62 @@ describe("the branch switcher's Stash and switch", () => {
       });
   });
   afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    useLinkQuestion.setState({ question: null });
     installTransport(transport);
     for (const key of Object.keys(CLIENT_SIZE))
       Reflect.deleteProperty(HTMLElement.prototype, key);
   });
+
+  /** Answers every command named, those in `gates` once their gate opens. */
+  function backend(more: Record<string, unknown>) {
+    const answers: Record<string, unknown> = {
+      git_status: {
+        branch: { name: "main", detached: false, oid: LOST },
+        entries: [{ path: "a.txt" }],
+      },
+      git_branches: [{ name: "main", isCurrent: true }, { name: "dev" }],
+      git_remotes: ["origin"],
+      git_remote_branches: [],
+      git_worktree_list_user: [],
+      git_repo_identity: `${REPO}/.git`,
+      ...more,
+    };
+    const gates = new Map<string, Promise<void>>();
+    const calls: string[] = [];
+    installTransport({
+      invoke: async (cmd) => {
+        calls.push(cmd);
+        await gates.get(cmd);
+        if (cmd in answers) return answers[cmd] as never;
+        throw { kind: "git", message: `no answer: ${cmd}` };
+      },
+    });
+    return { gates, calls };
+  }
+  const show = (ui: ReactElement) => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+  };
+  /** Up to the press that stashes and switches to dev. */
+  async function switchFromTheMenu() {
+    const user = userEvent.setup();
+    show(<BranchSwitcher repoPath={REPO} />);
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await user.click(
+      await waitFor(() => {
+        const row = document.querySelector('[data-row="dev"]');
+        if (!row) throw new Error("no row dev");
+        return row;
+      }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Stash and switch" }),
+    );
+  }
 
   it.each<[string, AutostashOutcome, string]>([
     [
@@ -700,48 +781,158 @@ describe("the branch switcher's Stash and switch", () => {
   ])(
     "asks to check the stash before a pop when it can't be told apart: %s",
     async (_, outcome, text) => {
-      const answers: Record<string, unknown> = {
-        git_status: {
-          branch: { name: "main", detached: false, oid: LOST },
-          entries: [{ path: "a.txt" }],
-        },
-        git_branches: [{ name: "main", isCurrent: true }, { name: "dev" }],
-        git_remotes: ["origin"],
-        git_remote_branches: [],
-        git_worktree_list_user: [],
-        git_repo_identity: `${REPO}/.git`,
-        git_switch_autostash: outcome,
-      };
-      installTransport({
-        invoke: (cmd) =>
-          cmd in answers
-            ? Promise.resolve(answers[cmd] as never)
-            : Promise.reject({ kind: "git", message: `no answer: ${cmd}` }),
-      });
-      const user = userEvent.setup();
-      const client = new QueryClient({
-        defaultOptions: { queries: { retry: false } },
-      });
-      render(
-        <QueryClientProvider client={client}>
-          <BranchSwitcher repoPath={REPO} />
-        </QueryClientProvider>,
-      );
-      await user.click(await screen.findByRole("button", { name: /^main/ }));
-      await user.click(
-        await waitFor(() => {
-          const row = document.querySelector('[data-row="dev"]');
-          if (!row) throw new Error("no row dev");
-          return row;
-        }),
-      );
-      await user.click(
-        await screen.findByRole("button", { name: "Stash and switch" }),
-      );
+      backend({ git_switch_autostash: outcome });
+      await switchFromTheMenu();
       await waitFor(() =>
         expect(vi.mocked(toast).mock.calls.map((c) => c[0])).toEqual([text]),
       );
       expect(toast.success).not.toHaveBeenCalled();
+    },
+  );
+
+  async function switchFromALink() {
+    // The one clock that tells an early press from one that is meant.
+    vi.useFakeTimers({ toFake: ["performance"] });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const user = userEvent.setup();
+    const press = async (name: string) => {
+      const button = await screen.findByRole("button", { name });
+      vi.advanceTimersByTime(1000);
+      await user.click(button);
+    };
+    show(<LinkBranchQuestion />);
+    act(() => {
+      useLinkQuestion.getState().ask({
+        repoPath: REPO,
+        repository: "acme/widgets",
+        identity: {
+          provider: "github",
+          host: "github.com",
+          authority: "github.com",
+          repoFullName: "acme/widgets",
+        },
+        branch: "dev",
+        side: "origin",
+        filepath: null,
+        current: { label: "main", detached: false },
+      });
+    });
+    await press("Switch");
+    await press("Stash and switch");
+  }
+
+  async function pull() {
+    own.settings = { fastForwardBehind: true };
+    let recovery: StashReapplyRecovery | undefined;
+    function Host() {
+      recovery = useStashReapplyRecovery(REPO);
+      return recovery.dialog;
+    }
+    show(<Host />);
+    act(() =>
+      recovery?.begin({
+        operationLabel: "pull",
+        reappliedMessage: "Pulled.",
+        plainMessage: "Pulled.",
+        run: { op: "pull", mode: "merge" },
+      }),
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Stash and reapply" }),
+    );
+  }
+
+  const stashSha = "b".repeat(40);
+  const conflicted = stopped(
+    true,
+    "CONFLICT (content): a.txt",
+    false,
+    stashSha,
+  );
+  /** What each surface waits for last: a pull still moves the other branches once its
+   *  changes are back. */
+  const SURFACES = [
+    { surface: "a pull", start: pull, last: "git_fast_forward_behind" },
+    {
+      surface: "the branch menu",
+      start: switchFromTheMenu,
+      last: "git_switch_autostash",
+    },
+    {
+      surface: "a link's question",
+      start: switchFromALink,
+      last: "git_switch_autostash",
+    },
+  ];
+  const discard = (repoPath: string, failure?: unknown) =>
+    withoutDropOffer(repoPath, async () => {
+      if (failure) throw failure;
+    }).catch(() => undefined);
+  const HALF_WAY = { kind: "git", message: "unable to unlink old 'b.ts'" };
+  const BUSY = { kind: "busy", message: "Nothing was discarded." };
+
+  const CASES: {
+    what: string;
+    before?: () => Promise<void>;
+    meanwhile?: () => Promise<void>;
+    offered: string | null;
+  }[] = [
+    {
+      what: "no offer: a discard worked meanwhile",
+      meanwhile: () => discard(REPO),
+      offered: null,
+    },
+    {
+      what: "no offer: a discard failed meanwhile",
+      meanwhile: () => discard(REPO, HALF_WAY),
+      offered: null,
+    },
+    {
+      what: "its offer: the discard was refused",
+      meanwhile: () => discard(REPO, BUSY),
+      offered: stashSha,
+    },
+    {
+      what: "its offer: another repository's discard",
+      meanwhile: () => discard(OTHER),
+      offered: stashSha,
+    },
+    {
+      what: "its offer: the discard ended before it",
+      before: () => discard(REPO),
+      offered: stashSha,
+    },
+  ];
+
+  it.each(SURFACES.flatMap((on) => CASES.map((when) => ({ ...on, ...when }))))(
+    "$surface brings $what",
+    async ({ start, last, before, meanwhile, offered }) => {
+      const { gates, calls } = backend({
+        git_pull_autostash: conflicted,
+        git_switch_autostash: conflicted,
+        git_fast_forward_behind: { moved: 0, approvalsCleared: false },
+      });
+      let open = () => undefined as void;
+      gates.set(
+        last,
+        new Promise<void>((r) => {
+          open = r;
+        }),
+      );
+      await before?.();
+      await start();
+      await waitFor(() => expect(calls).toContain(last));
+      await meanwhile?.();
+      expect(toast).not.toHaveBeenCalled();
+      await act(async () => open());
+      await waitFor(() =>
+        expect(vi.mocked(toast).mock.calls.map((c) => c[0])).toEqual([
+          expect.stringContaining("reapplying your changes hit conflicts"),
+        ]),
+      );
+      const { marker, held } = useStashReapplyMarker.getState();
+      expect(marker?.stashSha ?? null).toBe(offered);
+      expect(held).toBeNull();
     },
   );
 });

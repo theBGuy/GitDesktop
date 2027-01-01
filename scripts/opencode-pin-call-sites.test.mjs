@@ -2597,7 +2597,7 @@ test("N2: the host lookup's sentence is not pinned, its refusal is", () => {
   const REFUSAL = "        refuse_repo_programs(&worktree_path)?;\n";
   // The host dispatch's own lookup: the one followed by that refusal.
   const next =
-    "        // Ahead of both arms: a refused turn writes nothing and starts no new conversation.\n" +
+    "        // Ahead of both arms: a refused turn starts no new conversation and writes nothing but its\n        // files' copy.\n" +
     REFUSAL;
   const sentence = `"{} CLI not found. Install it or set its path in Settings.",\n                kind.label()\n            ))\n        })?;\n${next}`;
   assert.deepEqual(

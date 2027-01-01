@@ -83,14 +83,18 @@ vi.mock("@/lib/stores/worktree-removal", async (importOriginal) => ({
   promotionBlocksCheckout: vi.fn(() => false),
   useIsRemovingWorktree: vi.fn(() => false),
 }));
-const { openWorktree } = vi.hoisted(() => ({
-  openWorktree: vi.fn(async (_path: string) => undefined),
-}));
+const { openWorktree, useOpenWorktree } = vi.hoisted(() => {
+  const openWorktree = vi.fn(async (_path: string) => undefined);
+  return {
+    openWorktree,
+    useOpenWorktree: vi.fn((_repoPath: string) => openWorktree),
+  };
+});
 vi.mock("@/features/repository/useOpenRepoByPath", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/features/repository/useOpenRepoByPath")
   >()),
-  useOpenWorktree: () => openWorktree,
+  useOpenWorktree,
 }));
 
 const REPO = "C:/repos/demo";
@@ -274,6 +278,7 @@ beforeEach(() => {
   vi.mocked(listUserWorktrees).mockResolvedValue([worktree({})]);
   vi.mocked(openDialog).mockReset();
   openWorktree.mockClear();
+  useOpenWorktree.mockClear();
   toastInfo.mockClear();
   toastSuccess.mockClear();
   toastErrorSpy.mockClear();
@@ -545,6 +550,8 @@ describe("PR split checkout", () => {
       await screen.findByRole("button", { name: "Open worktree" }),
     );
     expect(openWorktree).toHaveBeenCalledWith("D:/elsewhere/demo-review");
+    // The repository whose list named that folder, which the open compares with.
+    expect(new Set(useOpenWorktree.mock.calls.flat())).toEqual(new Set([REPO]));
   });
 
   it("a divergence names every listed commit, the cut, and the dirty tree", async () => {

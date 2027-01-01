@@ -482,7 +482,12 @@ chords).
 - Icon-only copy buttons are `CopyIconButton`
   (`src/components/CopyIconButton.tsx`), never a raw button around `CopyIcon`;
   it always stops click propagation, and the `raw-copy-icon-button` guard in
-  `pnpm run checks` fails on a new one.
+  `pnpm run checks` fails on a new one. A code block in a rendered Markdown
+  body is injected HTML, so its button is a DOM twin
+  (`src/components/markdown/markdown-code-copy.ts`), which
+  `src/test/markdown-code-copy.test.tsx` compares with the component. In such a
+  block the `code` scrolls and takes focus, never the `pre`, which holds the
+  button as well.
 - Disabled actions explain why via `DisabledReasonButton`
   (`src/components/disabled-reason-button.tsx`) — reason as tooltip + AT
   announcement; menu/popover trigger sites take the render arm with `disabled`
@@ -2976,11 +2981,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
   merge of any record and the unfinished update of an open one, under whatever
   key (`listEveryLocalPr`), since a refused move leaves the open repository's
-  records under its old key. Before the hook discards the update of a record that
-  left the open list, it looks there too. The automatic fast-forward and the
-  rename dialog ask first whether a move to the repository is still open
-  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
-  local pull request does the same.
+  records under its old key. A missing name is no permission, since the file can
+  be damaged, lost or an older copy, and each half of the hook asks something
+  else. For the sweep, the command takes an unnamed checkout only once
+  `is_done_with` (git/ops.rs) finds nothing in progress in it, no changed or new
+  file that git shows, and no commit its HEAD is at, or was at by its log, that
+  no branch, tag or remote has, and a read that fails keeps it. A new way for
+  such a checkout to hold unfinished work joins that function. On every list,
+  the hook discards the open update of a record that left it only when this
+  window deleted the record that named the update (`takeUpdateDeletedHere` in
+  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved; one
+  delete allows one discard, and none once a list read after it shows the update
+  again) and no record under any key names it now. It goes by a status only when
+  that says `closed` or `merged`, so a record with a missing or unknown one is
+  left alone. The automatic fast-forward and the rename dialog ask first whether
+  a move to the repository is still open (`isMoveOpenTo` in
+  `src/lib/open-moves.ts`); a new act that goes by a missing local pull request
+  does the same.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.
@@ -3416,8 +3433,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
   editor's keep id, so a restore refocuses that comment's field or the control
   that had focus (its Comment actions menu, a pending draft's Edit), never a
-  same-labelled one of another comment in the row. A control is recorded only
-  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  same-labelled one of another comment in the row. Among several of its own it is
+  the one at the same place, and for Copy code first the one that copies the same
+  text, since a diagram drawn again takes its button away. Only a control with an
+  `aria-label` is recorded, so each of these carries one. Focus a guard's discard
   prompt holds counts as on the element the prompt hands it back to
   (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
   way. A tab hide follows the same rule whether or not an editor is open: on the
@@ -4182,10 +4201,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   unclaimed. The update discard, the abandoned-entry sweep and a merge finish
   or abort that holds no claim close through the conditional close
   (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
-  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
-  bound, not mutual exclusion. While holders keep running, two windows or
-  processes never both move a branch for one entry, and a crashed holder
-  blocks for at most the limit.
+  live claim. The sweep's (`close_unfinished_as`) also refuses once the entry's
+  status isn't the listed one, since another window can have paused it. The
+  claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual
+  exclusion. While holders keep running, two windows or processes never both
+  move a branch for one entry, and a crashed holder blocks for at most the
+  limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds

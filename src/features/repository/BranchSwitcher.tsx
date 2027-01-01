@@ -201,7 +201,11 @@ import {
   refuseIfSwitched,
   repoNameFromPath,
 } from "@/lib/stores/notifications";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  discardsEndedIn,
+  useStashReapplyMarker,
+  withoutDropOffer,
+} from "@/lib/stores/stash-reapply-marker";
 import { type SelectedPr, useUiStore } from "@/lib/stores/ui";
 import {
   isWorktreePromoting,
@@ -755,7 +759,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   const remotes = useRemotes(repoPath);
   const setBranchArchived = useSetBranchArchived(repoPath);
   const setBranchKeepLocal = useSetBranchKeepLocal(repoPath);
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
   const unlockWorktree = useUnlockUserWorktree(repoPath);
   const recovery = useStashReapplyRecovery(repoPath);
   const settings = useSettings();
@@ -1907,6 +1911,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         .mutateAsync({ ...settings.data, reapplyStashOnSwitch: reapply })
         .catch(() => undefined);
     }
+    const endedBefore = discardsEndedIn(repoPath);
     try {
       const outcome = await switchAutostash.mutateAsync({
         name: target.name,
@@ -1929,6 +1934,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           operationLabel: "switch",
           detail: target.name,
           detailPreposition: "to",
+          endedBefore,
         },
       );
     } catch (e) {
@@ -2280,7 +2286,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       try {
         if (!discardAllIn) return;
         if (refuseIfSwitched(discardAllIn, "nothing was discarded")) return;
-        await discardAll.mutateAsync(undefined);
+        await withoutDropOffer(discardAllIn, () =>
+          discardAll.mutateAsync(undefined),
+        );
         toast.success("All changes discarded");
       } catch (e) {
         onError(e);
@@ -2502,9 +2510,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     toast.error(presentation.summary, {
       duration: 8000,
       // A session holder is a checkout the app keeps out of view (agent sessions,
-      // update husks), so only the user's own worktrees get the open remedy.
+      // update husks), so only the user's own worktrees get the open remedy, and
+      // not where another repository stands now: opening that folder is refused too.
       action:
-        e.reason === "session"
+        e.reason === "session" || e.reason === "replaced"
           ? undefined
           : {
               label: rowCheckoutCopy(holderEntry?.isMain).open,

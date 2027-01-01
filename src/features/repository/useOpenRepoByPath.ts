@@ -15,6 +15,7 @@ import {
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RepoInfo } from "@/lib/git/types";
+import { sameCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   findReopenRecord,
@@ -652,6 +653,44 @@ async function resolveRedirectTarget(
   return contradicted ? null : info;
 }
 
+/** `//server/share` of a network path, in one letter case; "" for a local one. */
+const networkShare = (path: string): string =>
+  /^\/\/[^/]+\/[^/]+/.exec(normPath(path))?.[0] ?? "";
+
+/** The identity of the repository at `repoPath`; null when none can be read, as for a
+ *  folder that is gone, or when git before 2.31 answers: it prints `--path-format` back
+ *  on a line of its own first, and such answers can't be compared. A line break alone
+ *  says nothing, since a folder's name can hold one. */
+async function knownIdentity(repoPath: string): Promise<string | null> {
+  const identity = await repoIdentityUnmemoized(repoPath).catch(() => repoPath);
+  return identity.startsWith("--path-format") ||
+    normPath(identity) === normPath(repoPath)
+    ? null
+    : identity;
+}
+
+/**
+ * Whether the checkout at `root` answers another repository identity than
+ * `repoPath`. Both are asked past the memo, which can predate a folder that was replaced
+ * or a repository that was moved. With nothing to compare it says no, since opening the
+ * main workspace is the way out of a worktree whose folder is gone. So it does across
+ * network shares, where one folder has two spellings. Rejects when git can't answer for
+ * `root`.
+ */
+async function isAnotherRepository(
+  root: string,
+  repoPath: string,
+): Promise<boolean> {
+  const [theirs, ours] = await Promise.all([
+    repoIdentityUnmemoized(root),
+    knownIdentity(repoPath),
+  ]);
+  if (ours === null) return false;
+  return (
+    networkShare(theirs) === networkShare(ours) && !sameCheckout(theirs, ours)
+  );
+}
+
 /**
  * Switches the active repo to a linked worktree directory. A worktree's `.git`
  * is a pointer file, but `validateRepo` runs `rev-parse --show-toplevel`, which
@@ -659,24 +698,28 @@ async function resolveRedirectTarget(
  * {@link useOpenRepoByPath} this does NOT record the path in recents: worktrees
  * are child checkouts of a repo already in the switcher, not first-class repos.
  *
- * Resolves true once the switch was REQUESTED — false when the open failed
- * (which toasts), when the user switched repos, navigated, or asked for another
- * open meanwhile, or when `stillWanted` retired it; all but the failure are
- * silent. A requested switch can still be held by a dirty Settings, whose Keep
- * editing cancels it, so a caller that reports the navigation to the user does
- * so from `opts.onApplied`, which runs only when the switch lands, and
- * `opts.stillValid` can refuse it as it applies. `opts.place` is a
- * {@link reserveRepoOpenOrder} this open claims instead of a fresh place, for a
- * caller that asks later whether it still stands. The guard
- * reads the live repo when this is CALLED, so a caller that awaits something
- * else FIRST needs its own check before calling.
+ * Resolves true once the switch was REQUESTED — false when the open failed or
+ * another repository stands at the path now (both toast), when the user switched
+ * repos, navigated, or asked for another open meanwhile, or when `stillWanted`
+ * retired it (all silent). A requested switch can still be held by a dirty
+ * Settings, whose Keep editing cancels it, so a caller that reports the
+ * navigation to the user does so from `opts.onApplied`, which runs only when the
+ * switch lands, and `opts.stillValid` can refuse it as it applies. `opts.place`
+ * is a {@link reserveRepoOpenOrder} this open claims instead of a fresh place, for
+ * a caller that asks later whether it still stands. The guard reads the live repo
+ * when this is CALLED, so a caller that awaits something else FIRST needs its own
+ * check before calling.
  *
- * @param stillWanted Re-checked after `validateRepo` and the shell warm-up, for
- * a caller that sequences several opens: a newer one can start while those run,
- * and the repo is unchanged in that case, so only the caller knows it is stale.
- * A standalone open passes nothing.
+ * @param repoPath The repository whose worktree list named the paths this opens; the
+ * check compares with it. Not the one on screen: a toast's button can be pressed after
+ * the user went elsewhere.
+ *
+ * The returned open re-checks `stillWanted` after its awaits, for a caller that
+ * sequences several opens: a newer one can start while those run, and the repo is
+ * unchanged in that case, so only the caller knows it is stale. A standalone open
+ * passes nothing.
  */
-export function useOpenWorktree() {
+export function useOpenWorktree(repoPath: string) {
   const openRepo = useUiStore((s) => s.openRepo);
   const queryClient = useQueryClient();
   return useCallback(
@@ -696,7 +739,7 @@ export function useOpenWorktree() {
       // app is still where this call started — the user can switch repositories,
       // open Settings, or start another open while the awaits below run, and an
       // unguarded write would yank them back into the previous repo's worktree.
-      // The toast stays unconditional: the validation failed wherever they are now.
+      // The toasts stay unconditional: the open was refused wherever they are now.
       //
       // `stillWanted` covers what those checks can't: a caller sequencing
       // several opens (the branch switcher) can have the user pick again while
@@ -707,6 +750,14 @@ export function useOpenWorktree() {
       if (stillCurrent === null) return false;
       try {
         const info = await validateRepo(path);
+        if (await isAnotherRepository(info.root, repoPath)) {
+          toast.error(`Another repository is at ${info.root} now`, {
+            description:
+              "Git still lists that folder as a worktree, so it wasn't opened. To open the repository that is there now, use Open repository…",
+            duration: 10_000,
+          });
+          return false;
+        }
         await warmRepoShell(queryClient, info.root);
         if (useUiStore.getState().repoPath !== firedOn) return false;
         if (!stillCurrent()) return false;
@@ -718,7 +769,7 @@ export function useOpenWorktree() {
         return false;
       }
     },
-    [openRepo, queryClient],
+    [openRepo, queryClient, repoPath],
   );
 }
 

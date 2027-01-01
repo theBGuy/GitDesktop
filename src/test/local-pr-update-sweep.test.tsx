@@ -30,6 +30,7 @@ import {
   useStartLocalPrUpdate,
 } from "@/lib/git/queries";
 import {
+  deleteLocalPr,
   type LocalPr,
   listEveryLocalPr,
   listLocalPrs,
@@ -41,8 +42,24 @@ import {
 } from "@/lib/pulls/local";
 import { localPrKey } from "@/lib/pulls/queries";
 import { HEAD_TIP } from "./fixtures/local-pr-approval";
+import { putFile } from "./fixtures/settings-disk";
 import { unmockedCommands } from "./setup";
 
+// The delete is the real one, over a file of its own: it leaves the mark the hook asks for.
+vi.mock(
+  "@/lib/app-store-lock",
+  async () => (await import("./fixtures/settings-disk")).storeLock,
+);
+vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/tauri/invoke")>();
+  return (await import("./fixtures/settings-disk")).withStoreStep({
+    ...real,
+    invoke: (async (command: string, args: { repoPath: string }) =>
+      command === "git_repo_identity"
+        ? args.repoPath
+        : real.invoke(command, args)) as typeof real.invoke,
+  });
+});
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitCleanupOrphanedResolveWorktrees: vi.fn(),
@@ -150,6 +167,12 @@ function mount(initialRepo: string) {
     ({ repo }: { repo: string }) => useCleanupResolveWorktrees(repo),
     { initialProps: { repo: initialRepo }, wrapper },
   );
+}
+
+/** Deletes these pull requests of REPO in this window; the list keeps them until a test says. */
+async function deleteHere(...ids: string[]) {
+  putFile("local-prs.json", JSON.stringify({ [REPO]: recordsOf(REPO) }));
+  for (const id of ids) await deleteLocalPr(REPO, id);
 }
 
 /** Re-reads the list as a refocus or another write would. */
@@ -799,12 +822,13 @@ describe("abandoned updates", () => {
     expect(gitDiscardLocalPrUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it("discards an open update whose PR left the list, with no record to clear", async () => {
+  it("discards an open update whose PR was deleted here, with no record to clear", async () => {
     setList(REPO, [pr("gone", { pendingUpdate: update(3) })]);
     mount(REPO);
     await waitFor(() =>
       expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalled(),
     );
+    await deleteHere("gone");
     setList(REPO, []);
     await relist();
     await waitFor(() =>
@@ -820,8 +844,8 @@ describe("abandoned updates", () => {
     expect(updateLocalPr).not.toHaveBeenCalled();
   });
 
-  /** The hook past its sweep, over two open PRs with an update each, and the list as it is
-   *  without them. */
+  /** The hook past its sweep, over two open PRs with an update each, both deleted here, and
+   *  the list as it is without them. */
   async function twoOpen() {
     const both = [3, 4].map((n) =>
       pr(`gone-${n}`, { pendingUpdate: update(n) }),
@@ -832,6 +856,7 @@ describe("abandoned updates", () => {
       expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalled(),
     );
     vi.mocked(listEveryLocalPr).mockClear();
+    await deleteHere(...both.map(({ id }) => id));
     const list = async (prs: LocalPr[]) => {
       setList(REPO, prs);
       await relist();
@@ -844,25 +869,70 @@ describe("abandoned updates", () => {
   const discarded = () =>
     vi.mocked(gitDiscardLocalPrUpdate).mock.calls.map((call) => call[3]);
 
-  it("reads every record once for all the updates whose PRs left the list together", async () => {
+  it("reads every record once for all the updates whose PRs were deleted together", async () => {
     const { list } = await twoOpen();
     await list([]);
     expect(discarded()).toEqual([update(3).worktreeId, update(4).worktreeId]);
     expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
   });
 
-  it("discards none of them when that read fails, and each once they are back and gone again", async () => {
-    const { both, list } = await twoOpen();
-    vi.mocked(listEveryLocalPr).mockRejectedValueOnce(
-      new Error("store unreadable"),
-    );
-    await list([]);
-    expect(discarded()).toEqual([]);
-    expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
-    await list(both);
-    await list([]);
-    expect(discarded()).toEqual([update(3).worktreeId, update(4).worktreeId]);
-    expect(listEveryLocalPr).toHaveBeenCalledTimes(2);
+  it.each([
+    [
+      "each once they are back and deleted again",
+      true,
+      [update(3).worktreeId, update(4).worktreeId],
+    ],
+    ["none once they are back and gone without a delete", false, []],
+  ])(
+    "discards none of them when that read fails, and %s",
+    async (_then, isDeletedAgain, expected) => {
+      const { both, list } = await twoOpen();
+      vi.mocked(listEveryLocalPr).mockRejectedValueOnce(
+        new Error("store unreadable"),
+      );
+      await list([]);
+      expect(discarded()).toEqual([]);
+      expect(listEveryLocalPr).toHaveBeenCalledTimes(1);
+      await list(both);
+      if (isDeletedAgain) await deleteHere(...both.map(({ id }) => id));
+      await list([]);
+      expect(discarded()).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ["is missing", undefined],
+    ["no version writes", "draft"],
+  ])(
+    "leaves the update of a record alone whose status %s",
+    async (_what, word) => {
+      const status = word as LocalPr["status"];
+      setList(REPO, [
+        pr("odd", { status, pendingUpdate: update(8) }),
+        pr("odd-broken", {
+          status,
+          pendingUpdate: { ...update(9), worktreeId: "" },
+        }),
+      ]);
+      mount(REPO);
+      await waitFor(() =>
+        expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalled(),
+      );
+      await relist();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+      expect(updateLocalPr).not.toHaveBeenCalled();
+    },
+  );
+
+  it("discards a merged PR's update", async () => {
+    setList(REPO, [
+      pr("merged", { status: "merged", pendingUpdate: update(6) }),
+    ]);
+    mount(REPO);
+    await waitFor(() => expect(discarded()).toEqual([update(6).worktreeId]));
   });
 
   it("leaves an open PR whose field cleared alone", async () => {
@@ -886,6 +956,9 @@ describe("abandoned updates", () => {
     await waitFor(() =>
       expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalled(),
     );
+    // Deleted, so that the repository alone is what keeps it.
+    await deleteHere("here");
+    setList(REPO, []);
     view.rerender({ repo: OTHER_REPO });
     await waitFor(() =>
       expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalledTimes(2),

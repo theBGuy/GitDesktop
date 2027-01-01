@@ -300,22 +300,38 @@ describe("attaching files", () => {
     });
   });
 
-  it("offers none where the agent runs one turn at a time", async () => {
-    const why =
-      "Files can't be attached while opencode runs one turn at a time.";
+  it("takes files where the agent runs one turn at a time", async () => {
     await drawComposer([
       session("a", {
         capabilities: able({
           live: false,
-          attachments: { images: false, files: false },
-          notes: [{ feature: "attachments", text: why }],
+          attachments: { images: true, files: true },
         }),
       }),
     ]);
-    expect(button("Attach files")).toHaveAccessibleDescription(why);
+    expect(button("Attach files")).not.toHaveAttribute("aria-disabled");
     await paste([file("shot.png")]);
-    expect(added()).toEqual([]);
+    expect(added().map(([, name]) => name)).toEqual(["shot.png"]);
+    expect(notice()).toBe("");
+    await answer("addAttachment", attachment("shot"));
+  });
+
+  it("refuses there what the agent can't take, in the agent's own words", async () => {
+    const why = "This agent opens no pictures here. Other files work.";
+    await drawComposer([
+      session("a", {
+        capabilities: able({
+          live: false,
+          attachments: { images: false, files: true },
+          notes: [{ feature: "attachments.images", text: why }],
+        }),
+      }),
+    ]);
+    expect(button("Attach files")).not.toHaveAttribute("aria-disabled");
+    await paste([file("notes.txt", "text/plain"), file("shot.png")]);
+    expect(added().map(([, name]) => name)).toEqual(["notes.txt"]);
     expect(notice()).toBe(why);
+    await answer("addAttachment", attachment("notes"));
   });
 
   it("lets go of one that hangs, and goes on with the next", async () => {

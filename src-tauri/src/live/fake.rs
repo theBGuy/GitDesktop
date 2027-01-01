@@ -30,6 +30,8 @@ pub enum Call {
     StartTurn {
         turn_id: String,
         text: String,
+        attachments: Vec<PathBuf>,
+        held_files: Vec<String>,
         instructions: Option<String>,
         model: String,
     },
@@ -301,6 +303,8 @@ impl Fake {
         let call = Call::StartTurn {
             turn_id: input.turn_id,
             text: input.text,
+            attachments: input.attachments,
+            held_files: input.held_files,
             instructions: input.instructions,
             model: input.settings.model,
         };

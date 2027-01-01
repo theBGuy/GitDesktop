@@ -735,6 +735,20 @@ describe("other words", () => {
     );
   });
 
+  it("warns of files that stayed behind, and not of files that wait", () => {
+    const codes = ["filesWait", "filesStay", "fileGone"];
+    expect(codes.filter(isWarning)).toEqual(["filesStay", "fileGone"]);
+    const items = codes.map((code) => ({
+      type: "note" as const,
+      id: code,
+      code,
+      text: "Long.",
+    }));
+    expect(turnSaid({ access: "edit", outcome: "done", items })).toBe(
+      "Done. An attached file didn't go along. Attach the files again if the next message needs them.",
+    );
+  });
+
   it("promises nothing about files or branches where nothing is asked", () => {
     for (const workspace of ["worktree", "checkout", "none"] as const)
       expect(choicesHelp("edit", workspace, "full")).toBe(

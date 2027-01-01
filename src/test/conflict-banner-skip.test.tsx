@@ -33,7 +33,10 @@ import { HotkeyAction } from "@/lib/hotkeys/HotkeyAction";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
-import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
+import {
+  discardsEndedIn,
+  useStashReapplyMarker,
+} from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
@@ -991,13 +994,16 @@ describe("focus work that outlives a repository switch", () => {
   );
 
   const mark = (repoPath: string) =>
-    useStashReapplyMarker.getState().record({
-      repoPath,
-      stashSha: SHA,
-      holdsStaged: false,
-      operationLabel: "pull",
-      recordedAt: 0,
-    });
+    useStashReapplyMarker.getState().record(
+      {
+        repoPath,
+        stashSha: SHA,
+        holdsStaged: false,
+        operationLabel: "pull",
+        recordedAt: 0,
+      },
+      discardsEndedIn(repoPath),
+    );
   const dropButton = () => screen.findByRole("button", { name: /^Drop/ });
 
   /** The strip over a kept backup stash, with Drop pressed. */
