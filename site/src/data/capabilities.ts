@@ -954,6 +954,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Copy button on code blocks in rendered Markdown — take a command or a snippet from a description, comment or README in one press",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Mermaid flowcharts drawn in rendered Markdown — descriptions, comments, READMEs and Markdown previews show the diagram in your theme's colors; it opens in the image viewer, and its source stays one click away",
   },
   {
