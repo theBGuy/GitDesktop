@@ -265,7 +265,7 @@ the last list up, with a line above it saying it couldn't refresh.
 - Files that look **generated or minified** (one enormous line — bundles, source maps,
   \`.tsbuildinfo\`) show a placeholder instead of freezing the view — **Show diff anyway**
   renders a safely shortened version.
-- In a diff, a line of more than 4,000 characters is cut. When a changed line differs
+- In a diff, a line of 4,000 characters or more is cut. When a changed line differs
   from its old version only past that point, both are shown from near the change.
 
 ### Diff layout and whitespace

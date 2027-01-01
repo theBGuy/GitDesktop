@@ -293,7 +293,8 @@ const shorten = (...lines) => {
   return { ...short, drawn };
 };
 
-/** `line` from 200 characters before `at` on, both without the marker. */
+/** `line` with its marker, from 200 characters before `at` on, which counts
+ *  without the marker. */
 const near = (line, at) =>
   line[0] + line.slice(at - 199, at - 199 + DIFF_MAX_LINE_CHARS - 1);
 
@@ -749,7 +750,7 @@ test("a line with a head counts toward the 64,000 as if cut at its end", () => {
   assert.ok(restsLength(cutLines) > 64_000);
 });
 
-test("rows that swap places are cut at their ends where that shows the swap", () => {
+test("where rows swap places, one of them is cut at its end to show it", () => {
   // Two starts, and one ending that is longer than what is drawn near a change.
   const [P, Q] = ["p, ", "q, "].map(
     (start) => start.repeat(1500) + "ab, ".repeat(60),
@@ -757,27 +758,68 @@ test("rows that swap places are cut at their ends where that shows the swap", ()
   const near = (...lines) => shorten(...lines).nearChange;
   const swap = [`-${P}1`, `-${Q}2`, `+${Q}1`, `+${P}2`];
   const { drawn, nearChange } = shorten(...swap);
-  assert.equal(nearChange, 0);
+  // One pair from its beginning shows that they swapped, the other its change.
+  assert.equal(nearChange, 2);
   assert.deepEqual(
     drawn.map((line) => line[1]),
-    ["p", "q", "q", "p"],
+    ["p", "a", "a", "p"],
   );
-  // Another line beside it changes nothing.
-  assert.equal(near(...swap, "+x"), 0);
-  // Values that swap, in rows that stay, are a change near the end.
-  assert.equal(near(`-${P}0`, `-${Q}1`, `+${P}1`, `+${Q}0`), 4);
+  // Values that swap, in rows that stay, are a change near the end, also where a
+  // row above them is gone.
+  const values = [`-${P}0`, `-${Q}1`, `+${P}1`, `+${Q}0`];
+  assert.equal(near(...values), 4);
+  assert.equal(near("-x", ...values), 4);
   // Each block is judged alone.
-  assert.equal(near(...swap, " z", `-${P}1`, `+${P}2`), 2);
-  assert.equal(near(`-${P}1`, `+${P}2`, " z", ...swap), 2);
+  assert.equal(near(...swap, " z", `-${P}1`, `+${P}2`), 4);
+  assert.equal(near(`-${P}1`, `+${P}2`, " z", ...swap), 4);
   // A short row that reads like the other one's end, which alone is drawn.
   const end = P.slice(-200);
   const short = [`-${P}1`, `-${end}2`, `+${end}1`, `+${P}2`];
   assert.equal(near(...short), 0);
+  // Another line of the block changes nothing, wherever it is.
+  const [removed, added] = [short.slice(0, 2), short.slice(2)];
+  for (const lines of [
+    [...removed, "+x", ...added],
+    [...removed, "-x", ...added, "+y"],
+    ["-x", ...removed, "+y", ...added],
+  ]) {
+    const block = shorten(...lines);
+    assert.equal(block.nearChange, 0);
+    const long = block.drawn.filter((line) => line.startsWith("p, ", 1));
+    assert.ok(long.every((line) => line.length === DIFF_MAX_LINE_CHARS));
+    assert.equal(long.length, 2);
+  }
   // Nor does a blank line that one side has more.
   for (const blank of ["+", "-", "+\r", "+  "])
     assert.equal(near(...short.slice(0, 2), blank, ...short.slice(2)), 0);
-  // Added alone, it has no counterpart, and nothing swaps.
+  // A pair that nothing reads like keeps its places beside a swap.
+  const R = "r, ".repeat(1500) + "cd, ".repeat(60);
+  const beside = shorten(
+    ...[`-${P}1`, `-${Q}2`, `-${R}3`, `+${Q}1`, `+${P}2`, `+${R}4`],
+  );
+  assert.equal(beside.nearChange, 4);
+  assert.deepEqual(
+    beside.drawn.map((line) => line[1]),
+    ["p", "a", "c", "a", "p", "c"],
+  );
+  // Rows that changed places with the same change in both look like rows that
+  // stay, unless their ends tell them apart.
+  assert.equal(near(`-${P}1`, `-${Q}1`, `+${Q}2`, `+${P}2`), 2);
+  assert.equal(near(`-${P}1`, `-${R}1`, `+${R}2`, `+${P}2`), 4);
+  // Also where each of them reads like a row of its own side.
+  const ends = [`-${end}1`, `-${R.slice(-200)}3`];
+  assert.equal(near(...ends, `-${P}1`, `-${R}3`, `+${R}4`, `+${P}2`), 4);
+  // The short row added alone reads like the old line, and hides nothing.
   assert.equal(near(`-${P}1`, `+${end}1`, `+${P}2`), 2);
+  // Nor do two that stand the other way round.
+  assert.equal(near(`-${P}1`, `-${end}2`, `+${P}2`, `+${end}1`), 2);
+  // Two rows of zeros read alike, and the change is in the other one.
+  const zeros = "0,".repeat(8000);
+  const changed = `${zeros.slice(0, 6000)}1${zeros.slice(6001)}`;
+  assert.equal(
+    near(`-a,${zeros}`, `+a,${changed}`, `+${zeros.slice(0, 8000)}`),
+    2,
+  );
   // A pair that is blank where it is drawn is still a pair.
   const blanks = (text, count) => text + " ".repeat(count);
   for (const [was, now] of [
@@ -786,6 +828,14 @@ test("rows that swap places are cut at their ends where that shows the swap", ()
     [blanks("let a = 1;", 5000), blanks("let a = 1;", 5100)],
   ])
     assert.equal(near(`-${was}`, `+${now}`), 2);
+  // Records of a fixed width, padded with blanks, each with a value more.
+  const record = (id, value = "") =>
+    `REC${id}`.padEnd(5000).concat(value).padEnd(6000);
+  const [one, two] = [record(1), record(2)];
+  assert.equal(
+    near(`-${one}`, `-${two}`, `+${record(1, "A")}`, `+${record(2, "B")}`),
+    4,
+  );
   // Blanks are all that is drawn of a row near its end: it reads like a blank one.
   const [T, W] = [blanks(P, 200), blanks("", 200)];
   assert.equal(near(`-${T}`, `-${W}X`, `+${W}`, `+${T}X`), 0);
@@ -793,6 +843,184 @@ test("rows that swap places are cut at their ends where that shows the swap", ()
   const [t, w] = [blanks("qrstuvwxyzqrst", 6), blanks("", 6)];
   const rows = [`-${t}\t`, `-${w}`, `+${w}\t`, `+${t}`].join("\n");
   assert.equal(shortenLongLines(rows, 12).nearChange, 0);
+  // Two rows that read blank swap too, whatever blanks they end in.
+  const [T2, Q2] = [blanks(P, 200), blanks(Q, 200)];
+  assert.equal(near(`-${T2}`, `-${Q2} `, `+${Q2}\t`, `+${T2}\r`), 2);
+  // A carriage return inside a row and blanks behind its text don't show.
+  const inner = `${end.slice(0, 100)}\r${end.slice(100)}`;
+  assert.equal(near(`-${P}1`, `-${inner}2`, `+${inner}1`, `+${P}2`), 0);
+  assert.equal(near(`-${P}1`, `-${end}2 `, `+${end}1 `, `+${P}2`), 0);
+  // A row that is cut at its end again can be what another pair's line reads like.
+  const [S, V, Z] = ["abcdefghijk", "qrstuvwxyzq", "zyxwvutsrqpo"];
+  const again = [
+    ...[`${Z}${V}`, `${Z}qrstuv2`, `${V}r${S}`].map((row) => `-${row}`),
+    ...[`${V}rabcdef2`, `${Z}qrstuv2`, S].map((row) => `+${row}`),
+  ].join("\n");
+  assert.equal(shortenLongLines(again, 12).nearChange, 0);
+});
+
+test("a move beside other edits takes no more places back than it has to", () => {
+  const near = (...lines) => shorten(...lines).nearChange;
+  // Rows that move on by one place: the last one is short and has no pair.
+  const end = "x".repeat(200);
+  const [P, Q, R] = ["p", "q", "r"].map((char) => char.repeat(4000) + end);
+  const three = [`-${P}1`, `-${Q}2`, `-${end}3`];
+  const moved = [`+${end}1`, `+${P}2`, `+${Q}3`];
+  assert.equal(near(...three, "-before", ...moved, "+after"), 2);
+  const four = [`-${P}1`, `-${Q}2`, `-${R}3`, `-${end}4`];
+  assert.equal(near(...four, "+new", ...moved, `+${R}4`), 4);
+  // Two records swap, and two others that read like them have an edit of their own.
+  const record = (id, value) => id.padEnd(4200) + value;
+  const { drawn, nearChange } = shorten(
+    ...["A1", "B2", "C0", "D0"].map(([id, value]) => `-${record(id, value)}`),
+    ...["B1", "A2", "C5", "D6"].map(([id, value]) => `+${record(id, value)}`),
+  );
+  assert.equal(nearChange, 6);
+  const shown = drawn.map((line) => line.slice(1).trim());
+  assert.deepEqual(shown, ["A", "2", "0", "0", "1", "A", "5", "6"]);
+  // A hundred records with the same edit, in order and with two of them swapped.
+  const ids = Array.from({ length: 100 }, (_, i) => `R${i}`);
+  const records = (sign, names, value) =>
+    names.map((id) => sign + record(id, value));
+  const old = records("-", ids, "0");
+  assert.equal(near(...old, ...records("+", ids, "1")), 200);
+  const swapped = [...ids.slice(0, 40), ids[41], ids[40], ...ids.slice(42)];
+  assert.equal(near(...old, ...records("+", swapped, "1")), 198);
+});
+
+test("one limit on comparing rows holds for a whole text", () => {
+  const end = "x".repeat(200);
+  /** A pair, an added line that reads like its old one, and `count` rows a side
+   *  that are the same. */
+  const block = (name, count) => {
+    const row = name.repeat(4000) + end;
+    const rows = (sign) => new Array(count).fill(sign);
+    return [
+      `-${row}1`,
+      ...rows("-"),
+      `+${row}2`,
+      `+${end}1`,
+      ...rows("+"),
+      " z",
+    ];
+  };
+  const placed = (...blocks) => shorten(...blocks.flat()).nearChange;
+  // 900 rows a side leave room for two such blocks, and then for small ones.
+  const [p, q, r] = ["p", "q", "r"].map((name) => block(name, 900));
+  assert.equal(placed(p, q), 4);
+  assert.equal(placed(p, q, r), 4);
+  assert.equal(placed(p, q, r, block("s", 9)), 6);
+  // What is too long to compare keeps no place.
+  assert.equal(placed(block("p", 1500)), 0);
+  // Rows that no row of the other side reads like cost nothing.
+  const others = (sign) =>
+    Array.from({ length: 2500 }, (_, i) => `${sign}${sign}${i}`);
+  const pair = (sign, value) =>
+    ["a", "b"].map((id) => `${sign}${id.padEnd(4200)}${value}`);
+  assert.equal(
+    placed([...pair("-", 1), ...others("-"), ...pair("+", 2), ...others("+")]),
+    4,
+  );
+  // Fifty pairs, each old line of which ends in the beginning of the pair before it.
+  // Comparing them takes the whole limit, once 38 of them have their places.
+  const start = (i) => end + String(i).padStart(4, "0") + "a".repeat(3795);
+  const pairs = Array.from({ length: 50 }, (_, i) => i);
+  const chain = [
+    ...pairs.map((i) => `-${start(i + 1)}${start(i)}`),
+    ...new Array(1900).fill(`-${end}Z`),
+    `+${start(0)}`,
+    ...pairs.map((i) => `+${start(i + 1)}${end}Z`),
+  ];
+  assert.equal(placed(chain), 76);
+});
+
+/** What shows of a drawn line: no carriage return, and no blanks at its end. */
+const visible = (line) => line.replaceAll("\r", "").trimEnd();
+
+/** The most rows that two sides have in common, in one order, where `isSame` says
+ *  whether row `i` of the one and row `j` of the other are the same. */
+const inOrder = (before, after, isSame) => {
+  let counts = new Array(after.length + 1).fill(0);
+  before.forEach((_, i) => {
+    const next = [0];
+    after.forEach((_, j) => {
+      const most = Math.max(counts[j + 1], next[j]);
+      next.push(isSame(i, j) ? counts[j] + 1 : most);
+    });
+    counts = next;
+  });
+  return counts[after.length];
+};
+
+// A reader follows a diff by the rows that are the same on both sides, in order. Cut
+// at their ends, lines show which ones those are. Drawn from near a change, two
+// different lines can read alike, and a row that moved seems to have stayed. So rows
+// that read alike that way may never add to what both sides share.
+/** Whether that fails for a block, at a cut of 12. Null where no line has a place. */
+const hidesMove = (before, after) => {
+  const { text, nearChange } = shortenLongLines(
+    [...before.map((row) => `-${row}`), ...after.map((row) => `+${row}`)].join(
+      "\n",
+    ),
+    12,
+  );
+  if (nearChange === 0) return null;
+  const drawn = text.split("\n").map((line) => visible(line.slice(1)));
+  const [old, now] = [before, after].map((side) =>
+    side.map((row) => visible(row.slice(0, 11))),
+  );
+  const isSame = (i, j) => old[i] === now[j];
+  const readsSame = (i, j) =>
+    isSame(i, j) || drawn[i] === drawn[before.length + j];
+  return inOrder(old, now, readsSame) > inOrder(old, now, isSame);
+};
+
+test("drawn near their changes, two sides never share more rows than cut at their ends", () => {
+  const [P, Q, end] = ["abcdefghijklmn", "qrstuvwxyzqrst", "xyxyxy"];
+  const blank = "      ";
+  const counts = { true: 0, false: 0, null: 0 };
+  for (const rows of [
+    [P, Q, ""].flatMap((s) => [`${s}${end}1`, `${s}${end}2`]),
+    [P, ""].flatMap((s) => [`${s}${blank}`, `${s}${blank}X`]),
+  ]) {
+    const sides = rows.flatMap((a) => [
+      [a],
+      ...rows.flatMap((b) => [[a, b], ...rows.map((c) => [a, b, c])]),
+    ]);
+    // Without a long row there is no pair, and the two are interchangeable.
+    const olds = sides.filter((side) =>
+      side.find((row) => row.length > 12)?.startsWith(P),
+    );
+    for (const before of olds)
+      for (const after of sides) counts[hidesMove(before, after)]++;
+  }
+  assert.equal(counts.true, 0);
+  assert.ok(counts.false > 5000);
+});
+
+test("nor do they in blocks of four to six rows a side", () => {
+  let seed = 7;
+  const random = (count) => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let n = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    n ^= n + Math.imul(n ^ (n >>> 7), n | 61);
+    return ((n ^ (n >>> 14)) >>> 0) % count;
+  };
+  const starts = ["abcdefghijklmn", "opqrstuvwxyzab", "cdefghijklmnop", ""];
+  const marks = ["1", "2", "3", "1 ", "\r2"];
+  const row = (start) => `${start}xyxyxy${marks[random(5)]}`;
+  const counts = { true: 0, false: 0, null: 0 };
+  for (let i = 0; i < 6000; i++) {
+    // The same rows on both sides, each moved on by some places, and up to two more.
+    const [by, more] = [random(4), [random(3), random(3)]];
+    const sides = [0, by].map((shift, side) => [
+      ...starts.map((_, k) => row(starts[(k + shift) % 4])),
+      ...Array.from({ length: more[side] }, () => row(starts[random(4)])),
+    ]);
+    counts[hidesMove(...sides)]++;
+  }
+  assert.equal(counts.true, 0);
+  assert.ok(counts.false > 500);
 });
 
 test("hasLineLongerThan leaves the CR of a CRLF out, and only that one", () => {

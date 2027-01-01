@@ -791,12 +791,14 @@ describe("a change past the cut", () => {
   };
 
   it("keeps an open comment on its line, or the rows until it closes", async () => {
+    const onRowsHeld = vi.fn();
     const pane = (was: string, first?: string) =>
       wrap(
         <GitDiffView
           filePath="x.js"
           text={changed("x.js", long(was), long("new, 2"), first)}
           lineWidget={lineWidget}
+          onRowsHeld={onRowsHeld}
           forceUnified
           forgePatch={{ source: null, scope: "one" }}
         />,
@@ -817,8 +819,9 @@ describe("a change past the cut", () => {
     expect(screen.getByLabelText("Comment")).toHaveValue("kept");
 
     // The old line changes, and with it the place both are drawn from.
+    expect(onRowsHeld).not.toHaveBeenCalledWith(true);
     rerender(pane("new, 1", "g();"));
-    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await waitFor(() => expect(onRowsHeld).toHaveBeenLastCalledWith(true));
     expect(rows(container)).toContain(near("old, 2"));
     expect(screen.getByLabelText("Comment")).toHaveValue("kept");
     fireEvent.click(screen.getByRole("button", { name: "Close comment" }));
@@ -907,18 +910,28 @@ describe("the changed lines of a diff drawn from its hunks alone", () => {
 
     it("draws nothing where no line changed", async () => {
       inLayout(layout);
+      // An empty build looks like one still under way, so a diff that mounts after
+      // it says when both are done.
       const { container } = render(
         wrap(
-          <GitDiffView filePath="x.txt" text={textOf("x.txt", [" a", " b"])} />,
+          <>
+            <GitDiffView
+              filePath="x.txt"
+              text={textOf("x.txt", [" a", " b"])}
+            />
+            <GitDiffView
+              filePath="y.txt"
+              text={textOf("y.txt", [" a", " b", "+"])}
+            />
+          </>,
         ),
       );
-      await waitFor(() =>
-        expect(
-          container.querySelector('[data-component="git-diff-view"]'),
-        ).not.toBeNull(),
+      await waitFor(() => expect(changed(container)).toEqual(["+3000"]));
+      const views = container.querySelectorAll<HTMLElement>(
+        '[data-component="git-diff-view"]',
       );
-      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
-      expect(drawnRows(container)).toEqual([]);
+      expect(views).toHaveLength(2);
+      expect(drawnRows(views[0])).toEqual([]);
     });
 
     it("opens a comment on the added line's own side and number", async () => {
