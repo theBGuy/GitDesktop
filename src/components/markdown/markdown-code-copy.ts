@@ -19,6 +19,8 @@ export const CODE_BLOCK_ATTR = "data-code-block";
 /** The mark's value on a block without a closing fence, which the end of a text
  *  that still grows may still be writing. */
 const OPEN = "open";
+/** Marks a fence the parse side wrote as a diagram candidate. */
+export const MERMAID_SOURCE_ATTR = "data-mermaid-source";
 
 /** Names the control for assistive tech and the hover tooltip alike. */
 const LABEL = "Copy code";
@@ -65,6 +67,9 @@ const PLAIN_ANCESTORS = new Set(
     " ",
   ),
 );
+/** What a body can put on one of them, whatever the value, that hides what it holds
+ *  or keeps presses off it. Nothing in a body opens a `popover`. */
+const OUT_OF_REACH = "[aria-hidden], [hidden], [inert], [popover]";
 
 /**
  * Whether a freshly parsed `pre` below `root` shows all its text, to assistive
@@ -85,8 +90,8 @@ function showsWhole(pre: Element, root: Element): boolean {
     el !== null && el !== root;
     el = el.parentElement
   ) {
-    if (!PLAIN_ANCESTORS.has(el.localName)) return false;
-    if (el.getAttribute("aria-hidden") === "true") return false;
+    if (!PLAIN_ANCESTORS.has(el.localName) || el.matches(OUT_OF_REACH))
+      return false;
     // A task's item is pulled back over its list's indent: without the list, out
     // of the body.
     if (el.localName === "li" && !el.parentElement?.matches("ul, ol"))
@@ -109,9 +114,10 @@ interface Instance {
   blocks: Element[];
   /** The html object the blocks were read from. */
   walked: { __html: string } | null;
-  /** By the block's text and its place among the blocks with the same text, so a
-   *  re-parse moves a button, with the focus or the press on it, only between
-   *  blocks that copy the same. */
+  /** By the block's kind and text and its place among the blocks alike in both, so
+   *  a re-parse moves a button, with the focus or the press on it, only between
+   *  blocks that copy the same. A diagram is a kind of its own: once drawn, it
+   *  takes its block's button out of the document. */
   buttons: Map<string, HTMLButtonElement>;
   /** The button that holds focus, kept while a re-parse takes it out. */
   focused: { button: HTMLButtonElement } | null;
@@ -264,16 +270,33 @@ function equip(
     if (streaming && pre.getAttribute(CODE_BLOCK_ATTR) === OPEN) continue;
     const text = codeText(pre);
     if (text === "") continue;
-    const nth = seen.get(text) ?? 0;
-    seen.set(text, nth + 1);
-    const key = `${nth}\n${text}`;
+    const alike = `${pre.hasAttribute(MERMAID_SOURCE_ATTR)}\n${text}`;
+    const nth = seen.get(alike) ?? 0;
+    seen.set(alike, nth + 1);
+    const key = `${nth}\n${alike}`;
     const button = inst.buttons.get(key) ?? buildButton(inst);
     next.set(key, button);
     if (button.parentNode === pre) continue;
     if (inst.press?.button === button) inst.press.moved = true;
     pre.append(button);
   }
-  for (const [key, button] of inst.buttons) if (!next.has(key)) button.remove();
+  const inUse = (button: HTMLButtonElement) =>
+    button === inst.press?.button || button === inst.focused?.button;
+  for (const [key, button] of inst.buttons) {
+    if (next.has(key)) continue;
+    const isDiagram = button.parentElement?.hasAttribute(MERMAID_SOURCE_ATTR);
+    button.remove();
+    if (isDiagram || !inUse(button)) continue;
+    // One of the blocks alike is gone, and nothing tells which: the last one left
+    // copies the same. Not so for diagrams, where that one may be drawn.
+    const alike = key.slice(key.indexOf("\n") + 1);
+    const last = `${(seen.get(alike) ?? 0) - 1}\n${alike}`;
+    const peer = next.get(last);
+    if (peer === undefined || inUse(peer)) continue;
+    peer.replaceWith(button);
+    next.set(last, button);
+    if (inst.press?.button === button) inst.press.moved = true;
+  }
   inst.buttons = next;
 
   const held = inst.focused?.button;

@@ -18,7 +18,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
-import { isCodeCopyButton } from "./markdown-code-copy";
+import { isCodeCopyButton, MERMAID_SOURCE_ATTR } from "./markdown-code-copy";
 import { IMAGE_ICON_PATH, IMAGE_ICON_VIEWBOX } from "./markdown-images";
 import {
   cachedDiagram,
@@ -40,8 +40,6 @@ import {
 } from "./markdown-mermaid-palette";
 import type { DiagramImage } from "./markdown-mermaid-svg";
 
-/** Marks a fence the parse side wrote as a diagram candidate. */
-export const MERMAID_SOURCE_ATTR = "data-mermaid-source";
 /** The `code` class a candidate carries, whatever casing the fence used. */
 export const MERMAID_CODE_CLASS = "language-mermaid";
 /** The block that stands where a drawn fence's `pre` was. */

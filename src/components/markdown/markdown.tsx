@@ -69,6 +69,7 @@ import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import {
   CODE_BLOCK_ATTR,
+  MERMAID_SOURCE_ATTR,
   markCodeBlock,
   useCodeCopy,
 } from "./markdown-code-copy";
@@ -112,7 +113,6 @@ import {
 import {
   isMermaidDiagram,
   MERMAID_CODE_CLASS,
-  MERMAID_SOURCE_ATTR,
   useMermaidBlocks,
 } from "./markdown-mermaid-blocks";
 import {

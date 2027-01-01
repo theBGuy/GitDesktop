@@ -186,6 +186,14 @@ ${readFileSync("src/components/markdown/markdown-code-copy.css", "utf8")}`;
       "a block hidden from assistive tech",
       '<div aria-hidden="true">\n\n```\nx\n```\n\n</div>',
     ],
+    // Chromium hides it for this value as well.
+    [
+      "a block hidden from assistive tech in another spelling",
+      '<div aria-hidden="TRUE">\n\n```\nx\n```\n\n</div>',
+    ],
+    ["a block in an inert part", "<div inert>\n\n```\nx\n```\n\n</div>"],
+    ["a block in a hidden part", "<div hidden>\n\n```\nx\n```\n\n</div>"],
+    ["a block in a popover", "<div popover>\n\n```\nx\n```\n\n</div>"],
     ["a block in a link", '<a href="#x">\n\n```\nx\n```\n\n</a>'],
     // A tag around it can hide a part of it.
     ["a block in small text", "<div><small>\n\n```\nx\n```\n\n</small></div>"],
@@ -329,6 +337,39 @@ describe("a re-parse", () => {
     expect(document.activeElement).toBe(button);
     fireEvent.pointerUp(button);
     expect(copied()).toEqual(["one"]);
+  });
+
+  it("keeps the focus on a block with the same text when one of them goes", () => {
+    const { root, write } = draw(text(text(text("a"))));
+    const button = buttonsIn(root)[2];
+    button.focus();
+    write(text(text("a")));
+    expect(buttonsIn(root)).toHaveLength(2);
+    expect(buttonsIn(root)[1]).toBe(button);
+    expect(document.activeElement).toBe(button);
+    // It is that block's from then on.
+    write(text(text("a b")));
+    expect(document.activeElement).toBe(button);
+  });
+
+  it("keeps a press on a block with the same text when one of them goes", () => {
+    const { root, write } = draw(text(text("a")));
+    const button = buttonsIn(root)[1];
+    fireEvent.pointerDown(button, { pointerType: "mouse", button: 0 });
+    write(text("a"));
+    fireEvent.pointerUp(only(root));
+    expect(copied()).toEqual(["one"]);
+  });
+
+  it("keeps a press whose block the focus of another could take", () => {
+    const { root, write } = draw(text(text(text("a"))));
+    const [, pressed, focused] = buttonsIn(root);
+    fireEvent.pointerDown(pressed, { pointerType: "mouse", button: 0 });
+    focused.focus();
+    write(text(text("a")));
+    fireEvent.pointerUp(pressed);
+    expect(copied()).toEqual(["one"]);
+    expect(document.activeElement).toBe(root.querySelector(".markdown-body"));
   });
 
   it("gives no other block the focus or the press of one whose code changed", () => {
@@ -520,6 +561,17 @@ describe("a press that a re-parse interrupts", () => {
     expect(copied()).toEqual(["one"]);
   });
 
+  it("keeps a tap on its block when another with the same text goes", () => {
+    const { root, write } = draw(text(text("a")));
+    fireEvent.pointerDown(buttonsIn(root)[0], {
+      pointerType: "touch",
+      button: 0,
+    });
+    write(text("a"));
+    click(only(root), "touch");
+    expect(copied()).toEqual(["one"]);
+  });
+
   it("copies nothing for a tap that began on another block, or on the text", () => {
     const { root, write } = draw(text("a"), true);
     const down = (el: Element) =>
@@ -698,6 +750,46 @@ describe("a mermaid block", () => {
     );
     fireEvent.click(only(root));
     expect(copied()).toEqual([source]);
+  });
+
+  it("that leaves the text takes no focus from a plain block with its source", async () => {
+    const source = fresh();
+    const plain = `\`\`\`\n${source}\n\`\`\``;
+    const { root, write } = draw(`${fence(source)}\n\n${plain}`);
+    await until(root, "[data-mermaid-block]");
+    only(root).focus();
+    write(plain);
+    expect(document.activeElement).toBe(only(root));
+  });
+
+  it.each(["above", "below"])(
+    "takes no focus from a plain block with its source that leaves the text %s it",
+    async (where) => {
+      const source = fresh();
+      const both = [`\`\`\`\n${source}\n\`\`\``, fence(source)];
+      if (where === "below") both.reverse();
+      const { root, write } = draw(both.join("\n\n"));
+      await until(root, "[data-mermaid-block]");
+      only(root).focus();
+      // The drawing takes the source, and a button in it, out of the document.
+      write(fence(source));
+      expect(buttonsIn(root)).toEqual([]);
+      expect(document.activeElement).toBe(root.querySelector(".markdown-body"));
+    },
+  );
+
+  it("hands its focus to no other with its source, which may be drawn", async () => {
+    const source = fresh();
+    const { root, write } = draw(fence(source));
+    await until(root, "[data-mermaid-block]");
+    const times = (n: number) => Array(n).fill(fence(source)).join("\n\n");
+    // Drawn as one, it stays so; those that come in while the text grows wait.
+    write(times(3), true);
+    expect(buttonsIn(root)).toHaveLength(2);
+    buttonsIn(root)[1].focus();
+    write(times(2), true);
+    write(times(1), true);
+    expect(document.activeElement).toBe(root.querySelector(".markdown-body"));
   });
 
   it("still being written waits for its closing fence", () => {
