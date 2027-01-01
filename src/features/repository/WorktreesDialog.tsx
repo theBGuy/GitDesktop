@@ -153,7 +153,7 @@ function WorktreeList({
   onClose: () => void;
 }) {
   const worktrees = useUserWorktrees(repoPath, open);
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
   const unlock = useUnlockUserWorktree(repoPath);
   const repair = useRepairWorktrees(repoPath);
   const activeRepo = useUiStore((s) => s.repoPath);

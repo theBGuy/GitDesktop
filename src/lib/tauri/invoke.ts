@@ -84,7 +84,14 @@ export type AppError =
       message: string;
       holder: string;
       branch: string;
-      reason: "session" | "mid-op" | "dirty" | "conflict" | "moved" | "failed";
+      reason:
+        | "session"
+        | "mid-op"
+        | "dirty"
+        | "conflict"
+        | "moved"
+        | "replaced"
+        | "failed";
     }
   /** A bare push git refused because the branch's upstream tracks a differently-named
    *  branch; `message` is already the complete sentence a toast shows. */

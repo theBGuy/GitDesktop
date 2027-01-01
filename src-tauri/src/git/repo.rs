@@ -353,7 +353,7 @@ fn identity_from_git(
 /// Other exit-128 failures (permissions, unsafe ownership, a broken
 /// `core.worktree`, a bare repo) do not prove it. The one spelling of this
 /// rule, so identity and validation can't drift.
-fn git_says_not_a_repository(code: i32, stderr: &str) -> bool {
+pub(super) fn git_says_not_a_repository(code: i32, stderr: &str) -> bool {
     code == 128
         && stderr.lines().any(|line| {
             line.starts_with("fatal: not a git repository")
