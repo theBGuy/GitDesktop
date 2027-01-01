@@ -14,19 +14,17 @@ use crate::error::{AppError, AppResult};
 use crate::forge::gitlab::null_to_default;
 use crate::forge::model::{ForgeTimelineEventOut, ForgeUserRef};
 use crate::forge::session::{classify_gh_failure, GhFailure};
-use crate::forge::{c_quote_label, c_quote_path, validate_compare_branch};
+use crate::forge::{c_quote_label, c_quote_path, validate_compare_branch, LandedWrite};
 use crate::git::runner::{run_git_raw, run_git_raw_input, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
 use crate::github::issue::{map_reaction_groups, repo_owner_name, IssueReactions};
 use crate::github::pr_search::{viewer_login_core, RawSearchAuthor};
 use crate::github::project_item_edits::{graphql_input, GRAPHQL_INPUT_ARGS};
-use crate::github::repo_meta::{
-    invalidate_all_repo_meta_after, invalidate_repo_meta_after, write_was_attempted,
-};
 use crate::github::runner::{
     gh_auth_epoch_counter, gh_output_ok, run_gh, run_gh_input, run_gh_input_raw_on_host,
     run_gh_on_host, run_gh_raw, run_gh_raw_in_dir, run_gh_raw_on_host, GhOutput,
     GH_NETWORK_TIMEOUT, GH_TIMEOUT,
 };
+use crate::github::write::{gh_write, gh_write_worded, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 use crate::state::AppState;
 
@@ -659,9 +657,12 @@ pub async fn gh_publish_repo(
     }
     let branch = gh_publish_preflight(&repo_path).await?;
     let args = gh_publish_create_args(name, private, description.trim(), homepage.trim());
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| gh_publish_create_error(name, e))?;
+    gh_write_worded(
+        Evict::Nothing,
+        |e| gh_publish_create_error(name, e),
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     gh_publish_push(state, &repo_path, &branch, name).await?;
 
     // `gh repo create` can't set topics — apply them with a follow-up edit on origin.
@@ -677,7 +678,12 @@ pub async fn gh_publish_repo(
             edit_args.push("--add-topic");
             edit_args.push(t);
         }
-        let _ = run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT).await;
+        let _ = gh_write(
+            Evict::Nothing,
+            LandedWrite::Changed,
+            run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT),
+        )
+        .await;
     }
 
     // gh's create output is human-prose on stderr; read back the canonical URL.
@@ -884,17 +890,16 @@ pub async fn gh_repo_set_star(repo_path: String, starred: bool) -> AppResult<()>
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let endpoint = format!("user/starred/{slug}");
     let method = if starred { "PUT" } else { "DELETE" };
-    let result = run_gh(
-        Some(&repo_path),
-        &["api", "--method", method, &endpoint],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["api", "--method", method, &endpoint],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -1019,11 +1024,12 @@ pub async fn gh_pr_review(
     };
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let args = ["pr", "review", &n, flag, "--repo", &slug];
-    run_gh_text_write(&repo_path, &args, "--body-file", body.trim())
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_text_write(&repo_path, &args, "--body-file", body.trim()),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1045,12 +1051,13 @@ pub async fn gh_pr_comment(
         args.extend(attach_tail(&s.names));
     }
     let out = run_gh_maybe_attached(
+        Evict::Nothing,
+        AttachedWrite::Post,
         &repo_path,
         &slug,
         &args,
         &body,
         staged.as_ref(),
-        AttachedWrite::Post,
     )
     .await
     .map_err(classify_gh_comment_refusal)?;
@@ -1226,7 +1233,6 @@ pub(crate) fn gh_write_error(
     staged_first: Option<&str>,
     dir_exists: bool,
 ) -> AppError {
-    use crate::forge::LandedWrite;
     match (e, staged_first) {
         (AppError::Timeout(seconds), _) => {
             let landed = match write {
@@ -1254,15 +1260,16 @@ pub(crate) fn gh_write_error(
 /// process run can follow a post that landed. A run that timed out may still have
 /// landed, so its Err says so (`gh_write_error`); it is never read as no longer attached.
 pub(crate) async fn run_gh_maybe_attached(
+    evict: Evict<'_>,
+    write: AttachedWrite,
     repo_path: &str,
     slug: &str,
     args: &[&str],
     body: &str,
     staged: Option<&StagedRefs>,
-    write: AttachedWrite,
 ) -> AppResult<GhOutput> {
     // Every Err leaves this block, so `after_push_error` sees each exit exactly once.
-    async {
+    gh_write_worded(evict, |e| after_push_error(e, write), async {
         let Some(s) = staged else {
             let cwd = std::path::Path::new(repo_path);
             let run = run_gh_raw_in_dir(
@@ -1286,9 +1293,8 @@ pub(crate) async fn run_gh_maybe_attached(
             GhAttachRun::Failed => Err(attached_run_failure(out, slug, &s.names, write)),
             GhAttachRun::Posted | GhAttachRun::Partial => Ok(out),
         }
-    }
+    })
     .await
-    .map_err(|e| after_push_error(e, write))
 }
 
 /// A pull request create's Err after its push, led by the push fact so a retry needn't
@@ -1599,7 +1605,7 @@ async fn release_settled_edit(staged: &StagedRefs, run: &GhEditRun) {
 #[cfg(test)]
 mod attach_tests {
     use super::*;
-    use crate::source_scan::{flips, respell_first_callee, spliced, tokens, Kind, Node, Scan};
+    use crate::source_scan::{flips, spliced, tokens, Kind, Node, Scan};
 
     fn names() -> Vec<String> {
         (1..=3).map(|i| format!("image-{i}.png")).collect()
@@ -1623,12 +1629,13 @@ mod attach_tests {
         };
         let repo = base.path().to_string_lossy().into_owned();
         let r = run_gh_maybe_attached(
+            Evict::Nothing,
+            AttachedWrite::Post,
             &repo,
             "o/r",
             &["--version"],
             "text",
             Some(&staged),
-            AttachedWrite::Post,
         )
         .await;
         let m = match r {
@@ -1841,8 +1848,8 @@ mod attach_tests {
         let moved = body
             .replacen("gh_attach_checks(", "checks_were_here(", 1)
             .replacen(
-                "let result = run_gh_maybe_attached(",
-                "gh_attach_checks();\n        let result = run_gh_maybe_attached(",
+                "let out = run_gh_maybe_attached(",
+                "gh_attach_checks();\n        let out = run_gh_maybe_attached(",
                 1,
             );
         assert_ne!(moved, body);
@@ -2429,141 +2436,6 @@ mod attach_tests {
         }
     }
 
-    /// A scan mentions `AttachedWrite::{kind}` exactly `count` times, and no other
-    /// identifier path holds `AttachedWrite::` (a longer or prefixed path included).
-    fn write_kind_mismatch(scan: &Scan, kind: &str, count: usize) -> Result<(), String> {
-        let own = scan.paths(&format!("AttachedWrite::{kind}")).len();
-        if own != count {
-            return Err(format!("{own} `AttachedWrite::{kind}` paths, want {count}"));
-        }
-        let all = scan.idents("AttachedWrite::").len();
-        if all != count {
-            return Err(format!("{all} `AttachedWrite::` paths, want {count}"));
-        }
-        Ok(())
-    }
-
-    /// `name` passes `AttachedWrite::{kind}` exactly `count` times and no other write
-    /// kind, so a swapped variant goes red.
-    #[track_caller]
-    fn assert_write_kind(source: &str, name: &str, kind: &str, count: usize) {
-        let body = crate::github::repo_meta::tests::wiring_body(source, name);
-        let scan = Scan::body(name, &body);
-        assert_eq!(
-            write_kind_mismatch(&scan, kind, count),
-            Ok(()),
-            "{}",
-            scan.label()
-        );
-    }
-
-    /// The exact-path count tells `PrCreate` from `Create`, so one arm passing the issue
-    /// kind goes red.
-    #[test]
-    fn pr_create_passes_the_pr_create_kind_on_both_arms() {
-        let source = include_str!("pr.rs");
-        assert_write_kind(source, "gh_pr_create_core", "PrCreate", 2);
-        let body = crate::github::repo_meta::tests::wiring_body(source, "gh_pr_create_core");
-        let open = Scan::body("gh_pr_create_core", &body);
-        let kind_check = |s: &Scan| write_kind_mismatch(s, "PrCreate", 2);
-        let one_arm = body.replacen("AttachedWrite::PrCreate", "AttachedWrite::Create", 1);
-        flips(
-            &kind_check,
-            &open,
-            &one_arm,
-            "one arm passing the issue kind",
-            "1 `AttachedWrite::PrCreate` paths, want 2",
-        );
-        // A glob import spells `AttachedWrite::`, so a bare variant it lets in still counts.
-        let globbed = body
-            .replacen(
-                "validate_branch(&base)?;",
-                "use AttachedWrite::*;\n    validate_branch(&base)?;",
-                1,
-            )
-            .replacen(
-                "AttachedWrite::PrCreate",
-                "if draft { Create } else { AttachedWrite::PrCreate }",
-                1,
-            );
-        flips(
-            &kind_check,
-            &open,
-            &globbed,
-            "a glob-imported bare variant",
-            "3 `AttachedWrite::` paths, want 2",
-        );
-        // Each of the two runs passes the kind as its write argument, so an alias spelling
-        // another kind fails even while a spare mention keeps the counts.
-        let direct = |scan: &Scan| -> Result<(), String> {
-            let runs = scan.calls("run_gh_maybe_attached");
-            if runs.len() != 2 {
-                return Err("two `run_gh_maybe_attached` runs".into());
-            }
-            if !runs
-                .iter()
-                .all(|c| c.arg(5).is_some_and(|a| a.is("AttachedWrite::PrCreate")))
-            {
-                return Err("`AttachedWrite::PrCreate` as each run's write argument".into());
-            }
-            Ok(())
-        };
-        assert_eq!(direct(&open), Ok(()), "gh_pr_create_core\n{body}");
-        flips(
-            &direct,
-            &open,
-            &body.replacen("run_gh_maybe_attached(", "run_gh_other(", 1),
-            "a run through another runner",
-            "two `run_gh_maybe_attached` runs",
-        );
-        let aliased = body
-            .replacen(
-                "validate_branch(&base)?;",
-                "use AttachedWrite as K;\n    let _spare = AttachedWrite::PrCreate;\n    validate_branch(&base)?;",
-                1,
-            )
-            .replacen("        AttachedWrite::PrCreate,", "        K::Create,", 1);
-        assert_eq!(
-            kind_check(&Scan::body("gh_pr_create_core", &aliased)),
-            Ok(()),
-            "gh_pr_create_core: an aliased kind keeps the counts"
-        );
-        flips(
-            &direct,
-            &open,
-            &aliased,
-            "an aliased kind",
-            "`AttachedWrite::PrCreate` as each run's write argument",
-        );
-    }
-
-    #[test]
-    fn pr_comment_passes_the_post_kind() {
-        assert_write_kind(include_str!("pr.rs"), "gh_pr_comment", "Post", 1);
-    }
-
-    #[test]
-    fn pr_edit_passes_the_edit_kind() {
-        assert_write_kind(include_str!("pr.rs"), "gh_pr_edit_attached", "PrEdit", 1);
-    }
-
-    #[test]
-    fn issue_create_passes_the_create_kind() {
-        let source = include_str!("issue.rs");
-        assert_write_kind(source, "gh_issue_create_attached", "Create", 1);
-    }
-
-    #[test]
-    fn issue_comment_passes_the_post_kind() {
-        assert_write_kind(include_str!("issue.rs"), "gh_issue_comment", "Post", 1);
-    }
-
-    #[test]
-    fn issue_edit_passes_the_edit_kind() {
-        let source = include_str!("issue.rs");
-        assert_write_kind(source, "gh_issue_edit_attached", "IssueEdit", 1);
-    }
-
     #[test]
     fn unnamed_or_refused_runs_keep_the_gh_attach_failure_error() {
         let refused =
@@ -2827,39 +2699,40 @@ mod attach_tests {
         }
     }
 
-    /// Every Err `run_gh_maybe_attached` returns leaves one block that `after_push_error`
-    /// maps once, so no exit skips the push lead.
+    /// Every Err `run_gh_maybe_attached` returns leaves the one block its entry runs, and
+    /// `after_push_error` words each, so no exit skips the push lead.
     #[test]
     fn the_choke_point_maps_every_exit_after_the_push() {
         let name = "run_gh_maybe_attached";
         let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        const NO_ENTRY: &str = "the tail is not an awaited `gh_write_worded(..)`";
+        const NO_LEAD: &str = "the entry's wording is not `|e| after_push_error(e, write)`";
         fn mapped(scan: &Scan) -> Result<(), String> {
             let tail = scan.stmts().last().filter(|s| !s.has_semi());
             let tail = tail.and_then(|s| s.expr()).ok_or("no tail expression")?;
-            if !(tail.kind() == Kind::MethodCall && tail.name() == "map_err") {
-                return Err("the tail is not a map_err".into());
+            let entry = Some(tail)
+                .filter(|t| t.kind() == Kind::Await)
+                .and_then(|t| t.expr())
+                .filter(|e| e.kind() == Kind::Call && e.path() == "gh_write_worded")
+                .ok_or(NO_ENTRY)?;
+            if !entry.arg(0).is_some_and(|a| a.is("evict")) {
+                return Err("the entry's reach is not `evict`".into());
             }
-            if !tail
-                .arg(0)
+            if !entry
+                .arg(1)
                 .is_some_and(|a| a.is("|e| after_push_error(e, write)"))
             {
-                return Err("the tail's map_err is not `|e| after_push_error(e, write)`".into());
-            }
-            let awaited = tail.receiver().filter(|r| r.kind() == Kind::Await);
-            if !awaited
-                .and_then(|r| r.expr())
-                .is_some_and(|b| b.kind() == Kind::Async)
-            {
-                return Err("the tail does not map an awaited async block".into());
+                return Err(NO_LEAD.into());
             }
             // `async {`: a `move` block would take the caller's values.
-            let plain = awaited.and_then(|r| r.expr()).is_some_and(|b| {
-                b.text()
-                    .strip_prefix("async")
-                    .is_some_and(|rest| rest.trim_start().starts_with('{'))
+            let plain = entry.arg(2).is_some_and(|b| {
+                b.kind() == Kind::Async
+                    && b.text()
+                        .strip_prefix("async")
+                        .is_some_and(|rest| rest.trim_start().starts_with('{'))
             });
             if !plain {
-                return Err("the mapped block is no plain `async {`".into());
+                return Err("the entry's run is no plain `async {`".into());
             }
             let mappers = scan.reach("after_push_error").len();
             if mappers != 1 {
@@ -2868,61 +2741,69 @@ mod attach_tests {
             Ok(())
         }
         assert_eq!(mapped(&Scan::body(name, &body)), Ok(()), "{name}");
-        let other_lead = body.replace("after_push_error(e, write)", "after_push_error(e, other)");
-        assert_ne!(other_lead, body, "{name}");
-        let why = mapped(&Scan::body(name, &other_lead))
-            .expect_err(&format!("{name}: another lead must flip"));
-        assert_eq!(
-            why, "the tail's map_err is not `|e| after_push_error(e, write)`",
-            "{name}: {why}"
-        );
-        let unmapped = body.replacen("\n    .map_err(|e| after_push_error(e, write))", "", 1);
-        assert_ne!(unmapped, body);
-        let why = mapped(&Scan::body(name, &unmapped))
-            .expect_err(&format!("{name}: an unmapped tail must flip"));
-        assert_eq!(why, "the tail is not a map_err", "{name}: {why}");
-        let bypass = body.replacen(
-            "    async {\n",
-            "    fn x(e: AppError, write: AttachedWrite) -> AppError {\n        after_push_error(e, write)\n    }\n    async {\n",
-            1,
-        );
-        assert_ne!(bypass, body);
-        let why = mapped(&Scan::body(name, &bypass))
-            .expect_err(&format!("{name}: a second mapper must flip"));
-        assert_eq!(why, "2 after_push_error calls, want 1", "{name}: {why}");
-        // The mapped receiver is the awaited async block: neither half may go.
-        let unawaited = body.replacen("\n    .await\n    .map_err(", "\n    .map_err(", 1);
-        let wrapped = body
-            .replacen("    async {\n", "    wrap(async {\n", 1)
-            .replacen("\n    }\n    .await\n", "\n    })\n    .await\n", 1);
-        for (what, mutant) in [("unawaited", unawaited), ("wrapped", wrapped)] {
-            assert_ne!(mutant, body, "{what}");
-            let why =
-                mapped(&Scan::body(name, &mutant)).expect_err(&format!("{name}: {what} must flip"));
+        const ENTRY: &str = "gh_write_worded(evict, |e| after_push_error(e, write), async {\n";
+        const END: &str = "\n    })\n    .await";
+        let entry = |to: &str| body.replacen(ENTRY, to, 1);
+        for (what, mutant, clause) in [
+            (
+                "another lead",
+                entry("gh_write_worded(evict, |e| after_push_error(e, other), async {\n"),
+                NO_LEAD,
+            ),
+            (
+                "no lead",
+                entry("gh_write_worded(evict, |e| e, async {\n"),
+                NO_LEAD,
+            ),
+            (
+                "another reach",
+                entry("gh_write_worded(Evict::Nothing, |e| after_push_error(e, write), async {\n"),
+                "the entry's reach is not `evict`",
+            ),
+            (
+                "the hedging entry",
+                entry("gh_write(evict, |e| after_push_error(e, write), async {\n"),
+                NO_ENTRY,
+            ),
+            (
+                "a second mapper",
+                entry(&format!(
+                    "fn x(e: AppError, write: AttachedWrite) -> AppError {{\n        after_push_error(e, write)\n    }}\n    {ENTRY}"
+                )),
+                "2 after_push_error calls, want 1",
+            ),
+            ("unawaited", body.replacen(END, "\n    })", 1), NO_ENTRY),
+            (
+                "a mapped entry",
+                body.replacen(END, "\n    })\n    .await\n    .map_err(wrap)", 1),
+                NO_ENTRY,
+            ),
+            (
+                "a wrapped block",
+                entry("gh_write_worded(evict, |e| after_push_error(e, write), wrap(async {\n")
+                    .replacen(END, "\n    }))\n    .await", 1),
+                "the entry's run is no plain `async {`",
+            ),
+            (
+                "a `move` block",
+                entry("gh_write_worded(evict, |e| after_push_error(e, write), async move {\n"),
+                "the entry's run is no plain `async {`",
+            ),
+            ("no tail", format!("{body};"), "no tail expression"),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
             assert_eq!(
-                why, "the tail does not map an awaited async block",
-                "{name}: {what}: {why}"
+                mapped(&Scan::body(name, &mutant)),
+                Err(clause.into()),
+                "{name}: {what}"
             );
         }
-        let moved = body.replacen("    async {\n", "    async move {\n", 1);
-        assert_ne!(moved, body);
-        let why = mapped(&Scan::body(name, &moved))
-            .expect_err(&format!("{name}: a `move` block must flip"));
-        assert_eq!(
-            why, "the mapped block is no plain `async {`",
-            "{name}: {why}"
-        );
-        // The tail made a statement leaves the body no tail to map.
-        assert_eq!(
-            mapped(&Scan::body(name, &format!("{body};"))),
-            Err("no tail expression".into())
-        );
     }
 
     /// The two post-push sections of `gh_pr_create_core`: the upstream arm from its push
     /// statement to its `return Ok(PrCreateOutcome { .. })`, and the origin arm from its push
     /// statement to the end. The origin arm's pre-push reads sit between the two and are in
-    /// neither. Each section's only `?` is the create's own `result?`, which
+    /// neither. Each section's only `?` is the create's own, whose error
     /// `run_gh_maybe_attached` has already led with the push fact; this guards a future
     /// fallible step there, which would return its own kind without the lead.
     fn post_push_returns_only_the_create(scan: &Scan) -> Result<(), String> {
@@ -2997,8 +2878,19 @@ mod attach_tests {
                 return Err(format!("section {n} holds {tries} `?`, want 1"));
             }
             let locals = scan.nodes().kind(Kind::Local).in_range(range);
-            if !locals.iter().any(|l| l.is("let out = result?;")) {
-                return Err(format!("section {n} holds no `let out = result?;`"));
+            let created = locals.iter().any(|l| {
+                l.text()
+                    .starts_with(&tokens("let out = run_gh_maybe_attached"))
+                    && l.expr().is_some_and(|e| {
+                        scan.calls("run_gh_maybe_attached").iter().any(|c| {
+                            c.chain_names() == ["await", "?"] && c.chain()[1].at() == e.at()
+                        })
+                    })
+            });
+            if !created {
+                return Err(format!(
+                    "section {n} holds no `let out = run_gh_maybe_attached(..).await?;`"
+                ));
             }
         }
         Ok(())
@@ -3103,13 +2995,13 @@ mod attach_tests {
             &format!("{name}: a `?` inside the returned outcome must flip"),
         );
         assert_eq!(why, "section 1 holds 2 `?`, want 1", "{name}");
-        // An exit ahead of the create's `result?` ends section 1 there.
+        // An exit ahead of the create ends section 1 there.
         let early = body.replacen(
-            "let out = result?;",
-            "if matches!(&result, Err(AppError::WriteTimedOut(_))) {\n            \
+            "let out = run_gh_maybe_attached(",
+            "if draft {\n            \
              return Ok(PrCreateOutcome { pr: PrRef { number: 0, url: String::new() }, \
              failed_attachments: Vec::new(), followup_error: None });\n        }\n        \
-             let out = result?;",
+             let out = run_gh_maybe_attached(",
             1,
         );
         assert_ne!(early, body);
@@ -3132,7 +3024,11 @@ mod attach_tests {
             let typed = format!(
                 "{}{}",
                 &body[..at],
-                body[at..].replacen("let out = result?;", "let out: GhOutput = result?;", 1)
+                body[at..].replacen(
+                    "let out = run_gh_maybe_attached(",
+                    "let out: GhOutput = run_gh_maybe_attached(",
+                    1
+                )
             );
             assert_ne!(typed, body);
             let why = post_push_returns_only_the_create(&Scan::body(name, &typed)).expect_err(
@@ -3140,7 +3036,10 @@ mod attach_tests {
             );
             assert_eq!(
                 why,
-                format!("section {} holds no `let out = result?;`", nth + 1),
+                format!(
+                    "section {} holds no `let out = run_gh_maybe_attached(..).await?;`",
+                    nth + 1
+                ),
                 "{name}"
             );
             // The push is a whole `.await?` statement whose arguments hold no `?`.
@@ -3256,31 +3155,31 @@ mod attach_tests {
         );
     }
 
-    /// Both `gh api` write helpers map their run's timeout to the generic hedge before the
-    /// exit check, once each; deleting either map must flip.
+    /// Both `gh api` write helpers run inside one `gh_write` with the reach and the noun they
+    /// were given, and read the reply there too, so the entry judges a write GitHub refused
+    /// by that refusal and not as one that went through.
     #[test]
     fn the_gh_api_write_helpers_hedge_a_timeout() {
         let source = include_str!("pr.rs");
-        let map =
-            "crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Changed)";
+        const ENTRY: &str = "not one bare `gh_write` call";
+        const GIVEN: &str = "the entry's first arguments are not `evict, landed`";
         fn holds(scan: &Scan, run: &str) -> Result<(), String> {
-            let maps = scan.reach("timed_out_write");
-            let Some(map) = maps.first().filter(|_| maps.len() == 1) else {
-                return Err(format!("{} timed_out_write calls, want 1", maps.len()));
-            };
-            let changed = ["e", "\"GitHub\"", "crate::forge::LandedWrite::Changed"];
-            if !(map.kind() == Kind::Call
-                && map.is_named("crate::forge::timed_out_write")
-                && map.args_are(&changed))
-            {
-                return Err(
-                    "the map is not `crate::forge::timed_out_write(e, .., Changed)`".into(),
-                );
+            let entries = scan.reach("gh_write");
+            let bare = |e: &Node| e.kind() == Kind::Call && e.path() == "gh_write";
+            let entry = entries.first().filter(|e| entries.len() == 1 && bare(e));
+            let entry = entry.ok_or(ENTRY)?;
+            let given = |index: usize, name: &str| entry.arg(index).is_some_and(|a| a.is(name));
+            if !(given(0, "evict") && given(1, "landed")) {
+                return Err(GIVEN.into());
             }
-            let result = scan.reach("gh_api_write_result");
-            if !scan.ordered(&[&scan.calls(run), &maps, &result]) {
+            let Some(block) = entry.arg(2).filter(|b| b.kind() == Kind::Async) else {
+                return Err("the entry's run is no async block".into());
+            };
+            let runs = scan.calls(run).within(&block);
+            let reads = scan.calls("gh_api_write_result").within(&block);
+            if !scan.ordered(&[&runs, &reads]) {
                 return Err(format!(
-                    "{run}, the map and gh_api_write_result out of order"
+                    "the entry's block does not run {run}, then gh_api_write_result"
                 ));
             }
             Ok(())
@@ -3291,135 +3190,43 @@ mod attach_tests {
         ] {
             let body = crate::github::repo_meta::tests::wiring_body(source, name);
             assert_eq!(holds(&Scan::body(name, &body), run), Ok(()), "{name}");
-            let unmapped = body.replace(map, "mapped(e)");
-            assert_ne!(unmapped, body);
-            let why = holds(&Scan::body(name, &unmapped), run)
-                .expect_err(&format!("{name}: an unmapped run must flip"));
-            assert_eq!(
-                why, "0 timed_out_write calls, want 1",
-                "{name}: control: {why}"
-            );
-            // The map's path and its argument list each flip alone; a method form fails the
-            // path too, since a method call's path is its name.
-            let posted = map.replace("Changed", "Posted");
-            for (what, to) in [
-                ("path", map.replacen("crate::forge::", "crate::other::", 1)),
-                ("method", map.replacen("crate::forge::", "forge.", 1)),
-                ("args", posted),
+            let unread = format!("the entry's block does not run {run}, then gh_api_write_result");
+            let read = "        gh_api_write_result(out)\n    })\n    .await";
+            for (what, from, to, clause) in [
+                ("another reach", "(evict, landed", "(Evict::Nothing, landed", GIVEN),
+                ("another noun", "(evict, landed", "(evict, LandedWrite::Changed", GIVEN),
+                ("another entry", "gh_write(", "other_run(", ENTRY),
+                ("a longer path", "gh_write(", "other::gh_write(", ENTRY),
+                (
+                    "a run outside a block",
+                    "async {",
+                    "wrap(async {",
+                    "the entry's run is no async block",
+                ),
+                (
+                    "a read ahead of the run",
+                    "let out = ",
+                    "gh_api_write_result(x)?; let out = ",
+                    unread.as_str(),
+                ),
+                (
+                    "a read after the entry",
+                    read,
+                    "        Ok(out)\n    })\n    .await\n    .and_then(|out| gh_api_write_result(out))",
+                    unread.as_str(),
+                ),
             ] {
-                let mutant = body.replace(map, &to);
+                let mut mutant = body.replacen(from, to, 1);
                 assert_ne!(mutant, body, "{name}: {what}");
-                let why = holds(&Scan::body(name, &mutant), run)
-                    .expect_err(&format!("{name}: {what} must flip"));
+                if to.starts_with("wrap(") {
+                    mutant = mutant.replacen("\n    })\n", "\n    }))\n", 1);
+                }
                 assert_eq!(
-                    why, "the map is not `crate::forge::timed_out_write(e, .., Changed)`",
-                    "{name}: {what}: {why}"
+                    holds(&Scan::body(name, &mutant), run),
+                    Err(clause.into()),
+                    "{name}: {what}"
                 );
             }
-            // The result read hoisted to the body's start.
-            let early = body.replacen('{', "{ gh_api_write_result(x);", 1);
-            assert_eq!(
-                holds(&Scan::body(name, &early), run),
-                Err(format!(
-                    "{run}, the map and gh_api_write_result out of order"
-                ))
-            );
-        }
-    }
-
-    /// The REST pull request edit re-leads its timeout with its noun once, after the write
-    /// and after the eviction. Its write helper already maps the timeout under `Changed`,
-    /// and the eviction skips only `GhNotFound`, so it reads either form alike.
-    #[test]
-    fn the_rest_pr_edit_hedges_its_timeout_after_the_eviction() {
-        let name = "gh_pr_edit";
-        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
-        fn holds(scan: &Scan) -> Result<(), String> {
-            let maps = scan.reach("timed_out_write");
-            let Some(map) = maps.first().filter(|_| maps.len() == 1) else {
-                return Err(format!("{} timed_out_write calls, want 1", maps.len()));
-            };
-            if map.kind() != Kind::Call || !map.is_named("timed_out_write") {
-                return Err("the map is not a timed_out_write call".into());
-            }
-            let before = |n: Option<Node>| n.is_some_and(|n| n.at().start < map.at().start);
-            if !before(scan.calls("run_gh_api_write_json").first()) {
-                return Err("the write does not precede the map".into());
-            }
-            let evictions = scan.nodes().kind(Kind::Call);
-            let eviction = evictions
-                .iter()
-                .find(|c| c.name().starts_with("invalidate_"));
-            if !before(eviction) {
-                return Err("the eviction does not precede the map".into());
-            }
-            let saved = scan.calls("LandedWrite::Saved");
-            let noun = saved.iter().any(|c| {
-                c.args().len() == 1 && c.arg(0).and_then(|a| a.value()) == Some("pull request")
-            });
-            if !noun {
-                return Err("no `LandedWrite::Saved(\"pull request\")`".into());
-            }
-            Ok(())
-        }
-        assert_eq!(holds(&Scan::body(name, &body)), Ok(()), "{name}");
-        let unwritten = body.replace("run_gh_api_write_json(", "other_write_json(");
-        assert_ne!(unwritten, body, "{name}");
-        assert_eq!(
-            holds(&Scan::body(name, &unwritten)),
-            Err("the write does not precede the map".into()),
-            "{name}: no write"
-        );
-        let two_nouns = body.replacen(
-            "Saved(\"pull request\")",
-            "Saved(\"pull request\", \"issue\")",
-            1,
-        );
-        assert_ne!(two_nouns, body);
-        let why = holds(&Scan::body(name, &two_nouns))
-            .expect_err(&format!("{name}: a second landed-write argument must flip"));
-        assert_eq!(
-            why, "no `LandedWrite::Saved(\"pull request\")`",
-            "{name}: {why}"
-        );
-        let deleted = respell_first_callee(name, &body, "timed_out_write", "mapped");
-        // A map put ahead of the eviction statement, found by the node `holds` reads, so a
-        // comment or literal naming `invalidate_` never takes it.
-        let ahead_of_eviction = |text: &str| {
-            let at = Scan::body(name, text)
-                .nodes()
-                .kind(Kind::Call)
-                .iter()
-                .find(|c| c.name().starts_with("invalidate_"))
-                .and_then(|c| c.stmt())
-                .unwrap_or_else(|| panic!("{name}: the eviction statement"))
-                .at()
-                .start;
-            spliced(text, at..at, "timed_out_write(); ")
-        };
-        let moved = ahead_of_eviction(&deleted);
-        let first = Scan::body(name, &deleted).stmts().expect_first().at().start;
-        let commented = ahead_of_eviction(&spliced(
-            &deleted,
-            first..first,
-            "// invalidate_ names the eviction\n    ",
-        ));
-        let noun = body.replacen("\"pull request\"", "\"issue\"", 1);
-        let map = "crate::forge::timed_out_write(";
-        let longer = body.replacen(map, "crate::forge::xtimed_out_write(", 1);
-        let method = body.replacen(map, "e.timed_out_write(", 1);
-        for (mutant, clause) in [
-            (moved, "the eviction does not precede the map"),
-            (commented, "the eviction does not precede the map"),
-            (deleted, "0 timed_out_write calls, want 1"),
-            (noun, "no `LandedWrite::Saved(\"pull request\")`"),
-            (longer, "the map is not a timed_out_write call"),
-            (method, "the map is not a timed_out_write call"),
-        ] {
-            assert_ne!(mutant, body);
-            let why = holds(&Scan::body(name, &mutant))
-                .expect_err(&format!("{name}: {clause} must flip"));
-            assert_eq!(why, clause, "{name}: {why}");
         }
     }
 
@@ -3448,18 +3255,12 @@ mod attach_tests {
         );
     }
 
-    /// The one wrapper the follow-up may carry: the timeout hedge, which leaves every other
-    /// error as it came back.
-    const FOLLOWUP_HEDGE: &str =
-        "|e| { crate::forge::timed_out_write(e, \"GitHub\", crate::forge::LandedWrite::Changed) }";
-    const FOLLOWUP_CHAIN: &str =
-        "the assignment is not `run_gh(..).await.map(drop).map_err(FOLLOWUP_HEDGE)`";
+    const FOLLOWUP_CHAIN: &str = "the assignment is not `gh_write(..).await.map(drop)`";
 
-    /// The created PR's follow-up result reaches `created_outcome` as it came back, past
-    /// only `FOLLOWUP_HEDGE`: no `?`, other wrapper or early return, so a failed follow-up
-    /// is Ok with its cause. The bare identifier `followup` (not `followup_error`) appears
-    /// only at its binding, its one assignment and inside `created_outcome`'s last argument,
-    /// folded with the REST label add.
+    /// The created PR's follow-up result reaches `created_outcome` as the write entry gave
+    /// it: no `?`, wrapper or early return, so a failed follow-up is Ok with its cause. The
+    /// bare identifier `followup` (not `followup_error`) appears only at its binding, its one
+    /// assignment and inside `created_outcome`'s last argument, folded with the REST label add.
     fn followup_reaches_the_outcome(scan: &Scan) -> Result<(), String> {
         let locals = scan.nodes().kind(Kind::Local);
         let binds = locals.filter(|l| l.is("let mut followup = Ok(());"));
@@ -3474,26 +3275,29 @@ mod attach_tests {
         let Some(assign) = assigns.first().filter(|_| assigns.len() == 1) else {
             return Err(format!("{} assignments to followup, want 1", assigns.len()));
         };
-        let runs = scan.calls("run_gh").within(&assign);
-        let Some(run) = runs.first().filter(|_| runs.len() == 1) else {
+        let entries = scan.calls("gh_write").within(&assign);
+        let Some(entry) = entries.first().filter(|_| entries.len() == 1) else {
             return Err(format!(
-                "{} run_gh calls in the assignment, want 1",
-                runs.len()
+                "{} gh_write calls in the assignment, want 1",
+                entries.len()
             ));
         };
-        if run.path() != "run_gh" {
-            return Err("the follow-up run is not a bare `run_gh`".into());
+        if entry.path() != "gh_write" {
+            return Err("the follow-up's entry is not a bare `gh_write`".into());
+        }
+        let bare = |r: &Node| r.kind() == Kind::Call && r.path() == "run_gh";
+        if !entry.arg(2).is_some_and(|r| bare(&r)) {
+            return Err("the follow-up's run is not a bare `run_gh`".into());
         }
         let jumps = scan
             .nodes()
             .filter(|n| matches!(n.kind(), Kind::Stmt | Kind::Local | Kind::Return));
-        if !jumps.within(&run).is_empty() {
-            return Err("the follow-up run's arguments hold a statement or a `return`".into());
+        if !jumps.within(&entry).is_empty() {
+            return Err("the follow-up's entry holds a statement or a `return`".into());
         }
-        let chain = run.chain();
-        if run.chain_names() != ["await", "map", "map_err"]
+        let chain = entry.chain();
+        if entry.chain_names() != ["await", "map"]
             || !chain.get(1).is_some_and(|m| m.args_are(&["drop"]))
-            || !chain.get(2).is_some_and(|m| m.args_are(&[FOLLOWUP_HEDGE]))
             || chain.last().map(|n| n.at()) != assign.rhs().map(|r| r.at())
         {
             return Err(FOLLOWUP_CHAIN.into());
@@ -3546,8 +3350,8 @@ mod attach_tests {
             "{name}"
         );
         let at = body
-            .find("followup = run_gh(")
-            .unwrap_or_else(|| panic!("{name}: the follow-up run"));
+            .find("followup = gh_write(")
+            .unwrap_or_else(|| panic!("{name}: the follow-up's entry"));
         let arg = body[at..]
             .find("&edit_args")
             .map(|n| at + n)
@@ -3564,7 +3368,7 @@ mod attach_tests {
             (
                 "a statement in the run's argument",
                 &held_arg,
-                "the follow-up run's arguments hold a statement or a `return`",
+                "the follow-up's entry holds a statement or a `return`",
             ),
             (
                 "an annotated bind",
@@ -3582,13 +3386,9 @@ mod attach_tests {
                 .expect_err(&format!("{name}: {what} must flip"));
             assert_eq!(why, clause, "{name}: {what}: {why}");
         }
-        // The hedge's `.map_err(..)` and the `;` ending the assignment, by text after the run.
-        let hedge = at
+        // The `;` ending the assignment, by text after the entry.
+        let end = at
             + body[at..]
-                .find(".map_err(")
-                .unwrap_or_else(|| panic!("{name}: the follow-up's hedge"));
-        let end = hedge
-            + body[hedge..]
                 .find(';')
                 .unwrap_or_else(|| panic!("{name}: the assignment's `;`"));
         let outcome = "    Ok(crate::attachments::created_outcome(";
@@ -3598,7 +3398,7 @@ mod attach_tests {
             "`followup` named 4 times, want 3",
         ];
         for (mutated, clause) in [
-            spliced(&body, hedge..end, ".map_err(wrap)"),
+            spliced(&body, end..end, ".map_err(wrap)"),
             body.replacen("(followup, label_add)", "(followup?, label_add)", 1),
             body.replacen(
                 outcome,
@@ -3614,12 +3414,10 @@ mod attach_tests {
                 .expect_err(&format!("{name}: {clause} must flip"));
             assert_eq!(why, clause, "{name}: {why}");
         }
-        // The hedge dropped, the chain, the assignment's value and the shadowing `let` each
-        // flip alone.
+        // The chain, the assignment's value and the shadowing `let` each flip alone.
         let shadow =
             "        let followup = followup;\n    Ok(crate::attachments::created_outcome(";
         for (what, mutant, clause) in [
-            ("unhedged", spliced(&body, hedge..end, ""), FOLLOWUP_CHAIN),
             ("chain", spliced(&body, end..end, ".into()"), FOLLOWUP_CHAIN),
             ("value", spliced(&body, end..end, " == x"), FOLLOWUP_CHAIN),
             (
@@ -3657,7 +3455,7 @@ mod attach_tests {
                 .expect_err(&format!("{name}: {what} must flip"));
             assert_eq!(why, clause, "{name}: {what}: {why}");
         }
-        // The outcome's segment-aligned path, the bare run, and each "exactly one" pin.
+        // The outcome's segment-aligned path, the bare entry and run, and each "exactly one" pin.
         for (what, mutant, clause) in [
             (
                 "outcome path",
@@ -3666,13 +3464,22 @@ mod attach_tests {
             ),
             (
                 "run path",
-                body.replacen("followup = run_gh(", "followup = gh::run_gh(", 1),
-                "the follow-up run is not a bare `run_gh`",
+                format!(
+                    "{}{}",
+                    &body[..at],
+                    body[at..].replacen("run_gh(", "gh::run_gh(", 1)
+                ),
+                "the follow-up's run is not a bare `run_gh`",
             ),
             (
-                "no run",
-                body.replacen("followup = run_gh(", "followup = run_cli(", 1),
-                "0 run_gh calls in the assignment, want 1",
+                "entry path",
+                body.replacen("followup = gh_write(", "followup = gh::gh_write(", 1),
+                "the follow-up's entry is not a bare `gh_write`",
+            ),
+            (
+                "no entry",
+                body.replacen("followup = gh_write(", "followup = run_cli(", 1),
+                "0 gh_write calls in the assignment, want 1",
             ),
             (
                 "second binding",
@@ -4409,154 +4216,6 @@ mod attach_tests {
         }
     }
 
-    /// The stack memo is evicted after the attempt and before its error propagates.
-    fn evicts_after_the_attempt(scan: &Scan) -> Result<(), String> {
-        let attempts = scan.calls("run_gh_maybe_attached").filter(|c| {
-            c.path() == "run_gh_maybe_attached"
-                && c.chain_names() == ["await"]
-                && c.stmt().is_some_and(|s| {
-                    s.kind() == Kind::Local
-                        && s.text().starts_with(&tokens("let result ="))
-                        && s.else_body().is_none()
-                        && s.expr().map(|e| e.at()) == c.chain().last().map(|n| n.at())
-                })
-        });
-        let Some(attempt) = attempts.first().filter(|_| attempts.len() == 1) else {
-            return Err("no one `let result = run_gh_maybe_attached(..).await;`".into());
-        };
-        let evictions = scan.reach("invalidate_stack_memo_after");
-        let Some(evict) = evictions.first().filter(|_| evictions.len() == 1) else {
-            return Err(format!(
-                "{} invalidate_stack_memo_after calls, want 1",
-                evictions.len()
-            ));
-        };
-        if !(evict.kind() == Kind::Call
-            && evict.is_named("invalidate_stack_memo_after")
-            && evict.args_are(&["&slug", "&result"]))
-        {
-            return Err("the eviction is not `invalidate_stack_memo_after(&slug, &result)`".into());
-        }
-        let own = |s: &Node| s.expr().is_some_and(|e| e.at() == evict.at());
-        let Some(stmt) = evict.stmt().filter(|s| s.kind() == Kind::Stmt && own(s)) else {
-            return Err("the eviction is not a statement of its own".into());
-        };
-        if stmt.prev().map(|p| p.at()) != attempt.stmt().map(|s| s.at()) {
-            return Err("the eviction does not directly follow the attempt".into());
-        }
-        let later = scan.nodes().kind(Kind::Local).after(&stmt);
-        if !later.iter().any(|l| l.is("let out = result?;")) {
-            return Err("no `let out = result?;` after the eviction".into());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn pr_edit_attached_evicts_the_stack_memo_after_the_attempt() {
-        let name = "gh_pr_edit_attached";
-        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
-        assert_eq!(
-            evicts_after_the_attempt(&Scan::body(name, &body)),
-            Ok(()),
-            "{name}"
-        );
-        let mutated = body.replacen("    invalidate_stack_memo_after(&slug, &result);\n", "", 1);
-        assert_ne!(mutated, body);
-        let why = evicts_after_the_attempt(&Scan::body(name, &mutated))
-            .expect_err(&format!("{name}: a missing eviction must flip"));
-        assert_eq!(
-            why, "0 invalidate_stack_memo_after calls, want 1",
-            "{name}: {why}"
-        );
-        // A `?` on the attempt, or an initializer that only holds it, has no one attempt.
-        let attempt = "let result = run_gh_maybe_attached(";
-        for (what, mutant) in [
-            ("tried", body.replacen(".await;", ".await?;", 1)),
-            (
-                "wrapped",
-                body.replacen(attempt, "let result = x + run_gh_maybe_attached(", 1),
-            ),
-            (
-                "annotated",
-                body.replacen(
-                    attempt,
-                    "let result: AppResult<_> = run_gh_maybe_attached(",
-                    1,
-                ),
-            ),
-            (
-                "let-else",
-                body.replacen(
-                    ".await;",
-                    ".await else {\n        return Ok(());\n    };",
-                    1,
-                ),
-            ),
-            (
-                "qualified",
-                body.replacen(
-                    attempt,
-                    "let result = crate::github::pr::run_gh_maybe_attached(",
-                    1,
-                ),
-            ),
-        ] {
-            assert_ne!(mutant, body, "{name}: {what}");
-            let why = evicts_after_the_attempt(&Scan::body(name, &mutant))
-                .expect_err(&format!("{name}: {what} must flip"));
-            assert_eq!(
-                why, "no one `let result = run_gh_maybe_attached(..).await;`",
-                "{name}: {what}: {why}"
-            );
-        }
-        // The eviction's own statement and its place right after the attempt flip alone.
-        let evict = "    invalidate_stack_memo_after(&slug, &result);\n";
-        for (what, to, clause) in [
-            (
-                "nested",
-                "    drop(invalidate_stack_memo_after(&slug, &result));\n",
-                "the eviction is not a statement of its own",
-            ),
-            (
-                "apart",
-                "    drop(());\n    invalidate_stack_memo_after(&slug, &result);\n",
-                "the eviction does not directly follow the attempt",
-            ),
-            (
-                "bound",
-                "    let _ = invalidate_stack_memo_after(&slug, &result);\n",
-                "the eviction is not a statement of its own",
-            ),
-            (
-                "method",
-                "    x.invalidate_stack_memo_after(&slug, &result);\n",
-                "the eviction is not `invalidate_stack_memo_after(&slug, &result)`",
-            ),
-            (
-                "args",
-                "    invalidate_stack_memo_after(&slug, &result, x);\n",
-                "the eviction is not `invalidate_stack_memo_after(&slug, &result)`",
-            ),
-            (
-                "longer",
-                "    xinvalidate_stack_memo_after(&slug, &result);\n",
-                "the eviction is not `invalidate_stack_memo_after(&slug, &result)`",
-            ),
-        ] {
-            let mutant = body.replacen(evict, to, 1);
-            assert_ne!(mutant, body, "{name}: {what}");
-            let why = evicts_after_the_attempt(&Scan::body(name, &mutant))
-                .expect_err(&format!("{name}: {what} must flip"));
-            assert_eq!(why, clause, "{name}: {what}: {why}");
-        }
-        // The `let out` reads whole, so an annotated spelling is not it.
-        let typed = body.replacen("let out = result?;", "let out: GhOutput = result?;", 1);
-        assert_ne!(typed, body);
-        let why = evicts_after_the_attempt(&Scan::body(name, &typed))
-            .expect_err(&format!("{name}: an annotated `let out` must flip"));
-        assert_eq!(why, "no `let out = result?;` after the eviction", "{name}");
-    }
-
     /// The edit routes never reach the create-side read-back-first heuristics, which
     /// would read a dropped body's old description as "everything posted".
     fn avoids_create_heuristics(scan: &Scan) -> Result<(), String> {
@@ -4941,15 +4600,12 @@ pub async fn gh_pr_merge(
             )?;
             let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
             let host = target.host.as_deref();
-            let result =
-                run_gh_input_raw_on_host(Some(&repo_path), host, &argv, &stdin, GH_NETWORK_TIMEOUT)
-                    .await;
-            invalidate_repo_meta_after(&slug, &result);
-            invalidate_stack_memo_after(&slug, &result);
-            let result = result.map_err(|e| {
-                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-            });
-            let out = result?;
+            let out = gh_write(
+                Evict::RepoAndStack(&slug),
+                LandedWrite::Changed,
+                run_gh_input_raw_on_host(Some(&repo_path), host, &argv, &stdin, GH_NETWORK_TIMEOUT),
+            )
+            .await?;
             if out.code != 0 {
                 // Raw rather than `run_gh` only so the refusal can be reworded: gh's own
                 // blob advises `--auto`/`--admin`/`gh pr checkout`, none of which this app
@@ -5010,8 +4666,9 @@ pub async fn gh_pr_merge(
         })
     }
     .await;
-    invalidate_repo_meta_after(&slug, &outcome);
-    invalidate_stack_memo_after(&slug, &outcome);
+    // The wait for the merge and the branch delete run after the write's own eviction, so
+    // what another read cached meanwhile can hold the state before the merge.
+    Evict::RepoAndStack(&slug).after(&outcome);
     outcome
 }
 
@@ -5410,19 +5067,17 @@ async fn gh_pr_merge_async(
     let host = target.host.as_deref();
     let endpoint = format!("repos/{slug}/pulls/{number}/merge-async");
     let method_arg = format!("merge_method={strategy}");
-    let result = run_gh_on_host(
-        Some(repo_path),
-        host,
-        &["api", "--method", "PUT", &endpoint, "-f", &method_arg],
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::RepoAndStack(slug),
+        LandedWrite::Changed,
+        run_gh_on_host(
+            Some(repo_path),
+            host,
+            &["api", "--method", "PUT", &endpoint, "-f", &method_arg],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(slug, &result);
-    invalidate_stack_memo_after(slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    let out = result?;
+    .await?;
     // The PUT already succeeded, so the merge may be running — an unreadable
     // acknowledgement is uncertainty, not a failed merge, and must read that way.
     let mut current: MergeAsyncStatus =
@@ -5742,14 +5397,17 @@ async fn gh_delete_remote_head_branch(repo_path: &str, merged: &MergedPull) -> A
     let endpoint = format!("repos/{owner}/{repo}/git/refs/heads/{branch_path}");
     // Only a timeout is rewritten (to may-have-landed), so the text check below still
     // reads gh's own error.
-    let deleted = run_gh_on_host(
-        Some(repo_path),
-        host,
-        &["api", "--method", "DELETE", &endpoint],
-        GH_NETWORK_TIMEOUT,
+    let deleted = gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_on_host(
+            Some(repo_path),
+            host,
+            &["api", "--method", "DELETE", &endpoint],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed));
+    .await;
     match deleted {
         Ok(_) => {
             prune_local_tracking().await;
@@ -5797,18 +5455,16 @@ fn head_delete_warning(number: u64, branch: &str, cross_repo: bool, err: &AppErr
 pub async fn gh_pr_close(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    let result = run_gh(
-        Some(&repo_path),
-        &["pr", "close", &n, "--repo", &slug],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::RepoAndStack(&slug),
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["pr", "close", &n, "--repo", &slug],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    invalidate_stack_memo_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -5829,11 +5485,12 @@ pub async fn gh_pr_update_branch(
     if rebase {
         args.push("--rebase");
     }
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -6293,18 +5950,16 @@ pub(crate) async fn detect_fork_pr_for_branch(
 pub async fn gh_pr_reopen(repo_path: String, number: u64, lens: Option<String>) -> AppResult<()> {
     let n = number.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    let result = run_gh(
-        Some(&repo_path),
-        &["pr", "reopen", &n, "--repo", &slug],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::RepoAndStack(&slug),
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["pr", "reopen", &n, "--repo", &slug],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    invalidate_stack_memo_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -6316,16 +5971,17 @@ pub async fn edit_comment(repo_path: &str, comment_id: &str, body: &str) -> AppR
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
-    run_gh_input(
-        Some(repo_path),
-        &GRAPHQL_INPUT_ARGS,
-        &id_body_input(EDIT_COMMENT_MUTATION, comment_id, body),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Saved("comment"),
+        run_gh_input(
+            Some(repo_path),
+            &GRAPHQL_INPUT_ARGS,
+            &id_body_input(EDIT_COMMENT_MUTATION, comment_id, body),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
-    })?;
+    .await?;
     Ok(())
 }
 
@@ -6343,20 +5999,23 @@ fn id_body_input(document: &str, id: &str, body: &str) -> String {
 /// [`edit_comment`], the `deleteIssueComment` mutation serves both PR and issue
 /// conversation comments. Plain fn (called by the forge dispatch).
 pub async fn delete_comment(repo_path: &str, comment_id: &str) -> AppResult<()> {
-    run_gh(
-        Some(repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!){deleteIssueComment(input:{id:$id}){clientMutationId}}",
-            "-f",
-            &format!("id={comment_id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation($id:ID!){deleteIssueComment(input:{id:$id}){clientMutationId}}",
+                "-f",
+                &format!("id={comment_id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -6368,16 +6027,17 @@ pub async fn edit_review_comment(repo_path: &str, comment_id: &str, body: &str) 
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a comment is required".into()));
     }
-    run_gh_input(
-        Some(repo_path),
-        &GRAPHQL_INPUT_ARGS,
-        &id_body_input(EDIT_REVIEW_COMMENT_MUTATION, comment_id, body),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Saved("comment"),
+        run_gh_input(
+            Some(repo_path),
+            &GRAPHQL_INPUT_ARGS,
+            &id_body_input(EDIT_REVIEW_COMMENT_MUTATION, comment_id, body),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
-    })?;
+    .await?;
     Ok(())
 }
 
@@ -6385,20 +6045,23 @@ pub async fn edit_review_comment(repo_path: &str, comment_id: &str, body: &str) 
 /// [`edit_review_comment`], these are `PullRequestReviewComment` nodes, so this uses
 /// `deletePullRequestReviewComment` (not the IssueComment delete). Plain fn.
 pub async fn delete_review_comment(repo_path: &str, comment_id: &str) -> AppResult<()> {
-    run_gh(
-        Some(repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!){deletePullRequestReviewComment(input:{id:$id}){clientMutationId}}",
-            "-f",
-            &format!("id={comment_id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation($id:ID!){deletePullRequestReviewComment(input:{id:$id}){clientMutationId}}",
+                "-f",
+                &format!("id={comment_id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -6424,42 +6087,48 @@ pub async fn gh_pr_minimize_comment(
             "invalid classifier: {classifier}"
         )));
     }
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!,$c:ReportedContentClassifiers!){minimizeComment(input:{subjectId:$id,classifier:$c}){minimizedComment{isMinimized}}}",
-            "-f",
-            &format!("id={comment_id}"),
-            "-f",
-            &format!("c={classifier}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation($id:ID!,$c:ReportedContentClassifiers!){minimizeComment(input:{subjectId:$id,classifier:$c}){minimizedComment{isMinimized}}}",
+                "-f",
+                &format!("id={comment_id}"),
+                "-f",
+                &format!("c={classifier}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
 /// Unhides (unminimizes) a previously hidden comment.
 #[tauri::command]
 pub async fn gh_pr_unminimize_comment(repo_path: String, comment_id: String) -> AppResult<()> {
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!){unminimizeComment(input:{subjectId:$id}){unminimizedComment{isMinimized}}}",
-            "-f",
-            &format!("id={comment_id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation($id:ID!){unminimizeComment(input:{subjectId:$id}){unminimizedComment{isMinimized}}}",
+                "-f",
+                &format!("id={comment_id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -6472,20 +6141,23 @@ pub async fn gh_pr_discard_pending_review(repo_path: String, review_id: String) 
     if review_id.trim().is_empty() {
         return Err(AppError::InvalidArgument("a review id is required".into()));
     }
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($id:ID!){deletePullRequestReview(input:{pullRequestReviewId:$id}){clientMutationId}}",
-            "-f",
-            &format!("id={review_id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                "query=mutation($id:ID!){deletePullRequestReview(input:{pullRequestReviewId:$id}){clientMutationId}}",
+                "-f",
+                &format!("id={review_id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -7186,21 +6858,21 @@ pub async fn gh_repo_fork(repo_path: String, contribute_to_parent: bool) -> AppR
     .trim()
     .to_string();
 
-    let result = run_gh(
-        Some(&repo_path),
-        &["repo", "fork", "--remote"],
-        GH_NETWORK_TIMEOUT,
+    let result = gh_write(
+        Evict::AllRepos,
+        LandedWrite::Created("fork"),
+        run_gh(
+            Some(&repo_path),
+            &["repo", "fork", "--remote"],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
     .await;
-    invalidate_all_repo_meta_after(&result);
     // `--remote` re-points origin at the fork and renames the parent's remote to
     // upstream, so neither cached URL holds; dropped even on a failure, which may
     // have rewritten them part-way.
     crate::git::remote::invalidate_remote_url_cache(&repo_path, "origin");
     crate::git::remote::invalidate_remote_url_cache(&repo_path, "upstream");
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("fork"))
-    });
     let out = result?;
     // gh prints progress to stderr; stdout carries the fork's URL when
     // creation succeeds (empty if the fork already existed).
@@ -7247,11 +6919,12 @@ pub(crate) async fn gh_pr_set_ready(
     if !ready {
         args.push("--undo");
     }
-    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -7490,17 +7163,35 @@ fn stack_memo_invalidate(state: &mut StackState, slug: &str) {
     state.entries.retain(|(_, key_slug), _| *key_slug != slug);
 }
 
-fn invalidate_stack_memo(slug: &str) {
+pub(super) fn invalidate_stack_memo(slug: &str) {
     stack_memo_invalidate(
         &mut stack_memo().inner.lock().unwrap_or_else(|p| p.into_inner()),
         slug,
     );
 }
 
-fn invalidate_stack_memo_after<T>(slug: &str, result: &AppResult<T>) {
-    if write_was_attempted(result) {
-        invalidate_stack_memo(slug);
-    }
+/// Caches an empty answer for `slug`, whatever the generation and the sign-in epoch are.
+#[cfg(test)]
+pub(super) fn seed_stack_memo(slug: &str) {
+    let mut state = stack_memo().inner.lock().unwrap_or_else(|p| p.into_inner());
+    state.entries.insert(
+        stack_memo_key("repo", slug),
+        CachedStackMemberships {
+            memberships: StackMemberships::new(),
+            epoch: 0,
+            fetched: Instant::now(),
+        },
+    );
+}
+
+#[cfg(test)]
+pub(super) fn stack_memo_holds(slug: &str) -> bool {
+    let state = stack_memo().inner.lock().unwrap_or_else(|p| p.into_inner());
+    let folded = slug.to_lowercase();
+    state
+        .entries
+        .keys()
+        .any(|(_, key_slug)| *key_slug == folded)
 }
 
 async fn stack_memberships_with(
@@ -7793,9 +7484,13 @@ pub async fn gh_stack_create(
     let endpoint = format!("repos/{slug}/stacks");
     let args = stack_write_args(&endpoint, &pull_requests);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = run_gh_api_write(&repo_path, &arg_refs).await;
-    invalidate_stack_memo_after(&slug, &result);
-    let body = result?;
+    let body = run_gh_api_write(
+        Evict::Stack(&slug),
+        LandedWrite::Changed,
+        &repo_path,
+        &arg_refs,
+    )
+    .await?;
     stack_write_outcome_from(&body, "stack create")
 }
 
@@ -7812,9 +7507,13 @@ pub async fn gh_stack_add(
     let endpoint = format!("repos/{slug}/stacks/{stack_number}/add");
     let args = stack_write_args(&endpoint, &pull_requests);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = run_gh_api_write(&repo_path, &arg_refs).await;
-    invalidate_stack_memo_after(&slug, &result);
-    let body = result?;
+    let body = run_gh_api_write(
+        Evict::Stack(&slug),
+        LandedWrite::Changed,
+        &repo_path,
+        &arg_refs,
+    )
+    .await?;
     stack_write_outcome_from(&body, "stack add")
 }
 
@@ -7829,9 +7528,13 @@ pub async fn gh_stack_dissolve(
 ) -> AppResult<()> {
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/stacks/{stack_number}/unstack");
-    let result = run_gh_api_write(&repo_path, &["api", "--method", "POST", &endpoint]).await;
-    invalidate_stack_memo_after(&slug, &result);
-    result?;
+    run_gh_api_write(
+        Evict::Stack(&slug),
+        LandedWrite::Changed,
+        &repo_path,
+        &["api", "--method", "POST", &endpoint],
+    )
+    .await?;
     Ok(())
 }
 
@@ -8792,15 +8495,18 @@ fn gh_api_write_result(out: GhOutput) -> AppResult<String> {
     Ok(stdout)
 }
 
-/// Run a `gh api` WRITE whose fields ride argv; a timeout is the generic may-have-landed
-/// hedge.
-async fn run_gh_api_write(repo_path: &str, args: &[&str]) -> AppResult<String> {
-    let out = run_gh_raw(Some(repo_path), args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
-    gh_api_write_result(out)
+/// Run a `gh api` WRITE whose fields ride argv; both streams on failure.
+async fn run_gh_api_write(
+    evict: Evict<'_>,
+    landed: LandedWrite,
+    repo_path: &str,
+    args: &[&str],
+) -> AppResult<String> {
+    gh_write(evict, landed, async {
+        let out = run_gh_raw(Some(repo_path), args, GH_NETWORK_TIMEOUT).await?;
+        gh_api_write_result(out)
+    })
+    .await
 }
 
 /// `gh api --method <method> <endpoint>` with `payload` as the JSON request body on
@@ -8817,20 +8523,20 @@ pub(crate) async fn run_gh_api_json(
     run_gh_raw_in_dir(repo_path, cwd, &args, payload, GH_NETWORK_TIMEOUT).await
 }
 
-/// [`run_gh_api_json`] read as a write: both streams on failure, and a timeout as the
-/// generic may-have-landed hedge, which a caller with a noun re-leads.
+/// [`run_gh_api_json`] run as a write: both streams on failure.
 pub(crate) async fn run_gh_api_write_json(
+    evict: Evict<'_>,
+    landed: LandedWrite,
     repo_path: &str,
     method: &str,
     endpoint: &str,
     payload: &str,
 ) -> AppResult<String> {
-    let out = run_gh_api_json(repo_path, method, endpoint, payload)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
-    gh_api_write_result(out)
+    gh_write(evict, landed, async {
+        let out = run_gh_api_json(repo_path, method, endpoint, payload).await?;
+        gh_api_write_result(out)
+    })
+    .await
 }
 
 /// Updates a PR's title and body via the REST API, and its base branch when `base`
@@ -8854,11 +8560,15 @@ pub async fn gh_pr_edit(
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/pulls/{number}");
     let payload = pr_edit_payload(title, &body, base.as_deref());
-    let result = run_gh_api_write_json(&repo_path, "PATCH", &endpoint, &payload).await;
-    invalidate_stack_memo_after(&slug, &result);
-    let landed = crate::forge::LandedWrite::Saved("pull request");
-    let result = result.map_err(|e| crate::forge::timed_out_write(e, "GitHub", landed));
-    result?;
+    run_gh_api_write_json(
+        Evict::Stack(&slug),
+        LandedWrite::Saved("pull request"),
+        &repo_path,
+        "PATCH",
+        &endpoint,
+        &payload,
+    )
+    .await?;
     Ok(())
 }
 
@@ -8902,17 +8612,16 @@ pub async fn gh_pr_edit_attached(
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let n = number.to_string();
     let args = pr_edit_attach_args(&n, &slug, &title, base.as_deref(), &staged.names);
-    let result = run_gh_maybe_attached(
+    let out = run_gh_maybe_attached(
+        Evict::Stack(&slug),
+        AttachedWrite::PrEdit,
         &repo_path,
         &slug,
         &args,
         &body,
         Some(&staged),
-        AttachedWrite::PrEdit,
     )
-    .await;
-    invalidate_stack_memo_after(&slug, &result);
-    let out = result?;
+    .await?;
     settle_attached_edit(&repo_path, &slug, out, &staged, Readback::Pull(number)).await
 }
 
@@ -9314,11 +9023,12 @@ pub async fn gh_label_create(
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let endpoint = format!("repos/{slug}/labels");
     let payload = label_create_payload(&name, &color, description.as_deref());
-    let out = run_gh_api_json(&repo_path, "POST", &endpoint, &payload)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("label"))
-        })?;
+    let out = gh_write(
+        Evict::Nothing,
+        LandedWrite::Created("label"),
+        run_gh_api_json(&repo_path, "POST", &endpoint, &payload),
+    )
+    .await?;
     label_create_outcome(out.code, &out.stdout_lossy(), &out.stderr, &color, &slug)
 }
 
@@ -9735,13 +9445,16 @@ pub async fn gh_pr_edit_labels(
         ));
     }
     let query = format!("mutation{{ {} }}", parts.join(" "));
-    run_gh(
-        Some(&repo_path),
-        &["api", "graphql", "-f", &format!("query={query}")],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["api", "graphql", "-f", &format!("query={query}")],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -11553,11 +11266,12 @@ pub async fn set_pr_reviewers(
         args.push("--remove-reviewer");
         args.push(&remove_csv);
     }
-    run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -12085,14 +11799,17 @@ pub async fn commit_comment_create(
         payload["path"] = serde_json::Value::String(p.to_string());
         payload["position"] = serde_json::Value::from(pos);
     }
-    run_gh_input(
-        Some(repo_path),
-        &["api", "-X", "POST", &endpoint, "--input", "-"],
-        &payload.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Posted,
+        run_gh_input(
+            Some(repo_path),
+            &["api", "-X", "POST", &endpoint, "--input", "-"],
+            &payload.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
+    .await?;
     Ok(())
 }
 
@@ -12116,16 +11833,17 @@ pub async fn commit_comment_edit(
     let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
     let endpoint = format!("repos/{slug}/comments/{id}");
     let payload = serde_json::json!({ "body": body });
-    run_gh_input(
-        Some(repo_path),
-        &["api", "-X", "PATCH", &endpoint, "--input", "-"],
-        &payload.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Saved("comment"),
+        run_gh_input(
+            Some(repo_path),
+            &["api", "-X", "PATCH", &endpoint, "--input", "-"],
+            &payload.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("comment"))
-    })?;
+    .await?;
     Ok(())
 }
 
@@ -12144,13 +11862,16 @@ pub async fn commit_comment_delete(
     // lens resolution as list/create.
     let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
     let endpoint = format!("repos/{slug}/comments/{id}");
-    run_gh(
-        Some(repo_path),
-        &["api", "-X", "DELETE", &endpoint],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(repo_path),
+            &["api", "-X", "DELETE", &endpoint],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -12230,14 +11951,17 @@ pub async fn thread_create(
     }
     let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
     let endpoint = format!("repos/{slug}/pulls/{number}/comments");
-    run_gh_input(
-        Some(repo_path),
-        &["api", "-X", "POST", &endpoint, "--input", "-"],
-        &payload.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Posted,
+        run_gh_input(
+            Some(repo_path),
+            &["api", "-X", "POST", &endpoint, "--input", "-"],
+            &payload.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
+    .await?;
     Ok(())
 }
 
@@ -12291,14 +12015,17 @@ pub async fn review_submit(
     }
     let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
     let endpoint = format!("repos/{slug}/pulls/{number}/reviews");
-    run_gh_input(
-        Some(repo_path),
-        &["api", "-X", "POST", &endpoint, "--input", "-"],
-        &payload.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(repo_path),
+            &["api", "-X", "POST", &endpoint, "--input", "-"],
+            &payload.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     let total = comments.len() as u32;
     Ok(ReviewSubmitOut {
         posted: total,
@@ -13309,14 +13036,17 @@ pub async fn gh_pr_reply_review_thread(
     if body.trim().is_empty() {
         return Err(AppError::InvalidArgument("a reply is required".into()));
     }
-    run_gh_input(
-        Some(&repo_path),
-        &GRAPHQL_INPUT_ARGS,
-        &id_body_input(REPLY_THREAD_MUTATION, &thread_id, &body),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Posted,
+        run_gh_input(
+            Some(&repo_path),
+            &GRAPHQL_INPUT_ARGS,
+            &id_body_input(REPLY_THREAD_MUTATION, &thread_id, &body),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Posted))?;
+    .await?;
     Ok(())
 }
 
@@ -13333,20 +13063,23 @@ pub async fn gh_pr_resolve_review_thread(
     } else {
         "query=mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{id}}}"
     };
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "graphql",
-            "-f",
-            query,
-            "-f",
-            &format!("id={thread_id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "graphql",
+                "-f",
+                query,
+                "-f",
+                &format!("id={thread_id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -14287,17 +14020,16 @@ pub(crate) async fn gh_pr_create_core(
         )
         .await?;
 
-        let result = run_gh_maybe_attached(
+        let out = run_gh_maybe_attached(
+            Evict::Repo(&parent_slug),
+            AttachedWrite::PrCreate,
             &repo_path,
             &parent_slug,
             &args,
             &body,
             staged.as_ref(),
-            AttachedWrite::PrCreate,
         )
-        .await;
-        invalidate_repo_meta_after(&parent_slug, &result);
-        let out = result?;
+        .await?;
         let (number, url) = scrape_pr_ref(&out.stdout_lossy());
         let failed = match &staged {
             Some(s) => {
@@ -14363,17 +14095,16 @@ pub(crate) async fn gh_pr_create_core(
     // --label/--assignee`: gh 2.94 records each value TWICE on the activity timeline
     // when passed at create time (create mutation + follow-up re-apply), so the feed
     // shows doubled "added the X label" rows. `gh pr edit --add-*` applies once.
-    let result = run_gh_maybe_attached(
+    let out = run_gh_maybe_attached(
+        Evict::Repo(&origin_slug),
+        AttachedWrite::PrCreate,
         &repo_path,
         &origin_slug,
         &args,
         &body,
         staged.as_ref(),
-        AttachedWrite::PrCreate,
     )
-    .await;
-    invalidate_repo_meta_after(&origin_slug, &result);
-    let out = result?;
+    .await?;
 
     let (number, url) = scrape_pr_ref(&out.stdout_lossy());
     let failed = match &staged {
@@ -14404,12 +14135,13 @@ pub(crate) async fn gh_pr_create_core(
             edit_args.push("--add-assignee");
             edit_args.push(assignee);
         }
-        followup = run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT)
-            .await
-            .map(drop)
-            .map_err(|e| {
-                crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-            });
+        followup = gh_write(
+            Evict::Nothing,
+            LandedWrite::Changed,
+            run_gh(Some(&repo_path), &edit_args, GH_NETWORK_TIMEOUT),
+        )
+        .await
+        .map(drop);
     }
     // An add, not the issue create's replace, so labels automation set on the new PR stay.
     let label_add = gh_pr_add_labels(&repo_path, &origin_slug, number, label_body).await;
@@ -14477,7 +14209,15 @@ async fn gh_pr_add_labels(
     let names = rest_label_names(&body);
     refuse_unknown_labels(repo_path, slug, &names, PR_LABELS_NOT_ADDED).await?;
     let endpoint = format!("repos/{slug}/issues/{number}/labels");
-    run_gh_api_write_json(repo_path, "POST", &endpoint, &body.to_string()).await?;
+    run_gh_api_write_json(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        repo_path,
+        "POST",
+        &endpoint,
+        &body.to_string(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -14886,11 +14626,6 @@ mod tests {
                 .expect_err(&format!("{name}: {what} must flip"));
             assert_eq!(why, clause, "{name}: {what}: {why}");
         }
-    }
-
-    #[test]
-    fn stack_evictions_follow_every_write_attempt() {
-        crate::github::repo_meta::tests::assert_stack_eviction_wiring();
     }
 
     fn stack_fixture() -> super::StackMemberships {
@@ -15430,6 +15165,95 @@ mod tests {
         );
     }
 
+    /// `gh_repo_fork` drops both cached remote URLs on a failure too, and only then hands the
+    /// fork's error on. The roster doesn't follow a result that is bound to a name, so this
+    /// holds what becomes of it.
+    #[test]
+    fn gh_repo_fork_drops_the_remote_urls_before_its_error_goes_up() {
+        use crate::source_scan::{flips, open_text};
+        const BOUND: &str = "no `let result = gh_write(..).await;`";
+        const DROPS: &str = "the two remote URLs are not dropped right after the fork";
+        const RAISED: &str = "the drops are not followed by `let out = result?;`";
+        const URL_DROPS: [&str; 2] = [
+            "crate::git::remote::invalidate_remote_url_cache(&repo_path, \"origin\");",
+            "crate::git::remote::invalidate_remote_url_cache(&repo_path, \"upstream\");",
+        ];
+        fn drops_then_raises(scan: &Scan) -> Result<(), String> {
+            let stmts = scan.stmts();
+            let bound = stmts.iter().find(|s| {
+                s.text().starts_with(&tokens("let result ="))
+                    && s.else_body().is_none()
+                    && s.expr()
+                        .filter(|e| e.kind() == Kind::Await)
+                        .and_then(|e| e.expr())
+                        .is_some_and(|c| c.kind() == Kind::Call && c.path() == "gh_write")
+            });
+            let mut last = bound.ok_or(BOUND)?;
+            for url_drop in URL_DROPS {
+                last = last.next().filter(|s| s.is(url_drop)).ok_or(DROPS)?;
+            }
+            if !last.next().is_some_and(|s| s.is("let out = result?;")) {
+                return Err(RAISED.into());
+            }
+            Ok(())
+        }
+        let name = "gh_repo_fork";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        let scan = Scan::body(name, &body);
+        assert_eq!(drops_then_raises(&scan), Ok(()), "{name}");
+
+        let open = open_text(&scan);
+        let at = |code: &str| {
+            let stmts = scan.stmts().filter(|s| s.is(code));
+            stmts.expect_one().at()
+        };
+        let (raised, drops) = (at("let out = result?;"), URL_DROPS.map(at));
+        let raise = &open[raised.clone()];
+        let swallowed =
+            "let out = match result { Ok(out) => out, Err(_) => return Ok(String::new()) };";
+        let early = spliced(
+            &spliced(&open, raised.clone(), ""),
+            drops[0].start..drops[0].start,
+            raise,
+        );
+        let entry = scan.calls("gh_write").expect_one().stmt().unwrap().at();
+        let both = &open[drops[0].start..drops[1].end];
+        for (what, mutant, clause) in [
+            (
+                "a swallowed error",
+                spliced(&open, raised, swallowed),
+                RAISED,
+            ),
+            ("the `?` ahead of the drops", early, DROPS),
+            (
+                "the `?` on the entry",
+                spliced(&open, entry.end - 1..entry.end, "?;"),
+                BOUND,
+            ),
+            (
+                "no origin drop",
+                spliced(&open, drops[0].clone(), ""),
+                DROPS,
+            ),
+            (
+                "no upstream drop",
+                spliced(&open, drops[1].clone(), ""),
+                DROPS,
+            ),
+            (
+                "drops after a success alone",
+                spliced(
+                    &open,
+                    drops[0].start..drops[1].end,
+                    &format!("if result.is_ok() {{ {both} }}"),
+                ),
+                DROPS,
+            ),
+        ] {
+            flips(&drops_then_raises, &scan, &mutant, what, clause);
+        }
+    }
+
     /// Order in `gh_publish_repo`, pinned by source: the name check, then the local
     /// preflight, then the first gh call; the preflight runs both guards with `?`. The
     /// mutation controls run on the carved text, never against gh.
@@ -15516,17 +15340,6 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        fn moved_after(body: &str, needle: &str, anchor: &str) -> String {
-            let moved = body.lines().find(|line| line.contains(needle)).unwrap();
-            let mut out = Vec::new();
-            for line in body.lines().filter(|line| !line.contains(needle)) {
-                out.push(line);
-                if line.contains(anchor) {
-                    out.push(moved);
-                }
-            }
-            out.join("\n")
-        }
         let source = include_str!("pr.rs");
         let name = "gh_publish_repo";
         let body = wiring_body(source, name);
@@ -15593,10 +15406,10 @@ mod tests {
             ),
             (
                 "preflight after the create",
-                moved_after(
-                    &body,
-                    "gh_publish_preflight(",
-                    ".map_err(|e| gh_publish_create_error(name, e))?;",
+                inserted_before(
+                    &without(&body, "gh_publish_preflight("),
+                    "gh_publish_push(",
+                    "    let branch = gh_publish_preflight(&repo_path).await?;",
                 ),
                 adjacency,
             ),
@@ -17719,6 +17532,28 @@ mod tests {
             Err("no `-f` or `body=` literal".into()),
             "gh_pr_edit: the control must flip"
         );
+        const SENT: &str = "the write does not send `\"PATCH\", &endpoint, &payload`";
+        let patches = |text: &str| -> Result<(), String> {
+            let scan = Scan::body("gh_pr_edit", text);
+            let writes = scan.calls("run_gh_api_write_json");
+            let args = writes.first().map(|write| write.args());
+            let args: Vec<Node> = args.iter().flat_map(|args| args.iter()).collect();
+            let sent = ["\"PATCH\"", "&endpoint", "&payload"];
+            let last = &args[args.len().saturating_sub(sent.len())..];
+            let sends = last.len() == sent.len() && last.iter().zip(sent).all(|(a, s)| a.is(s));
+            if !(writes.len() == 1 && sends) {
+                return Err(SENT.into());
+            }
+            Ok(())
+        };
+        assert_eq!(patches(&edit), Ok(()), "gh_pr_edit");
+        let put = edit.replacen("\"PATCH\"", "\"PUT\"", 1);
+        assert_ne!(put, edit);
+        assert_eq!(
+            patches(&put),
+            Err(SENT.into()),
+            "gh_pr_edit: another method must flip"
+        );
 
         let name = "run_gh_api_write_json";
         let both_streams = |text: &str| -> Result<(), String> {
@@ -17851,7 +17686,7 @@ mod tests {
     }
 
     /// Every GitHub GraphQL text write in this file sends one JSON body on stdin (no
-    /// `-f` field, no argv spawn) and maps its timeout to the hedge exactly once.
+    /// `-f` field, no argv spawn).
     #[test]
     fn every_github_graphql_text_write_sends_one_json_body() {
         use crate::github::repo_meta::tests::wiring_body;
@@ -17880,10 +17715,6 @@ mod tests {
             }
             if !scan.reach("run_gh").is_empty() {
                 return Err("a run_gh call".into());
-            }
-            let maps = scan.reach("timed_out_write").len();
-            if maps != 1 {
-                return Err(format!("{maps} timed_out_write calls, want 1"));
             }
             Ok(())
         }
@@ -17924,18 +17755,9 @@ mod tests {
                     renamed("x."),
                     "the run is not a `run_gh_input(..)` call",
                 ),
-                (
-                    "a second unmapped run",
-                    second,
-                    "2 run_gh_input calls, want 1",
-                ),
+                ("a second run", second, "2 run_gh_input calls, want 1"),
                 ("an argv field", argv, "a `-f` or `body=` literal"),
                 ("a prefixed run_gh", retry, "a run_gh call"),
-                (
-                    "a second map",
-                    format!("{body};\n    timed_out_write(x)"),
-                    "2 timed_out_write calls, want 1",
-                ),
                 (
                     "the argv off the call",
                     off_call,
@@ -18075,10 +17897,6 @@ mod tests {
             if !scan.reach("run_gh").is_empty() {
                 return Err("a run_gh call".into());
             }
-            let maps = scan.reach("timed_out_write").len();
-            if maps != 1 {
-                return Err(format!("{maps} timed_out_write calls, want 1"));
-            }
             Ok(())
         }
         let name = "gh_pr_review";
@@ -18111,11 +17929,6 @@ mod tests {
                 "a method-form run_gh",
                 format!("{review};\n    x.run_gh(y)"),
                 "a run_gh call",
-            ),
-            (
-                "a second map",
-                format!("{review};\n    timed_out_write(x)"),
-                "2 timed_out_write calls, want 1",
             ),
         ] {
             assert_ne!(mutant, review, "{name}: {what}");
@@ -24963,6 +24776,172 @@ mod merge_message_tests {
 
     const PRECHECK: &str = "gh_merge_precheck(&repo_path, &target, number).await?";
 
+    /// The merge is captured whole, and both caches are evicted again on what it came to: the
+    /// reads that wait for the merge and the branch delete run after the write's own eviction.
+    fn evicts_again_at_exit(scan: &Scan) -> Result<(), String> {
+        let stmts = scan.stmts();
+        let list: Vec<Node> = stmts.iter().collect();
+        let capture = match list.as_slice() {
+            [.., capture, evict, tail]
+                if capture.expr().is_some_and(|e| e.kind() == Kind::Await)
+                    && evict.kind() == Kind::Stmt
+                    && evict.has_semi()
+                    && evict
+                        .expr()
+                        .is_some_and(|e| e.is("Evict::RepoAndStack(&slug).after(&outcome)"))
+                    && !tail.has_semi()
+                    && tail.expr().is_some_and(|e| e.is("outcome")) =>
+            {
+                *capture
+            }
+            _ => return Err(EXIT.into()),
+        };
+        // A plain `let outcome = async {`: no annotation, no `move` block.
+        let Some(block) = (capture.kind() == Kind::Local
+            && capture.pat() == Some(tokens("outcome"))
+            && capture.text().starts_with(&tokens("let outcome =")))
+        .then(|| capture.expr().and_then(|a| a.expr()))
+        .flatten()
+        .filter(|b| {
+            b.kind() == Kind::Async
+                && b.text()
+                    .strip_prefix("async")
+                    .is_some_and(|rest| rest.trim_start().starts_with('{'))
+        }) else {
+            return Err(CAPTURE.into());
+        };
+        let gh_error = scan
+            .nodes()
+            .kind(Kind::Return)
+            .filter(|r| {
+                r.expr().is_some_and(|e| {
+                    e.kind() == Kind::Call
+                        && e.is_named("Err")
+                        && e.arg(0).is_some_and(|a| {
+                            let calls = scan.nodes().kind(Kind::Call).in_range(a.at());
+                            let mut calls = calls.iter();
+                            calls.any(|c| {
+                                c.at().start == a.at().start && c.path().ends_with("AppError::Gh")
+                            })
+                        })
+                })
+            })
+            .first();
+        for (step, first) in [
+            ("gh_pr_merge_async", scan.reach("gh_pr_merge_async").first()),
+            ("return Err(AppError::Gh(..))", gh_error),
+            (
+                "gh_delete_remote_head_branch",
+                scan.reach("gh_delete_remote_head_branch").first(),
+            ),
+        ] {
+            let inside = |n: Node| {
+                block.at().start <= n.at().start
+                    && n.at().end <= block.at().end
+                    && n.at() != block.at()
+            };
+            if !first.is_some_and(inside) {
+                return Err(format!("{step}: captured exit"));
+            }
+        }
+        Ok(())
+    }
+
+    const EXIT: &str =
+        "both caches are not evicted on `outcome` between the captured merge and the tail";
+    const CAPTURE: &str = "the merge is not captured in `let outcome = async { .. }.await`";
+
+    #[test]
+    fn gh_pr_merge_evicts_both_caches_again_at_exit() {
+        let name = "gh_pr_merge";
+        let body = crate::github::repo_meta::tests::wiring_body(include_str!("pr.rs"), name);
+        assert_eq!(
+            evicts_again_at_exit(&Scan::body(name, &body)),
+            Ok(()),
+            "{name}"
+        );
+        let evict = "    Evict::RepoAndStack(&slug).after(&outcome);\n";
+        let to = |stmt: &str| body.replacen(evict, stmt, 1);
+        let ahead = |stmt: &str| {
+            let capture = "    let outcome = async {";
+            body.replacen(capture, &format!("{stmt}\n{capture}"), 1)
+        };
+        let tail = Scan::body(name, &body).stmts().last().unwrap().at();
+        let landed = "        Ok(PrMergeOutcome {";
+        let moved = to("").replacen(landed, &format!("    {evict}{landed}"), 1);
+        assert!(moved.contains(evict), "{name}: the moved eviction");
+        let wrapped = body
+            .replacen("let outcome = async {", "let outcome = run(async {", 1)
+            .replacen("    }\n    .await;", "    })\n    .await;", 1);
+        for (what, mutant, clause) in [
+            ("no eviction", to(""), EXIT),
+            (
+                "one cache",
+                to("    Evict::Repo(&slug).after(&outcome);\n"),
+                EXIT,
+            ),
+            (
+                "another result",
+                to("    Evict::RepoAndStack(&slug).after(&other);\n"),
+                EXIT,
+            ),
+            (
+                "only after a success",
+                to(&format!("    if outcome.is_ok() {{\n    {evict}    }}\n")),
+                EXIT,
+            ),
+            (
+                "a `let _ =`",
+                to("    let _ = Evict::RepoAndStack(&slug).after(&outcome);\n"),
+                EXIT,
+            ),
+            ("inside the capture", moved, EXIT),
+            (
+                "a tail that wraps",
+                spliced(&body, tail.start..tail.end, "Ok(outcome?)"),
+                EXIT,
+            ),
+            (
+                "a typed capture",
+                body.replacen("let outcome = async {", "let outcome: _ = async {", 1),
+                CAPTURE,
+            ),
+            (
+                "a `move` capture",
+                body.replacen("let outcome = async {", "let outcome = async move {", 1),
+                CAPTURE,
+            ),
+            ("a wrapped capture", wrapped, CAPTURE),
+            (
+                "an early stack merge",
+                ahead("    gh_pr_merge_async(y);"),
+                "gh_pr_merge_async: captured exit",
+            ),
+            (
+                "an early refusal",
+                ahead("    if gone {\n        return Err(AppError::Gh(m));\n    }"),
+                "return Err(AppError::Gh(..)): captured exit",
+            ),
+            (
+                "an early converted refusal",
+                ahead("    if gone {\n        return Err(AppError::Gh(m).into());\n    }"),
+                "return Err(AppError::Gh(..)): captured exit",
+            ),
+            (
+                "an early branch delete",
+                ahead("    gh_delete_remote_head_branch(b);"),
+                "gh_delete_remote_head_branch: captured exit",
+            ),
+        ] {
+            assert_ne!(mutant, body, "{name}: {what}");
+            assert_eq!(
+                evicts_again_at_exit(&Scan::body(name, &mutant)),
+                Err(clause.to_string()),
+                "{name}: {what}"
+            );
+        }
+    }
+
     /// The state read is the first statement of the captured attempt, ahead of both
     /// merge runs, and its verdict alone picks the stack branch.
     fn state_read_first(scan: &Scan) -> Result<(), String> {
@@ -25825,7 +25804,7 @@ mod repo_label_tests {
         }
         let scan = Scan::body(name, &body);
         assert_eq!(holds(&scan), Ok(()));
-        let write = "    run_gh_api_write_json(repo_path, \"POST\", &endpoint, &body.to_string()).await?;\n";
+        let write = "    run_gh_api_write_json(\n        Evict::Nothing,\n        LandedWrite::Changed,\n        repo_path,\n        \"POST\",\n        &endpoint,\n        &body.to_string(),\n    )\n    .await?;\n";
         let second = body.replacen(
             write,
             &format!(
@@ -25850,7 +25829,10 @@ mod repo_label_tests {
         );
         let discarded = body.replacen(
             write,
-            "    let _ = run_gh_api_write_json(repo_path, \"POST\", &endpoint, &body.to_string()).await;\n",
+            &format!(
+                "    let _ = {}",
+                write.trim_start().replace(".await?;", ".await;")
+            ),
             1,
         );
         flips(

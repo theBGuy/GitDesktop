@@ -8,13 +8,13 @@ use serde_json::json;
 
 use crate::error::{AppError, AppResult};
 use crate::forge::session::{classify_gh_failure, GhFailure};
-use crate::github::repo_meta::{
-    invalidate_repo_meta_after, repo_meta_generation, repo_object, seed_repo_meta,
-};
+use crate::forge::LandedWrite;
+use crate::github::repo_meta::{repo_meta_generation, repo_object, seed_repo_meta};
 use crate::github::runner::{
     gh_auth_epoch, gh_host_for_repo, run_gh, run_gh_input, run_gh_on_host, GhOutput,
     GH_NETWORK_TIMEOUT, GH_TIMEOUT,
 };
+use crate::github::write::{gh_write, Evict};
 use crate::github::{gh_failure_reason, gh_unreadable};
 
 /// Reads `permissions.admin` to gate repo settings and webhooks; no access is `false`.
@@ -355,23 +355,24 @@ pub async fn gh_hook_create(repo_path: String, input: WebhookInput) -> AppResult
     validate_hook_input(&input)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = build_hook_body(&input, true);
-    let out = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/hooks"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::Nothing,
+        LandedWrite::Created("webhook"),
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/hooks"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Created("webhook"))
-    })?;
+    .await?;
     created_webhook(&out.stdout_lossy())
 }
 
@@ -392,23 +393,24 @@ pub async fn gh_hook_update(repo_path: String, id: u64, input: WebhookInput) -> 
     validate_hook_input(&input)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = build_hook_body(&input, false);
-    let out = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}/hooks/{id}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::Nothing,
+        LandedWrite::Saved("webhook"),
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}/hooks/{id}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Saved("webhook"))
-    })?;
+    .await?;
     serde_json::from_str(&out.stdout_lossy())
         .map_err(|e| gh_unreadable("the webhook", format!("could not parse the webhook: {e}")))
 }
@@ -416,18 +418,21 @@ pub async fn gh_hook_update(repo_path: String, id: u64, input: WebhookInput) -> 
 #[tauri::command]
 pub async fn gh_hook_delete(repo_path: String, id: u64) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "DELETE",
-            &format!("repos/{slug}/hooks/{id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "DELETE",
+                &format!("repos/{slug}/hooks/{id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -435,18 +440,21 @@ pub async fn gh_hook_delete(repo_path: String, id: u64) -> AppResult<()> {
 #[tauri::command]
 pub async fn gh_hook_ping(repo_path: String, id: u64) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/hooks/{id}/pings"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/hooks/{id}/pings"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -454,18 +462,21 @@ pub async fn gh_hook_ping(repo_path: String, id: u64) -> AppResult<()> {
 #[tauri::command]
 pub async fn gh_hook_test(repo_path: String, id: u64) -> AppResult<()> {
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/hooks/{id}/tests"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/hooks/{id}/tests"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -583,18 +594,21 @@ pub async fn gh_hook_redeliver(
 ) -> AppResult<()> {
     validate_delivery_id(&delivery_id)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/hooks/{hook_id}/deliveries/{delivery_id}/attempts"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/hooks/{hook_id}/deliveries/{delivery_id}/attempts"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -830,29 +844,24 @@ pub async fn gh_repo_settings_update(
     if let Some(allow_forking) = input.allow_forking {
         body["allow_forking"] = json!(allow_forking);
     }
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Saved("repository settings"),
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(
-            e,
-            "GitHub",
-            crate::forge::LandedWrite::Saved("repository settings"),
-        )
-    });
-    let out = result?;
+    .await?;
     let text = out.stdout_lossy();
     let mut settings: RepoSettings = serde_json::from_str(&text).map_err(|e| {
         gh_unreadable(
@@ -880,29 +889,24 @@ pub async fn gh_repo_settings_update(
         })
         .filter(|t| !t.is_empty())
         .collect();
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PUT",
-            &format!("repos/{slug}/topics"),
-            "--input",
-            "-",
-        ],
-        &json!({ "names": names }).to_string(),
-        GH_NETWORK_TIMEOUT,
+    let topics_out = gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Saved("repository settings"),
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PUT",
+                &format!("repos/{slug}/topics"),
+                "--input",
+                "-",
+            ],
+            &json!({ "names": names }).to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(
-            e,
-            "GitHub",
-            crate::forge::LandedWrite::Saved("repository settings"),
-        )
-    });
-    let topics_out = result?;
+    .await?;
     #[derive(Deserialize)]
     struct TopicsResp {
         #[serde(default)]
@@ -917,265 +921,14 @@ pub async fn gh_repo_settings_update(
 #[cfg(test)]
 mod tests {
     use super::{write_access_from_repo_json, GhOutput};
-    use crate::source_scan::{
-        appended, first_failing, flips, holds, open_text, spliced, Kind, Scan,
-    };
+    use crate::source_scan::{appended, first_failing, flips, open_text, Scan};
 
-    /// Webhook create and update map their run's timeout to their own noun's hedge, right
-    /// on the run and before the reply is read. Read as code, so the map's layout and a
-    /// spelling in a string literal never count.
+    /// The create reads its reply through the one reader that says an unread webhook may
+    /// already exist.
     #[test]
-    fn webhook_writes_hedge_their_timeout() {
+    fn a_created_webhook_is_read_by_its_own_reader() {
         let source = include_str!("repo_settings.rs");
-        let hedged = |s: &Scan, write: &str| -> Result<(), String> {
-            let hedges = s.reach("timed_out_write");
-            let Some(h) = hedges.first().filter(|_| hedges.len() == 1) else {
-                return Err("one hedge".into());
-            };
-            let landed = format!("crate::forge::LandedWrite::{write}");
-            if h.path() != "crate::forge::timed_out_write"
-                || !h.args_are(&["e", "\"GitHub\"", &landed])
-            {
-                return Err("hedge shape".into());
-            }
-            // The run's own map, right after its await, takes one closure of the one parameter `e`
-            // that is the hedge.
-            // A run read by token shape panics on its chain read (none today), failing closed.
-            let runs = s.calls("run_gh_input");
-            let on_run = runs.len() == 1
-                && runs.first().is_some_and(|r| {
-                    let chain = r.chain_names();
-                    chain.len() >= 2
-                        && chain[0] == "await"
-                        && chain[1] == "map_err"
-                        && r.chain()
-                            .get(1)
-                            .filter(|m| m.args().len() == 1)
-                            .and_then(|m| m.arg(0))
-                            .filter(|c| c.text().starts_with("| e |"))
-                            .and_then(|c| c.body())
-                            .is_some_and(|b| {
-                                b.at() == h.at()
-                                    || (b.kind() == Kind::Block
-                                        && b.stmts().len() == 1
-                                        && b.stmts()
-                                            .first()
-                                            .and_then(|st| st.expr())
-                                            .is_some_and(|e| e.at() == h.at()))
-                            })
-                });
-            if !on_run {
-                return Err("on the run".into());
-            }
-            // The reply's reader of any suffix counts from its earliest spelled name: a method's
-            // receiver may hold another.
-            // A reader read by token shape panics on its receiver read (none today), failing
-            // closed.
-            let named_at = |name: &str| {
-                s.reach(name)
-                    .iter()
-                    .map(|p| p.receiver().map_or(p.at().start, |r| r.at().end))
-                    .min()
-            };
-            let parse = [named_at("from_str"), named_at("created_webhook")]
-                .into_iter()
-                .flatten()
-                .min();
-            let before = parse.is_some_and(|p| h.at().start < p);
-            if !before {
-                return Err("before the parse".into());
-            }
-            Ok(())
-        };
-        for (name, write, other) in [
-            (
-                "gh_hook_create",
-                "Created(\"webhook\")",
-                "Saved(\"webhook\")",
-            ),
-            (
-                "gh_hook_update",
-                "Saved(\"webhook\")",
-                "Created(\"webhook\")",
-            ),
-        ] {
-            let scan = Scan::of_fn("github/repo_settings.rs", source, name);
-            let label = scan.label();
-            if let Err(clause) = hedged(&scan, write) {
-                panic!("{label}: {clause}");
-            }
-            let check = |s: &Scan| hedged(s, write);
-            let body = open_text(&scan);
-            let hedge = scan.reach("timed_out_write").expect_one().at();
-            let awaited = scan.calls("run_gh_input").expect_one().chain()[0].at().end;
-            for (what, mutant, clause) in [
-                (
-                    "a dropped map",
-                    spliced(&body, hedge.start..hedge.end, "e"),
-                    "one hedge",
-                ),
-                (
-                    "a second hedge",
-                    appended(label, &body, "timed_out_write(e)"),
-                    "one hedge",
-                ),
-                (
-                    "another module's hedge",
-                    body.replacen(
-                        "crate::forge::timed_out_write(",
-                        "forge::timed_out_write(",
-                        1,
-                    ),
-                    "hedge shape",
-                ),
-                ("the other noun", body.replace(write, other), "hedge shape"),
-                (
-                    "the generic hedge",
-                    body.replace(write, "Changed"),
-                    "hedge shape",
-                ),
-                (
-                    "an earlier ?",
-                    spliced(&body, awaited..awaited, "?"),
-                    "on the run",
-                ),
-                (
-                    "a map holding more than the hedge",
-                    body.replacen(
-                        ".map_err(|e| {\n        crate::forge::timed_out_write(",
-                        ".map_err(|e| {\n        x;\n        crate::forge::timed_out_write(",
-                        1,
-                    ),
-                    "on the run",
-                ),
-                (
-                    "a second run",
-                    appended(label, &body, "run_gh_input(a)"),
-                    "on the run",
-                ),
-                (
-                    "a parse before the map",
-                    body.replacen(
-                        "    validate_hook_input(&input)?;",
-                        "    serde_json::from_str(x);\n    validate_hook_input(&input)?;",
-                        1,
-                    ),
-                    "before the parse",
-                ),
-                (
-                    "a suffixed parse before the map",
-                    body.replacen(
-                        "    validate_hook_input(&input)?;",
-                        "    xfrom_str(x);\n    validate_hook_input(&input)?;",
-                        1,
-                    ),
-                    "before the parse",
-                ),
-                (
-                    "a webhook reader before the map",
-                    {
-                        // Spliced at the validation statement's own span.
-                        let at = Scan::body(label, &body)
-                            .calls("validate_hook_input")
-                            .expect_one()
-                            .stmt()
-                            .unwrap()
-                            .at()
-                            .start;
-                        spliced(&body, at..at, "created_webhook(x);\n    ")
-                    },
-                    "before the parse",
-                ),
-            ] {
-                flips(&check, &scan, &mutant, what, clause);
-            }
-            let hedge_src = &body[hedge.clone()];
-            let closure_body = scan.calls("run_gh_input").expect_one().chain()[1]
-                .arg(0)
-                .and_then(|c| c.body())
-                .unwrap_or_else(|| panic!("{label}: the map's closure body"))
-                .at();
-            assert_eq!(
-                &body[awaited - 6..awaited],
-                ".await",
-                "{label}: the run's await"
-            );
-            for (what, mutant, clause) in [
-                (
-                    "a suffixed second hedge",
-                    appended(label, &body, "x.timed_out_write(e)"),
-                    "one hedge",
-                ),
-                (
-                    "an unawaited run",
-                    spliced(&body, awaited - 6..awaited, ".wait()"),
-                    "on the run",
-                ),
-                (
-                    "a hedge on another map",
-                    body.replacen(".map_err(|e| {", ".or_else(|e| {", 1),
-                    "on the run",
-                ),
-                (
-                    "a hedge nested in the map's one statement",
-                    spliced(&body, hedge.start..hedge.end, &format!("drop({hedge_src})")),
-                    "on the run",
-                ),
-                (
-                    "a second map argument",
-                    body.replacen("})?;", "}, x)?;", 1),
-                    "on the run",
-                ),
-                (
-                    "a map closure of another parameter",
-                    body.replacen(".map_err(|e| {", ".map_err(|err| {", 1),
-                    "on the run",
-                ),
-                (
-                    "an earlier reader inside a method reader's receiver",
-                    body.replacen(
-                        "let out = run_gh_input(",
-                        "let out = g(from_str(x), run_gh_input(",
-                        1,
-                    )
-                    .replacen("})?;", "})?).from_str();", 1),
-                    "before the parse",
-                ),
-                (
-                    "a map running on past the hedge",
-                    spliced(&body, hedge.end..hedge.end, ";\n        x"),
-                    "on the run",
-                ),
-            ] {
-                flips(&check, &scan, &mutant, what, clause);
-            }
-            // A map whose closure is the hedge itself, unbraced, holds.
-            let unbraced = spliced(&body, closure_body.start..closure_body.end, hedge_src);
-            holds(&check, &scan, &unbraced, "an unbraced map");
-            // A reader whose receiver holds the map still reads after the hedge.
-            let chained = body.replacen("})?;", "})?.from_str();", 1);
-            holds(&check, &scan, &chained, "a chained reader");
-            // Spellings in a string literal are no hedge, no run and no reader.
-            let decoy = appended(
-                label,
-                &body,
-                "let _ = \"crate::forge::timed_out_write(e) run_gh_input(x) from_str(x)\"",
-            );
-            holds(&check, &scan, &decoy, "a literal decoy");
-        }
         let create = Scan::of_fn("github/repo_settings.rs", source, "gh_hook_create");
-        let early = open_text(&create).replacen(
-            "    validate_hook_input(&input)?;",
-            "    xcreated_webhook(x);\n    validate_hook_input(&input)?;",
-            1,
-        );
-        flips(
-            &|s: &Scan| hedged(s, "Created(\"webhook\")"),
-            &create,
-            &early,
-            "a suffixed reader ahead",
-            "before the parse",
-        );
         let reads = |s: &Scan| {
             first_failing(&[(
                 s.calls("created_webhook")

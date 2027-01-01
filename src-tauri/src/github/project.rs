@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::error::{AppError, AppResult};
 use crate::forge::model::Provider;
-use crate::forge::{timed_out_write, LandedWrite};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
 use crate::github::issue::repo_owner_name;
 use crate::github::pr::validate_graphql_embed;
@@ -15,6 +15,7 @@ use crate::github::runner::{
     map_scope_error, run_gh, run_gh_input, run_gh_raw, GhOutput, GH_NETWORK_TIMEOUT,
     PROJECT_READ_SCOPE,
 };
+use crate::github::write::{gh_write, Evict};
 
 /// A project the signed-in user can see. `viewer_can_update` decides whether the
 /// picker may offer it as a link target; closed projects are returned too so the
@@ -423,13 +424,17 @@ pub async fn gh_edit_item_projects(
         return Ok(());
     }
     let doc = build_edit_projects_mutation(&content_id, &add_project_ids, &removes)?;
-    run_gh(
-        Some(&repo_path),
-        &["api", "graphql", "-f", &format!("query={doc}")],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["api", "graphql", "-f", &format!("query={doc}")],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
     .await
-    .map_err(|e| project_scope_error(timed_out_write(e, "GitHub", LandedWrite::Changed)))?;
+    .map_err(project_scope_error)?;
     Ok(())
 }
 
@@ -438,33 +443,38 @@ const UPDATE_PROJECT_POINTER: &str = "/data/updateProjectV2/projectV2";
 const DELETE_PROJECT_POINTER: &str = "/data/deleteProjectV2";
 
 /// One project or view write's exit-0 stdout, unparsed, sent over stdin: titles and
-/// names ride as JSON variables, never through argv or spliced into the document. A
-/// timeout is the may-have-landed hedge for `landed`.
+/// names ride as JSON variables, never through argv or spliced into the document.
 pub(super) async fn project_reply(
+    evict: Evict<'_>,
+    landed: LandedWrite,
     repo_path: &str,
     input: &str,
-    landed: LandedWrite,
 ) -> AppResult<String> {
-    let out = run_gh_input(
-        Some(repo_path),
-        &GRAPHQL_INPUT_ARGS,
-        input,
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        evict,
+        landed,
+        run_gh_input(
+            Some(repo_path),
+            &GRAPHQL_INPUT_ARGS,
+            input,
+            GH_NETWORK_TIMEOUT,
+        ),
     )
     .await
-    .map_err(|e| project_scope_error(timed_out_write(e, "GitHub", landed)))?;
+    .map_err(project_scope_error)?;
     Ok(out.stdout_lossy())
 }
 
 /// [`project_reply`] parsed; an unparsable reply is a plain read failure, so a create
 /// reads its reply through [`created_from_reply`] instead.
 pub(super) async fn project_write(
+    evict: Evict<'_>,
+    landed: LandedWrite,
     repo_path: &str,
     input: &str,
     surface: &str,
-    landed: LandedWrite,
 ) -> AppResult<Value> {
-    let reply = project_reply(repo_path, input, landed).await?;
+    let reply = project_reply(evict, landed, repo_path, input).await?;
     serde_json::from_str(&reply)
         .map_err(|e| gh_unreadable(surface, format!("could not parse the response: {e}")))
 }
@@ -580,8 +590,13 @@ pub async fn gh_create_project(
     repository_id: Option<String>,
 ) -> AppResult<ProjectV2Ref> {
     let input = create_project_input(&owner_id, &title, repository_id.as_deref())?;
-    let landed = LandedWrite::Created("project");
-    let reply = project_reply(&repo_path, &input, landed).await?;
+    let reply = project_reply(
+        Evict::Nothing,
+        LandedWrite::Created("project"),
+        &repo_path,
+        &input,
+    )
+    .await?;
     created_from_reply(&reply, "project", |value| {
         response_project(value, CREATE_PROJECT_POINTER, "the new project")
     })
@@ -596,8 +611,14 @@ pub async fn gh_update_project(
     patch: ProjectPatch,
 ) -> AppResult<ProjectV2Ref> {
     let input = update_project_input(&project_id, patch)?;
-    let landed = LandedWrite::Saved("project");
-    let value = project_write(&repo_path, &input, "the updated project", landed).await?;
+    let value = project_write(
+        Evict::Nothing,
+        LandedWrite::Saved("project"),
+        &repo_path,
+        &input,
+        "the updated project",
+    )
+    .await?;
     response_project(&value, UPDATE_PROJECT_POINTER, "the updated project")
 }
 
@@ -605,10 +626,11 @@ pub async fn gh_update_project(
 #[tauri::command]
 pub async fn gh_delete_project(repo_path: String, project_id: String) -> AppResult<()> {
     let value = project_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
         &repo_path,
         &delete_project_input(&project_id),
         "the deleted project",
-        LandedWrite::Changed,
     )
     .await?;
     if value
@@ -627,9 +649,8 @@ pub async fn gh_delete_project(repo_path: String, project_id: String) -> AppResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{
-        appended, flips, open_text, respell_first_callee, spliced, Kind, Scan,
-    };
+    use crate::forge::timed_out_write;
+    use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Scan};
 
     #[test]
     fn item_projects_truncation_follows_the_selected_entity_page_info() {
@@ -1258,452 +1279,201 @@ mod tests {
         ));
     }
 
-    /// Every Projects write helper maps a timeout before its scope hint, and each call site
-    /// names its landed write; the read runner `request` keeps a bare timeout. Each control
-    /// must flip its own clause.
+    /// The function `name` of one of the Projects files that write.
+    fn projects_fn(file: &str, name: &str) -> Scan {
+        let source = match file {
+            "project.rs" => include_str!("project.rs"),
+            "project_views.rs" => include_str!("project_views.rs"),
+            "project_item_edits.rs" => include_str!("project_item_edits.rs"),
+            "project_status_updates.rs" => include_str!("project_status_updates.rs"),
+            "project_fields.rs" => include_str!("project_fields.rs"),
+            _ => panic!("{file}: no Projects file"),
+        };
+        Scan::of_fn(&format!("github/{file}"), source, name)
+    }
+
+    #[track_caller]
+    fn passes(check: &dyn Fn(&Scan) -> Result<(), String>, scan: &Scan) {
+        assert_eq!(check(scan), Ok(()), "{}", scan.label());
+    }
+
+    /// Every Projects write but a bulk one, which maps its error per item, names a missing scope
+    /// behind its entry. The read runner `request` and the helpers that parse a write's reply
+    /// run no entry themselves and word no time-out.
     #[test]
-    fn projects_writes_hedge_their_timeout() {
-        let sources = [
-            ("project.rs", include_str!("project.rs")),
-            ("project_views.rs", include_str!("project_views.rs")),
-            (
-                "project_item_edits.rs",
-                include_str!("project_item_edits.rs"),
-            ),
-            (
-                "project_status_updates.rs",
-                include_str!("project_status_updates.rs"),
-            ),
-            ("project_fields.rs", include_str!("project_fields.rs")),
-        ];
-        let src = |file: &str| sources.iter().find(|(f, _)| *f == file).unwrap().1;
-        let scan = |file: &str, name: &str| Scan::of_fn(&format!("github/{file}"), src(file), name);
-        let holds = |f: &dyn Fn(&Scan) -> Result<(), String>, s: &Scan| {
-            if let Err(clause) = f(s) {
-                panic!("{}: {clause}", s.label());
-            }
-        };
-        let hedge = "timed_out_write(e, \"GitHub\", landed)";
-        // A string spelling the markers (and `extra`) satisfies, counts toward and moves
-        // nothing. The decoy offers each marker as a raw string literal's value, so the source
-        // spells each marker verbatim, as a text search reads it.
-        let decoy = |extra: &str| {
-            let markers = "timed_out_write(e) project_write(x) write_request(x) write(&x) created_from_reply(&reply, x)";
-            let text = format!("{markers} {extra}");
-            let decoy = format!("let _ = r#\"{text}\"#");
-            assert!(decoy.contains(&text), "the decoy spells `{text}` verbatim");
-            decoy
-        };
-        let unhedged = |s: &Scan| -> Result<(), String> {
-            if !s.reach("timed_out_write").is_empty() {
-                return Err("no hedge".into());
-            }
-            Ok(())
-        };
-        // (file, fn, the scope map the hedge is the one argument of, or `None` for the
-        // run's own `map_err`; the hedge's path; its landed write)
-        let maps = [
+    fn every_projects_write_names_a_missing_scope() {
+        for (file, name, spawn, map) in [
             (
                 "project.rs",
                 "project_reply",
-                Some("project_scope_error"),
-                "timed_out_write",
-                "landed",
+                "run_gh_input",
+                "project_scope_error",
             ),
             (
                 "project.rs",
                 "gh_edit_item_projects",
-                Some("project_scope_error"),
-                "timed_out_write",
-                "LandedWrite::Changed",
+                "run_gh",
+                "project_scope_error",
             ),
             (
                 "project_item_edits.rs",
                 "write_reply",
-                Some("item_edits_scope_error"),
-                "timed_out_write",
-                "landed",
-            ),
-            (
-                "project_item_edits.rs",
-                "bulk_response",
-                None,
-                "timed_out_write",
-                "LandedWrite::Changed",
+                "run_gh_input",
+                "item_edits_scope_error",
             ),
             (
                 "project_status_updates.rs",
                 "write_reply",
-                Some("write_scope_error"),
-                "timed_out_write",
-                "landed",
+                "run_gh_input",
+                "write_scope_error",
             ),
             (
                 "project_fields.rs",
                 "gh_set_item_field_values",
-                Some("map_field_write_error"),
-                "crate::forge::timed_out_write",
-                "landed",
+                "run_gh_input",
+                "map_field_write_error",
             ),
-        ];
-        for (file, name, wrapper, path, landed) in maps {
-            let hedged = |s: &Scan| -> Result<(), String> {
-                let hedges = s.reach("timed_out_write");
-                let Some(h) = hedges.first().filter(|_| hedges.len() == 1) else {
-                    return Err("one hedge".into());
-                };
-                if h.kind() != Kind::Call
-                    || h.path() != path
-                    || !h.args_are(&["e", "\"GitHub\"", landed])
-                {
-                    return Err("hedge shape".into());
-                }
-                // A one-argument `map_err` read by token shape panics on its receiver read (none
-                // today), failing closed.
-                let wrapped = match wrapper {
-                    Some(wrapper) => s
-                        .calls(wrapper)
-                        .iter()
-                        .any(|c| c.args().len() == 1 && c.arg(0).is_some_and(|a| a.at() == h.at())),
-                    None => s.methods("map_err").iter().any(|m| {
-                        m.args().len() == 1
-                            && m.receiver().is_some_and(|r| r.is("output"))
-                            && m.arg(0).is_some_and(|c| {
-                                c.text().starts_with("| e |")
-                                    && c.body().is_some_and(|b| b.at() == h.at())
-                            })
-                            && m.chain_names().first().map(String::as_str) == Some("?")
-                    }),
-                };
-                if !wrapped {
-                    return Err("wrapped".into());
-                }
-                Ok(())
-            };
-            let scan = scan(file, name);
-            holds(&hedged, &scan);
-            let body = open_text(&scan);
-            let renamed =
-                respell_first_callee(scan.label(), &body, "timed_out_write", "passthrough");
-            flips(&hedged, &scan, &renamed, "an unhedged run", "one hedge");
-            let twice = appended(scan.label(), &body, hedge);
-            flips(&hedged, &scan, &twice, "a second hedge", "one hedge");
-            let decoyed = appended(scan.label(), &body, &decoy(""));
-            assert_eq!(
-                hedged(&Scan::body(scan.label(), &decoyed)),
-                Ok(()),
-                "{}: a decoy literal must not flip",
-                scan.label()
-            );
-            let method = body.replacen(&format!("{path}(e,"), "e.timed_out_write(e,", 1);
-            flips(&hedged, &scan, &method, "a hedge method", "hedge shape");
-            let posted = body.replacen(&format!(", {landed})"), ", LandedWrite::Posted)", 1);
-            flips(
-                &hedged,
-                &scan,
-                &posted,
-                "another landed write",
-                "hedge shape",
-            );
-            let unwrapped = match wrapper {
-                Some(wrapper) => body.replacen(&format!("{wrapper}("), "other_wrap(", 1),
-                None => body.replacen("output.map_err(", "outcome.map_err(", 1),
-            };
-            flips(&hedged, &scan, &unwrapped, "a hedge off its map", "wrapped");
-            let requalified = match path {
-                "timed_out_write" => respell_first_callee(
-                    scan.label(),
-                    &body,
-                    "timed_out_write",
-                    "crate::forge::timed_out_write",
-                ),
-                _ => body.replacen(&format!("{path}("), "timed_out_write(", 1),
-            };
-            flips(
-                &hedged,
-                &scan,
-                &requalified,
-                "another hedge path",
-                "hedge shape",
-            );
-            let offs = match wrapper {
-                Some(wrapper) => vec![
-                    (
-                        body.replacen(&format!(", {landed}))"), &format!(", {landed}), x)"), 1),
-                        "a second scope-map argument",
-                    ),
-                    (
-                        body.replacen(&format!("{wrapper}("), &format!("{wrapper}(drop("), 1)
-                            .replacen(&format!(", {landed}))"), &format!(", {landed})))"), 1),
-                        "a hedge nested deeper in the scope map",
-                    ),
-                ],
-                None => vec![
-                    (
-                        body.replacen(
-                            &format!("|e| {path}(e, \"GitHub\", {landed}))?"),
-                            &format!("|e| {{ let x = {path}(e, \"GitHub\", {landed}); x }})?"),
-                            1,
-                        ),
-                        "a hedge off the closure's body",
-                    ),
-                    (
-                        body.replacen(&format!("|e| {path}("), &format!("|err| {path}("), 1),
-                        "a map closure of another parameter",
-                    ),
-                    (
-                        body.replacen(&format!("|e| {path}("), &format!("move |e| {path}("), 1),
-                        "a `move` map closure",
-                    ),
-                    (
-                        body.replacen(&format!("{landed}))?;"), &format!("{landed}));"), 1),
-                        "an un-unwrapped map",
-                    ),
-                    (
-                        body.replacen(&format!("{landed}))?"), &format!("{landed}), x)?"), 1),
-                        "a second map_err argument",
-                    ),
-                ],
-            };
-            for (mutant, what) in offs {
-                flips(&hedged, &scan, &mutant, what, "wrapped");
-            }
-        }
-        let request = scan("project_item_edits.rs", "request");
-        holds(&unhedged, &request);
-        let body = open_text(&request);
-        let twice = appended(request.label(), &body, hedge);
-        flips(&unhedged, &request, &twice, "a hedged read", "no hedge");
-        let method = appended(request.label(), &body, "x.timed_out_write(e)");
-        flips(&unhedged, &request, &method, "a hedge method", "no hedge");
-        let decoyed = appended(request.label(), &body, &decoy(""));
-        assert_eq!(
-            unhedged(&Scan::body(request.label(), &decoyed)),
-            Ok(()),
-            "{}: a decoy literal must not flip",
-            request.label()
-        );
-        // The parsing helpers carry the map only through their `*_reply` sibling.
-        for (file, name, reply) in [
-            ("project.rs", "project_write", "project_reply"),
-            ("project_item_edits.rs", "write_request", "write_reply"),
-            ("project_status_updates.rs", "write", "write_reply"),
         ] {
-            let through = |s: &Scan| -> Result<(), String> {
-                if s.calls(reply).is_empty() {
-                    return Err("reply call".into());
+            let hinted = |s: &Scan| -> Result<(), String> {
+                let entries = s.reach("gh_write");
+                let Some(entry) = entries.first().filter(|_| entries.len() == 1) else {
+                    return Err("one entry".into());
+                };
+                if entry.kind() != Kind::Call || entry.path() != "gh_write" {
+                    return Err("one entry".into());
                 }
-                unhedged(s)
-            };
-            let scan = scan(file, name);
-            holds(&through, &scan);
-            let body = open_text(&scan);
-            let renamed = body.replacen(&format!("{reply}("), "other_reply(", 1);
-            flips(&through, &scan, &renamed, "a renamed reply", "reply call");
-            let decoyed = appended(scan.label(), &renamed, &decoy(&format!("{reply}(x)")));
-            flips(
-                &through,
-                &scan,
-                &decoyed,
-                "a decoy beside a renamed reply",
-                "reply call",
-            );
-            flips(
-                &through,
-                &scan,
-                &appended(scan.label(), &body, hedge),
-                "a hedged parse",
-                "no hedge",
-            );
-        }
-        // Each write call site names its landed write.
-        let calls = [
-            (
-                "project.rs",
-                "gh_create_project",
-                "LandedWrite::Created(\"project\")",
-            ),
-            (
-                "project.rs",
-                "gh_update_project",
-                "LandedWrite::Saved(\"project\")",
-            ),
-            ("project.rs", "gh_delete_project", "LandedWrite::Changed"),
-            (
-                "project_views.rs",
-                "write_view_update",
-                "LandedWrite::Saved(\"view\")",
-            ),
-            (
-                "project_views.rs",
-                "gh_create_view",
-                "LandedWrite::Created(\"view\")",
-            ),
-            ("project_views.rs", "gh_delete_view", "LandedWrite::Changed"),
-            (
-                "project_views.rs",
-                "gh_duplicate_view",
-                "LandedWrite::Created(\"copy\")",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_add_draft_item",
-                "LandedWrite::Created(\"draft\")",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_add_board_item",
-                "LandedWrite::Created(\"project item\")",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_update_draft_item",
-                "LandedWrite::Saved(\"draft\")",
-            ),
-            (
-                "project_item_edits.rs",
-                "update_draft_fields",
-                "LandedWrite::Saved(\"draft\")",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_convert_draft_item",
-                "LandedWrite::Changed",
-            ),
-            (
-                "project_item_edits.rs",
-                "archive_request",
-                "LandedWrite::Changed",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_unarchive_board_item",
-                "LandedWrite::Changed",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_remove_board_item",
-                "LandedWrite::Changed",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_set_item_position",
-                "LandedWrite::Changed",
-            ),
-            (
-                "project_item_edits.rs",
-                "gh_add_issue_to_projects",
-                "LandedWrite::Created(\"project item\")",
-            ),
-            (
-                "project_status_updates.rs",
-                "gh_create_project_status_update",
-                "LandedWrite::Created(\"status update\")",
-            ),
-            (
-                "project_status_updates.rs",
-                "gh_update_project_status_update",
-                "LandedWrite::Saved(\"status update\")",
-            ),
-            (
-                "project_status_updates.rs",
-                "gh_delete_project_status_update",
-                "LandedWrite::Changed",
-            ),
-        ];
-        for (file, name, landed) in calls {
-            // The variant by the name rule, whole segments, so a qualified spelling counts: a
-            // unit variant is any node of its path, a tuple variant a call of its callee path
-            // with its one argument.
-            let (variant, arg) = match landed.split_once('(') {
-                Some((callee, rest)) => (
-                    callee,
-                    Some(
-                        rest.strip_suffix(')')
-                            .unwrap_or_else(|| panic!("{landed}: a tuple row ends in `)`")),
-                    ),
-                ),
-                None => (landed, None),
-            };
-            let names = |s: &Scan| -> Result<(), String> {
-                let named = s.nodes().iter().any(|n| match arg {
-                    Some(arg) => {
-                        n.kind() == Kind::Call && n.is_named(variant) && n.args_are(&[arg])
-                    }
-                    None => n.is_named(variant),
+                let spawns = s.nodes().filter(|n| {
+                    matches!(n.kind(), Kind::Call | Kind::MethodCall)
+                        && n.name().starts_with("run_gh")
                 });
-                if !named {
-                    return Err("landed write".into());
+                let held = spawns.len() == 1
+                    && spawns.first().is_some_and(|run| {
+                        run.kind() == Kind::Call
+                            && run.path() == spawn
+                            && entry.arg(2).is_some_and(|a| a.at() == run.at())
+                    });
+                if !held {
+                    return Err("the entry runs its spawn".into());
+                }
+                let mapped = entry.chain_names() == ["await", "map_err", "?"]
+                    && entry.chain()[1].args_are(&[map]);
+                if !mapped {
+                    return Err("the scope hint follows the entry".into());
                 }
                 Ok(())
             };
-            let scan = scan(file, name);
-            holds(&names, &scan);
+            let scan = projects_fn(file, name);
+            passes(&hinted, &scan);
             let body = open_text(&scan);
-            let posted = body.replace(landed, "LandedWrite::Posted");
-            flips(
-                &names,
-                &scan,
-                &posted,
-                "another landed write",
-                "landed write",
+            let entry = scan.calls("gh_write").expect_one();
+            let run = entry.arg(2).unwrap();
+            let start = entry.at().start;
+            let outside = spliced(&body, run.at(), "run");
+            let outside = spliced(
+                &outside,
+                start..start,
+                &format!("let run = {};\n", run.src()),
             );
-            let decoyed = appended(scan.label(), &posted, &decoy(landed));
-            assert!(
-                !posted.contains(landed) && decoyed.contains(landed),
-                "{}: a text search finds `{landed}` in the decoy alone",
-                scan.label()
-            );
-            flips(
-                &names,
-                &scan,
-                &decoyed,
-                "a decoy beside another landed write",
-                "landed write",
-            );
-            let longer = body.replace(landed, &format!("Other{landed}"));
-            flips(&names, &scan, &longer, "a prefixed variant", "landed write");
-            let suffixed =
-                body.replace(landed, &landed.replacen(variant, &format!("{variant}X"), 1));
-            flips(
-                &names,
-                &scan,
-                &suffixed,
-                "a suffixed variant",
-                "landed write",
-            );
-            if arg.is_some() {
-                let other = body.replace(landed, &format!("{variant}(\"other\")"));
-                flips(&names, &scan, &other, "another noun", "landed write");
-                let macro_spelled = body.replace(landed, &landed.replacen('(', "!(", 1));
-                flips(
-                    &names,
-                    &scan,
-                    &macro_spelled,
-                    "a macro spelling",
-                    "landed write",
-                );
+            let hint = format!(".map_err({map})");
+            let (one, runs) = ("one entry", "the entry runs its spawn");
+            let follows = "the scope hint follows the entry";
+            for (what, mutant, clause) in [
+                ("a dropped map", body.replacen(&hint, "", 1), follows),
+                (
+                    "another map",
+                    body.replacen(&hint, ".map_err(other_scope_error)", 1),
+                    follows,
+                ),
+                (
+                    "a second map argument",
+                    body.replacen(&hint, &format!(".map_err({map}, x)"), 1),
+                    follows,
+                ),
+                (
+                    "a `?` ahead of the map",
+                    body.replacen(
+                        &format!(".await\n    {hint}?"),
+                        &format!(".await?\n    {hint}"),
+                        1,
+                    ),
+                    follows,
+                ),
+                (
+                    "the map on another method",
+                    body.replacen(&hint, &format!(".or_else({map})"), 1),
+                    follows,
+                ),
+                ("a spawn outside the entry", outside, runs),
+                (
+                    "a second spawn",
+                    appended(scan.label(), &body, &format!("{spawn}(a)")),
+                    runs,
+                ),
+                (
+                    "a spawn method",
+                    body.replacen(&format!("{spawn}("), &format!("x.{spawn}("), 1),
+                    runs,
+                ),
+                (
+                    "a second entry",
+                    appended(scan.label(), &body, "gh_write(a, b, c)"),
+                    one,
+                ),
+                (
+                    "an entry method",
+                    body.replacen("gh_write(", "x.gh_write(", 1),
+                    one,
+                ),
+                (
+                    "a suffix-named entry",
+                    body.replacen("gh_write(", "xgh_write(", 1),
+                    one,
+                ),
+            ] {
+                flips(&hinted, &scan, &mutant, what, clause);
             }
-            let qualified = body.replace(landed, &format!("forge::{landed}"));
-            assert_ne!(qualified, body, "{}: a qualified variant", scan.label());
-            assert_eq!(
-                names(&Scan::body(scan.label(), &qualified)),
-                Ok(()),
-                "{}: a qualified variant must hold",
-                scan.label()
-            );
+            // A string spelling the markers satisfies, counts toward and moves nothing.
+            let decoy = format!("let _ = \"gh_write(x) {spawn}(x) {hint}\"");
+            let decoyed = appended(scan.label(), &body, &decoy);
+            holds(&hinted, &scan, &decoyed, "a decoy literal");
         }
-        // Every former `.map_err(item_edits_scope_error)` write moved onto the wrapper.
-        let edits = src("project_item_edits.rs")
-            .split("\nmod tests {")
-            .next()
-            .unwrap();
-        assert_eq!(
-            edits.matches("write_request(").count() + edits.matches("write_reply(").count(),
-            13
-        );
-        assert_eq!(edits.matches(".map_err(item_edits_scope_error)").count(), 0);
-        // The seven creates read their accepted reply through `created_from_reply`.
+
+        let plain = |s: &Scan| -> Result<(), String> {
+            for name in ["gh_write", "timed_out_write"] {
+                if !s.idents(name).is_empty() {
+                    return Err(format!("names `{name}`"));
+                }
+            }
+            Ok(())
+        };
+        for (file, name) in [
+            ("project_item_edits.rs", "request"),
+            ("project.rs", "project_write"),
+            ("project_item_edits.rs", "write_request"),
+            ("project_status_updates.rs", "write"),
+        ] {
+            let scan = projects_fn(file, name);
+            passes(&plain, &scan);
+            let body = open_text(&scan);
+            for (stmt, clause) in [
+                ("gh_write(a, b, c)", "names `gh_write`"),
+                ("let run = gh_write", "names `gh_write`"),
+                ("timed_out_write(e, x, y)", "names `timed_out_write`"),
+                ("x.timed_out_write(e)", "names `timed_out_write`"),
+            ] {
+                let mutant = appended(scan.label(), &body, stmt);
+                flips(&plain, &scan, &mutant, stmt, clause);
+            }
+            let decoy = "let _ = \"gh_write(x) timed_out_write(e)\"";
+            let decoyed = appended(scan.label(), &body, decoy);
+            holds(&plain, &scan, &decoyed, "a decoy literal");
+        }
+    }
+
+    /// The seven creates read their accepted reply through `created_from_reply`, which knows that
+    /// the item may exist when the reply can't be read.
+    #[test]
+    fn every_projects_create_reads_its_reply_as_accepted() {
         for (file, name, noun) in [
             ("project.rs", "gh_create_project", "\"project\""),
             ("project_views.rs", "gh_create_view", "\"view\""),
@@ -1733,19 +1503,24 @@ mod tests {
                     return Err("reads the reply".into());
                 }
                 // The create parses nothing itself: no write helper that parses its reply, and
-                // no call or method named `*write` handed a borrowed (`&`-led) first argument.
+                // no call or method named `*write`, the entry itself aside, whose first argument
+                // is an `Evict`, as the status updates' `write` takes, or borrowed.
                 let parsed = !s.reach("project_write").is_empty()
                     || !s.reach("write_request").is_empty()
-                    || s.reach("write")
-                        .iter()
-                        .any(|c| c.arg(0).is_some_and(|a| a.text().starts_with('&')));
+                    || s.reach("write").iter().any(|c| {
+                        c.name() != "gh_write"
+                            && c.arg(0).is_some_and(|a| {
+                                a.text().starts_with('&')
+                                    || a.path().split("::").any(|s| s == "Evict")
+                            })
+                    });
                 if parsed {
                     return Err("no parsed write".into());
                 }
                 Ok(())
             };
-            let scan = scan(file, name);
-            holds(&reads, &scan);
+            let scan = projects_fn(file, name);
+            passes(&reads, &scan);
             let body = open_text(&scan);
             let noun_at = scan
                 .calls("created_from_reply")
@@ -1757,20 +1532,17 @@ mod tests {
             flips(&reads, &scan, &other, "another noun", "reads the reply");
             let unread = body.replacen("created_from_reply(&reply", "created_from_reply(&other", 1);
             flips(&reads, &scan, &unread, "another reply", "reads the reply");
-            // A `write` whose first argument is not `&`-led parses nothing.
-            assert_eq!(
-                reads(&Scan::body(
-                    scan.label(),
-                    &appended(scan.label(), &body, "x.write(y)")
-                )),
-                Ok(()),
-                "{}: a plain write must hold",
-                scan.label()
-            );
+            // A `write` handed neither parses nothing.
+            let plain = appended(scan.label(), &body, "x.write(y)");
+            holds(&reads, &scan, &plain, "a plain write");
+            let entry = appended(scan.label(), &body, "gh_write(Evict::Nothing, b, c)");
+            holds(&reads, &scan, &entry, "an entry call");
             for stmt in [
                 "write_request(a, b, c, d)",
                 "project_write(a, b, c, d)",
                 "x.rewrite(&reply)",
+                "write(Evict::Nothing, LandedWrite::Changed, &repo_path, &input, \"x\")",
+                "write(crate::github::write::Evict::Repo(&slug), b, c, d, e)",
             ] {
                 flips(
                     &reads,
@@ -1781,13 +1553,11 @@ mod tests {
                 );
             }
             if name == "gh_create_project" {
+                let decoy = |extra: &str| {
+                    format!("let _ = r#\"project_write(x) write_request(x) write(&x) {extra}\"#")
+                };
                 let decoyed = appended(scan.label(), &body, &decoy(""));
-                assert_eq!(
-                    reads(&Scan::body(scan.label(), &decoyed)),
-                    Ok(()),
-                    "{}: a decoy literal must not flip",
-                    scan.label()
-                );
+                holds(&reads, &scan, &decoyed, "a decoy literal");
                 let unread = body.replacen("created_from_reply(", "other_reply(", 1);
                 let decoyed = appended(
                     scan.label(),

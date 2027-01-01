@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{AppError, AppResult};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
-use crate::github::repo_meta::invalidate_repo_meta_after;
 use crate::github::runner::{run_gh, run_gh_input, GH_NETWORK_TIMEOUT};
+use crate::github::write::{gh_write, Evict};
 
 /// One collaborator. Serializes camelCase for the frontend; deserializes from
 /// GitHub's user object (snake_case aliases).
@@ -134,25 +135,24 @@ pub async fn gh_collaborator_add(
     let permission = collaborator_permission(&role)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = json!({ "permission": permission });
-    let result = run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PUT",
-            &format!("repos/{slug}/collaborators/{username}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    let out = gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PUT",
+                &format!("repos/{slug}/collaborators/{username}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    let out = result?;
+    .await?;
     // 201 returns the invitation object; 204 (immediate grant) returns nothing.
     Ok(!out.stdout_lossy().trim().is_empty())
 }
@@ -162,22 +162,21 @@ pub async fn gh_collaborator_remove(repo_path: String, username: String) -> AppR
     let username = username.trim();
     validate_username(username)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    let result = run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "DELETE",
-            &format!("repos/{slug}/collaborators/{username}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Repo(&slug),
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "DELETE",
+                &format!("repos/{slug}/collaborators/{username}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await;
-    invalidate_repo_meta_after(&slug, &result);
-    let result = result.map_err(|e| {
-        crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-    });
-    result?;
+    .await?;
     Ok(())
 }
 
@@ -232,21 +231,24 @@ pub async fn gh_invitation_update(
     }
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
     let body = json!({ "permissions": permission });
-    run_gh_input(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            &format!("repos/{slug}/invitations/{id}"),
-            "--input",
-            "-",
-        ],
-        &body.to_string(),
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh_input(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "PATCH",
+                &format!("repos/{slug}/invitations/{id}"),
+                "--input",
+                "-",
+            ],
+            &body.to_string(),
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -254,17 +256,20 @@ pub async fn gh_invitation_update(
 pub async fn gh_invitation_cancel(repo_path: String, id: String) -> AppResult<()> {
     validate_invitation_id(&id)?;
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "DELETE",
-            &format!("repos/{slug}/invitations/{id}"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "DELETE",
+                &format!("repos/{slug}/invitations/{id}"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }

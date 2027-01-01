@@ -259,6 +259,8 @@ const WARNINGS: ReadonlyMap<string, string> = new Map([
     "guardedUnchecked",
     "GitDesktop couldn't check the files that can start programs.",
   ],
+  ["fileGone", "An attached file didn't go along."],
+  ["filesStay", "Attach the files again if the next message needs them."],
   ["hookFailed", "The repository's post-checkout hook failed."],
   ["reviewRefused", "Codex's reviewer refused a step."],
   ["reviewUndecided", "Codex's reviewer didn't decide about a step."],

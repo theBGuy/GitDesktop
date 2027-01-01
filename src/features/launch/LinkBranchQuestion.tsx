@@ -55,6 +55,7 @@ import {
   notifyRepoChanged,
   refuseIfSwitched,
 } from "@/lib/stores/notifications";
+import { discardsEndedIn } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   promotionBlocksCheckout,
@@ -131,7 +132,7 @@ function Asked({
     repoPath,
     NO_GUESS,
   );
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
   const isAsking = isOpen && stage === "asking";
   const isAskingAboutChanges = isOpen && stage === "changes";
   const isEarly = useEarlyPress(isAsking);
@@ -481,6 +482,7 @@ function Asked({
       // switch nor report over its outcome.
       void savePatch({ reapplyStashOnSwitch: reapply }).catch(() => undefined);
     }
+    const endedBefore = discardsEndedIn(repoPath);
     try {
       const outcome = await runWrite(question, () =>
         switchAutostash({ ...target, reapply }),
@@ -502,6 +504,7 @@ function Asked({
           operationLabel: "switch",
           detail: name,
           detailPreposition: "to",
+          endedBefore,
         },
       );
     } catch (e) {

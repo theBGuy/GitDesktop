@@ -108,7 +108,11 @@ pub struct TurnSettings {
 pub struct TurnInput {
     pub turn_id: String,
     pub text: String,
+    /// In the order in which `text` names them, since an agent can get a picture without its name.
     pub attachments: Vec<PathBuf>,
+    /// The ids of the files that this conversation holds: only these may be in the folder that an
+    /// agent gets which runs one turn at a time.
+    pub held_files: Vec<String>,
     pub settings: TurnSettings,
     pub instructions: Option<String>,
     /// Only Claude's driver reads it.
@@ -178,9 +182,8 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
-    /// The running turn's message is held back. `Hook` comes right before its `TurnDone`.
-    /// `Flagged` comes as soon as it is known, however the turn goes on from there, and once more
-    /// before that end.
+    /// The running turn's message is held back. Comes as soon as that is known, however the turn
+    /// goes on from there, and can come once more before its `TurnDone`.
     Withheld {
         why: Withheld,
     },
@@ -197,9 +200,11 @@ pub enum DriverEvent {
         cost_usd: Option<f64>,
         /// Steers the CLI still holds unread.
         held_steers: Vec<String>,
-        /// The turn's own message never reached the agent: the run failed before the CLI
-        /// started, or it was cancelled or blocked before it was read. Its instructions go out
-        /// again with the next one, and so do its words unless `Withheld` came first.
+        /// The turn's own message never reached the agent, as far as the driver can tell: the run
+        /// failed before the CLI started, it was stopped before the CLI said anything, or it was
+        /// cancelled or blocked before it was read. Its instructions go out again with the next
+        /// one, and so do its words unless `Withheld` came first. A run that an attached file
+        /// kept from starting doesn't count, or that file would come with every later message.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
     },

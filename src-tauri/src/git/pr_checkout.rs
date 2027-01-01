@@ -2,6 +2,8 @@
 //! pinned ref (never FETCH_HEAD, which other fetches rewrite), then checked out with
 //! the same git verbs the GitHub CLI's `pr checkout` runs.
 
+use std::path::Path;
+
 use crate::error::{AppError, AppResult};
 use crate::forge::model::Provider;
 use crate::git::branches::{
@@ -19,14 +21,14 @@ use crate::git::remote::{redact_url_userinfo, run_git_with_creds_once};
 use crate::git::runner::{
     acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
     run_git_config_write_held, run_git_raw, run_git_raw_env, run_git_raw_index_retry,
-    with_config_write_lock, GitOutput, RepoLockGuard, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
-    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    with_config_write_lock, worktree_toplevel, GitOutput, RepoLockGuard, DEFAULT_TIMEOUT,
+    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::worktree::{
     changed_since_confirm, checkout_pre_spawn_gate_on, divergence_error,
-    exclude_if_inside_gitdesktop, git_common_dir, on_pr_branch, probe_worktree,
-    refuse_ambiguous_worktree_path, refuse_ownerless_branch_namesake_on, request_noun,
-    resolve_worktree_path, same_wt_path, stdout_path, worktree_path_arg, CheckoutMode,
+    exclude_if_inside_gitdesktop, on_pr_branch, probe_worktree, refuse_ambiguous_worktree_path,
+    refuse_ownerless_branch_namesake_on, request_noun, resolve_worktree_path, same_wt_path,
+    stdout_path, worktree_path_arg, CheckoutMode,
 };
 use crate::github::pr::{
     force_mode, fork_repo, is_full_lowercase_oid, is_git_worktree_path_exists, refuse_session_head,
@@ -1809,23 +1811,134 @@ async fn hold_linked(
     Ok((admin, tree))
 }
 
-/// Whether `wt` still belongs to this repository: its git common dir is the repo's own,
-/// so a clone swapped in with a matching branch and HEAD isn't mutated. A failed read
-/// answers no.
+/// Whether `wt` still belongs to this repository. A failed read answers no.
 async fn same_repository(repo_path: &str, wt: &str) -> bool {
-    let theirs = run_git(
-        Some(wt),
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        DEFAULT_TIMEOUT,
-    )
-    .await;
-    let (Ok(theirs), Ok(ours)) = (theirs, git_common_dir(repo_path).await) else {
-        return false;
+    matches!(another_repository_at(repo_path, wt).await, Ok(None))
+}
+
+/// Where another repository answers for the checkout at `wt`, a clone swapped in for one; None
+/// when both have one common folder. Asked at `wt` first, as a clone's `core.worktree` can name
+/// a checkout of ours, then at the root: git lists a submodule by its git folder, which stays
+/// ours whatever stands in the submodule's own. A common folder that can't be read is another's.
+pub(crate) async fn another_repository_at(repo_path: &str, wt: &str) -> AppResult<Option<String>> {
+    let common = |at| crate::git::junctions::common_dir_within(at, DEFAULT_TIMEOUT);
+    let (Ok(theirs), Ok(ours)) = (common(wt).await, common(repo_path).await) else {
+        return Ok(Some(wt.to_string()));
     };
-    let theirs = stdout_path(&theirs.stdout_lossy()).to_string();
-    tokio::task::spawn_blocking(move || same_wt_path(&theirs, &ours))
+    if !are_one_folder(&theirs, &ours).await {
+        return Ok(Some(wt.to_string()));
+    }
+    let root = worktree_toplevel(wt).await?;
+    if are_one_folder(Path::new(&root), Path::new(wt)).await {
+        return Ok(None);
+    }
+    let is_ours = match common(&root).await {
+        Ok(theirs) => are_one_folder(&theirs, &ours).await,
+        Err(_) => false,
+    };
+    Ok((!is_ours).then_some(root))
+}
+
+/// [`is_same_folder`] off the async thread. In doubt they are two.
+async fn are_one_folder(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || is_same_folder(&a, &b))
         .await
         .unwrap_or(false)
+}
+
+/// Whether two paths name one folder. Windows is asked first, since text can't tell `Shop` from
+/// `shop` where a folder holds both. A name that isn't UTF-8 counts by its bytes alone: made
+/// into text, two different ones can read the same.
+fn is_same_folder(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    if let Some(is_one) = is_one_folder(a, b) {
+        return is_one;
+    }
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => same_wt_path(a, b),
+        _ => a == b,
+    }
+}
+
+/// Whether both paths open one folder, by its volume's serial number and its file id. None when
+/// a path can't be read or has no unique id (0 or all ones), as on FAT. The pair is unique on
+/// one computer only, and a copy of a volume keeps it, so [`can_be_one_folder`] comes first.
+#[cfg(windows)]
+fn is_one_folder(a: &Path, b: &Path) -> Option<bool> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES,
+    };
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let own_name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    if !can_be_one_folder(&real(a)?, &real(b)?, &own_name)? {
+        return Some(false);
+    }
+    let open = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()
+    };
+    let id = |folder: &std::fs::File| {
+        let mut told = FILE_ID_INFO::default();
+        // SAFETY: `folder` keeps the handle open for the whole call, which writes to `told`
+        // alone and is given its size.
+        let is_told = unsafe {
+            GetFileInformationByHandleEx(
+                folder.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut told).cast(),
+                size_of_val(&told) as u32,
+            )
+        };
+        let id = u128::from_le_bytes(told.FileId.Identifier);
+        let is_unique = is_told != 0 && id != 0 && id != u128::MAX;
+        is_unique.then_some((told.VolumeSerialNumber, id))
+    };
+    // Both stay open for the compare: a deleted folder's id can pass to another one.
+    let (a, b) = (open(a)?, open(b)?);
+    Some(id(&a)? == id(&b)?)
+}
+
+/// Whether two canonical paths can lead to one folder: not on two computers, nor on two drives
+/// of one. None when a path tells neither. This computer is where a drive's path is, and a
+/// server that goes by one of its names, `own_name` among them. Any other server is known by its
+/// name in the path alone, so one reached by two names is taken for two. A share tells its drive
+/// only when it is that drive's administrative one, such as `D$`.
+#[cfg(windows)]
+fn can_be_one_folder(a: &Path, b: &Path, own_name: &str) -> Option<bool> {
+    use std::path::{Component, Prefix};
+    let own_names = ["localhost", "127.0.0.1", &own_name.to_lowercase()];
+    // The server, unless that is this computer, and the drive.
+    let place = |path: &Path| {
+        let Some(Component::Prefix(start)) = path.components().next() else {
+            return None;
+        };
+        match start.kind() {
+            Prefix::VerbatimDisk(drive) | Prefix::Disk(drive) => {
+                Some((None, Some(drive.to_ascii_uppercase())))
+            }
+            Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                let server = server.to_str()?.to_lowercase();
+                let is_own = own_names.contains(&server.as_str());
+                let drive = match share.as_encoded_bytes() {
+                    [drive, b'$'] if drive.is_ascii_alphabetic() => {
+                        Some(drive.to_ascii_uppercase())
+                    }
+                    _ => None,
+                };
+                Some(((!is_own).then_some(server), drive))
+            }
+            _ => None,
+        }
+    };
+    let ((server_a, drive_a), (server_b, drive_b)) = (place(a)?, place(b)?);
+    let are_two_drives = drive_a.zip(drive_b).is_some_and(|(a, b)| a != b);
+    Some(server_a == server_b && !are_two_drives)
 }
 
 /// The checkout's top-level folder, which holds its `.git` entry.
@@ -2491,6 +2604,115 @@ mod tests {
             .await
             .trim()
             .to_string()
+    }
+
+    /// Made into text, the first two names read the same.
+    #[cfg(unix)]
+    #[test]
+    fn folder_names_that_are_not_text_are_told_apart() {
+        use std::os::unix::ffi::OsStrExt;
+        let named = |name: &[u8]| Path::new("/gone").join(std::ffi::OsStr::from_bytes(name));
+        let [one, two] = [named(b"repo-\xfe"), named(b"repo-\xff")];
+        let text = one.to_string_lossy().into_owned();
+        assert_eq!(text, two.to_string_lossy());
+        assert!(!is_same_folder(&one, &two), "two names");
+        assert!(!is_same_folder(&one, Path::new(&text)), "its text");
+        assert!(is_same_folder(&one, &one.clone()), "one name");
+        let [plain, slashed] = [named(b"repo"), named(b"repo/")];
+        assert!(is_same_folder(&plain, &slashed), "one name as text");
+    }
+
+    /// A folder's id is unique on one computer only: two servers made from one image can give
+    /// one id for two repositories, and so can a drive and a copy of it.
+    #[cfg(windows)]
+    #[test]
+    fn the_place_of_two_paths_tells_whether_they_can_be_one_folder() {
+        let (yes, no, unknown) = (Some(true), Some(false), None);
+        for (a, b, expected) in [
+            (r"\\?\C:\repo", r"\\?\UNC\localhost\C$\repo", yes),
+            (r"\\?\C:\repo", r"\\?\UNC\127.0.0.1\C$\repo", yes),
+            (r"\\?\C:\repo", r"\\?\UNC\my-pc\C$\repo", yes),
+            (r"\\?\C:\repo", r"\\?\UNC\localhost\share\repo", yes),
+            (r"\\?\UNC\LocalHost\c\repo", r"\\?\UNC\MY-PC\C$\repo", yes),
+            (r"C:\repo", r"\\My-Pc\C$\repo", yes),
+            (r"\\?\UNC\server\one\repo", r"\\?\UNC\SERVER\two\repo", yes),
+            (r"\\?\C:\repo", r"\\?\c:\other", yes),
+            (r"\\?\C:\repo", r"\\?\D:\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\server\C$\repo", no),
+            (r"\\?\UNC\localhost\C$\repo", r"\\?\UNC\server\C$\repo", no),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server2\C$\repo", no),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server.lan\C$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\localhost\D$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\127.0.0.1\d$\repo", no),
+            (r"\\?\C:\repo", r"\\?\UNC\my-pc\D$\repo", no),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\SERVER\d$\repo", no),
+            (r"\\?\UNC\localhost\C$\repo", r"\\?\UNC\my-pc\D$\repo", no),
+            (r"C:\repo", r"\\localhost\c$\repo", yes),
+            (r"\\?\UNC\server\C$\repo", r"\\?\UNC\server\share\repo", yes),
+            (r"\\?\C:\repo", r"\\?\Volume{1}\repo", unknown),
+            (r"\\?\UNC\localhost\C$\repo", r"\\?\Volume{1}\repo", unknown),
+        ] {
+            let [one, two] = [a, b].map(Path::new);
+            assert_eq!(can_be_one_folder(one, two, "My-PC"), expected, "{a} {b}");
+            assert_eq!(can_be_one_folder(two, one, "My-PC"), expected, "{b} {a}");
+        }
+        let [one, two] = [r"\\?\C:\repo", r"\\?\UNC\my-pc\C$\repo"].map(Path::new);
+        assert_eq!(can_be_one_folder(one, two, ""), no, "no name known");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_folder_is_told_by_its_id() {
+        let base = tempfile::tempdir().unwrap();
+        let base = dunce::canonicalize(base.path()).unwrap();
+        let [one, two, link] = ["one", "two", "link"].map(|name| base.join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        crate::fsops::link_cases::link(&link, &one);
+        assert_eq!(is_one_folder(&one, &two), Some(false));
+        assert_eq!(is_one_folder(&one, &link), Some(true));
+        assert_eq!(is_one_folder(&one, &base.join("ONE")), Some(true));
+
+        // What isn't there has no id, so the text decides, whatever its letter case.
+        let [gone, capitals] = ["gone", "GONE"].map(|name| base.join(name));
+        assert_eq!(is_one_folder(&gone, &capitals), None);
+        assert!(is_same_folder(&gone, &capitals));
+        assert!(!is_same_folder(&gone, &one));
+
+        let text = one.to_string_lossy().replace('\\', "/");
+        let shared = format!("//localhost/{}$/{}", &text[..1], &text[3..]);
+        if let Err(e) = std::fs::read_dir(&shared) {
+            println!("skipped over the network, {shared} doesn't answer: {e}");
+            return;
+        }
+        assert!(!same_wt_path(&text, &shared));
+        let shared = Path::new(&shared);
+        assert_eq!(is_one_folder(&one, shared), Some(true));
+        assert_eq!(is_one_folder(shared, &one), Some(true));
+        assert_eq!(is_one_folder(&two, shared), Some(false));
+        assert_eq!(is_one_folder(&gone, shared), None);
+        assert!(!is_same_folder(&gone, shared));
+    }
+
+    /// Windows lets a folder be set to tell letter case apart.
+    #[cfg(windows)]
+    #[test]
+    fn two_folders_that_differ_in_letter_case_alone_are_two() {
+        let base = tempfile::tempdir().unwrap();
+        let mut allow = std::process::Command::new("fsutil.exe");
+        allow
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(base.path());
+        let allowed = allow.arg("enable").output();
+        if !allowed.as_ref().is_ok_and(|said| said.status.success()) {
+            println!("skipped: no folder tells letter case apart here: {allowed:?}");
+            return;
+        }
+        let [one, two] = ["Shop", "shop"].map(|name| base.path().join(name));
+        std::fs::create_dir(&one).unwrap();
+        std::fs::create_dir(&two).unwrap();
+        assert!(!is_same_folder(&one, &two));
+        assert!(is_same_folder(&one, &one.join("../Shop")));
     }
 
     /// HEAD's branch with exactly `refs/heads/` stripped.

@@ -43,6 +43,7 @@
 //!   never be put back ("Access is denied").
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::error::AppResult;
 use crate::git::runner::{run_git_raw, WORKTREE_OP_TIMEOUT};
@@ -75,8 +76,13 @@ pub(crate) enum Check {
 /// `--path-format`, which a git before 2.31 prints back as a line of its own. On unix a folder's
 /// name needn't be text.
 pub(super) async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
+    common_dir_within(repo_path, WORKTREE_OP_TIMEOUT).await
+}
+
+/// [`common_dir`], given up after `timeout`.
+pub(super) async fn common_dir_within(repo_path: &str, timeout: Duration) -> AppResult<PathBuf> {
     let args = ["rev-parse", "--git-common-dir"];
-    let asked = Box::pin(run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT)).await?;
+    let asked = Box::pin(run_git_raw(Some(repo_path), &args, timeout)).await?;
     let said = asked.exit_verdict()?.stdout;
     let line = said.strip_suffix(b"\n").unwrap_or(&said);
     let line = match cfg!(windows) {

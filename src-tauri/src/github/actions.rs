@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::forge::LandedWrite;
 use crate::github::gh_unreadable;
 use crate::github::runner::{
     gh_auth_epoch, gh_host_for_repo, gh_output_ok, run_gh, run_gh_cached_get,
@@ -19,6 +20,7 @@ use crate::github::runner::{
     GH_NETWORK_TIMEOUT,
 };
 use crate::github::workflow_inputs::{parse_workflow_dispatch_inputs, WorkflowInput};
+use crate::github::write::{gh_write, Evict};
 
 // Job ids can exceed JS's safe integer range, so the frontend handles them as
 // strings — serialize the u64 as a string here.
@@ -1054,11 +1056,12 @@ pub async fn gh_run_rerun(
     let id = run_id.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let args = run_rerun_args(&slug, &id, failed);
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1073,11 +1076,12 @@ pub async fn gh_run_rerun_job(
     let id = job_id.to_string();
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     let args = run_rerun_job_args(&slug, &id);
-    run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT)
-        .await
-        .map_err(|e| {
-            crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed)
-        })?;
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(Some(&repo_path), &args, GH_NETWORK_TIMEOUT),
+    )
+    .await?;
     Ok(())
 }
 
@@ -1088,18 +1092,21 @@ pub async fn gh_run_rerun_job(
 /// the parent repo.
 pub async fn gh_run_approve(repo_path: String, run_id: u64, lens: Option<String>) -> AppResult<()> {
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    run_gh(
-        Some(&repo_path),
-        &[
-            "api",
-            "--method",
-            "POST",
-            &format!("repos/{slug}/actions/runs/{run_id}/approve"),
-        ],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &[
+                "api",
+                "--method",
+                "POST",
+                &format!("repos/{slug}/actions/runs/{run_id}/approve"),
+            ],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -1108,13 +1115,16 @@ pub async fn gh_run_approve(repo_path: String, run_id: u64, lens: Option<String>
 pub async fn gh_run_cancel(repo_path: String, run_id: u64) -> AppResult<()> {
     let id = run_id.to_string();
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
-    run_gh(
-        Some(&repo_path),
-        &["run", "cancel", "-R", &slug, &id],
-        GH_NETWORK_TIMEOUT,
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Changed,
+        run_gh(
+            Some(&repo_path),
+            &["run", "cancel", "-R", &slug, &id],
+            GH_NETWORK_TIMEOUT,
+        ),
     )
-    .await
-    .map_err(|e| crate::forge::timed_out_write(e, "GitHub", crate::forge::LandedWrite::Changed))?;
+    .await?;
     Ok(())
 }
 
@@ -2070,13 +2080,20 @@ pub async fn gh_workflow_run(
     }
     let args = workflow_run_args(&slug, &workflow, &git_ref, !inputs.is_empty());
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run = if inputs.is_empty() {
-        run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await
-    } else {
-        let json = workflow_inputs_json(&inputs);
-        run_gh_input(Some(&repo_path), &arg_refs, &json, GH_NETWORK_TIMEOUT).await
-    };
-    run.map_err(|e| match e {
+    gh_write(
+        Evict::Nothing,
+        LandedWrite::Created("workflow run"),
+        async {
+            if inputs.is_empty() {
+                run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT).await
+            } else {
+                let json = workflow_inputs_json(&inputs);
+                run_gh_input(Some(&repo_path), &arg_refs, &json, GH_NETWORK_TIMEOUT).await
+            }
+        },
+    )
+    .await
+    .map_err(|e| match e {
         AppError::Gh(msg) => {
             let message = humanize_dispatch_error(&msg, &git_ref);
             // GitHub refused the inputs, so this process's cached schema for the ref is
@@ -2086,11 +2103,7 @@ pub async fn gh_workflow_run(
             }
             AppError::Gh(message)
         }
-        other => crate::forge::timed_out_write(
-            other,
-            "GitHub",
-            crate::forge::LandedWrite::Created("workflow run"),
-        ),
+        other => other,
     })?;
     Ok(())
 }
@@ -2099,9 +2112,7 @@ pub async fn gh_workflow_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{
-        appended, flips, holds, lex_rust, open_text, spliced, Kind, Node, Scan,
-    };
+    use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
     use serde_json::json;
 
     /// A dispatch WITH inputs adds `--json` as the last element and nothing else;
@@ -2172,21 +2183,17 @@ mod tests {
             if !first {
                 return Err("guard first".into());
             }
-            // The first unannotated `let run =` bound to an If on `inputs.is_empty()`; another
-            // `run` is not it.
-            let branch = s
-                .nodes()
-                .kind(Kind::Local)
-                .filter(|l| {
-                    l.text()
-                        .starts_with(&crate::source_scan::tokens("let run ="))
-                        && l.expr().is_some_and(|i| {
-                            i.kind() == Kind::If
-                                && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
-                        })
-                })
-                .first()
-                .and_then(|l| l.expr());
+            // The one entry's run holds the If on `inputs.is_empty()` alone, so neither arm runs
+            // outside the entry or loses its answer inside it.
+            let entry = s.calls("gh_write");
+            let branch = (entry.len() == 1)
+                .then(|| entry.first()?.arg(2))
+                .flatten()
+                .filter(|run| run.kind() == Kind::Async && run.stmts().len() == 1)
+                .and_then(|run| run.stmts().first()?.expr())
+                .filter(|i| {
+                    i.kind() == Kind::If && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
+                });
             let plain = ["Some(&repo_path)", "&arg_refs", "GH_NETWORK_TIMEOUT"];
             let no_inputs = branch.is_some_and(|i| {
                 i.stmts()
@@ -2242,56 +2249,38 @@ mod tests {
         }
         let label = scan.label();
         let body = open_text(&scan);
-        // The `let run` bound to the If, by its node: its `=` (the last of code before the
-        // initializer, comments and literals blanked) and the pattern's end before it.
-        let run_eq = |text: &str| {
-            let s = Scan::body(label, text);
-            let l = s
-                .nodes()
-                .kind(Kind::Local)
-                .filter(|l| {
-                    l.expr().is_some_and(|i| {
-                        i.kind() == Kind::If && i.cond().is_some_and(|c| c.is("inputs.is_empty()"))
-                    })
-                })
-                .expect_one();
-            let init = l.expr().expect("a `let` with an initializer").at().start;
-            let masked = lex_rust(s.text())
-                .unwrap_or_else(|e| panic!("{label}: {e}"))
-                .masked_view();
-            let eq = l.at().start
-                + masked[l.at().start..init]
-                    .rfind('=')
-                    .expect("a `let` with an initializer");
-            (
-                l.at().start + l.src()[..eq - l.at().start].trim_end().len(),
-                eq,
-            )
-        };
-        let annotate = |text: &str| {
-            let (pat_end, _) = run_eq(text);
-            spliced(text, pat_end..pat_end, ": _")
-        };
-        // The initializer on the line after the `=` holds, and its annotation still flips.
-        let (_, eq) = run_eq(&body);
-        let reflowed = format!("{}=\n        {}", &body[..eq], body[eq + 1..].trim_start());
-        holds(&wired, &scan, &reflowed, "a reflowed `let run`");
-        // A comment holding `=` between the binding and its `=` never takes the annotation.
-        let commented = body.replacen("let run = if", "let run /* a=b */ = if", 1);
-        holds(&wired, &scan, &commented, "a commented `=`");
-        for (what, base) in [
-            ("an annotated `let run`", &body),
-            ("an annotated reflowed `let run`", &reflowed),
-            ("an annotated `let run` with a commented `=`", &commented),
-        ] {
-            let annotated = annotate(base);
-            assert_ne!(&annotated, base);
-            assert_eq!(
-                wired(&Scan::body(label, &annotated)),
-                Err("no-inputs arm".to_string()),
-                "{label}: {what} must flip"
-            );
-        }
+        // The entry's own If, its text and its place.
+        let branch = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|i| i.cond().is_some_and(|c| c.is("inputs.is_empty()")))
+            .expect_one();
+        let entry = scan.calls("gh_write").expect_one().stmt().unwrap().at();
+        let moved = spliced(&body, branch.at(), "run");
+        let moved = spliced(
+            &moved,
+            entry.start..entry.start,
+            &format!("let run = {};\n    ", branch.src()),
+        );
+        flips(
+            &wired,
+            &scan,
+            &moved,
+            "the branch out of the entry",
+            "no-inputs arm",
+        );
+        let dropped = spliced(
+            &body,
+            branch.at(),
+            &format!("let _ = {}; Ok(())", branch.src()),
+        );
+        flips(
+            &wired,
+            &scan,
+            &dropped,
+            "the branch's answer dropped in the entry",
+            "no-inputs arm",
+        );
         const PLAIN_RUN: &str = "run_gh(Some(&repo_path), &arg_refs, GH_NETWORK_TIMEOUT)";
         const JSON: &str = "let json = workflow_inputs_json(&inputs);";
         const STDIN_RUN: &str =
@@ -2459,9 +2448,13 @@ mod tests {
             Ok(()),
             "{label}: a receiver-held guard"
         );
-        // Another `run` binding ahead is not the branch.
-        let other_run = body.replacen("    let args = ", "    let run = 0;\n    let args = ", 1);
-        holds(&wired, &scan, &other_run, "another run binding");
+        // Another branch on the inputs ahead of the entry is not the entry's.
+        let ahead = spliced(
+            &body,
+            entry.start..entry.start,
+            "if inputs.is_empty() {\n        log();\n    }\n    ",
+        );
+        holds(&wired, &scan, &ahead, "another branch ahead of the entry");
         // A spelling in a string literal is no call.
         let decoy = appended(
             label,

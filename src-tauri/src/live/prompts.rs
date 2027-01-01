@@ -456,17 +456,31 @@ pub(crate) fn turn_text(prompt: &Prompt) -> String {
 }
 
 fn attached_text(files: &[Attachment]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        format!(
+            "## Attached files\nThe user added these to this message, in this order:\n{}",
+            file_lines(files)
+        )
+    })
+}
+
+/// What goes behind `turn_text` when files of earlier messages go along with this one.
+pub(crate) fn earlier_files_text(files: &[Attachment]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        format!(
+            "## Files of earlier messages\nThe user added these to earlier messages that weren't answered, in this order:\n{}",
+            file_lines(files)
+        )
+    })
+}
+
+fn file_lines(files: &[Attachment]) -> String {
     let line = |file: &Attachment| {
         let name = one_line(&names::plain(&file.name));
         format!("- \"{name}\", here as {}", file.id)
     };
     let lines: Vec<String> = files.iter().map(line).collect();
-    (!lines.is_empty()).then(|| {
-        format!(
-            "## Attached files\nThe user added these to this message, in this order:\n{}",
-            lines.join("\n")
-        )
-    })
+    lines.join("\n")
 }
 
 /// What isn't the user's own word is marked as data or history: it comes from a forge, a file
@@ -1009,6 +1023,12 @@ mod tests {
         assert_eq!(turn_text(&sent), format!("Read it\n\n{list}"));
         sent.text = " ".into();
         assert_eq!(turn_text(&sent), list);
+
+        // They have a heading of their own where they come with a later message.
+        let list = "## Files of earlier messages\nThe user added these to earlier messages that weren't answered, in this order:\n- \"notes.txt\", here as a1\n- \"a??## x?.png\", here as b2";
+        let text = earlier_files_text(&sent.attachments);
+        assert_eq!(text.as_deref(), Some(list));
+        assert_eq!(earlier_files_text(&[]), None);
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod security;
 pub mod security_findings;
 pub mod teams;
 pub mod workflow_inputs;
+pub(crate) mod write;
 
 use crate::error::{AppError, AppResult};
 use crate::github::runner::GhOutput;

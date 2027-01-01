@@ -15,12 +15,10 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -28,6 +26,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { PREFILTER_READ_REASON } from "@/lib/git/conflict-prefilter";
 import {
+  opAbortLossesReadNow,
+  repoKeys,
   repoOpRunningNow,
   useDropStashBySha,
   useOpAbort,
@@ -48,6 +48,7 @@ import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
+import { AbortQuestion } from "./AbortQuestion";
 import {
   activeRepoOp,
   bannerStatus,
@@ -216,6 +217,7 @@ export function ConflictBanner({
   // The repository whose Abort dialog is open: this banner outlives a switch, so
   // a settle in the one the user left must not close the dialog of the next.
   const [confirmAbortIn, setConfirmAbortIn] = useState<string | null>(null);
+  const keepGoingRef = useRef<HTMLButtonElement>(null);
   const stashCount = useStashCount(repoPath);
   const marker = useStashReapplyMarker((s) => s.marker);
   const drop = useDropStashBySha(repoPath);
@@ -256,8 +258,11 @@ export function ConflictBanner({
   // A strip that went while another repository was on screen gives the hook no edge.
   const opOver = opState.data !== undefined && op === null && running === null;
   useLayoutEffect(() => {
-    if (opOver) continueClaims.current.delete(repoPath);
-  }, [opOver, repoPath]);
+    if (!opOver) return;
+    continueClaims.current.delete(repoPath);
+    // Left set, it would open the question of the next operation without a press.
+    if (confirmAbortIn === repoPath) setConfirmAbortIn(null);
+  }, [opOver, repoPath, confirmAbortIn]);
 
   const clearSha = clearMarker ? marker?.stashSha : undefined;
   useEffect(() => {
@@ -386,15 +391,34 @@ export function ConflictBanner({
     continueClaims.current.delete(repoPath);
   }
 
-  async function doAbort(target: RepoOp) {
+  function askToAbort(target: RepoOp) {
+    // A dialog still on its way out holds the last answer.
+    queryClient.removeQueries({
+      queryKey: repoKeys.opAbortLosses(repoPath, target),
+    });
+    setConfirmAbortIn(repoPath);
+  }
+
+  async function doAbort(target: RepoOp, shown: string[] | null) {
     if (repoOpRunningNow(queryClient, repoPath) !== null) return;
+    if (!opAbortLossesReadNow(queryClient, repoPath, target)) return;
     const closeOwn = () =>
       setConfirmAbortIn((openIn) => (openIn === repoPath ? null : openIn));
     // A walk or prefilter on this tree must not land on the files the abort
     // puts back.
     retireWalk(repoPath);
     try {
-      await abortOp.mutateAsync(target);
+      const unseen = await abortOp.mutateAsync({ op: target, shown });
+      if (unseen) {
+        // Nothing was aborted: ask again over what would go now, unless the user is at
+        // the question of another repository.
+        const queryKey = repoKeys.opAbortLosses(repoPath, target);
+        // A read from before the press would put its older names back.
+        await queryClient.cancelQueries({ queryKey });
+        queryClient.setQueryData(queryKey, unseen);
+        setConfirmAbortIn((openIn) => openIn ?? repoPath);
+        return;
+      }
       closeOwn();
       toast.success(`Aborted the ${target}${landedIn(repoPath).away}`);
     } catch (e) {
@@ -593,7 +617,7 @@ export function ConflictBanner({
                   size="xs"
                   disabled={busy}
                   reason={BUSY_REASON}
-                  onClick={() => setConfirmAbortIn(repoPath)}
+                  onClick={() => askToAbort(op)}
                 >
                   Abort
                 </DisabledReasonButton>
@@ -622,37 +646,30 @@ export function ConflictBanner({
                     setConfirmAbortIn(open ? repoPath : null)
                   }
                 >
-                  <DialogContent>
-                    <DialogHeader>
-                      <DialogTitle className="pr-8">
-                        {editPaused
-                          ? "Abort editing history?"
-                          : `Abort the ${op}?`}
-                      </DialogTitle>
-                      <DialogDescription>
-                        {editPaused
-                          ? "Abandons the rebase and restores your branch to its original history. Any changes you've amended into this commit are lost."
-                          : ABORT_DESCRIPTIONS[op]}
-                      </DialogDescription>
-                    </DialogHeader>
-                    <DialogFooter>
-                      <Button
-                        variant="outline"
-                        onClick={() => setConfirmAbortIn(null)}
-                      >
-                        Keep going
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        disabled={busy}
-                        onClick={() => void doAbort(op)}
-                      >
-                        {running === "abort" && (
-                          <Spinner data-icon="inline-start" />
-                        )}
-                        Abort {op}
-                      </Button>
-                    </DialogFooter>
+                  <DialogContent initialFocus={keepGoingRef}>
+                    <AbortQuestion
+                      repoPath={repoPath}
+                      op={op}
+                      isOpen={confirmAbortIn === repoPath}
+                      running={running}
+                      busyReason={BUSY_REASON}
+                      keepGoingRef={keepGoingRef}
+                      onKeepGoing={() => setConfirmAbortIn(null)}
+                      onAbort={(shown) => void doAbort(op, shown)}
+                    >
+                      <DialogHeader>
+                        <DialogTitle className="pr-8">
+                          {editPaused
+                            ? "Abort editing history?"
+                            : `Abort the ${op}?`}
+                        </DialogTitle>
+                        <DialogDescription>
+                          {editPaused
+                            ? "Abandons the rebase and restores your branch to its original history. Any changes you've amended into this commit are lost."
+                            : ABORT_DESCRIPTIONS[op]}
+                        </DialogDescription>
+                      </DialogHeader>
+                    </AbortQuestion>
                   </DialogContent>
                 </Dialog>
               </>

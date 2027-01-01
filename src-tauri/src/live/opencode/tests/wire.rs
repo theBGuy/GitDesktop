@@ -606,6 +606,8 @@ async fn a_stop_before_the_prompt_is_read_takes_it_back() {
     assert_eq!(rig.fake.count(&back), 1);
     let events = opened.until("turnDone").await;
     assert_eq!(done(&events)["outcome"], "stopped");
+    assert_eq!(done(&events)["unread"], true);
+    assert!(!kinds(&events).contains(&"nativeTurn"));
     // The message had the instructions in front of it.
     opened.driver.start_turn(rig.input("y")).await.unwrap();
     assert_eq!(rig.fake.bodies(PROMPT)[1]["text"], "Work well.\n\ny");

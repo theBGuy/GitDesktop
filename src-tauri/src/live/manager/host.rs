@@ -12,11 +12,12 @@ use crate::live::actor::Answer;
 use crate::live::contract::{
     ContextBlock, Item, Request, ResearchStyle, Turn, Workspace, WorkspaceMode,
 };
+use crate::live::digest::{self, Reader};
 use crate::live::door::Door;
 use crate::live::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings, WhenFlagged};
 use crate::live::mcp_resolve::{self, is_on};
 use crate::live::prompts::Role;
-use crate::live::{artifacts, digest, import, launch, prompts};
+use crate::live::{artifacts, import, launch, prompts};
 use crate::state::AppState;
 
 /// What leads the names of a cold-start window's own files and folders; "" in any other.
@@ -84,7 +85,7 @@ impl Host for LiveHost {
     fn digest(
         &self,
         record: &SessionRecord,
-        reader: Agent,
+        reader: Reader,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],

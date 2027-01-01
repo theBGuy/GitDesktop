@@ -351,9 +351,7 @@ export function StashesDialog({
     switch (outcome.kind) {
       case "dropped": {
         // The banner must not offer to drop a backup that is gone now.
-        const { marker, clearFor } = useStashReapplyMarker.getState();
-        if (marker?.repoPath === repo && marker.stashSha === sha)
-          clearFor(repo);
+        useStashReapplyMarker.getState().clearStash(repo, sha);
         toast.success("Stash dropped");
         break;
       }

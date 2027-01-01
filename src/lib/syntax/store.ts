@@ -23,6 +23,7 @@ const isMapping = (lang: unknown) => !lang || isText(lang);
 const isLanguage = (lang: unknown): lang is CustomLanguage =>
   typeof lang === "object" &&
   lang !== null &&
+  !Array.isArray(lang) &&
   isText((lang as Partial<CustomLanguage>).id);
 
 /** The language without a name that isn't text: the diff needs none, and its picker
@@ -33,6 +34,39 @@ function withTextName(lang: CustomLanguage): CustomLanguage {
   return rest as CustomLanguage;
 }
 
+/** Gives a language an id of its own where it has none or a later one has it too: a
+ *  change goes by the id, and would take both. The last one keeps it, as in
+ *  {@link mergeSyntax}, since mappings name it so. A new id comes from the config alone,
+ *  so that each read makes the same one. No built-in language starts with `prefix`, and
+ *  each scope has its own, so that the ids made in one never hide those of the other. */
+export function withOwnIds(
+  config: SyntaxConfig,
+  prefix: "custom" | "personal",
+): SyntaxConfig {
+  const { syntaxMap, customLanguages } = config;
+  const last = new Map(customLanguages.map((lang) => [lang.id, lang]));
+  const taken = new Set([...last.keys(), ...Object.values(syntaxMap)]);
+  // The number to try next for each name, so that many of one name stay cheap.
+  const next = new Map<string, number>();
+  return {
+    ...config,
+    customLanguages: customLanguages.map((lang) => {
+      if (lang.id && last.get(lang.id) === lang) return lang;
+      const root = `${prefix} ${lang.id || lang.name || ""}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/-$/, "");
+      const nth = (n: number) => (n > 1 ? `${root}-${n}` : root);
+      let n = next.get(root) ?? 1;
+      while (taken.has(nth(n))) n += 1;
+      next.set(root, n + 1);
+      const id = nth(n);
+      taken.add(id);
+      return { ...lang, id };
+    }),
+  };
+}
+
 const refusal = (why: string) =>
   new Error(
     `GitDesktop didn't change .gitdesktop/syntax.json: ${why}. Fix the file, then try again.`,
@@ -40,14 +74,16 @@ const refusal = (why: string) =>
 
 /** The config in the file's text; no file and a blank one hold none. Any other text
  *  throws the sentence that a save it refuses shows. `config` leaves out a mapping, a
- *  language or a name of a wrong type, and `whole` says that nothing was. */
+ *  language or a name of a wrong type, and `whole` says that nothing was. `file` is all
+ *  that the text holds. */
 function parseSyntax(raw: string | null): {
   config: SyntaxConfig;
   whole: boolean;
+  file: object;
 } {
   // Some Windows editors write a leading byte-order mark, which JSON.parse refuses.
   const text = raw?.replace(/^\uFEFF/, "");
-  if (!text?.trim()) return { config: EMPTY_SYNTAX, whole: true };
+  if (!text?.trim()) return { config: EMPTY_SYNTAX, whole: true, file: {} };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -63,11 +99,15 @@ function parseSyntax(raw: string | null): {
     const mappings = isMap ? Object.entries(syntaxMap) : [];
     const languages = isList ? customLanguages : [];
     const kept = mappings.filter(([, lang]) => isMapping(lang));
-    const config = {
-      syntaxMap: Object.fromEntries(kept),
-      customLanguages: languages.filter(isLanguage).map(withTextName),
-    };
+    const config = withOwnIds(
+      {
+        syntaxMap: Object.fromEntries(kept),
+        customLanguages: languages.filter(isLanguage).map(withTextName),
+      },
+      "custom",
+    );
     return {
+      file,
       config,
       whole:
         isMap &&
@@ -95,20 +135,19 @@ export async function loadSharedSyntax(repo: string): Promise<SyntaxConfig> {
 export type SyntaxChange = (current: SyntaxConfig) => SyntaxConfig;
 
 /** Make `change` to the repo's shared config as the file has it now. The whole file is
- *  replaced: run two at once in turn, or one is lost, and a file with anything that the
- *  write would erase (conflict markers, a wrong type) is refused. */
+ *  written anew: run two at once in turn, or one is lost, and a file with anything that
+ *  the write would erase (conflict markers, a wrong type) is refused. Fields that this
+ *  version doesn't know stay, since a newer one may have written them. A change that
+ *  finds nothing to change writes no file. */
 export async function saveSharedSyntax(
   repo: string,
   change: SyntaxChange,
 ): Promise<void> {
-  const { config: current, whole } = parseSyntax(await readRepoSyntax(repo));
+  const { config, whole, file } = parseSyntax(await readRepoSyntax(repo));
   if (!whole) throw refusal("a mapping or a language in it isn't valid");
-  const config = change(current);
-  const json = JSON.stringify(
-    { syntaxMap: config.syntaxMap, customLanguages: config.customLanguages },
-    null,
-    2,
-  );
+  const next = change(config);
+  if (JSON.stringify(next) === JSON.stringify(config)) return;
+  const json = JSON.stringify({ ...file, ...next }, null, 2);
   await writeRepoSyntax(repo, `${json}\n`);
 }
 
