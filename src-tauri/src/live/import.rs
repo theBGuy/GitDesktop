@@ -889,20 +889,19 @@ fn add_transcript(turn: &mut Turn, segments: &Value, prose: &Value) {
 }
 
 /// Adds the plan or report that was made of the turn's answer, and takes its words out of there:
-/// they would stand twice. An answer it can't be found in stays as it is.
+/// they would stand twice. An answer it can't be found in stays as it is, and so does what was
+/// said earlier in the turn, also when the plan or report begins there.
 fn add_artifact(turn: &mut Turn, artifact: Item) {
-    let mut latest_first = turn.items.iter_mut().rev();
-    let answer = latest_first.find_map(|item| match item {
-        Item::Text {
-            text,
-            r#final: true,
-            ..
-        } => Some(text),
-        _ => None,
-    });
-    if let Some(answer) = answer {
-        if let Some(before) = words_before_stored(&artifact, answer) {
-            *answer = before;
+    let mut earlier = String::new();
+    for item in &mut turn.items {
+        let Item::Text { text, r#final, .. } = item else {
+            continue;
+        };
+        if !*r#final {
+            earlier.push_str(text);
+            earlier.push_str("\n\n");
+        } else if let Some(before) = words_before_stored(&artifact, &earlier, text) {
+            *text = before;
         }
     }
     turn.items.push(artifact);
@@ -2867,6 +2866,45 @@ mod tests {
                 other => panic!("{other:?}"),
             };
             assert_eq!(markdown, made, "{id}");
+        }
+    }
+
+    /// The older version read all that was said in a turn as one text, so what it stored can begin
+    /// ahead of the last piece. Words that only look like its end stay.
+    #[test]
+    fn a_report_said_in_pieces_leaves_no_second_copy_of_its_end() {
+        let app = data();
+        let piece = |text: &str| json!({ "type": "text", "text": text });
+        let run = |id: &str, pieces: [&str; 2], report: &str| {
+            let tool = json!({ "type": "tool", "tool": "read", "target": "a.rs" });
+            json!({
+                "id": id, "repoPath": "/r", "text": pieces.concat(),
+                "segments": [piece(pieces[0]), tool, piece(pieces[1])],
+                "report": { "title": "Fast", "report": report },
+            })
+        };
+        let begun = ["I read.\n\n# Fast\n\nIt is", "\n\nunsafe."];
+        let runs = [
+            run("r1", begun, "# Fast\n\nIt is\n\nunsafe."),
+            run("r2", ["I read.", "\n\nSo:\n\n# Fast\nx"], "# Fast\nx"),
+            run("r3", ["I read.", "\n\nsafe."], "# Fast\n\nIt is unsafe."),
+            run("r4", ["I read.", "\n\nsafe."], "# Fast\n\nsafe."),
+        ];
+        write_research(app.path(), &runs);
+        run_clean(app.path(), 4);
+        for (id, said) in [
+            ("r1", [begun[0], ""]),
+            ("r2", ["I read.", "So:"]),
+            ("r3", ["I read.", "\n\nsafe."]),
+            ("r4", ["I read.", "\n\nsafe."]),
+        ] {
+            let session = loaded(app.path(), id);
+            let items = session.turns[0].items.iter();
+            let texts = items.filter_map(|item| match item {
+                Item::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(texts.collect::<Vec<_>>(), said, "{id}");
         }
     }
 

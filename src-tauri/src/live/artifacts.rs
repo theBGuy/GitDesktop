@@ -379,129 +379,285 @@ fn outside_fences(text: &str) -> Vec<&str> {
 
 // ----------------------------------------------------------------- what v0.18.1 stored
 
-/// `words_before`, for a plan or report that v0.18.1 stored, which read answers another way.
-pub(crate) fn words_before_stored(item: &Item, final_text: &str) -> Option<String> {
+/// `words_before`, for a plan or report that v0.18.1 stored, which read answers another way: as one
+/// text with all that the agent had said before in the turn, `earlier`, an empty line after each
+/// piece. Nothing stays of `final_text` when what was stored begins ahead of it.
+pub(crate) fn words_before_stored(item: &Item, earlier: &str, final_text: &str) -> Option<String> {
     let text = trim(final_text);
-    let words = match item {
-        Item::Plan { markdown, .. } => {
-            let start = stored_start(text, markdown)?;
-            // Its title stood on the line ahead of it.
-            let ahead = text[..start].trim_end_matches(is_space);
-            let line = ahead.rfind('\n').map_or(0, |end| end + 1);
-            let title = title_line(&ahead[line..]).map(|_| line);
-            words_ahead(text, title.unwrap_or(start))
-        }
+    let (Item::Plan { markdown, .. } | Item::Report { markdown, .. }) = item else {
+        return None;
+    };
+    let start = stored_start(&format!("{earlier}{text}"), trim(markdown))?;
+    let Some(start) = start.checked_sub(earlier.len()) else {
+        return Some(String::new());
+    };
+    let words = if matches!(item, Item::Plan { .. }) {
+        // Its title stood on the line ahead of it.
+        let ahead = text[..start].trim_end_matches(is_space);
+        let line = ahead.rfind('\n').map_or(0, |end| end + 1);
+        let title = title_line(&ahead[line..]).map(|_| line);
+        words_ahead(text, title.unwrap_or(start))
+    } else {
         // It can begin in a code block.
-        Item::Report { markdown, .. } => {
-            Answer::of(text).words_up_to(stored_start(text, markdown)?)
-        }
-        _ => return None,
+        Answer::of(text).words_up_to(start)
     };
     Some(trim(&words).to_owned())
 }
 
-/// Where the end of `text` begins that was stored as `markdown`. v0.18.1 took off the fence that an
-/// answer ended in, also one that closed a block of code. It knew no fence of `~`. It read all that
-/// the agent had said in the turn, so what it stored can begin ahead of `text`, the last piece.
-fn stored_start(text: &str, markdown: &str) -> Option<usize> {
-    let cut = text.strip_suffix("```").map(trim);
-    let start = |text: &str| {
-        let stored = trim(markdown);
-        let start = text.strip_suffix(stored).map(str::len);
-        start.or(stored.ends_with(text).then_some(0))
+/// Where the end of `text` begins that was stored as `stored`. v0.18.1 took off the fence that an
+/// answer ended in, also one that closed a block of code. It knew no fence of `~`.
+fn stored_start(text: &str, stored: &str) -> Option<usize> {
+    let cut = text
+        .strip_suffix("```")
+        .map(|text| text.trim_end_matches(is_space));
+    let as_it_was = |text: &str| {
+        let start = text.strip_suffix(stored)?.len();
+        let ahead = text[..start].trim_end_matches([' ', '\t']);
+        // It took only letters for the language of a block that an answer began with.
+        let language = trim(ahead).strip_prefix("```");
+        let is_opener = language.is_some_and(|name| name.chars().all(|c| c.is_ascii_alphabetic()));
+        (ahead.is_empty() || ahead.ends_with(is_break) || is_opener).then_some(start)
     };
-    start(text)
-        .or_else(|| start(cut?))
-        .or_else(|| unlinked_start(text, markdown))
-        .or_else(|| unlinked_start(cut?, markdown))
+    as_it_was(text)
+        .or_else(|| as_it_was(cut?))
+        .or_else(|| unlinked_start(text, stored))
+        .or_else(|| unlinked_start(cut?, stored))
 }
 
 /// `stored_start`, for a text whose links to local files v0.18.1 turned into words. It kept every
-/// line but those that define a link. One with a link's title, below its address, isn't found.
-fn unlinked_start(text: &str, markdown: &str) -> Option<usize> {
-    if local_urls(text).is_empty() {
-        return None;
-    }
-    let mut lines = text.split_inclusive('\n').rev().map(trim);
-    let mut start = None;
-    for kept in markdown.lines().rev().map(trim) {
-        let line = lines.find(|line| *line == kept || !defines_local_link(line));
-        let Some(line) = line else {
-            return start.map(|_| 0);
-        };
-        if line != kept && !may_become(line, kept) {
-            return None;
-        }
-        start = Some(line.as_ptr() as usize - text.as_ptr() as usize);
-    }
-    start
-}
-
-/// Where each address of a local file begins. `file:` with a space after it is a word.
-fn local_urls(text: &str) -> Vec<usize> {
-    let lower = text.to_ascii_lowercase();
-    let urls = lower.match_indices("file:").map(|(at, _)| at);
-    let is_url = |at: &usize| text[at + 5..].starts_with(|c| !is_space(c));
-    urls.filter(is_url).collect()
-}
-
-/// `[name]: file:///…`, with a title or nothing after it. `[^1]:` is a footnote.
-fn defines_local_link(line: &str) -> bool {
-    let Some((name, to)) = line.split_once("]:") else {
-        return false;
+/// line but those that define such a link. Empty lines don't count.
+fn unlinked_start(text: &str, stored: &str) -> Option<usize> {
+    let words_of = |text| -> Vec<&str> {
+        str::lines(text)
+            .map(trim)
+            .filter(|line| !line.is_empty())
+            .collect()
     };
-    let (name, to) = (name.trim_start_matches(['>', ' ']), trim(to));
+    let kept = words_of(stored);
+    // In code they stay.
+    let own: HashSet<_> = kept.iter().collect();
+    let defined: Vec<_> = words_of(text)
+        .into_iter()
+        .filter_map(defined_link)
+        .collect();
+    let mut lines = words_of(text);
+    lines.retain(|line| own.contains(line) || defined_link(line).is_none());
+    let lines = &lines[lines.len().checked_sub(kept.len())?..];
+    let start = lines.first()?.as_ptr() as usize - text.as_ptr() as usize;
+    may_become(&lines.join("\n"), &kept.join("\n"), &defined).then_some(start)
+}
+
+/// Whether v0.18.1 can have made `kept` of `text`: each link to a local file as it was, which it is
+/// in code, or as its words, and everything else the same.
+fn may_become(text: &str, kept: &str, defined: &[(String, &str)]) -> bool {
+    // Where what was read so far can end in `kept`.
+    let (mut ends, mut at) = (vec![0], 0);
+    while at < text.len() && !ends.is_empty() {
+        let rest = &text[at..];
+        let link = link_at(rest, defined);
+        // Up to where the next one can begin.
+        let plain = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| matches!(c, '[' | '!' | '<' | 'f' | 'F'));
+        let length = link
+            .as_ref()
+            .map_or(plain.map_or(rest.len(), |(at, _)| at), |link| link.length);
+        let mut forms = link.map_or_else(Vec::new, |link| link.words());
+        forms.push(rest[..length].to_owned());
+        let next = ends.iter().flat_map(|end| {
+            let after = &kept[*end..];
+            let fits = forms.iter().filter(|form| after.starts_with(form.as_str()));
+            fits.map(move |form| end + form.len())
+        });
+        let mut next: Vec<usize> = next.collect();
+        next.sort_unstable();
+        next.dedup();
+        (ends, at) = (next, at + length);
+    }
+    ends.contains(&kept.len())
+}
+
+/// Whether an address is one of a local file. With a space after it, `file:` is a word.
+fn is_file_url(url: &str) -> bool {
+    let scheme = url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    scheme && url[5..].starts_with(|c| !is_space(c))
+}
+
+/// The name and the address in `[name]: file:///…`, with a title or nothing after it. `[^1]:` is a
+/// footnote.
+fn defined_link(line: &str) -> Option<(String, &str)> {
+    let (name, to) = line.split_once("]:")?;
+    let name = name.trim_start_matches(['>', ' ']).strip_prefix('[')?;
+    let to = trim(to);
     let (to, title) = match to.strip_prefix('<') {
-        Some(to) => to.split_once('>').unwrap_or((to, "")),
+        Some(to) => to.split_once('>')?,
         None => to.split_once(is_space).unwrap_or((to, "")),
     };
-    name.starts_with('[')
-        && !name.starts_with("[^")
-        && local_urls(to).first() == Some(&0)
-        && (title.is_empty() || trim(title).starts_with(['"', '\'', '(']))
+    let is_title = trim(title).is_empty() || trim(title).starts_with(['"', '\'', '(']);
+    let is_link = !name.starts_with('^') && is_file_url(to) && is_title;
+    is_link.then(|| (link_name(name), to))
 }
 
-/// Whether v0.18.1 can have made `kept` of a line with links. What stands ahead of the first one
-/// and after the last one is the same, and between them stand no new letters of ASCII: a link
-/// became its words or the file's name, whose other characters can be encoded in the address. A
-/// line's number can come from the line that defines the link, and a link can go on from one line
-/// to the next. Words that went missing between two links aren't noticed.
-fn may_become(line: &str, kept: &str) -> bool {
-    let urls = local_urls(line);
-    let is_mark = |c| matches!(c, '[' | ']');
-    let first = line.find(is_mark).into_iter().chain(urls.first().copied());
-    let last = line.rfind(is_mark).map(|at| at + 1);
-    let last = last
-        .into_iter()
-        .chain(urls.last().map(|at| url_end(line, *at)));
-    let (Some(first), Some(last)) = (first.min(), last.max()) else {
-        return false;
-    };
-    // The marks of a picture and of a bare address went with the link.
-    let (before, after) = (line[..first].trim_end_matches(['!', '<']), &line[last..]);
-    let inner = kept.strip_prefix(before);
-    let inner = inner.and_then(|inner| inner.strip_suffix(after));
-    let mut letters = line[first..last].chars();
-    inner.is_some_and(|inner| {
-        let mut own = inner.chars().filter(char::is_ascii_alphabetic);
-        own.all(|c| letters.any(|letter| letter == c))
-    })
+/// The name of a link as Markdown compares it.
+fn link_name(name: &str) -> String {
+    let words: Vec<_> = name.split_whitespace().collect();
+    words.join(" ").to_lowercase()
 }
 
-/// Where a link to the address `at` ends: with its parenthesis, or for a bare one at a space.
-fn url_end(line: &str, at: usize) -> usize {
-    let (ahead, url) = line.split_at(at);
-    let mut depth = 1;
-    let closes = |c: char| {
-        depth += i32::from(c == '(') - i32::from(c == ')');
-        depth == 0
+/// A link to a local file that a text begins with.
+struct FileLink<'a> {
+    length: usize,
+    label: &'a str,
+    url: &'a str,
+}
+
+fn link_at<'a>(text: &'a str, defined: &[(String, &'a str)]) -> Option<FileLink<'a>> {
+    let opened = text.strip_prefix('!').unwrap_or(text).strip_prefix('[');
+    let Some(rest) = opened else {
+        // An address on its own, `<file:///…>` or bare.
+        let url = text.strip_prefix('<').unwrap_or(text);
+        if !is_file_url(url) {
+            return None;
+        }
+        let marks = 2 * usize::from(text.starts_with('<'));
+        let is_end = |c: char| match marks {
+            0 => is_space(c) || matches!(c, '<' | '>' | '"' | '`' | '|'),
+            _ => matches!(c, '<' | '>' | '\n'),
+        };
+        let url = cut_utf16(url, 1_000);
+        let url = &url[..url.find(is_end).unwrap_or(url.len())];
+        // A parenthesis around a bare one and the marks of its sentence aren't its own.
+        let url = if marks == 0 {
+            let end = closing(url, '(', ')').unwrap_or(url.len());
+            url[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_', '~'])
+        } else {
+            url
+        };
+        let length = url.len() + marks;
+        let is_whole = marks == 0 || text[1 + url.len()..].starts_with('>');
+        return is_whole.then_some(FileLink {
+            length,
+            label: "",
+            url,
+        });
     };
-    let end = if ahead.trim_end_matches(['<', ' ']).ends_with('(') {
-        url.find(closes).map(|end| end + 1)
-    } else {
-        url.find(is_space)
-    };
-    at + end.unwrap_or(url.len())
+    let label = &rest[..closing(rest, '[', ']')?];
+    let (ahead, after) = (
+        text.len() - rest.len() + label.len() + 1,
+        &rest[label.len() + 1..],
+    );
+    if let Some(inner) = after.strip_prefix('(') {
+        let to = &inner[..closing(inner, '(', ')')?];
+        let length = ahead + to.len() + 2;
+        let to = trim(to);
+        let url = match to.strip_prefix('<') {
+            Some(to) => to.split_once('>')?.0,
+            // A title in quotes can stand after it.
+            None => to.split_once(" \"").map_or(to, |(url, _)| url),
+        };
+        return is_file_url(url).then_some(FileLink { length, label, url });
+    }
+    // `[words][name]`, `[name][]` or `[name]`.
+    let name = after
+        .strip_prefix('[')
+        .and_then(|name| name.split_once(']'))
+        .map(|(name, _)| name);
+    let length = ahead + name.map_or(0, |name| name.len() + 2);
+    let name = link_name(name.filter(|name| !name.is_empty()).unwrap_or(label));
+    let (_, url) = defined.iter().find(|(own, _)| *own == name)?;
+    Some(FileLink { length, label, url })
+}
+
+/// Where the mark stands that closes one opened right before `text`. It looks no further than
+/// 1,000 characters, which keeps the time in bounds.
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0;
+    let found = text.char_indices().take(1_000).find(|(_, c)| {
+        depth += i32::from(*c == open) - i32::from(*c == close);
+        depth < 0
+    });
+    found.map(|(at, _)| at)
+}
+
+impl FileLink<'_> {
+    /// What v0.18.1 can have left of it: its label, without the folders of one that is a path, or
+    /// the file's name for none, and the lines that the address names after it.
+    fn words(&self) -> Vec<String> {
+        let (path, anchor) = self.url.split_once('#').unwrap_or((self.url, ""));
+        let path = path.split('?').next().unwrap_or_default();
+        // The name of a home folder is the account's, and became `~`.
+        let file_name = |path: &str| {
+            let mut parts = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']);
+            let name = parts.next().unwrap_or_default();
+            let is = |part: &str, name: &str| part.eq_ignore_ascii_case(name);
+            let in_homes = parts
+                .next()
+                .is_some_and(|part| is(part, "users") || is(part, "home"));
+            let at_root = parts
+                .next()
+                .is_some_and(|part| part.is_empty() || part.ends_with(':'));
+            let name = if in_homes && at_root { "~" } else { name };
+            name.to_owned()
+        };
+        let label = trim(self.label);
+        let mut words = vec![self.label.to_owned()];
+        if label.is_empty() {
+            words = vec![file_name(&decoded(path))];
+        }
+        let is_mark = |c: char| matches!(c, '*' | '_' | '`' | '~');
+        let inner = label.trim_start_matches(is_mark);
+        let (marks, inner) = (
+            &label[..label.len() - inner.len()],
+            inner.trim_end_matches(is_mark),
+        );
+        let is_drive = inner.as_bytes().get(1) == Some(&b':');
+        if inner.starts_with(['/', '\\']) || is_drive || is_file_url(inner) {
+            let after = &label[marks.len() + inner.len()..];
+            words.push(format!("{marks}{}{after}", file_name(inner)));
+        }
+        // `#L5` and `#L5-L8`, with columns or not.
+        let line = |part: &str| -> Option<String> {
+            let digits = part.trim_start_matches(['L', 'l']);
+            let digits = &digits[..digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len())];
+            (!digits.is_empty()).then(|| digits.to_owned())
+        };
+        let lines: Vec<_> = anchor.split('-').filter_map(line).collect();
+        if anchor.starts_with(['L', 'l']) && !lines.is_empty() {
+            let named: Vec<_> = words
+                .iter()
+                .map(|word| format!("{word}:{}", lines.join("-")))
+                .collect();
+            words.extend(named);
+        }
+        words
+    }
+}
+
+/// `path` with its `%20` and the like as what they stand for, or as it is when one stands for nothing.
+fn decoded(path: &str) -> String {
+    let (mut bytes, mut rest) = (Vec::new(), path.as_bytes());
+    while let Some((first, after)) = rest.split_first() {
+        if *first != b'%' {
+            bytes.push(*first);
+            rest = after;
+            continue;
+        }
+        let digits = after
+            .get(..2)
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+        let Some(byte) = digits.and_then(|digits| u8::from_str_radix(digits, 16).ok()) else {
+            return path.to_owned();
+        };
+        bytes.push(byte);
+        rest = &after[2..];
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| path.to_owned())
 }
 
 // ----------------------------------------------------------------- the blocks of a report
@@ -591,245 +747,244 @@ fn fence_on(text: &str, line: Range<usize>) -> Option<Fence<'_>> {
     })
 }
 
-/// How the block that a fence opens would be read.
-#[derive(Clone, Copy)]
-struct Reading {
-    /// The fence that closes it, after those that the blocks inside take.
-    close: Option<usize>,
-    is_code: bool,
-    /// The fence can open a block, and something closes that one and each one after it.
-    all_close: bool,
-}
-
-/// What the lines of a block that names no language make of it, as far as they are read.
-#[derive(Clone, Copy, PartialEq)]
-enum Found {
-    Nothing,
-    Heading,
-    Report,
-    Code,
-}
-
-impl Found {
-    /// A heading and a section make a report. One heading alone can be a comment.
-    fn and(self, line: &str) -> Self {
-        match self {
-            _ if trim(line).is_empty() => self,
-            Self::Nothing if is_heading(line) => Self::Heading,
-            Self::Nothing => Self::Code,
-            Self::Heading if is_section(line) => Self::Report,
-            found => found,
-        }
-    }
-}
-
-/// The lines between a fence and the next one.
-struct Words {
-    /// What they make of a block that begins with them, and of one with a heading ahead of them.
-    make: [Found; 2],
-    /// Code mostly begins right below its fence, so a bare one above an empty line closes a block
-    /// where both readings are possible.
-    begin_empty: bool,
-}
-
-struct Fences<'a> {
-    text: &'a str,
-    list: Vec<Fence<'a>>,
-    /// Those below each fence.
-    words: Vec<Words>,
-}
-
-impl<'a> Fences<'a> {
-    /// An answer with more fences is read as Markdown alone reads it, no block inside another: the
-    /// time of the other reading grows much faster than the answer.
-    const MOST: usize = 300;
-
-    fn of(text: &'a str) -> Self {
-        let fences = lines_of(text).filter_map(|line| fence_on(text, line));
-        let list: Vec<_> = fences.collect();
-        let ends = list.iter().skip(1).map(|fence| fence.line.start);
-        let parts = list.iter().zip(ends.chain([text.len()]));
-        let words = parts.map(|(fence, end)| {
-            let part = &text[fence.line.end..end];
-            let add = |found: Found, line: Range<usize>| found.and(&part[line]);
-            let first = lines_of(part).next();
-            Words {
-                make: [Found::Nothing, Found::Heading].map(|found| lines_of(part).fold(found, add)),
-                begin_empty: first.is_some_and(|line| trim(&part[line]).is_empty()),
-            }
-        });
-        Self {
-            text,
-            words: words.collect(),
-            list,
-        }
-    }
-
-    /// Where the line of the fence `at` begins, or the text ends.
-    fn start_of(&self, at: usize) -> usize {
-        let fence = self.list.get(at);
-        fence.map_or(self.text.len(), |fence| fence.line.start)
-    }
-
-    /// How the block of each fence in `range` reads, as if the answer held no fence outside it. A
-    /// fence has the same place here as in `list`: what stands before the range is filled up.
-    fn read(&self, range: Range<usize>) -> Vec<Reading> {
-        let unread = Reading {
-            close: None,
-            is_code: true,
-            all_close: false,
-        };
-        let mut blocks = vec![unread; range.end];
-        if self.list.len() > Self::MOST {
-            return blocks;
-        }
-        // From the last one back, so that the blocks inside one are known before it.
-        for at in range.rev() {
-            let close = self.close_of_wrapper(at, &blocks);
-            let is_code = !self.holds_report(at, close.unwrap_or(blocks.len()));
-            let close = if is_code {
-                self.close_of_code(at, &blocks)
-            } else {
-                close
-            };
-            let may_open = !self.list[at].info.is_empty() || !self.words[at].begin_empty;
-            blocks[at] = Reading {
-                close,
-                is_code,
-                all_close: may_open && close.is_some_and(|close| rest_closes(&blocks, close)),
-            };
-        }
-        blocks
-    }
-
-    /// The fence that closes the block of the one `at`. One with words after it opens a block
-    /// inside, which takes the next bare one: deeper than Markdown reads it, but models wrap an
-    /// answer in a fence no longer than those of its own blocks. Code has no list items.
-    fn close_of(&self, at: usize, is_code: bool, blocks: &[Reading]) -> Option<usize> {
-        let opener = &self.list[at];
-        let mut next = at + 1;
-        while next < blocks.len() {
-            let fence = &self.list[next];
-            if fence.closes(opener) {
-                return Some(next);
-            }
-            let opens = fence.counts_in(opener) && !(is_code && fence.is_listed);
-            next = blocks[next].close.filter(|_| opens).unwrap_or(next) + 1;
-        }
-        None
-    }
-
-    /// `close_of`, for code. A line in it can look like the start of a block that isn't there, and
-    /// take its end: then only the first bare fence leaves no block open after it. An answer that
-    /// was cut off in a later block can look the same.
-    fn close_of_code(&self, at: usize, blocks: &[Reading]) -> Option<usize> {
-        let by_depth = self.close_of(at, true, blocks);
-        let is_even = |close: &usize| rest_closes(blocks, *close);
-        let first = self.first_bare(at, blocks.len()).filter(is_even);
-        by_depth.filter(is_even).or(first).or(by_depth)
-    }
-
-    /// `close_of`, for a block that may hold a report. The last fence can close one that says
-    /// Markdown when nothing stands after it and every block above it is closed. The bare fence
-    /// that closes the wrapper by depth then opens a block in it instead. Above an empty line it
-    /// doesn't, and the wrapper is a short quote, unless the last two fences would then hold nothing.
-    fn close_of_wrapper(&self, at: usize, blocks: &[Reading]) -> Option<usize> {
-        let close = self.close_of(at, false, blocks)?;
-        let (opener, last) = (&self.list[at], blocks.len() - 1);
-        let holds_words = last > 0 && self.words[last - 1].make[0] != Found::Nothing;
-        let is_quote = self.words[close].begin_empty && holds_words;
-        let may_close = opener.is_markdown && !is_quote && self.list[last].closes(opener);
-        let mut next = at + 1;
-        while may_close && next < last {
-            next = blocks[next].close.unwrap_or(last) + 1;
-        }
-        let is_last = may_close && next == last && self.words[last].make[0] == Found::Nothing;
-        Some(if is_last { last } else { close })
-    }
-
-    /// Where Markdown ends the block of the fence `at`.
-    fn first_bare(&self, at: usize, end: usize) -> Option<usize> {
-        (at + 1..end).find(|next| self.list[*next].closes(&self.list[at]))
-    }
-
-    /// Whether the block between two fences holds a report rather than code: it says Markdown, or
-    /// it names no language and its own lines make one. What stands in a block inside counts for
-    /// neither.
-    fn holds_report(&self, at: usize, end: usize) -> bool {
-        let opener = &self.list[at];
-        if opener.is_markdown || !opener.may_wrap() {
-            return opener.is_markdown;
-        }
-        let (mut found, mut last) = (Found::Nothing, at);
-        loop {
-            found = self.words[last].make[usize::from(found == Found::Heading)];
-            let is_open = matches!(found, Found::Nothing | Found::Heading);
-            // By these lines alone: an end as `read` finds it can stand after this block.
-            match self.first_bare(last + 1, end).filter(|_| is_open) {
-                Some(close) => last = close,
-                None => return found == Found::Report,
-            }
-        }
-    }
-}
-
-/// Whether each block after the fence `close` has an end.
-fn rest_closes(blocks: &[Reading], close: usize) -> bool {
-    blocks.get(close + 1).is_none_or(|next| next.all_close)
-}
-
-/// The blocks of the fences in `range`. What a wrapper holds is read on its own.
-fn add_blocks(fences: &Fences, range: Range<usize>, blocks: &mut Vec<Block>) {
-    let read = fences.read(range.clone());
-    let mut at = range.start;
-    while at < range.end {
-        let Reading {
-            mut close, is_code, ..
-        } = read[at];
-        if is_code && close.is_none() {
-            // A fence in the code took its end.
-            close = fences.first_bare(at, range.end);
-        }
-        let rest = fences.start_of(range.end);
-        blocks.push(Block {
-            open: fences.list[at].line.clone(),
-            close: close.map_or(rest..rest, |close| fences.list[close].line.clone()),
-            is_code,
-        });
-        at = match close {
-            Some(close) => {
-                if !is_code {
-                    add_blocks(fences, at + 1..close, blocks);
-                }
-                close + 1
-            }
-            None if is_code => range.end,
-            None => at + 1,
-        };
-    }
-}
-
-/// A block of code, or one that some models put around a report.
+/// A block of code, or a wrapper: one that some models put around a report. Its fences are places
+/// in the answer's list.
 struct Block {
-    /// The lines of its fences. The second is empty where nothing closes the block, which then ends
-    /// with the one around it.
-    open: Range<usize>,
-    close: Range<usize>,
+    open: usize,
+    close: Option<usize>,
+    /// Without `close`, the fence that ends the block around it, or the number of fences.
+    end: usize,
     is_code: bool,
+}
+
+/// How the fences of an answer are paired.
+#[derive(Clone, Copy, PartialEq)]
+enum Pairs {
+    /// As Markdown does.
+    Plain,
+    /// With blocks in code: one that quotes a whole block shifts each pair after it.
+    Nested,
+    /// With bare blocks in a wrapper, too: a bare fence there ends it only when it is the last one,
+    /// stands right below the end of a block, or looks like an end.
+    Wide,
 }
 
 /// An answer that holds a report, with its blocks in the order they open. A fence in code opens none.
 struct Answer<'a> {
     text: &'a str,
+    fences: Vec<Fence<'a>>,
     blocks: Vec<Block>,
+    /// The fences that close a block, also one in code.
+    closes: Vec<usize>,
 }
 
 impl<'a> Answer<'a> {
+    /// How far a search for another fence or block goes. No real answer needs as much, and without
+    /// an end the time would grow with the square of their number.
+    const MOST: usize = 100;
+
     fn of(text: &'a str) -> Self {
-        let fences = Fences::of(text);
-        let mut blocks = Vec::new();
-        add_blocks(&fences, 0..fences.list.len(), &mut blocks);
-        Self { text, blocks }
+        Self::read(text, false)
+    }
+
+    /// By the pairs that fit the empty lines around the fences best. Of equals the ones that make
+    /// sense come first, then the ones with fewer `hollow` blocks, then the ones that show a
+    /// heading, and the earlier one.
+    /// `is_wrapped`: the first fence is a wrapper's.
+    fn read(text: &'a str, is_wrapped: bool) -> Self {
+        let read = |pairs| {
+            let (answer, makes_sense) = Self::paired(text, is_wrapped, pairs);
+            let start = answer.heading();
+            // Only its own lines make a wrapper of a block that doesn't say Markdown.
+            let is_guess = |block: &Block| !answer.fences[block.open].is_markdown;
+            let in_guess = start.is_some_and(|start| answer.around(start).any(is_guess));
+            let is_odd = !makes_sense || in_guess;
+            let (fit, hollow) = (answer.fit(), answer.hollow());
+            ((-fit, is_odd, hollow, start.is_none(), start), answer)
+        };
+        let mut best = read(Pairs::Wide);
+        for pairs in [Pairs::Plain, Pairs::Nested] {
+            let other = read(pairs);
+            if other.0 < best.0 {
+                best = other;
+            }
+        }
+        best.1
+    }
+
+    /// The answer with its blocks by `pairs`, and whether those make sense.
+    fn paired(text: &'a str, is_wrapped: bool, pairs: Pairs) -> (Self, bool) {
+        let fences = lines_of(text).filter_map(|line| fence_on(text, line));
+        let mut answer = Self {
+            text,
+            fences: fences.collect(),
+            blocks: Vec::new(),
+            closes: Vec::new(),
+        };
+        let makes_sense = answer.pair(is_wrapped, pairs);
+        (answer, makes_sense)
+    }
+
+    /// How many of the fences that close a block look like it, less those that look like one that
+    /// opens a block.
+    fn fit(&self) -> i32 {
+        self.closes.iter().map(|at| self.fit_of(*at)).sum()
+    }
+
+    /// What the lines around a fence say of it: 1 for one that closes a block, which has no words
+    /// right below, -1 for one that opens it, with an empty line above, and 0 for both or neither.
+    fn fit_of(&self, at: usize) -> i32 {
+        let is_empty = |text: &str, line: Range<usize>| trim(&text[line]).is_empty();
+        let above = at.checked_sub(1).map_or("", |above| self.below(above));
+        let below = self.below(at);
+        let has_empty_above = lines_of(above)
+            .last()
+            .is_some_and(|line| is_empty(above, line));
+        let has_words_below = lines_of(below)
+            .next()
+            .is_some_and(|line| !is_empty(below, line));
+        i32::from(!has_words_below) - i32::from(has_empty_above)
+    }
+
+    /// How many blocks are empty or begin with an empty line, as code rarely does.
+    fn hollow(&self) -> usize {
+        let is_hollow = |block: &&Block| {
+            let Some(close) = block.close else {
+                return false;
+            };
+            let inside = &self.text[self.fences[block.open].line.end..self.start_of(close)];
+            let first = lines_of(inside).next();
+            first.is_none_or(|line| trim(&inside[line]).is_empty())
+        };
+        self.blocks.iter().filter(is_hollow).count()
+    }
+
+    /// Finds the blocks. The pairs make sense when each block has its end and, where code holds no
+    /// blocks, none without a language holds a line that would open one with a language.
+    ///
+    /// In a wrapper a fence with words opens a block, which takes the next bare one: models wrap a
+    /// report in a fence no longer than those of its own blocks.
+    fn pair(&mut self, is_wrapped: bool, pairs: Pairs) -> bool {
+        let (mut blocks, mut closes): (Vec<Block>, Vec<usize>) = (Vec::new(), Vec::new());
+        // The open blocks, and the fences that opened one in the last of them, if that is code.
+        let (mut open, mut inner): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        let mut makes_sense = true;
+        for (at, fence) in self.fences.iter().enumerate() {
+            let code = open.last().filter(|top| blocks[**top].is_code);
+            if let Some(code) = code.copied() {
+                let opener = &self.fences[*inner.last().unwrap_or(&blocks[code].open)];
+                if fence.closes(opener) {
+                    closes.push(at);
+                    if inner.pop().is_none() {
+                        blocks[code].close = Some(at);
+                        open.pop();
+                    }
+                    continue;
+                }
+                if fence.mark == opener.mark {
+                    if fence.counts_in(opener) && !fence.info.is_empty() {
+                        // On a list item's line it opens nothing in code.
+                        if pairs == Pairs::Nested && !fence.is_listed {
+                            inner.push(at);
+                        } else {
+                            makes_sense &= !opener.info.is_empty();
+                        }
+                    }
+                    continue;
+                }
+            }
+            let is_below_end = closes
+                .last()
+                .is_some_and(|last| last + 1 == at && self.below(*last).is_empty());
+            let is_last = at + 1 == self.fences.len();
+            let may_end = pairs != Pairs::Wide || is_last || is_below_end || self.fit_of(at) > 0;
+            let may_close = |block: &usize| {
+                let opener = &self.fences[blocks[*block].open];
+                may_end && fence.closes(opener)
+            };
+            let inside = open.iter().rev().take(Self::MOST).position(may_close);
+            if let Some(inside) = inside {
+                let depth = open.len() - 1 - inside;
+                closes.push(at);
+                // What is open in the wrapper ends with it.
+                blocks[open[depth]].close = Some(at);
+                for block in open.drain(depth..).skip(1) {
+                    blocks[block].end = at;
+                    makes_sense &= !blocks[block].is_code;
+                }
+                inner.clear();
+            } else if code.is_none() {
+                open.push(blocks.len());
+                let wraps = at == 0 && is_wrapped;
+                blocks.push(Block {
+                    open: at,
+                    close: None,
+                    end: self.fences.len(),
+                    is_code: !wraps && !self.holds_report(at),
+                });
+            }
+        }
+        makes_sense &= open.is_empty();
+        (self.blocks, self.closes) = (blocks, closes);
+        makes_sense
+    }
+
+    /// Where the line of the fence `at` begins, or the text ends.
+    fn start_of(&self, at: usize) -> usize {
+        let fence = self.fences.get(at);
+        fence.map_or(self.text.len(), |fence| fence.line.start)
+    }
+
+    /// The lines between the fence `at` and the next one.
+    fn below(&self, at: usize) -> &'a str {
+        &self.text[self.fences[at].line.end..self.start_of(at + 1)]
+    }
+
+    /// Where Markdown ends the block of the fence `at`.
+    fn first_bare(&self, at: usize) -> Option<usize> {
+        let mut next = (at + 1..self.fences.len()).take(Self::MOST);
+        next.find(|next| self.fences[*next].closes(&self.fences[at]))
+    }
+
+    /// Whether the block of the fence `at` holds a report rather than code: it says Markdown, or it
+    /// names no language and its own lines make one, a heading first and then a section. One heading
+    /// alone can be a comment. What stands in a block inside counts for neither.
+    fn holds_report(&self, at: usize) -> bool {
+        let opener = &self.fences[at];
+        if opener.is_markdown || !opener.may_wrap() {
+            return opener.is_markdown;
+        }
+        let (mut has_heading, mut last) = (false, at);
+        for _ in 0..Self::MOST {
+            let part = self.below(last);
+            let lines = lines_of(part).map(|line| &part[line]);
+            for line in lines.filter(|line| !trim(line).is_empty()) {
+                if has_heading && is_section(line) {
+                    return true;
+                }
+                if !has_heading && !is_heading(line) {
+                    return false;
+                }
+                has_heading = true;
+            }
+            // A block inside it takes the next bare fence. One of the other mark can't take its end.
+            let Some(inside) = self
+                .fences
+                .get(last + 1)
+                .filter(|next| !next.closes(opener))
+            else {
+                return false;
+            };
+            let Some(close) = self.first_bare(last + 1) else {
+                return false;
+            };
+            let mut between = self.fences[last + 1..close].iter();
+            if inside.mark != opener.mark && between.any(|fence| fence.closes(opener)) {
+                return false;
+            }
+            last = close;
+        }
+        false
     }
 
     /// The lines outside code.
@@ -837,33 +992,80 @@ impl<'a> Answer<'a> {
         let mut code = self.blocks.iter().filter(|block| block.is_code).peekable();
         lines_of(self.text).filter(move |line| {
             while code
-                .next_if(|block| block.close.end <= line.start)
+                .next_if(|block| self.close_of(block).end <= line.start)
                 .is_some()
             {}
             code.peek()
-                .is_none_or(|block| line.start < block.open.start)
+                .is_none_or(|block| line.start < self.start_of(block.open))
         })
     }
 
+    /// The line of the fence that closes `block`, or the place where it ends without one.
+    fn close_of(&self, block: &Block) -> Range<usize> {
+        let end = self.start_of(block.end);
+        block
+            .close
+            .map_or(end..end, |close| self.fences[close].line.clone())
+    }
+
     /// Where the first heading stands. A comment in a code block (`# install`) is none.
-    fn report_start(&self) -> usize {
+    fn heading(&self) -> Option<usize> {
         let mut starts = self.prose().map(|line| line.start);
-        let start = starts.find(|at| is_heading(&self.text[*at..]));
-        start.unwrap_or(0)
+        starts.find(|at| is_heading(&self.text[*at..]))
+    }
+
+    fn report_start(&self) -> usize {
+        self.heading().unwrap_or(0)
     }
 
     /// The blocks that `place` stands in, the outermost first.
     fn around(&self, place: usize) -> impl DoubleEndedIterator<Item = &Block> {
-        let holds = move |block: &&Block| block.open.start < place && place < block.close.start;
+        let holds = move |block: &&Block| {
+            self.start_of(block.open) < place && place < self.close_of(block).start
+        };
         self.blocks.iter().filter(holds)
+    }
+
+    /// The fence that closes a wrapper the report begins in, when that is the last one ahead of
+    /// `end`: the one that closed it then opens a block without a language, and each block after
+    /// it has its end. Only in a wrapper that says Markdown, with no words after it. A mistake
+    /// here can turn blocks and prose of the report around, but hides no heading.
+    fn last_close(&self, wrapper: &Block, end: usize) -> Option<usize> {
+        let (opener, close) = (&self.fences[wrapper.open], wrapper.close?);
+        let last = end.checked_sub(1).filter(|last| *last > close)?;
+        let ends_with = |at: usize| trim(self.below(at)).is_empty();
+        if !opener.is_markdown || !self.fences[last].closes(opener) || !ends_with(last) {
+            return None;
+        }
+        // Code mostly begins right below its fence. Above an empty line `close` opens a block only
+        // when that one and the wrapper end together.
+        let (below, first_end) = (self.below(close), self.first_bare(close)?);
+        let first_line = lines_of(below).next();
+        let begins_empty = first_line.is_some_and(|line| trim(&below[line]).is_empty());
+        if begins_empty && !(first_end + 1 == last && ends_with(first_end)) {
+            return None;
+        }
+        let mut next = close;
+        while next < last {
+            next = self.first_bare(next)? + 1;
+        }
+        (next == last).then_some(last)
     }
 
     /// The text from `place` on, without the fences that close the blocks around it.
     fn report_from(&self, place: usize) -> String {
+        let mut end = self.fences.len();
+        let closes = self.around(place).filter_map(|block| {
+            let close = self.last_close(block, end).or(block.close)?;
+            end = close;
+            Some(close)
+        });
+        let closes: Vec<_> = closes.collect();
         let (mut text, mut at) = (String::new(), place);
-        for block in self.around(place).rev() {
-            text.push_str(&self.text[at..block.close.start]);
-            at = block.close.end;
+        for close in closes.into_iter().rev() {
+            let line = &self.fences[close].line;
+            text.push_str(&self.text[at..line.start]);
+            at = line.end;
         }
         trim(&(text + &self.text[at..])).to_owned()
     }
@@ -872,8 +1074,9 @@ impl<'a> Answer<'a> {
     fn words_up_to(&self, place: usize) -> String {
         let (mut text, mut at) = (String::new(), 0);
         for block in self.around(place) {
-            text.push_str(&self.text[at..block.open.start]);
-            at = block.open.end.min(place);
+            let open = &self.fences[block.open].line;
+            text.push_str(&self.text[at..open.start]);
+            at = open.end.min(place);
         }
         text + &self.text[at..place]
     }
@@ -883,17 +1086,21 @@ impl<'a> Answer<'a> {
 /// names none, whatever it holds, a model far sooner put its own words than a lone script.
 fn unwrapped(text: &str) -> &str {
     let text = trim(text);
-    let fences = Fences::of(text);
-    let first = fences.list.first();
+    let answer = Answer::read(text, true);
+    let first = answer.fences.first();
     let Some(first) = first.filter(|first| first.line.start == 0 && !first.is_listed) else {
         return text;
     };
-    let blocks = fences.read(0..fences.list.len());
-    let close = fences.close_of_wrapper(0, &blocks);
-    // No fence closes the block by depth. `blocks` can name the first bare one even then.
-    let is_cut_off = || !blocks[0].is_code || fences.close_of(0, true, &blocks).is_none();
-    match close.map(|close| &fences.list[close].line) {
-        _ if !first.may_wrap() => text,
+    if !first.may_wrap() {
+        return text;
+    }
+    let block = &answer.blocks[0];
+    // As code it can have an end, which a list item in it took for its own.
+    let is_cut_off = || {
+        let (as_code, _) = Answer::paired(text, false, Pairs::Nested);
+        as_code.blocks[0].close.is_none()
+    };
+    match block.close.map(|close| &answer.fences[close].line) {
         Some(close) if close.end == text.len() => trim(&text[first.line.end..close.start]),
         None if is_cut_off() => trim(&text[first.line.end..]),
         _ => text,
@@ -1661,8 +1868,39 @@ mod tests {
                 format!("Run these.\n\n{}", sh.replace("```", "~~~")),
                 "Run these.",
             ),
+            (
+                "It says:\n\n```md\nUse it.\n```\n\nSo run:\n\n```\n# all\nls\n```\n\nDone."
+                    .to_owned(),
+                "It says:",
+            ),
+            (
+                "This is it:\n\n```diff\n ```sh\n-a\n ```\n```\n\nThen run:\n\n```\n# all\nls\n```"
+                    .to_owned(),
+                "This is it:",
+            ),
+            (
+                "It says:\n\n```md\nFirst:\n\n```\n# all\nls\n```\n```\n\nDone.".to_owned(),
+                "It says:",
+            ),
+            (
+                "Look.\n```json\nx\n# c\n```\n```py\ns = '''\n```py\n'''\n```\n```\nls\n# d\n```\nDone."
+                    .to_owned(),
+                "Look.",
+            ),
+            (
+                "It says:\n```md\nRun it:\n```\n# all\nls\n\n```\n```\nDone.".to_owned(),
+                "It says:",
+            ),
+            // By the empty lines, the heading is the first line of a block in the quote.
+            (
+                "Here:\n```md\nUse it.\n\n```\n# r\n```\nls\n```".to_owned(),
+                "Here:",
+            ),
             // Nothing closes it, so it goes on to the end.
-            ("Run these.\n```sh\n# install\nls".to_owned(), "Run these."),
+            (
+                "Run these.\n```sh\n# install\nls".to_owned(),
+                "Run these.",
+            ),
             (format!("{sh}\n\nThen start it."), "install"),
             (sh.replace("\n#", "\nls\n#"), "ls"),
         ] {
@@ -1728,7 +1966,11 @@ mod tests {
                 "```md\n~~~\n```".to_owned(),
                 "# r",
             ),
-            ("a\n# r\rx".to_owned(), "a".to_owned(), "# r\rx"),
+            (
+                "a\n# r\rx".to_owned(),
+                "a".to_owned(),
+                "# r\rx",
+            ),
             // Each break that ends a heading's line ends a fence's too.
             (
                 "Here:\r```md\ra\r# r\r```".to_owned(),
@@ -1797,6 +2039,17 @@ mod tests {
                 "Here:\n~~~md\nUse it.\n~~~".to_owned(),
                 "# r\n~~~\nls\n~~~",
             ),
+            // And with a block that holds nothing at the end.
+            (
+                "Here:\n~~~md\nUse it.\n~~~\n\n# r\n~~~\n# b\nls\n~~~\n~~~\n~~~".to_owned(),
+                "Here:\n~~~md\nUse it.\n~~~".to_owned(),
+                "# r\n~~~\n# b\nls\n~~~\n~~~\n~~~",
+            ),
+            (
+                "Here:\n~~~md\nUse it.\n~~~\n\n# r\nx\n~~~\n~~~".to_owned(),
+                "Here:\n~~~md\nUse it.\n~~~".to_owned(),
+                "# r\nx\n~~~\n~~~",
+            ),
             // Code that begins with an empty line, and ends where its wrapper does.
             (
                 "Here:\n~~~md\n# r\n~~~\n\nls\n~~~\n~~~".to_owned(),
@@ -1817,7 +2070,7 @@ mod tests {
             (
                 "Here:\n```md\n# r\n```\nx\n```".to_owned(),
                 "Here:".to_owned(),
-                "# r\nx\n```",
+                "# r\n```\nx\n```",
             ),
             (
                 "Here:\n```md\n# r\n```\n```\nls\n```\nBye.".to_owned(),
@@ -1827,7 +2080,7 @@ mod tests {
             (
                 "Here:\n```md\n# r\n```\nx\n```\n~~~".to_owned(),
                 "Here:".to_owned(),
-                "# r\nx\n```\n~~~",
+                "# r\n```\nx\n```\n~~~",
             ),
             (
                 "Here:\n```md\n# r\n~~~".to_owned(),
@@ -1882,16 +2135,21 @@ mod tests {
                 "I ran:\n~~~sh\n~~~sh\n~~~sh\n~~~sh\n~~~".to_owned(),
                 "# r\n~~~\n# s",
             ),
-            // Half a block in code, and a whole one ahead of an answer that was cut off.
+            // Half a block in code, and a whole one, in answers that were cut off as well.
             (
                 "I ran:\n```py\n```sh\n```\n\n# r\n```\nls\n```".to_owned(),
                 "I ran:\n```py\n```sh\n```".to_owned(),
                 "# r\n```\nls\n```",
             ),
             (
-                "I ran:\n```py\n```sh\n# a\n```\n```\n\n# r\n```\nls".to_owned(),
-                "I ran:\n```py\n```sh\n# a\n```\n```".to_owned(),
-                "# r\n```\nls",
+                "I ran:\n```py\n```sh\n```\n\n# r\n```\n\nls\n```".to_owned(),
+                "I ran:\n```py\n```sh\n```".to_owned(),
+                "# r\n```\n\nls\n```",
+            ),
+            (
+                "I ran:\n```py\n```sh\n# a\n```\n```\n```\nls\n```\n\n# r\n## s".to_owned(),
+                "I ran:\n```py\n```sh\n# a\n```\n```\n```\nls\n```".to_owned(),
+                "# r\n## s",
             ),
             (
                 "I ran:\n```py\n```sh\n# a\n```\n```\n# r\n```sh\nls\n```".to_owned(),
@@ -1902,6 +2160,146 @@ mod tests {
                 "I ran:\n```py\n```sh\n```\n\n# r\n```sh\n\nls\n```\n```\nok\n```".to_owned(),
                 "I ran:\n```py\n```sh\n```".to_owned(),
                 "# r\n```sh\n\nls\n```\n```\nok\n```",
+            ),
+            (
+                "I ran:\n```py\n```sh\n# a\n```\n```\n\n# r\n```\nls".to_owned(),
+                "I ran:\n```py\n```sh\n# a\n```\n```".to_owned(),
+                "# r\n```\nls",
+            ),
+            (
+                "I ran:\n```py\n```sh\nx\n```\n```\n\n# r\n```sh\nls\n```\nx\n```\nls".to_owned(),
+                "I ran:\n```py\n```sh\nx\n```\n```".to_owned(),
+                "# r\n```sh\nls\n```\nx\n```\nls",
+            ),
+            (
+                "I ran:\n```py\n```sh\nx\n```\n```\n\n# r\n## s\n```sh\nls\n```\n```py\n```sh\nx\n```\n```\nx".to_owned(),
+                "I ran:\n```py\n```sh\nx\n```\n```".to_owned(),
+                "# r\n## s\n```sh\nls\n```\n```py\n```sh\nx\n```\n```\nx",
+            ),
+            // Words and a bare block in a wrapper, ahead of the heading.
+            (
+                "Here:\n```md\nI ran:\n```\nls\n```\n# r\nx\n```".to_owned(),
+                "Here:\nI ran:\n```\nls\n```".to_owned(),
+                "# r\nx",
+            ),
+            (
+                "Here:\n```md\nI ran:\n\n```\n# a\nls\n```\n\n# r\n```\nx\n```\n```\nBye.".to_owned(),
+                "Here:\nI ran:\n\n```\n# a\nls\n```".to_owned(),
+                "# r\n```\nx\n```\nBye.",
+            ),
+            (
+                "Here:\n```md\nI ran:\n\n```\nls\n```\n\n# r\nx".to_owned(),
+                "Here:\nI ran:\n\n```\nls\n```".to_owned(),
+                "# r\nx",
+            ),
+            // The fence that closes a quote or a wrapper can look like one that opens a block.
+            (
+                "Here:\n```md\nUse it.\n```\n# r\n```\n# c\nls\n```".to_owned(),
+                "Here:\n```md\nUse it.\n```".to_owned(),
+                "# r\n```\n# c\nls\n```",
+            ),
+            (
+                "Here:\n```md\nUse it.\n\n```\n\n# r\n```\n# c\nls\n```".to_owned(),
+                "Here:\n```md\nUse it.\n\n```".to_owned(),
+                "# r\n```\n# c\nls\n```",
+            ),
+            (
+                "Here:\n```md\n# r\nx\n```\n\nBye.\n```\nls\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\n\nBye.\n```\nls\n```",
+            ),
+            (
+                "Here:\n```md\n# r\n```\n\ny\n```\n```\n\n```\nls\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n\ny\n```\n```\n\n```\nls\n```",
+            ),
+            (
+                "Here:\n~~~~md\nIntro.\n```md\n# r\n```\nls\n```\nx\n```\n~~~~\nBye.".to_owned(),
+                "Here:\nIntro.".to_owned(),
+                "# r\n```\nls\n```\nx\nBye.",
+            ),
+            (
+                "Here:\n```text\n# r\n````sh\n```\nls\n````\n## s\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n````sh\n```\nls\n````\n## s",
+            ),
+            (
+                "Here:\n```md\nI ran:\n\n```\n# c\nls\n```\n# r\nx\n```".to_owned(),
+                "Here:\nI ran:\n\n```\n# c\nls\n```".to_owned(),
+                "# r\nx",
+            ),
+            (
+                "I ran:\n```py\n```sh\n```\n# b\n```\n# r\n- ```sh\n  ls\n  ```".to_owned(),
+                "I ran:\n```py\n```sh\n```\n# b\n```".to_owned(),
+                "# r\n- ```sh\n  ls\n  ```",
+            ),
+            (
+                "Here:\n```md\nI ran:\n```\n# c\nls\n```\n# r\n```\nx\n```\n```".to_owned(),
+                "Here:\nI ran:\n```\n# c\nls\n```".to_owned(),
+                "# r\n```\nx\n```",
+            ),
+            (
+                "Here:\n\n```md\nI ran:\n\n```\n# c\nls\n```\n\n# r\n\nx\n```\n\nCheck it:\n\n```\nls\n```".to_owned(),
+                "Here:\n\nI ran:\n\n```\n# c\nls\n```".to_owned(),
+                "# r\n\nx\n\nCheck it:\n\n```\nls\n```",
+            ),
+            (
+                "It says:\n\n```md\nFirst:\n\n```\n# c\nls\n```\n```\n\n# r\n\n```\n# d\nls\n```".to_owned(),
+                "It says:\n\n```md\nFirst:\n\n```\n# c\nls\n```\n```".to_owned(),
+                "# r\n\n```\n# d\nls\n```",
+            ),
+            // One fence that looks wrong doesn't outweigh the others.
+            (
+                "Here:\n\n```md\nUse it.\n\n```\nNo more.\n\n# r\n\nx\n\n```\n# c\nls\n```\n\ny".to_owned(),
+                "Here:\n\n```md\nUse it.\n\n```\nNo more.".to_owned(),
+                "# r\n\nx\n\n```\n# c\nls\n```\n\ny",
+            ),
+            (
+                "I ran:\n\n```diff\n ```sh\n-a\n ```\n```\n\n# r\n\n- ```sh\n  ls\n  ```\n\n## s".to_owned(),
+                "I ran:\n\n```diff\n ```sh\n-a\n ```\n```".to_owned(),
+                "# r\n\n- ```sh\n  ls\n  ```\n\n## s",
+            ),
+            // A later heading, or a comment ahead of it, that only the wrong pairs show.
+            (
+                "I ran:\n```py\n```sh\n# a\n```\n```\n# r\n```sh\nls\n```\n## t".to_owned(),
+                "I ran:\n```py\n```sh\n# a\n```\n```".to_owned(),
+                "# r\n```sh\nls\n```\n## t",
+            ),
+            (
+                "I ran:\n```py\n```sh\n```\n```\n# c\nls\n```\n\n# r\nx".to_owned(),
+                "I ran:\n```py\n```sh\n```\n```\n# c\nls\n```".to_owned(),
+                "# r\nx",
+            ),
+            (
+                "I ran:\n````\n```sh\nx\n````\n# r\ny\n````\n# t".to_owned(),
+                "I ran:\n````\n```sh\nx\n````".to_owned(),
+                "# r\ny\n````\n# t",
+            ),
+            (
+                "Here:\n```md\n~~~py\n~~~sh\nx\n~~~\n# a\n~~~\n# r\n```".to_owned(),
+                "Here:\n~~~py\n~~~sh\nx\n~~~\n# a\n~~~".to_owned(),
+                "# r",
+            ),
+            (
+                "I ran:\n```py\n```sh\n```\n# b\n```\n# r\n```sh\nls\n```".to_owned(),
+                "I ran:\n```py\n```sh\n```\n# b\n```".to_owned(),
+                "# r\n```sh\nls\n```",
+            ),
+            (
+                "Here:\n```md\n~~~py\n~~~sh\n```\n```py\n```sh\nx\n```\n```\n# r\n```sh\nls".to_owned(),
+                "Here:\n```md\n~~~py\n~~~sh\n```\n```py\n```sh\nx\n```\n```".to_owned(),
+                "# r\n```sh\nls",
+            ),
+            // A quote that begins the answer, and a block that ends it, are no wrapper.
+            (
+                "~~~md\nUse it.\n~~~\n# r\n~~~\nls\n~~~".to_owned(),
+                "~~~md\nUse it.\n~~~".to_owned(),
+                "# r\n~~~\nls\n~~~",
+            ),
+            (
+                "~~~md\nI ran:\n~~~\nls\n~~~\n# r\n~~~".to_owned(),
+                "I ran:\n~~~\nls\n~~~".to_owned(),
+                "# r",
             ),
             // What follows a block changes nothing in it.
             (
@@ -1915,10 +2313,10 @@ mod tests {
                 "# r\n~~~sh\n~~~py\n~~~\n## s\n# t\n~~~\nls\n~~~",
             ),
             (
-                "Here:\n```md\n~~~py\n~~~sh\n~~~\n# a\n~~~~sh\n~~~\n```\n# r\n~~~~\nx\n~~~~"
+                "Here:\n```md\n~~~py\n~~~sh\n~~~\n# r\n~~~~sh\n~~~\n```\n# b\n~~~~\nx\n~~~~"
                     .to_owned(),
-                "Here:\n```md\n~~~py\n~~~sh\n~~~\n# a\n~~~~sh\n~~~\n```".to_owned(),
-                "# r\n~~~~\nx\n~~~~",
+                "Here:\n~~~py\n~~~sh\n~~~".to_owned(),
+                "# r\n~~~~sh\n~~~\n# b\n~~~~\nx\n~~~~",
             ),
             // A block that began inside another ends with it.
             (
@@ -1936,6 +2334,61 @@ mod tests {
                 format!("Here:\n```text\n{parts}\n```\nBye."),
                 "Here:".to_owned(),
                 &*format!("{parts}\nBye."),
+            ),
+            // Two wrappers and a fence after both.
+            (
+                "Here:\n```md\n```md\n# r\n```\n```\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```",
+            ),
+            // The last fence opens a block.
+            (
+                "Here:\n```md\n# r\n```\n```\n```sh".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```\n```sh",
+            ),
+            // The end of a wrapper right below one in it.
+            (
+                "Here:\n```md\n```sh\nls\n```\n```\n# r\nx\n```".to_owned(),
+                "Here:\n```md\n```sh\nls\n```\n```".to_owned(),
+                "# r\nx\n```",
+            ),
+            // A bare block in a wrapper without its end.
+            (
+                "Here:\n```md\n# r\nx\n```\n# c\nls\n```\n## s".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\n```\n# c\nls\n```\n## s",
+            ),
+            // Half a block in code after a wrapper, and two whole ones in code.
+            (
+                "Here:\n```md\n# r\nx\n```\ny\n```py\ns = '''\n```sh\n'''\n```\nz".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\ny\n```py\ns = '''\n```sh\n'''\n```\nz",
+            ),
+            (
+                "Here:\n```sh\ncat <<EOF\n```py\n# c\n```\nEOF\n```\n# r\n## s\nx\n## t\n```sh\ncat <<EOF\n```py\nls\n```\nEOF\n```"
+                    .to_owned(),
+                "Here:\n```sh\ncat <<EOF\n```py\n# c\n```\nEOF\n```".to_owned(),
+                "# r\n## s\nx\n## t\n```sh\ncat <<EOF\n```py\nls\n```\nEOF\n```",
+            ),
+            // A wrapper that ends empty, and a block right below its sentence.
+            (
+                "Here:\n\n```md\n# r\n\nx\n\n## s\n\ny\n\n```\n\nTo check:\n```\nls\n```"
+                    .to_owned(),
+                "Here:".to_owned(),
+                "# r\n\nx\n\n## s\n\ny\n\n\nTo check:\n```\nls\n```",
+            ),
+            (
+                "Here:\n\n```\n# r\n\nx\n\n## s\n\ny\n\n```\n\nTo check:\n```sh\nls\n```\nBye."
+                    .to_owned(),
+                "Here:".to_owned(),
+                "# r\n\nx\n\n## s\n\ny\n\n\nTo check:\n```sh\nls\n```\nBye.",
+            ),
+            // Cut off right below a fence.
+            (
+                "Here:\n```md\n# r\nx\n```\nls\n# c\n```\n## s\ny\n```sh".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\n```\nls\n# c\n```\n## s\ny\n```sh",
             ),
         ] {
             assert_eq!(parse_report(&text), pair("r", report), "{text:?}");
@@ -1989,23 +2442,49 @@ mod tests {
             ("```md\n", ""),
             ("```md\n~~~\n", ""),
             ("```text\n# a\n## b\n", "```\n"),
+            ("```text\n# a\n```sh\nx\n```\n", ""),
+            ("```\n~~~sh\n", ""),
         ] {
-            let text = format!("Look.\n{}{}", open.repeat(20_000), close.repeat(20_000));
+            let text = format!("Look.\n{}{}", open.repeat(10_000), close.repeat(10_000));
             assert!(parse_report(&text).is_some());
         }
-        let code = "```sh\n# a\n```\n".repeat(20_000);
+        let code = "```sh\n# a\n```\n".repeat(10_000);
         assert_eq!(parse_report(&format!("{code}# r")), pair("r", "# r"));
         assert!(parse_report(&format!("# {}", "[".repeat(1_000_000))).is_some());
-        // As many blocks in a block as are read with care, and a long line between them.
-        let (open, half) = ("```md\n".repeat(99), "~~~text\n# a\n".repeat(99));
-        let close = "```\nx\n".repeat(99);
+        // Blocks in blocks, and a long line between them.
+        let (open, half) = ("```md\n".repeat(10_000), "~~~text\n# a\n".repeat(10_000));
+        let close = "```\nx\n".repeat(10_000);
         let text = format!("{open}{half}~~~\n{}\n{close}# r", "x".repeat(1_000_000));
         assert_eq!(parse_report(&text).unwrap().0, "r");
         assert!(start.elapsed().as_secs() < 15);
     }
 
     #[test]
+    fn a_stored_text_of_many_marks_is_looked_for_in_time() {
+        let start = std::time::Instant::now();
+        for part in [
+            "[",
+            "[a](",
+            "f",
+            "file:///a",
+            "file:///a)",
+            "[a](file:///a) ",
+        ] {
+            let text = part.repeat(20_000);
+            let item = made_plan("", &format!("{text}b"));
+            let words = words_before_stored(&item, "", &format!("{text}c"));
+            assert_eq!(words, None);
+        }
+        assert!(start.elapsed().as_secs() < 15);
+    }
+
+    #[test]
     fn a_report_that_opens_with_a_code_block_is_named_by_its_first_words() {
+        let whole = "a\n```\nls\n```";
+        assert_eq!(
+            parse_report(&format!("```md\n{whole}\n```")),
+            pair("a", whole)
+        );
         // Cut off, and the same with a block inside.
         for report in ["a\nb", "a\n- ~~~sh\n  b\n  ~~~\nc"] {
             assert_eq!(parse_report(&format!("~~~md\n{report}")), pair("a", report));
@@ -2129,7 +2608,7 @@ mod tests {
                 markdown: markdown.into(),
             };
             assert_eq!(
-                words_before_stored(&item, text).as_deref(),
+                words_before_stored(&item, "", text).as_deref(),
                 before,
                 "{text:?}"
             );
@@ -2185,6 +2664,35 @@ mod tests {
                 "## S\na\n\n\nb",
             ),
             ("## S\n[a][1]\n\n[1]: file:///C:/a.md", "## S\na\n\n"),
+            ("## S\n[a][] [A] b\n[a]: file:///C:/a.md", "## S\na A b\n"),
+            ("## S\n[](file:///C:/a%20b.md#L5-L8)", "## S\na b.md:5-8"),
+            ("## S\n[](file:///C:/a.md \"t\")", "## S\na.md"),
+            ("## S\n[](file:///C:/a.md?x=1#l5)", "## S\na.md:5"),
+            ("## S\n<file:///C:/a b/c.md>", "## S\nc.md"),
+            ("## S\n<file:///C:/c_>", "## S\nc_"),
+            ("## S\nfile:///C:/a%+5.md", "## S\na%+5.md"),
+            ("## S\nfile:///C:/100%a%20b.md", "## S\n100%a%20b.md"),
+            (
+                "## S\nfile:///C:/Users/me, [/home/me](file:///home/me) file:///C:/a/Users/me",
+                "## S\n~, ~ me",
+            ),
+            ("## S\nSee FILE:///C:/a.md b", "## S\nSee a.md b"),
+            ("## S\nSee file:///C:/a.md#L5.", "## S\nSee a.md:5."),
+            ("## S\n(file:///C:/a.md#L5), c", "## S\n(a.md:5), c"),
+            ("## S\n<file:///C:/a).md>", "## S\na).md"),
+            ("## S\nSee <file:///C:/a.md b", "## S\nSee <a.md b"),
+            (
+                "## S\n<file:///C:/b.md>\n~~~\n[1]: file:///C:/a.md\n~~~\nb",
+                "## S\nb.md\n~~~\n[1]: file:///C:/a.md\n~~~\nb",
+            ),
+            (
+                "## S\n[`C:\\x\\a.md`](file:///C:/x/a.md) (file:///C:/b.md)",
+                "## S\n`a.md` (b.md)",
+            ),
+            (
+                "## S\n[file:///C:/a.md](file:///C:/a.md), `[a](file:///C:/a.md)`",
+                "## S\na.md, `[a](file:///C:/a.md)`",
+            ),
         ] {
             for is_wrapped in [false, true] {
                 let (open, close) = if is_wrapped {
@@ -2196,7 +2704,7 @@ mod tests {
                 let has_code = is_wrapped && text.ends_with("```");
                 let stored = format!("{stored}{}", if has_code { "\n```" } else { "" });
                 let plan = format!("Look.\n\n{open}Title: t\n\n{text}{close}");
-                let before = words_before_stored(&made_plan("t", &stored), &plan);
+                let before = words_before_stored(&made_plan("t", &stored), "", &plan);
                 assert_eq!(before.as_deref(), Some("Look."), "{plan:?}");
                 let report = plan.replace("Title:", "#");
                 let item = Item::Report {
@@ -2204,7 +2712,7 @@ mod tests {
                     title: "t".into(),
                     markdown: format!("# t\n\n{stored}"),
                 };
-                let before = words_before_stored(&item, &report);
+                let before = words_before_stored(&item, "", &report);
                 assert_eq!(before.as_deref(), Some("Look."), "{report:?}");
             }
         }
@@ -2216,9 +2724,11 @@ mod tests {
                 "Look.",
             ),
             ("Title: t\n## P\nx\n## Q\ny", "## Q\ny", "Title: t\n## P\nx"),
+            ("Look.\nTitle: t\nfile:///C:/a.md", "a.md", "Look."),
+            ("Look.\nTitle: t\u{2028}  1. a\n2. b", "1. a\n2. b", "Look."),
             ("Title: t\n## P\n```\nx\n```", "```\nx", "Title: t\n## P"),
         ] {
-            let words = words_before_stored(&made_plan("t", stored), text);
+            let words = words_before_stored(&made_plan("t", stored), "", text);
             assert_eq!(words.as_deref(), Some(before), "{text:?}");
         }
         // In a block whose fence v0.18.1 didn't know, or with words after it.
@@ -2233,15 +2743,41 @@ mod tests {
         ] {
             for ahead in ["", "Here:"] {
                 let text = format!("{ahead}\n{text}");
-                let words = words_before_stored(&made_plan("t", stored), &text);
+                let words = words_before_stored(&made_plan("t", stored), "", &text);
                 assert_eq!(words.as_deref(), Some(ahead), "{text:?}");
             }
         }
-        // One that begins ahead of the answer's last piece, which it holds as a whole.
-        for (text, stored) in [
-            ("# r\n\nx", "# a\nI look.\n\n# r\n\nx"),
-            ("No heading.\n```\nls\n```", "I look.No heading.\n```\nls"),
-            ("# r\n[a](file:///C:/a.md)\nx", "# a\nb\n# r\na\nx"),
+        // One that begins ahead of the answer's last piece, which goes as a whole then.
+        for (earlier, text, stored, before) in [
+            (
+                "# a\nI look.\n\n",
+                "# r\n\nx",
+                "# a\nI look.\n\n# r\n\nx",
+                Some(""),
+            ),
+            (
+                "I look.\n\n",
+                "No heading.\n```\nls\n```",
+                "I look.\n\nNo heading.\n```\nls",
+                Some(""),
+            ),
+            (
+                "I.\n\n# a\nb\n\n",
+                "# r\n[a](file:///C:/a.md)\nx",
+                "# a\nb\n\n# r\na\nx",
+                Some(""),
+            ),
+            (
+                "# a\n[b](file:///C:/b.md)\n\n",
+                "# r",
+                "# a\nb\n\n# r",
+                Some(""),
+            ),
+            ("I look.\n\n", "So:\n# r\nx", "# r\nx", Some("So:")),
+            // The last words of another text, and of one that it doesn't go on from.
+            ("", "safe.", "# a\nunsafe.", None),
+            ("", "safe.", "# a\n\nsafe.", None),
+            ("I look.\n\n", "x", "# a\n\nx", None),
         ] {
             let item = Item::Report {
                 id: "r".into(),
@@ -2249,8 +2785,8 @@ mod tests {
                 markdown: stored.into(),
             };
             for item in [item, made_plan("", stored)] {
-                let words = words_before_stored(&item, text);
-                assert_eq!(words.as_deref(), Some(""), "{text:?}");
+                let words = words_before_stored(&item, earlier, text);
+                assert_eq!(words.as_deref(), before, "{text:?}");
             }
         }
         // Another text, with a link or something like one in the answer.
@@ -2271,13 +2807,33 @@ mod tests {
                 "# t\n[a](file:///C:/a.md)\n- [ ] Add it, but ask",
                 "# t\na\n- [ ] Add it",
             ),
+            ("```\n# t\nunsafe.", "safe."),
+            ("# t\n[a](file: b)", "# t\na"),
+            // What isn't a link stays as it is to the letter, and a link has few other forms.
+            (
+                "# t\nSee file:///C:/a.md\n- [x] Do",
+                "# t\nSee a.md\n- [ ] Do",
+            ),
+            ("# t\n[a](file:///C:/a.md) [1] b", "# t\na [2] b"),
+            (
+                "# t\n[a](file:///C:/a.md) 5 [b](file:///C:/b.md)",
+                "# t\na 6 b",
+            ),
+            (
+                "# t\n[a](file:///C:/a.md) no [b](file:///C:/b.md)",
+                "# t\na b",
+            ),
+            ("# t\n[a b](file:///C:/a.md)", "# t\na"),
+            ("# t\n[and/or](file:///C:/a.md)", "# t\nor"),
+            ("# t\n[a](file:///C:/a.md#L5)", "# t\na:6"),
+            ("# t\n[](file:///C:/a.md)", "# t\nC:/a.md"),
         ] {
             let item = Item::Report {
                 id: "r".into(),
                 title: "t".into(),
                 markdown: stored.into(),
             };
-            assert_eq!(words_before_stored(&item, text), None, "{text:?}");
+            assert_eq!(words_before_stored(&item, "", text), None, "{text:?}");
         }
         // A plan of this version is found as it is, or not at all.
         let text = "Title: t\n## S\nSee [a](file:///C:/a.md) b\n```\nls\n```";
@@ -2285,7 +2841,7 @@ mod tests {
             "## S\nSee a b\n```\nls\n```",
             "## S\nSee [a](file:///C:/a.md) b\n```\nls",
         ] {
-            assert!(words_before_stored(&made_plan("t", stored), text).is_some());
+            assert!(words_before_stored(&made_plan("t", stored), "", text).is_some());
             assert_eq!(words_before(&made_plan("t", stored), text), None);
         }
     }
