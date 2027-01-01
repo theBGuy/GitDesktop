@@ -141,13 +141,16 @@ async function sweptAt(
 /** The hook over a file with the open pull request and its update, past its one sweep. */
 async function mounted(
   prs: object[] = [PR, OTHER],
-  options?: Parameters<typeof sweptAt>[1],
+  {
+    repo = REPO,
+    ...options
+  }: { repo?: string } & Parameters<typeof sweptAt>[1] = {},
 ) {
   const file = putFile("local-prs.json", fileWith(...prs));
   const store = await import("@/lib/pulls/local");
   const { queryClient } = await import("@/lib/query-client");
   const { localPrKey } = await import("@/lib/pulls/queries");
-  const { open } = await sweptAt(REPO, options);
+  const { open } = await sweptAt(repo, options);
   const readAgain = () =>
     queryClient.invalidateQueries({ queryKey: localPrKey(REPO) });
   const relist = () => act(readAgain);
@@ -410,6 +413,123 @@ it("keeps the worktree of an update that a deleted pull request got once a backu
   await replaceWith(OTHER);
   expect(await store.listLocalPrs(REPO)).toHaveLength(1);
   expect(h.discard.mock.calls).toEqual([discardUnder(UPDATE.head)]);
+});
+
+const NEXT = "C:/repos/next";
+/** Has the file replaced, as a restore or a loss does, and the open repository's list read. */
+async function swapFile(
+  { file, store, relist }: Awaited<ReturnType<typeof mounted>>,
+  ...prs: object[]
+) {
+  file.text = fileWith(...prs);
+  await store.reloadLocalPrs();
+  await relist();
+  await pause();
+}
+
+it.each([
+  ["another repository was opened before the delete", REPO],
+  ["the hook had never seen the update", NEXT],
+])(
+  "keeps the worktree when a backup brings a deleted pull request back and the file loses it, and %s",
+  async (_how, first) => {
+    const page = await mounted(undefined, { repo: first });
+    page.open(NEXT);
+    await pause();
+    await deleteIt(page.store);
+    page.file.text = fileWith(PR, OTHER);
+    await page.store.reloadLocalPrs();
+    page.open(REPO);
+    await page.relist();
+    await pause();
+    expect(await page.store.listLocalPrs(REPO)).toHaveLength(2);
+    await swapFile(page, OTHER);
+    expect(await page.store.listLocalPrs(REPO)).toHaveLength(1);
+    expect(h.discard).not.toHaveBeenCalled();
+  },
+);
+
+it("discards once when a list from before the delete is shown after it", async () => {
+  const { store, relist } = await mounted();
+  const older = await store.listLocalPrs(REPO);
+  // The two lists differ, so that the older one is an answer of its own to the hook.
+  await store.updateLocalPr(REPO, "b", (pr) => ({ ...pr, title: "Newer" }));
+  await relist();
+  await deleteIt(store);
+  const { queryClient } = await import("@/lib/query-client");
+  const { localPrKey } = await import("@/lib/pulls/queries");
+  await act(async () => {
+    queryClient.setQueryData(localPrKey(REPO), older);
+  });
+  await pause();
+  expect(h.discard).not.toHaveBeenCalled();
+  await relist();
+  await waitFor(() => expect(h.discard).toHaveBeenCalledTimes(1));
+  await relist();
+  await pause();
+  expect(h.discard.mock.calls).toEqual([discardUnder(UPDATE.head)]);
+});
+
+it("discards once when another repository is opened and left again around the delete", async () => {
+  const { store, open, relist } = await mounted();
+  open(NEXT);
+  await pause();
+  await deleteIt(store);
+  open(REPO);
+  await waitFor(() => expect(h.discard).toHaveBeenCalledTimes(1));
+  await relist();
+  await pause();
+  expect(h.discard.mock.calls).toEqual([discardUnder(UPDATE.head)]);
+});
+
+it.each(["listLocalPrs", "listEveryLocalPr"] as const)(
+  "ends the mark of a deleted update once %s shows it again, and no other mark",
+  async (read) => {
+    const both = [PR, { ...OTHER, pendingUpdate: NEW_UPDATE }];
+    const file = putFile("local-prs.json", fileWith(...both));
+    const store = await import("@/lib/pulls/local");
+    await store.deleteLocalPr(REPO, "a");
+    await store.deleteLocalPr(REPO, "b");
+    await store[read](REPO);
+    file.text = fileWith(PR);
+    await store.reloadLocalPrs();
+    await store[read](REPO);
+    expect(store.takeUpdateDeletedHere(UPDATE.worktreeId)).toBe(false);
+    expect(store.takeUpdateDeletedHere(NEW_UPDATE.worktreeId)).toBe(true);
+    expect(store.takeUpdateDeletedHere(NEW_UPDATE.worktreeId)).toBe(false);
+  },
+);
+
+it("ends the mark of a deleted update that is back under another key only once every record is read", async () => {
+  const file = putFile("local-prs.json", fileWith(PR));
+  const store = await import("@/lib/pulls/local");
+  /** Deletes it, and has the same record come back under the key of another location. */
+  const deleteAndMove = async () => {
+    file.text = fileWith(PR);
+    await store.reloadLocalPrs();
+    await deleteIt(store);
+    file.text = JSON.stringify({ "C:/repos/moved/.git": [PR] });
+    await store.reloadLocalPrs();
+  };
+  await deleteAndMove();
+  expect(await store.listLocalPrs(REPO)).toEqual([]);
+  expect(store.takeUpdateDeletedHere(UPDATE.worktreeId)).toBe(true);
+  await deleteAndMove();
+  expect(await store.listEveryLocalPr()).toHaveLength(1);
+  expect(store.takeUpdateDeletedHere(UPDATE.worktreeId)).toBe(false);
+});
+
+it("keeps the mark of a deleted update when the read of every record fails", async () => {
+  const file = putFile("local-prs.json", fileWith(PR));
+  const store = await import("@/lib/pulls/local");
+  await deleteIt(store);
+  file.text = fileWith(PR);
+  await store.reloadLocalPrs();
+  atLook(async () => {
+    throw new Error("no such store");
+  });
+  await expect(store.listEveryLocalPr()).rejects.toThrow("no such store");
+  expect(store.takeUpdateDeletedHere(UPDATE.worktreeId)).toBe(true);
 });
 
 it("keeps the worktree when a delete was refused and the file lost the records after it", async () => {

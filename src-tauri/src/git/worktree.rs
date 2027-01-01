@@ -589,7 +589,7 @@ fn ends_alike(a: &str, b: &str) -> bool {
 
 /// Whether two paths name one place. Letter case counts off Windows, where it can tell two
 /// folders apart.
-fn is_one_place(a: &str, b: &str) -> bool {
+pub(crate) fn is_one_place(a: &str, b: &str) -> bool {
     use crate::git::container_worktree::resolved;
     match cfg!(windows) {
         true => spelled_out(a) == spelled_out(b),

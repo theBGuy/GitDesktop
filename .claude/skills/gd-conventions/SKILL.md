@@ -2952,13 +2952,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   such a checkout to hold unfinished work joins that function. On every list,
   the hook discards the open update of a record that left it only when this
   window deleted the record that named the update (`takeUpdateDeletedHere` in
-  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved, and
-  one delete allows one discard) and no record under any key names it now. It
-  goes by a status only when that says `closed` or `merged`, so a record with
-  a missing or unknown one is left alone. The automatic fast-forward and the
-  rename dialog ask first whether a move to the repository is still open
-  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
-  local pull request does the same.
+  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved; one
+  delete allows one discard, and none once a list read after it shows the update
+  again) and no record under any key names it now. It goes by a status only when
+  that says `closed` or `merged`, so a record with a missing or unknown one is
+  left alone. The automatic fast-forward and the rename dialog ask first whether
+  a move to the repository is still open (`isMoveOpenTo` in
+  `src/lib/open-moves.ts`); a new act that goes by a missing local pull request
+  does the same.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.
@@ -4098,10 +4099,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   unclaimed. The update discard, the abandoned-entry sweep and a merge finish
   or abort that holds no claim close through the conditional close
   (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
-  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
-  bound, not mutual exclusion. While holders keep running, two windows or
-  processes never both move a branch for one entry, and a crashed holder
-  blocks for at most the limit.
+  live claim. The sweep's (`close_unfinished_as`) also refuses once the entry's
+  status isn't the listed one, since another window can have paused it. The
+  claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual
+  exclusion. While holders keep running, two windows or processes never both
+  move a branch for one entry, and a crashed holder blocks for at most the
+  limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds

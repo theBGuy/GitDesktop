@@ -169,8 +169,8 @@ async function sweepResolveWorktrees(
  *   with no record to clear, only when this window deleted the record that named the
  *   update and no record under any key still names it: a lost or older file, a relocate,
  *   or a git that can't tell the repository takes records off this list too. Every
- *   window discards for its own deletes, and one delete allows one discard. Each
- *   worktree is handed to a discard once.
+ *   window discards for its own deletes. One delete allows one discard, and none once a
+ *   list read after it shows the update again. Each worktree is handed to a discard once.
  * - A closed PR's field too malformed to name a worktree is dropped from the record,
  *   once per PR.
  *
