@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::artifacts::words_before;
+use super::artifacts::words_before_stored;
 use super::contract::{
     Access, Agent, Checkpoint, ContextBlock, Conversation, ImportStore, ImportedFrom, Isolation,
     Item, Link, Outcome, PageEvent, Permission, PlanState, Prompt, ResearchStyle, SessionEvent,
@@ -901,7 +901,7 @@ fn add_artifact(turn: &mut Turn, artifact: Item) {
         _ => None,
     });
     if let Some(answer) = answer {
-        if let Some(before) = words_before(&artifact, answer) {
+        if let Some(before) = words_before_stored(&artifact, answer) {
             *answer = before;
         }
     }
@@ -2835,6 +2835,14 @@ mod tests {
         for entry in &mut plans {
             entry["draft"] = json!({ "title": "Fast", "body": body });
         }
+        // The older version took off the fence that a plan ended in.
+        let code = "## Steps\n```\nls".to_owned();
+        let mut plans = Vec::from(plans);
+        plans.push(entry(
+            "p3",
+            &format!("I looked.\n\nTitle: Fast\n\n{code}\n```"),
+        ));
+        plans[2]["draft"] = json!({ "title": "Fast", "body": code });
         let mut run = entry("r1", report);
         run["report"] = json!({ "title": "Fast", "report": found });
         write_plans(app.path(), &plans);
@@ -2842,12 +2850,13 @@ mod tests {
         let mut whole = entry("r2", report);
         whole["report"] = json!({ "title": "Fast", "report": report });
         write_research(app.path(), &[run, whole]);
-        run_clean(app.path(), 4);
+        run_clean(app.path(), 5);
         let report = report.to_owned();
         for (id, said, made) in [
             ("r2", "", &report),
             ("p1", "I looked.", &body),
             ("p2", "Something else.", &body),
+            ("p3", "I looked.", &code),
             ("r1", "I read.", &found),
         ] {
             let session = loaded(app.path(), id);
