@@ -93,7 +93,7 @@ fn plan_in(text: &str) -> Option<PlanPart> {
         let line = text[..at(title)].rfind('\n').map_or(0, |end| end + 1);
         (line, title.to_owned(), next, true)
     });
-    let prose = outside_fences(text, fence_line).into_iter();
+    let prose = outside_fences(text).into_iter();
     let lines = prose.flat_map(|part| part.split_inclusive('\n'));
     let own = lines.filter_map(|line| {
         let (title, has_sections) = own_title(line)?;
@@ -102,7 +102,7 @@ fn plan_in(text: &str) -> Option<PlanPart> {
     });
     let mut titles = labelled.into_iter().chain(own);
     titles.find_map(|(start, title, next, has_sections)| {
-        let body = without_words_before(text, next, fence_line);
+        let body = without_words_before(text, next);
         has_steps(&body, has_sections).then_some(PlanPart { start, title, body })
     })
 }
@@ -187,7 +187,7 @@ fn has_steps(body: &str, has_sections: bool) -> bool {
             .filter(|_| rest.len() < line.len());
         rest.is_some_and(|rest| rest.starts_with(is_mark) && !trim(rest).is_empty())
     };
-    let prose = outside_fences(body, fence_line);
+    let prose = outside_fences(body);
     let lines = || prose.iter().flat_map(|part| part.lines());
     (has_sections && lines().any(is_section)) || lines().filter(|line| is_step(line)).count() > 1
 }
@@ -196,37 +196,36 @@ fn has_steps(body: &str, has_sections: bool) -> bool {
 /// doesn't stand in the answer.
 pub(crate) fn words_before(item: &Item, final_text: &str) -> Option<String> {
     let whole = |text: &str, markdown: &str| text.strip_suffix(trim(markdown)).map(str::len);
-    let (text, start, opener): (&str, usize, Opener) = match item {
+    let words = match item {
         Item::Plan { markdown, .. } => {
             let text = unfenced(final_text);
             let made = plan_in(text).filter(|plan| plan.body == *markdown);
             // One the agent handed over may stand in its answer too.
             let start = made.map(|plan| plan.start);
-            (text, start.or_else(|| whole(text, markdown))?, fence_line)
+            words_ahead(text, start.or_else(|| whole(text, markdown))?)
         }
         Item::Report { markdown, .. } => {
-            let text = unwrapped(final_text);
-            let start = report_start(text);
-            let is_it = without_words_before(text, &text[start..], opening_fence) == *markdown;
+            let answer = Answer::of(unwrapped(final_text));
+            let start = answer.report_start();
+            let words = (answer.report_from(start) == *markdown).then(|| answer.words_up_to(start));
             // One that v0.18.1 made can begin in a code block, and lacks the fence that the
             // answer ended in. It knew no fence of `~`.
             let older = |text| {
                 let start = whole(text, markdown);
-                let start = start.or_else(|| whole(trim(text.strip_suffix("```")?), markdown));
-                start.map(|start| (text, start))
+                let start = start.or_else(|| whole(trim(text.strip_suffix("```")?), markdown))?;
+                Some(Answer::of(text).words_up_to(start))
             };
-            let found = is_it.then_some((text, start)).or_else(|| older(text));
-            let (text, start) = found.or_else(|| older(trim(final_text)))?;
-            (text, start, opening_fence)
+            let words = words.or_else(|| older(answer.text));
+            words.or_else(|| older(trim(final_text)))?
         }
         _ => return None,
     };
-    Some(trim(&words_ahead(text, start, opener)).to_owned())
+    Some(trim(&words).to_owned())
 }
 
 /// `text` up to `place`, without the fence of the block that `place` stands in. The block's own
 /// words stay: `without_words_before` takes them off the other side, and the block's end with them.
-fn words_ahead(text: &str, place: usize, opener: Opener) -> String {
+fn words_ahead(text: &str, place: usize) -> String {
     let mut at = 0;
     while at < place {
         let line_at = at;
@@ -235,7 +234,7 @@ fn words_ahead(text: &str, place: usize, opener: Opener) -> String {
         if at > place {
             break;
         }
-        let Some(fence) = opener(&text[line_at..at]) else {
+        let Some(fence) = fence_line(&text[line_at..at]) else {
             continue;
         };
         match closing_fence(&text[at..], fence) {
@@ -253,33 +252,6 @@ fn fence_line(line: &str) -> Option<(char, usize, &str)> {
     let info = line.trim_start_matches(mark);
     let length = line.len() - info.len();
     (length >= 3 && !info.contains('`')).then_some((mark, length, info))
-}
-
-/// How the fence of a block is read on the line it begins on: a plan by `fence_line`, whose steps
-/// stay lines of its text, and a report by `opening_fence`.
-type Opener = fn(&str) -> Option<(char, usize, &str)>;
-
-/// The fence on `line`, which can be a list item's own. That one opens a block, and closes none.
-fn opening_fence(line: &str) -> Option<(char, usize, &str)> {
-    // A lone CR would hide words in those of the fence.
-    fence_line(after_list_marks(trim(line))).filter(|(_, _, info)| !info.contains(is_break))
-}
-
-/// Without the marks of the list items that begin on this line (`- `, `2. `).
-fn after_list_marks(line: &str) -> &str {
-    let mut line = line;
-    loop {
-        let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
-        let rest = if number.len() < line.len() {
-            number.strip_prefix(['.', ')'])
-        } else {
-            line.strip_prefix(['-', '*', '+'])
-        };
-        match rest.filter(|rest| rest.starts_with(is_space)) {
-            Some(rest) => line = rest.trim_start_matches(is_space),
-            None => return line,
-        }
-    }
 }
 
 /// Whether the words after a fence say that its block holds Markdown.
@@ -360,27 +332,15 @@ fn unfenced(text: &str) -> &str {
     }
 }
 
-/// `unfenced`, for a report: an answer that is one block of a named language is code. In one that
-/// names none, whatever it holds, a model far sooner put its own words than a lone script.
-fn unwrapped(text: &str) -> &str {
-    let text = trim(text);
-    let fence = text.lines().next().and_then(opening_fence);
-    if fence.is_some_and(|(_, _, info)| may_wrap(info)) {
-        unfenced(text)
-    } else {
-        text
-    }
-}
-
 /// `kept`, the end of `text`, once the words before it are dropped. A fence they opened goes
 /// with them, so the one that closes it goes too, wherever it stands.
-fn without_words_before(text: &str, kept: &str, opener: Opener) -> String {
+fn without_words_before(text: &str, kept: &str) -> String {
     let from = text.len() - kept.len();
     let mut at = 0;
     while at < from {
         let line = text[at..].split_inclusive('\n').next().unwrap_or_default();
         at += line.len();
-        let Some(fence) = opener(line) else {
+        let Some(fence) = fence_line(line) else {
             continue;
         };
         let Some(close) = closing_fence(&text[at..], fence) else {
@@ -397,18 +357,13 @@ fn without_words_before(text: &str, kept: &str, opener: Opener) -> String {
 
 /// The stretches of `text` outside fenced code blocks, as Markdown reads them: a block ends at
 /// a bare fence of its own kind, at least as long, and one that never closes hides the rest.
-fn outside_fences(text: &str, opener: Opener) -> Vec<&str> {
+fn outside_fences(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut open: Option<(char, usize)> = None;
     let (mut start, mut at) = (0, 0);
     for line in text.split_inclusive('\n') {
         let next = at + line.len();
-        let fence = if open.is_some() {
-            fence_line(line)
-        } else {
-            opener(line)
-        };
-        if let Some((mark, length, info)) = fence {
+        if let Some((mark, length, info)) = fence_line(line) {
             match open {
                 Some((opened, least)) => {
                     if mark == opened && length >= least && info.is_empty() {
@@ -430,59 +385,367 @@ fn outside_fences(text: &str, opener: Opener) -> Vec<&str> {
     parts
 }
 
-/// Whether the words after a fence name no language of code.
-fn may_wrap(info: &str) -> bool {
-    is_markdown(info) || matches!(trim(info), "" | "text")
-}
+// ----------------------------------------------------------------- the blocks of a report
 
-/// Whether a block holds a report rather than code: it says Markdown, or it names no language,
-/// opens with a heading and has a section. One heading alone can be a comment.
-fn holds_report(info: &str, body: &str) -> bool {
-    if is_markdown(info) || !may_wrap(info) {
-        return is_markdown(info);
-    }
-    let parts = outside_fences(body, opening_fence).into_iter();
-    let mut lines = parts
-        .flat_map(|part| part.split(is_break))
-        .filter(|line| !trim(line).is_empty());
-    lines.next().is_some_and(is_heading) && lines.any(is_section)
-}
+// Plans keep the readers above. In a report a fence may also stand on a list item's line and end
+// at each break that a heading may end at, and it can stand in a block inside another.
 
-/// The stretches of `text` an agent wrote as text: outside code blocks, and inside one that
-/// some models put around a report. Blocks end where `closing_fence` says.
-fn prose(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    // Where the line stands that closes each such block around `at`, the innermost last.
-    let mut closes: Vec<usize> = Vec::new();
-    let (mut start, mut at) = (0, 0);
-    while let Some(line) = text[at..].split_inclusive('\n').next() {
-        let line_at = at;
-        at += line.len();
-        if closes.last() == Some(&line_at) {
-            closes.pop();
-        } else if let Some(fence) = opening_fence(line) {
-            let end = closes.last().copied().unwrap_or(text.len());
-            let close = closing_fence(&text[at..end], fence);
-            let body_end = close.as_ref().map_or(end, |close| at + close.start);
-            if holds_report(fence.2, &text[at..body_end]) {
-                closes.extend(close.map(|close| at + close.start));
-            } else {
-                at = close.map_or(end, |close| at + close.end);
-            }
+/// Without the marks of the list items that begin on this line (`- `, `2. `).
+fn after_list_marks(line: &str) -> &str {
+    let mut line = line;
+    loop {
+        let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = if number.len() < line.len() {
+            number.strip_prefix(['.', ')'])
         } else {
-            continue;
+            line.strip_prefix(['-', '*', '+'])
+        };
+        match rest.filter(|rest| rest.starts_with(is_space)) {
+            Some(rest) => line = rest.trim_start_matches(is_space),
+            None => return line,
         }
-        parts.push(&text[start..line_at]);
-        start = at;
     }
-    parts.push(&text[start..]);
-    parts
 }
+
+/// What ends a line in JavaScript, which read these answers in v0.18.1.
+fn is_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Where each line of `text` stands, with the break that ends it.
+fn lines_of(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let (start, rest) = (at, &text[at..]);
+        let line = rest.split(is_break).next().unwrap_or_default();
+        let after = &rest[line.len()..];
+        let is_pair = after.starts_with("\r\n");
+        at += line.len() + after.chars().next().map_or(0, char::len_utf8) + usize::from(is_pair);
+        (at > start).then_some(start..at)
+    })
+}
+
+/// A fence in an answer that holds a report.
+struct Fence<'a> {
+    line: Range<usize>,
+    mark: char,
+    length: usize,
+    /// The words after it.
+    info: &'a str,
+    is_markdown: bool,
+    /// It stands on a list item's own line, where it opens a block and closes none.
+    is_listed: bool,
+}
+
+impl Fence<'_> {
+    /// A shorter one, or one of the other mark, is text in the block of `opener`.
+    fn counts_in(&self, opener: &Fence) -> bool {
+        self.mark == opener.mark && self.length >= opener.length
+    }
+
+    fn closes(&self, opener: &Fence) -> bool {
+        self.counts_in(opener) && self.info.is_empty() && !self.is_listed
+    }
+
+    /// Whether the words after it name no language of code.
+    fn may_wrap(&self) -> bool {
+        let is = |name: &&str| self.info.eq_ignore_ascii_case(name);
+        self.is_markdown || ["", "text", "txt", "plaintext"].iter().any(is)
+    }
+}
+
+fn fence_on(text: &str, line: Range<usize>) -> Option<Fence<'_>> {
+    let words = trim(&text[line.clone()]);
+    let fence = after_list_marks(words);
+    let mark = fence.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = fence.trim_start_matches(mark);
+    let length = fence.len() - info.len();
+    // Backticks with another one after them are code within a line.
+    let is_fence = length >= 3 && (mark == '~' || !info.contains('`'));
+    is_fence.then_some(Fence {
+        line,
+        mark,
+        length,
+        info: trim(info),
+        is_markdown: is_markdown(info),
+        is_listed: fence.len() < words.len(),
+    })
+}
+
+/// How the block that a fence opens would be read.
+#[derive(Clone, Copy)]
+struct Reading {
+    /// The fence that closes it, after those that the blocks inside take.
+    close: Option<usize>,
+    is_code: bool,
+}
+
+/// What the lines of a block that names no language make of it, as far as they are read.
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    Nothing,
+    Heading,
+    Report,
+    Code,
+}
+
+impl Found {
+    /// A heading and a section make a report. One heading alone can be a comment.
+    fn and(self, line: &str) -> Self {
+        match self {
+            _ if trim(line).is_empty() => self,
+            Self::Nothing if is_heading(line) => Self::Heading,
+            Self::Nothing => Self::Code,
+            Self::Heading if is_section(line) => Self::Report,
+            found => found,
+        }
+    }
+}
+
+struct Fences<'a> {
+    text: &'a str,
+    list: Vec<Fence<'a>>,
+    /// For each fence, what the lines up to the next one make of a block that begins with them,
+    /// and of one that has a heading ahead of them.
+    words: Vec<[Found; 2]>,
+}
+
+impl<'a> Fences<'a> {
+    /// An answer with more fences is read as Markdown alone reads it, no block inside another: the
+    /// time of the other reading grows much faster than the answer.
+    const MOST: usize = 300;
+
+    fn of(text: &'a str) -> Self {
+        let fences = lines_of(text).filter_map(|line| fence_on(text, line));
+        let list: Vec<_> = fences.collect();
+        let ends = list.iter().skip(1).map(|fence| fence.line.start);
+        let parts = list.iter().zip(ends.chain([text.len()]));
+        let words = parts.map(|(fence, end)| {
+            let part = &text[fence.line.end..end];
+            let add = |found: Found, line: Range<usize>| found.and(&part[line]);
+            [Found::Nothing, Found::Heading].map(|found| lines_of(part).fold(found, add))
+        });
+        Self {
+            text,
+            words: words.collect(),
+            list,
+        }
+    }
+
+    /// Where the line of the fence `at` begins, or the text ends.
+    fn start_of(&self, at: usize) -> usize {
+        let fence = self.list.get(at);
+        fence.map_or(self.text.len(), |fence| fence.line.start)
+    }
+
+    /// How the block of each fence in `range` reads, as if the answer held no fence outside it. A
+    /// fence has the same place here as in `list`: what stands before the range is filled up.
+    fn read(&self, range: Range<usize>) -> Vec<Reading> {
+        let (close, is_code) = (None, true);
+        let mut blocks = vec![Reading { close, is_code }; range.end];
+        if self.list.len() > Self::MOST {
+            return blocks;
+        }
+        // From the last one back, so that the blocks inside one are known before it.
+        for at in range.rev() {
+            let close = self.close_of_wrapper(at, &blocks);
+            let is_code = !self.holds_report(at, close.unwrap_or(blocks.len()));
+            let close = if is_code {
+                self.close_of(at, true, &blocks)
+            } else {
+                close
+            };
+            blocks[at] = Reading { close, is_code };
+        }
+        blocks
+    }
+
+    /// The fence that closes the block of the one `at`. One with words after it opens a block
+    /// inside, which takes the next bare one: deeper than Markdown reads it, but models wrap an
+    /// answer in a fence no longer than those of its own blocks. Code has no list items.
+    fn close_of(&self, at: usize, is_code: bool, blocks: &[Reading]) -> Option<usize> {
+        let opener = &self.list[at];
+        let mut next = at + 1;
+        while next < blocks.len() {
+            let fence = &self.list[next];
+            if fence.closes(opener) {
+                return Some(next);
+            }
+            let opens = fence.counts_in(opener) && !(is_code && fence.is_listed);
+            next = blocks[next].close.filter(|_| opens).unwrap_or(next) + 1;
+        }
+        None
+    }
+
+    /// `close_of`, for a block that may hold a report. The last fence can close one that says
+    /// Markdown when nothing stands after it and every block above it is closed. The bare fence
+    /// that closes the wrapper by depth then opens a block in it instead. Before an empty line it
+    /// doesn't, since code begins right below its fence: that wrapper is a short quote.
+    fn close_of_wrapper(&self, at: usize, blocks: &[Reading]) -> Option<usize> {
+        let close = self.close_of(at, false, blocks)?;
+        let (opener, last) = (&self.list[at], blocks.len() - 1);
+        let is_quote = self.text[self.list[close].line.end..].starts_with(is_break);
+        let may_close = opener.is_markdown && !is_quote && self.list[last].closes(opener);
+        let mut next = at + 1;
+        while may_close && next < last {
+            next = blocks[next].close.unwrap_or(last) + 1;
+        }
+        let is_last = may_close && next == last && self.words[last][0] == Found::Nothing;
+        Some(if is_last { last } else { close })
+    }
+
+    /// Where Markdown ends the block of the fence `at`.
+    fn first_bare(&self, at: usize, end: usize) -> Option<usize> {
+        (at + 1..end).find(|next| self.list[*next].closes(&self.list[at]))
+    }
+
+    /// Whether the block between two fences holds a report rather than code: it says Markdown, or
+    /// it names no language and its own lines make one. What stands in a block inside counts for
+    /// neither.
+    fn holds_report(&self, at: usize, end: usize) -> bool {
+        let opener = &self.list[at];
+        if opener.is_markdown || !opener.may_wrap() {
+            return opener.is_markdown;
+        }
+        let (mut found, mut last) = (Found::Nothing, at);
+        loop {
+            found = self.words[last][usize::from(found == Found::Heading)];
+            let is_open = matches!(found, Found::Nothing | Found::Heading);
+            // By these lines alone: an end as `read` finds it can stand after this block.
+            match self.first_bare(last + 1, end).filter(|_| is_open) {
+                Some(close) => last = close,
+                None => return found == Found::Report,
+            }
+        }
+    }
+}
+
+/// The blocks of the fences in `range`. What a wrapper holds is read on its own.
+fn add_blocks(fences: &Fences, range: Range<usize>, blocks: &mut Vec<Block>) {
+    let read = fences.read(range.clone());
+    let mut at = range.start;
+    while at < range.end {
+        let Reading { mut close, is_code } = read[at];
+        if is_code && close.is_none() {
+            // A fence in the code took its end.
+            close = fences.first_bare(at, range.end);
+        }
+        let rest = fences.start_of(range.end);
+        blocks.push(Block {
+            open: fences.list[at].line.clone(),
+            close: close.map_or(rest..rest, |close| fences.list[close].line.clone()),
+            is_code,
+        });
+        at = match close {
+            Some(close) => {
+                if !is_code {
+                    add_blocks(fences, at + 1..close, blocks);
+                }
+                close + 1
+            }
+            None if is_code => range.end,
+            None => at + 1,
+        };
+    }
+}
+
+/// A block of code, or one that some models put around a report.
+struct Block {
+    /// The lines of its fences. The second is empty where nothing closes the block, which then ends
+    /// with the one around it.
+    open: Range<usize>,
+    close: Range<usize>,
+    is_code: bool,
+}
+
+/// An answer that holds a report, with its blocks in the order they open. A fence in code opens none.
+struct Answer<'a> {
+    text: &'a str,
+    blocks: Vec<Block>,
+}
+
+impl<'a> Answer<'a> {
+    fn of(text: &'a str) -> Self {
+        let fences = Fences::of(text);
+        let mut blocks = Vec::new();
+        add_blocks(&fences, 0..fences.list.len(), &mut blocks);
+        Self { text, blocks }
+    }
+
+    /// The lines outside code.
+    fn prose(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let mut code = self.blocks.iter().filter(|block| block.is_code).peekable();
+        lines_of(self.text).filter(move |line| {
+            while code
+                .next_if(|block| block.close.end <= line.start)
+                .is_some()
+            {}
+            code.peek()
+                .is_none_or(|block| line.start < block.open.start)
+        })
+    }
+
+    /// Where the first heading stands. A comment in a code block (`# install`) is none.
+    fn report_start(&self) -> usize {
+        let mut starts = self.prose().map(|line| line.start);
+        let start = starts.find(|at| is_heading(&self.text[*at..]));
+        start.unwrap_or(0)
+    }
+
+    /// The blocks that `place` stands in, the outermost first.
+    fn around(&self, place: usize) -> impl DoubleEndedIterator<Item = &Block> {
+        let holds = move |block: &&Block| block.open.start < place && place < block.close.start;
+        self.blocks.iter().filter(holds)
+    }
+
+    /// The text from `place` on, without the fences that close the blocks around it.
+    fn report_from(&self, place: usize) -> String {
+        let (mut text, mut at) = (String::new(), place);
+        for block in self.around(place).rev() {
+            text.push_str(&self.text[at..block.close.start]);
+            at = block.close.end;
+        }
+        trim(&(text + &self.text[at..])).to_owned()
+    }
+
+    /// The text up to `place`, without the fences that open the blocks around it. Their words stay.
+    fn words_up_to(&self, place: usize) -> String {
+        let (mut text, mut at) = (String::new(), 0);
+        for block in self.around(place) {
+            text.push_str(&self.text[at..block.open.start]);
+            at = block.open.end.min(place);
+        }
+        text + &self.text[at..place]
+    }
+}
+
+/// `unfenced`, for a report: an answer that is one block of a named language is code. In one that
+/// names none, whatever it holds, a model far sooner put its own words than a lone script.
+fn unwrapped(text: &str) -> &str {
+    let text = trim(text);
+    let fences = Fences::of(text);
+    let first = fences.list.first();
+    let Some(first) = first.filter(|first| first.line.start == 0 && !first.is_listed) else {
+        return text;
+    };
+    let blocks = fences.read(0..fences.list.len());
+    let close = fences.close_of_wrapper(0, &blocks);
+    match close.map(|close| &fences.list[close].line) {
+        _ if !first.may_wrap() => text,
+        Some(close) if close.end == text.len() => trim(&text[first.line.end..close.start]),
+        // Cut off, or a lone fence.
+        None if blocks[0].close.is_none() => trim(&text[first.line.end..]),
+        _ => text,
+    }
+}
+
+// ----------------------------------------------------------------- titles and bodies
 
 /// The words of a title as a reader sees them, without Markdown's marks and the quotes around
 /// all of it, at most 250 UTF-16 units.
 pub(super) fn title_of(text: &str) -> String {
-    let title = without_marks(unquoted(trim(text)));
+    // Marks are looked for again and again, so the time grows with the square of the length.
+    let title = without_marks(cut_utf16(unquoted(trim(text)), 5_000));
     cut_utf16(trim(unquoted(trim(&title))), 250).to_owned()
 }
 
@@ -584,7 +847,7 @@ fn parse_plan(text: &str) -> Option<(String, String)> {
     }
     let (title, body) = split_title(text).map_or_else(
         || ("", text.to_owned()),
-        |(title, body)| (title, without_words_before(text, body, fence_line)),
+        |(title, body)| (title, without_words_before(text, body)),
     );
     (!body.is_empty()).then(|| (title_of(title), body))
 }
@@ -643,41 +906,21 @@ fn title_line(line: &str) -> Option<&str> {
     Some(title.trim_start_matches(is_space))
 }
 
-/// What ends a line in JavaScript, which read these answers in v0.18.1.
-fn is_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-fn report_start(text: &str) -> usize {
-    let starts = prose(text).into_iter().flat_map(|part| {
-        let part_at = part.as_ptr() as usize - text.as_ptr() as usize;
-        let after_breaks = part
-            .char_indices()
-            .filter(|(_, c)| is_break(*c))
-            .map(|(at, c)| at + c.len_utf8());
-        let starts = std::iter::once(0).chain(after_breaks);
-        starts.map(move |at| part_at + at)
-    });
-    let mut starts = starts.filter(|at| is_heading(&text[*at..]));
-    starts.next().unwrap_or(0)
-}
-
-/// The report starts at its first heading: what comes before is the agent thinking aloud. A
-/// comment in a code block (`# install`) is no heading.
+/// The report starts at its first heading: what comes before is the agent thinking aloud.
 fn parse_report(text: &str) -> Option<(String, String)> {
-    let text = unwrapped(text);
-    let report = without_words_before(text, &text[report_start(text)..], opening_fence);
+    let answer = Answer::of(unwrapped(text));
+    let start = answer.report_start();
+    let report = answer.report_from(start);
     if report.is_empty() {
         return None;
     }
-    let mut lines = prose(&report)
-        .into_iter()
-        .flat_map(|part| part.split(is_break));
-    let has_words = |line: &&str| !trim(line).is_empty() && opening_fence(line).is_none();
-    let line = lines
-        .find(|line| is_heading(line))
-        .or_else(|| report.split(is_break).find(has_words))
-        .unwrap_or_default();
+    let mut own = answer.prose().map(|line| &answer.text[line]);
+    let heading = own.find(|line| is_heading(line));
+    let has_words = |line: &Range<usize>| {
+        !trim(&report[line.clone()]).is_empty() && fence_on(&report, line.clone()).is_none()
+    };
+    let words = || lines_of(&report).find(has_words).map(|line| &report[line]);
+    let line = heading.or_else(words).unwrap_or_default();
     let title = title_of(line.trim_start_matches('#').trim_start_matches(is_space));
     let title = if title.is_empty() {
         "Research".to_owned()
@@ -761,7 +1004,7 @@ fn missing_paths(body: &str, tracked: &[&str], roots: &[String]) -> Vec<String> 
         .iter()
         .flat_map(|file| file.match_indices('/').map(|(at, _)| &file[..at]))
         .collect();
-    let prose = outside_fences(body, fence_line);
+    let prose = outside_fences(body);
     let proposed: HashSet<Cow<str>> = prose
         .iter()
         .flat_map(|part| part.split('\n'))
@@ -1271,9 +1514,20 @@ mod tests {
             // A list's mark opens a block, and closes none.
             "```diff\n-   ```\n+   ~~~\n```",
             "-```sh",
+            "```a`b",
+            "``",
+            "````\n```\n# a\n````",
+            "```diff\n- ```\n```\nOr:\n```\nls\n```",
+            "```md\n- ```sh\n  ls\n  ```\n```",
+            "~~~sh title=`a`\n# install\n~~~",
+            "~~~md\n~~~text\nls\n- ~~~sh\n~~~\n~~~",
+            // A block inside code, whole and half.
+            "```py\n```sh\n# a\n```\n# b\n```",
+            "```py\n```sh\n# a\n```",
             // Two headings of a script, and a block that only ends like a report.
             "```sh\n# a\n## b\n```",
             "```\nls\n# a\n## b\n```",
+            "```\n## a\n```",
             "```\n# a\n### b\n~~~\n## c\n~~~\n```",
             "```text\n# a\n- ~~~\n## b\n  ~~~\n```",
             "```text\n# a\n~~~\n- ~~~\n## b\n~~~\n```",
@@ -1313,13 +1567,29 @@ mod tests {
                 "# r",
             ),
             ("a\n# r\rx".to_owned(), "a".to_owned(), "# r\rx"),
+            // Each break that ends a heading's line ends a fence's too.
             (
-                "```md\ra\n# r\n```".to_owned(),
-                "```md\ra".to_owned(),
-                "# r\n```",
+                "Here:\r```md\ra\r# r\r```".to_owned(),
+                "Here:\ra".to_owned(),
+                "# r",
             ),
             (
-                format!("Here:\n```\n{parts}\n```"),
+                "Here:\r\n```md\r\n# r\r\n```\r\nBye.".to_owned(),
+                "Here:".to_owned(),
+                "# r\r\nBye.",
+            ),
+            (
+                "Here:\r\n~~~sh\r\n# a\r\n~~~\r\n# r".to_owned(),
+                "Here:\r\n~~~sh\r\n# a\r\n~~~".to_owned(),
+                "# r",
+            ),
+            (
+                "~~~sh\u{2028}# a\u{2028}~~~\u{2029}# r".to_owned(),
+                "~~~sh\u{2028}# a\u{2028}~~~".to_owned(),
+                "# r",
+            ),
+            (
+                format!("Here:\n```TXT\n{parts}\n```"),
                 "Here:".to_owned(),
                 parts,
             ),
@@ -1330,7 +1600,7 @@ mod tests {
                 "# r\nx",
             ),
             (
-                "Here:\n```text\n# r\r## s\n```".to_owned(),
+                "Here:\n``` text\n# r\r## s\n```".to_owned(),
                 "Here:".to_owned(),
                 "# r\r## s",
             ),
@@ -1339,11 +1609,134 @@ mod tests {
                 "Here:".to_owned(),
                 "# r\n- ```\n  a\n  ```\n## s",
             ),
-            // The heading stands on the line of what looks like a fence.
             (
-                "Here:\n~~~a b\r# r\nx".to_owned(),
-                "Here:\n~~~a b".to_owned(),
+                "Here:\n```md\n# r\n- ```sh\n  ls\n  ```\nEnd\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n- ```sh\n  ls\n  ```\nEnd",
+            ),
+            (
+                "Here:\n~~~\n\n# r\n## s\n```\nls\n```\nx\n~~~".to_owned(),
+                "Here:".to_owned(),
+                "# r\n## s\n```\nls\n```\nx",
+            ),
+            // A quote of Markdown ahead of a report whose last line ends a block.
+            (
+                "The README says:\n\n```md\nUse it.\n```\n\n# r\n\n## s\n\n```\nls\n```".to_owned(),
+                "The README says:\n\n```md\nUse it.\n```".to_owned(),
+                "# r\n\n## s\n\n```\nls\n```",
+            ),
+            (
+                "The README says:\n\n```md\nUse it.\n```\n\nIt prints:\n\n```\nok\n```\n\n# r\n\n```\nls\n```".to_owned(),
+                "The README says:\n\n```md\nUse it.\n```\n\nIt prints:\n\n```\nok\n```".to_owned(),
+                "# r\n\n```\nls\n```",
+            ),
+            // Only as its last line does a fence close a wrapper that holds bare blocks.
+            (
+                "Here:\n```md\n# r\n```\nls\n```\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```\nls\n```",
+            ),
+            (
+                "Here:\n```md\n# r\n```\nA\n```sh\nls\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\nA\n```sh\nls\n```",
+            ),
+            (
+                "Here:\n```md\n# r\n```\nx\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\n```",
+            ),
+            (
+                "Here:\n```md\n# r\n```\n```\nls\n```\nBye.".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```\nls\n```\nBye.",
+            ),
+            (
+                "Here:\n```md\n# r\n```\nx\n```\n~~~".to_owned(),
+                "Here:".to_owned(),
+                "# r\nx\n```\n~~~",
+            ),
+            (
+                "Here:\n```md\n# r\n~~~".to_owned(),
+                "Here:".to_owned(),
+                "# r\n~~~",
+            ),
+            (
+                "```\n# r\n## s\n```\n```\nls\n```".to_owned(),
+                "".to_owned(),
+                "# r\n## s\n```\nls\n```",
+            ),
+            (
+                "Here:\n```md\n# r\n```sh\n- ```sh\n```\n```".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```sh\n- ```sh\n```",
+            ),
+            (
+                "Here:\n````md\n# r\n```\nls\n```\n````\nBye.".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```\nls\n```\nBye.",
+            ),
+            // Nothing closes the wrapper, and the code in it is code.
+            (
+                "Here:\n```md\n~~~sh\n# a\n~~~\n# r\nx".to_owned(),
+                "Here:\n~~~sh\n# a\n~~~".to_owned(),
                 "# r\nx",
+            ),
+            (
+                "Here:\n```md\n# r\n```sh\nls\n```\nx".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```sh\nls\n```\nx",
+            ),
+            (
+                "Here:\n```\n# r\n~~~\nls\n~~~\n## s\nx".to_owned(),
+                "Here:".to_owned(),
+                "# r\n~~~\nls\n~~~\n## s\nx",
+            ),
+            // Code has no list items, without a language as well.
+            (
+                "I ran:\n```\n- ```sh\n+ ```bash\n```\n# r\n```\nls\n```".to_owned(),
+                "I ran:\n```\n- ```sh\n+ ```bash\n```".to_owned(),
+                "# r\n```\nls\n```",
+            ),
+            (
+                "```\n- ```sh\n+ ```bash\n```\n# r".to_owned(),
+                "```\n- ```sh\n+ ```bash\n```".to_owned(),
+                "# r",
+            ),
+            // More open than can close: the code ends at the first bare fence.
+            (
+                "I ran:\n~~~sh\n~~~sh\n~~~sh\n~~~sh\n~~~\n# r\n~~~\n# s".to_owned(),
+                "I ran:\n~~~sh\n~~~sh\n~~~sh\n~~~sh\n~~~".to_owned(),
+                "# r\n~~~\n# s",
+            ),
+            // What follows a block changes nothing in it.
+            (
+                "I ran:\n```\n# a\n~~~sh\nls\n```\nx\n~~~\n## b\n~~~\n# r".to_owned(),
+                "I ran:\n```\n# a\n~~~sh\nls\n```\nx\n~~~\n## b\n~~~".to_owned(),
+                "# r",
+            ),
+            (
+                "Here:\n```text\n# r\n~~~sh\n~~~py\n~~~\n## s\n```\n# t\n~~~\nls\n~~~".to_owned(),
+                "Here:".to_owned(),
+                "# r\n~~~sh\n~~~py\n~~~\n## s\n# t\n~~~\nls\n~~~",
+            ),
+            (
+                "Here:\n```md\n~~~py\n~~~sh\n~~~\n# a\n~~~~sh\n~~~\n```\n# r\n~~~~\nx\n~~~~"
+                    .to_owned(),
+                "Here:\n```md\n~~~py\n~~~sh\n~~~\n# a\n~~~~sh\n~~~\n```".to_owned(),
+                "# r\n~~~~\nx\n~~~~",
+            ),
+            // A block that began inside another ends with it.
+            (
+                "Here:\n~~~md\n```md\n# r\n~~~\n```\nx".to_owned(),
+                "Here:".to_owned(),
+                "# r\n```\nx",
+            ),
+            // Two wrappers, each with its two fences.
+            (
+                "Here:\n~~~~md\nIntro.\n```md\n# r\nx\n```\n~~~~\nBye.".to_owned(),
+                "Here:\nIntro.".to_owned(),
+                "# r\nx\nBye.",
             ),
             (
                 format!("Here:\n```text\n{parts}\n```\nBye."),
@@ -1369,7 +1762,7 @@ mod tests {
     }
 
     #[test]
-    fn no_line_of_an_answer_is_lost_or_told_twice_by_its_report() {
+    fn no_words_of_an_answer_are_lost_or_told_twice_by_its_report() {
         let fences = ["```", "```sh", "```md", "- ```", "~~~"];
         let lines = [&["# r", "## s", "a"], &fences[..]].concat();
         let told = |text: &str| -> Vec<String> {
@@ -1392,8 +1785,38 @@ mod tests {
         }
     }
 
+    /// The time grows with the answer's length, whatever its fences are.
+    #[test]
+    fn an_answer_of_many_blocks_is_read_in_time() {
+        let start = std::time::Instant::now();
+        for (open, close) in [
+            ("```md\nx\n```\n", ""),
+            ("```sh\nx\n```\n", ""),
+            ("```md\n", ""),
+            ("```md\n~~~\n", ""),
+            ("```text\n# a\n## b\n", "```\n"),
+        ] {
+            let text = format!("Look.\n{}{}", open.repeat(20_000), close.repeat(20_000));
+            assert!(parse_report(&text).is_some());
+        }
+        let code = "```sh\n# a\n```\n".repeat(20_000);
+        assert_eq!(parse_report(&format!("{code}# r")), pair("r", "# r"));
+        assert!(parse_report(&format!("# {}", "[".repeat(1_000_000))).is_some());
+        // As many blocks in a block as are read with care, and a long line between them.
+        let (open, half) = ("```md\n".repeat(99), "~~~text\n# a\n".repeat(99));
+        let close = "```\nx\n".repeat(99);
+        let text = format!("{open}{half}~~~\n{}\n{close}# r", "x".repeat(1_000_000));
+        assert_eq!(parse_report(&text).unwrap().0, "r");
+        assert!(start.elapsed().as_secs() < 15);
+    }
+
     #[test]
     fn a_report_that_opens_with_a_code_block_is_named_by_its_first_words() {
+        // Cut off, and the same with a block inside.
+        assert_eq!(parse_report("~~~md\na\nb"), pair("a", "a\nb"));
+        for report in ["a\nb", "# a\n```sh\nb\n```\nc"] {
+            assert_eq!(parse_report(&format!("```\n{report}")), pair("a", report));
+        }
         for (text, title) in [
             (
                 "```\nfix: retry the upload\n\nBody.\n```\n\nWhy.",
@@ -1401,6 +1824,7 @@ mod tests {
             ),
             ("~~~ts\n\nconst a = 1;\n~~~\nWhy.", "const a = 1;"),
             ("```\n```\nWhy.", "Why."),
+            ("1. ```\n   a\n   ```", "a"),
             ("```\n```\n\n```sh\n```", "Research"),
         ] {
             assert_eq!(parse_report(text), pair(title, text), "{text:?}");
@@ -1480,6 +1904,18 @@ mod tests {
                 "Look.\n```diff\n- ```a b\n# c\n```",
                 "# c",
                 Some("Look.\n- ```a b"),
+            ),
+            (
+                "Look.\n```sh\n~~~md\n# c\nls",
+                "# c\nls",
+                Some("Look.\n~~~md"),
+            ),
+            // It took only letters for a language.
+            ("```c++\nint x;\n```", "++\nint x;", Some("")),
+            (
+                "Look.\n```md\nA\n```sh\n# c\nls\n```\n```",
+                "# c\nls\n```",
+                Some("Look.\nA"),
             ),
             // No report of its own, but any end of an answer may be asked for: one that begins
             // inside the line of a fence, which opens a block or closes it.
