@@ -1073,6 +1073,10 @@ describe("a press on Push", () => {
     await wait();
     expect(callsOf("sessionCommits").length).toBeGreaterThan(asked);
     expect(useAgentDialogs.getState().isSubmitting).toBe(true);
+    for (const held of [button(/Push$/), button("Cancel")])
+      expect(held).toHaveAccessibleDescription(
+        "Counting the session's commits.",
+      );
     expect(screen.queryByRole("alert")).toBeNull();
     await answerAsked();
     expect(await screen.findByRole("alert")).toHaveTextContent(MORE);

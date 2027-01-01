@@ -452,7 +452,12 @@ function PushForm({
               error={failure.text}
               hold={hold}
               onHeldPress={() => void press()}
-              running={isSubmitting ? busyText(busy ?? "push") : null}
+              // A press that stopped has no mark any more while it counts again.
+              running={
+                isSubmitting
+                  ? ((busy && busyText(busy)) ?? COUNTING_COMMITS)
+                  : null
+              }
               onCancel={guard.requestClose}
               submitRef={submitRef}
             />

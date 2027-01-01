@@ -2002,10 +2002,16 @@ mod tests {
                 let refuses = cfg!(windows) && format == "files" && is_taken;
                 let expected = refuses.then_some(InTheWay::NoFile);
                 assert_eq!(found, expected, "{format} {name}");
+                // Not on git's own list, so Windows decides: a device in every folder on
+                // Windows 10, a file from Windows 11 on.
+                let is_file = *name == "com\u{b9}"
+                    && std::path::absolute(format!("C:/{name}"))
+                        .is_ok_and(|path| !path.to_string_lossy().starts_with(r"\\.\"));
+                let git_refuses = refuses && !is_file;
                 let rename = ["branch", "-m", "--", OWN, name];
                 let out = run_git_raw(Some(&repo), &rename, TEST_GIT_HANG_GUARD).await;
-                assert_eq!(out.unwrap().code != 0, refuses, "{format} {name}");
-                if !refuses {
+                assert_eq!(out.unwrap().code != 0, git_refuses, "{format} {name}");
+                if !git_refuses {
                     run(&repo, &["branch", "-m", "--", name, OWN]).await;
                 }
             }

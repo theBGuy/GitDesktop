@@ -36,7 +36,9 @@ pub(crate) fn cant_be_saved(name: &str) -> bool {
 }
 
 /// Whether git can't keep a branch of this name in files, of those `git check-ref-format` takes: it has
-/// one per branch, and a part before a `/` is a folder (measured, git 2.51.1).
+/// one per branch, and a part before a `/` is a folder (measured, git 2.51.1). `com¹` and its like
+/// count on every Windows, though from Windows 11 on git can make them (measured, git 2.56.1): a
+/// Windows 10 that shares the repository can't.
 pub(crate) fn cant_be_a_branch(name: &str) -> bool {
     cfg!(windows) && (is_odd(name) || name.contains(['"', '<', '>', '|']))
 }
