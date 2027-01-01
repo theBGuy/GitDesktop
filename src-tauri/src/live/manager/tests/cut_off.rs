@@ -59,7 +59,7 @@ enum Killed {
     Unlocked,
     /// Later in that: the entry goes before the folder, which has lost a file already.
     WithoutEntry,
-    /// After that.
+    /// After that: the entry and the folder are gone.
     TakenBack,
     /// The build had run out of time, and the app died while it took that back, the folder
     /// first. The entry is still locked, so no prune takes it.
@@ -83,7 +83,7 @@ async fn slow_to_build() -> (Rig, PathBuf) {
 /// `worktree add` then deletes all it built. Windows has no such stop, so the order stays
 /// open there.
 #[cfg(unix)]
-fn stop_git(pid_file: &str) {
+fn stop_git(pid_file: &Path) {
     let pid = std::fs::read_to_string(pid_file).unwrap();
     let pid = pid.trim().parse().unwrap();
     // SAFETY: these calls take plain integers and touch no memory of ours.
@@ -123,13 +123,18 @@ async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspa
     let folder = folder_of(rig, &id).await;
     rig.manager.keep(&id, false, None).await.unwrap();
     let there = &there.with_extension(&id);
-    let spelled = there.to_string_lossy().replace('\\', "/");
-    let smudge = format!("echo $$ > '{spelled}.pid'; touch '{spelled}'; sleep 600");
+    let pid_file = there.with_extension(format!("{id}.pid"));
+    let [pid, mark] = [&pid_file, there].map(|path| {
+        let path = path.to_string_lossy();
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+        format!("'{}'", path.replace('\'', r"'\''"))
+    });
+    let smudge = format!("echo $$ > {pid}; touch {mark}; sleep 600");
     git(&rig.repo, &["config", "filter.slow.smudge", &smudge]).await;
     let (manager, one) = (rig.manager.clone(), id.clone());
     let build = begun(there, async move { manager.resume(&one).await }).await;
     #[cfg(unix)]
-    stop_git(&format!("{spelled}.pid"));
+    stop_git(&pid_file);
     ended(build).await;
     git(&rig.repo, &["config", "--unset", "filter.slow.smudge"]).await;
     rig.manager.handle(&id).await.unwrap().shutdown().await;
