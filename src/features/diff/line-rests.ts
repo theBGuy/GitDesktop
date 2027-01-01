@@ -19,32 +19,40 @@ function withRests(
   raw: string,
   cutLines: readonly CutLine[],
 ): { text: string; rests: Range[] } | null {
+  const wanted = cutLines.filter(({ rest }) => rest !== "").length;
+  if (wanted === 0) return null;
   const shortest = Math.min(...cutLines.map(({ kept }) => kept.length));
   const rests: Range[] = [];
+  let text = "";
+  let copied = 0;
   let next = 0;
-  let at = 0;
-  const text = raw
-    .split("\n")
-    .map((line) => {
-      let whole = line;
+  // By its line breaks, never split: a hunk deep in a file has a blank line here
+  // for each line before it.
+  for (let start = 0; start <= raw.length; ) {
+    const lf = raw.indexOf("\n", start);
+    const end = lf === -1 ? raw.length : lf;
+    if (end - start >= shortest) {
+      const line = raw.slice(start, end);
       // In order, past any that the library doesn't draw as code.
-      const match =
-        line.length < shortest
-          ? -1
-          : cutLines.findIndex(({ kept }, i) => i >= next && kept === line);
+      const match = cutLines.findIndex(
+        ({ kept }, i) => i >= next && kept === line,
+      );
       if (match !== -1) {
         next = match + 1;
         const { rest } = cutLines[match];
-        whole = line + rest;
-        if (rest !== "")
-          rests.push({ at: at + line.length, length: rest.length });
+        if (rest !== "") {
+          text += raw.slice(copied, end);
+          copied = end;
+          rests.push({ at: text.length, length: rest.length });
+          text += rest;
+        }
       }
-      at += whole.length + 1;
-      return whole;
-    })
-    .join("\n");
-  const wanted = cutLines.filter(({ rest }) => rest !== "").length;
-  return wanted > 0 && rests.length === wanted ? { text, rests } : null;
+    }
+    start = end + 1;
+  }
+  return rests.length === wanted
+    ? { text: text + raw.slice(copied), rests }
+    : null;
 }
 
 /** `ast` without the text in `ranges`, which are in ascending order, nor the
@@ -106,20 +114,21 @@ export function withLineRests(
   cutLines: readonly CutLine[],
 ): DiffFileHighlighter {
   if (!cutLines.some(({ rest }) => rest !== "")) return inner;
-  // Old and new can keep the same start of a line and differ in its rest.
+  // Old and new can keep the same start of a line and differ in its rest. Where
+  // that leaves two equal texts, nothing tells which side is asked for, so both
+  // are colored as drawn unless their rests agree.
   const sideOf = (raw: string, marker: string) =>
     withRests(
       raw,
       cutLines.filter((line) => line.marker === marker || line.marker === " "),
     );
   const getAST: DiffFileHighlighter["getAST"] = (raw, ...args) => {
-    const whole =
-      raw === file._oldFileContent
-        ? sideOf(raw, "-")
-        : raw === file._newFileContent
-          ? sideOf(raw, "+")
-          : null;
-    if (whole !== null) {
+    const isOld = raw === file._oldFileContent;
+    const isNew = raw === file._newFileContent;
+    const whole = isOld ? sideOf(raw, "-") : isNew ? sideOf(raw, "+") : null;
+    const isOneText =
+      !isOld || !isNew || sideOf(raw, "+")?.text === whole?.text;
+    if (whole !== null && isOneText) {
       const ast = inner.getAST(whole.text, ...args);
       const trimmed = ast && takeOut(ast, whole.rests);
       if (trimmed?.text === raw) return trimmed.ast;

@@ -107,6 +107,7 @@ import {
   longestLineLength,
   NO_CUT_LINES,
   realLineCount,
+  restsLength,
   restsText,
   shortenLongLines,
 } from "./cap-diff";
@@ -848,7 +849,7 @@ export function createDiffFile(
     const withRests =
       !!lang &&
       cutLines.some(({ rest }) => rest !== "") &&
-      !overBudget(text.length + rests.length);
+      !overBudget(text.length + restsLength(cutLines));
     const hunkText = withBlankContextSpaces(text);
     const data = {
       oldFile: {

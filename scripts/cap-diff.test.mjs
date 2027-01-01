@@ -15,6 +15,7 @@ import {
   hasLineLongerThan,
   highlightCostLength,
   realLineCount,
+  restsLength,
   restsText,
   STAGING_DIFF_LINE_CAP,
   shortenLine,
@@ -271,6 +272,8 @@ test("a cut line keeps its marker, its drawn text and its rest", () => {
   });
   const rest = long.slice(cap - 1);
   assert.ok(restsText(cutLines) === `${rest}\n${rest}x\n${rest}y`);
+  assert.equal(restsLength(cutLines), 3 * rest.length + 2);
+  assert.equal(restsLength([]), 0);
 });
 
 /** The rest of a line that goes on with `tail` past the cut. */

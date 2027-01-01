@@ -18,6 +18,10 @@ import {
 } from "@/features/diff/cap-diff";
 import { createDiffFile, GitDiffView } from "@/features/diff/DiffSurface";
 import { DiffViewer } from "@/features/diff/DiffViewer";
+import {
+  HIGHLIGHT_MAX_CHARS_HLJS,
+  HIGHLIGHT_MAX_CHARS_SHIKI,
+} from "@/features/diff/highlight-budget";
 import { handle } from "@/features/diff/highlight-worker";
 import type {
   HighlightWorkRequest,
@@ -186,6 +190,53 @@ describe("createDiffFile with a line the diff cut", () => {
     expect(shiki._getHighlighterName()).toBe("shiki");
     expect(colorsOf(shiki, "new", 143)[0]?.[0]).toContain("--gd-syn-comment");
   }, 20_000);
+
+  it.each([
+    ["x.js", HIGHLIGHT_MAX_CHARS_HLJS, "hljs-keyword", "hljs-comment"],
+    ["x.rs", HIGHLIGHT_MAX_CHARS_SHIKI, "--gd-syn-keyword", "--gd-syn-comment"],
+  ])(
+    "counts for %s what the engine reads, up to its budget of %i",
+    async (path, budget, keyword, comment) => {
+      await ensureBuiltinShikiLang("rust");
+      const ends = `/* ${"lorem, ".repeat(700)}*/`;
+      const atCap = `//${"x".repeat(DIFF_MAX_LINE_CHARS - 3)}`;
+      const PADS = 150;
+      // Without its rest, the last cut line leaves its comment open.
+      const sized = (name: string, chars: number) =>
+        patch(path, `// ${name} `, [
+          ends,
+          atCap,
+          ends,
+          ends,
+          "let after = 1;",
+          ...Array.from({ length: PADS }, (_, i) => {
+            const length = Math.floor((chars + i) / PADS);
+            return `//${"y".repeat(length)}`;
+          }),
+        ]);
+      const cost = (text: string) => {
+        const short = shortenLongLines(text, DIFF_MAX_LINE_CHARS);
+        expect(short.cutLines.map(({ rest }) => rest !== "")).toEqual([
+          true,
+          false,
+          true,
+          true,
+        ]);
+        const rests = short.cutLines.map(({ rest }) => rest).join("");
+        return short.text.length + rests.length;
+      };
+      const room = budget - cost(sized("fits", 0));
+      for (const [name, over, color] of [
+        ["fits", 0, keyword],
+        ["over", 1, comment],
+      ] as const) {
+        const text = sized(name, room + over);
+        expect(cost(text)).toBe(budget + over);
+        expect(colorsOf(build(path, text), "new", 6)[0]?.[0]).toContain(color);
+      }
+    },
+    20_000,
+  );
 
   /** A diff of `lines`, each with its own marker, in `path`. */
   const diffOf = (path: string, lines: string[], start = 1) => {

@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import { withBlankContextSpaces } from "@/lib/git/diff-split";
-import { type CutLine, NO_CUT_LINES, restsText } from "./cap-diff";
+import { type CutLine, NO_CUT_LINES, restsLength, restsText } from "./cap-diff";
 import type {
   HighlightWorkRequest,
   HighlightWorkResponse,
@@ -117,10 +117,9 @@ export function useWorkerHighlight(
   // The size ceiling is enforced here, once, folded into engagement.
   const engaged = args.enabled && !!lang && text.length <= WORKER_MAX_CHARS;
   // Rests that would pass it stay behind, and the text goes alone.
-  const allRests = restsText(args.cutLines);
-  const restsFit = text.length + allRests.length <= WORKER_MAX_CHARS;
+  const restsFit = text.length + restsLength(args.cutLines) <= WORKER_MAX_CHARS;
   const cutLines = restsFit ? args.cutLines : NO_CUT_LINES;
-  const rests = restsFit ? allRests : "";
+  const rests = restsText(cutLines);
   // The whole files shape the request too (they're what gets tokenized). The
   // renderer takes a null side as an empty one.
   const oldText = args.content?.old ?? "";

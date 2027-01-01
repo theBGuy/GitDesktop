@@ -644,6 +644,26 @@ test("Shiki: a cut line leaves every color as in the whole text", {
 /** A JavaScript comment's start, longer than what is drawn of a line. */
 const OPENS = `/* ${WORDS}`;
 
+/** The library's own file of `patch`, as the app cuts and colors it. */
+function builtFrom(patch, engine) {
+  const short = shortenLongLines(patch, DIFF_MAX_LINE_CHARS);
+  const side = { fileName: "x", fileLang: "javascript", content: null };
+  const file = core.DiffFile.createInstance({
+    oldFile: side,
+    newFile: side,
+    hunks: [short.text],
+  });
+  file.initRaw();
+  file.initSyntax({
+    registerHighlighter: withLineRests(engine, file, short.cutLines),
+  });
+  return { file, cutLines: short.cutLines };
+}
+
+const firstColor = ({ nodeList }) =>
+  nodeList.find(({ node }) => node.value !== "").wrapper.properties
+    .className[0];
+
 test("each side is colored with the rests of its own lines", { skip }, () => {
   // Old and new agree up to the cut; only the old line ends its comment.
   const body = [
@@ -666,33 +686,117 @@ test("each side is colored with the rests of its own lines", { skip }, () => {
         .replaceAll("side", "other"),
     ],
   ]) {
-    const short = shortenLongLines(text, DIFF_MAX_LINE_CHARS);
-    const [oldCut, newCut] = short.cutLines;
+    const { file, cutLines } = builtFrom(text, core.highlighter);
+    const [oldCut, newCut] = cutLines;
     assert.ok(oldCut.kept === newCut.kept && oldCut.rest !== newCut.rest);
-    const side = { fileName: "x", fileLang: "javascript", content: null };
-    const file = core.DiffFile.createInstance({
-      oldFile: side,
-      newFile: side,
-      hunks: [short.text],
-    });
-    file.initRaw();
-    file.initSyntax({
-      registerHighlighter: withLineRests(
-        core.highlighter,
-        file,
-        short.cutLines,
-      ),
-    });
-    const color = ({ nodeList }) =>
-      nodeList.find(({ node }) => node.value !== "").wrapper.properties
-        .className[0];
     const ended = ["hljs-keyword", "hljs-comment"];
     assert.deepEqual(
-      [color(file.getOldSyntaxLine(3)), color(file.getNewSyntaxLine(3))],
+      [
+        firstColor(file.getOldSyntaxLine(3)),
+        firstColor(file.getNewSyntaxLine(3)),
+      ],
       name === "old ends it" ? ended : ended.reverse(),
       name,
     );
   }
+});
+
+test("two sides drawn alike are colored with their rests only when these agree", {
+  skip,
+}, () => {
+  // The drawn line leaves its comment open, or has ended it.
+  const open = OPENS.slice(0, DIFF_MAX_LINE_CHARS - 1);
+  const ended = `/*${"x".repeat(DIFF_MAX_LINE_CHARS - 5)}*/`;
+  const [keyword, comment] = ["hljs-keyword", "hljs-comment"];
+  [
+    [open, " */", " b", comment],
+    [open, " b", " */", comment],
+    [open, " */", "", comment],
+    [open, " */", " */", keyword],
+    [ended, " /*", " // b", keyword],
+    [ended, " // b", " /*", keyword],
+    [ended, "", " /*", keyword],
+    [ended, " /*", " /*", comment],
+  ].forEach(([kept, oldRest, newRest, color], n) => {
+    const name = `${n}: ${oldRest} | ${newRest}`;
+    const patch = [
+      "--- a/x",
+      "+++ b/x",
+      "@@ -1,3 +1,3 @@",
+      // The library keeps the colors of a text it has seen.
+      ` let equal${n};`,
+      `-${kept}${oldRest}`,
+      "-const after = 3;",
+      `${BACKSLASH} No newline at end of file`,
+      `+${kept}${newRest}`,
+      "+const after = 3;",
+      "",
+    ].join("\n");
+    const { file } = builtFrom(patch, core.highlighter);
+    assert.ok(file._oldFileContent === file._newFileContent, name);
+    assert.deepEqual(
+      [
+        firstColor(file.getOldSyntaxLine(3)),
+        firstColor(file.getNewSyntaxLine(3)),
+      ],
+      [color, color],
+      name,
+    );
+  });
+});
+
+test("a cut line added deep in a file leaves the old side as it is", {
+  skip,
+}, () => {
+  const line = 50_000;
+  const calls = [];
+  const engine = Object.create(hljsGap.hunkScopedHljsHighlighter, {
+    getAST: {
+      value: (raw, ...args) => {
+        calls.push(raw);
+        return hljsGap.hunkScopedHljsHighlighter.getAST(raw, ...args);
+      },
+    },
+  });
+  const added = `/* ${"lorem, ".repeat(700)}*/`;
+  const { file } = builtFrom(
+    [
+      "--- a/x",
+      "+++ b/x",
+      `@@ -${line - 1},2 +${line - 1},3 @@`,
+      " let a = 1;",
+      `+${added}`,
+      " const z = 1;",
+      "",
+    ].join("\n"),
+    engine,
+  );
+  const before = `${"\n".repeat(line - 2)}let a = 1;\n`;
+  const drawnLine = added.slice(0, DIFF_MAX_LINE_CHARS - 1);
+  // The library gives both sides the same number of lines.
+  const oldText = `${before}const z = 1;\n\n`;
+  assert.ok(file._oldFileContent === oldText);
+  assert.ok(file._newFileContent === `${before}${drawnLine}\nconst z = 1;\n`);
+  // One pass for each side, the new one's with the rest.
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0] === oldText);
+  assert.ok(calls[1] === `${before}${added}\nconst z = 1;\n`);
+  assert.deepEqual(
+    [
+      file.getOldSyntaxLine(line - 1),
+      file.getOldSyntaxLine(line),
+      file.getNewSyntaxLine(line - 1),
+      file.getNewSyntaxLine(line),
+      file.getNewSyntaxLine(line + 1),
+    ].map(firstColor),
+    [
+      "hljs-keyword",
+      "hljs-keyword",
+      "hljs-keyword",
+      "hljs-comment",
+      "hljs-keyword",
+    ],
+  );
 });
 
 test("equal drawn lines of one side each keep their own rest", {

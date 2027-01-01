@@ -202,6 +202,11 @@ export function restsText(cutLines: readonly CutLine[]): string {
   return cutLines.map(({ rest }) => rest).join("\n");
 }
 
+/** How many characters the rests of `cutLines` add to what an engine reads. */
+export function restsLength(cutLines: readonly CutLine[]): number {
+  return cutLines.reduce((sum, { rest }) => sum + rest.length, 0);
+}
+
 /**
  * Hard-shorten every line longer than `maxChars` so the un-virtualized renderer
  * never mounts a mega-line that freezes the main thread. Shortening a line is

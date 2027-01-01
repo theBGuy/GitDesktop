@@ -112,14 +112,18 @@ describe("the highlight worker's request with cut lines", () => {
 
   it("leaves them out where they would pass the longest text it takes", () => {
     const text = "x".repeat(1_499_990);
-    const line = (length: number) => [
-      { marker: "+", kept: "k", rest: "r".repeat(length) },
-    ];
+    // Two cut lines around one that is as long as they are drawn.
+    const lines = (length: number) =>
+      [3, 0, length - 3].map((chars) => ({
+        marker: "+",
+        kept: "k",
+        rest: "r".repeat(chars),
+      }));
     const { rerender } = mount("");
     posted.length = 0;
-    rerender(args(text, null, line(11)));
-    rerender(args(text, null, line(10)));
-    expect(posted.map((r) => r.cutLines)).toEqual([[], line(10)]);
+    rerender(args(text, null, lines(11)));
+    rerender(args(text, null, lines(10)));
+    expect(posted.map((r) => r.cutLines)).toEqual([[], lines(10)]);
   });
 });
 
