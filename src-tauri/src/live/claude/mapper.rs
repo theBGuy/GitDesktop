@@ -18,8 +18,8 @@ use super::super::places::Places;
 use super::super::proposed::{self, OnDisk};
 use super::super::redact::{redact, Part, Secrets};
 use super::protocol::{
-    control_answer, control_error, control_request, deny, listed_name, model_name, same_mode,
-    without_suffix, FLAGGED_DIALOG,
+    context_size, control_answer, control_error, control_request, deny, listed_name, model_name,
+    same_mode, size_in, without_suffix, FLAGGED_DIALOG,
 };
 use super::tools::{self, str_of, Asked, Shape};
 use crate::error::{AppError, AppResult};
@@ -141,6 +141,23 @@ enum End {
     Done,
     Failed,
     Stopped,
+}
+
+/// The size at which Claude works on the conversation. The user can set one below what the model
+/// takes, for each model its own, so none outlives its model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Size {
+    Unasked,
+    /// `by` = the id of the newest request. An answer to an earlier one can be about the model
+    /// before.
+    Asked {
+        by: String,
+        /// Figures wait for the answer, until the turn is over: it may never come.
+        holds: bool,
+    },
+    Told(u64),
+    /// Claude Code doesn't say, so what the model takes counts.
+    Untold,
 }
 
 enum Pending {
@@ -290,7 +307,14 @@ pub struct Mapper {
     carried: (Option<Usage>, Option<f64>),
     last_total: Option<f64>,
 
+    /// What each model takes at most, which results alone say.
     windows: BTreeMap<String, u64>,
+    size: Size,
+    /// How many requests have asked for it.
+    size_requests: u64,
+    /// The model of the newest message since a switch. Ahead of the first, the one that the size is
+    /// about.
+    answered_by: Option<String>,
     used: Option<u64>,
     context_sent: Option<Context>,
     limit_resets_at: Option<i64>,
@@ -349,6 +373,9 @@ impl Mapper {
             retry_noted: false,
             carried: (None, None),
             windows: BTreeMap::new(),
+            size: Size::Unasked,
+            size_requests: 0,
+            answered_by: None,
             used: None,
             context_sent: None,
             limit_resets_at: None,
@@ -683,6 +710,7 @@ impl Mapper {
             "tool_progress" | "tool_use_summary" | "prompt_suggestion" | "auth_status" => {}
             other => self.unknown(other),
         }
+        self.ask_size(&mut out);
         out
     }
 
@@ -948,6 +976,8 @@ impl Mapper {
     /// Claude has the model with this id by itself. Returns the session's name for it.
     fn goes_to(&mut self, id: &str, out: &mut Mapped) -> String {
         let model = listed_name(&self.models, id);
+        self.forget_size();
+        self.main_model = Some(id.to_string());
         self.switched = Some(model.clone());
         out.events.push(DriverEvent::ModelSwitched {
             model: model.clone(),
@@ -962,6 +992,34 @@ impl Mapper {
         if let Some(id) = back {
             self.goes_to(&id, out);
         }
+        let Some(by) = by else {
+            return;
+        };
+        // Claude can answer with another model before it says that it switched.
+        if self.answered_by.as_deref().is_some_and(|last| last != by) {
+            self.forget_size();
+        }
+        self.answered_by = Some(by.to_string());
+    }
+
+    /// Claude has another model, or may have, so what is known of the one before counts no more.
+    fn forget_size(&mut self) {
+        self.size = Size::Unasked;
+        self.answered_by = None;
+        self.main_model = None;
+    }
+
+    /// For a turn, whose replies bring figures, and at rest for the figure that shows by then. A
+    /// process that only says what it can do, or writes a copy, has neither.
+    fn ask_size(&mut self, out: &mut Mapped) {
+        let runs = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
+        if self.size != Size::Unasked || !(runs || self.used.is_some()) {
+            return;
+        }
+        self.size_requests += 1;
+        let by = format!("gd-size-{}", self.size_requests);
+        out.outgoing.push(control_request(&by, context_size()));
+        self.size = Size::Asked { by, holds: true };
     }
 
     fn init(&mut self, frame: &Value, out: &mut Mapped) {
@@ -1300,6 +1358,9 @@ impl Mapper {
         if let Some(native_id) = self.last_message.take() {
             out.events.push(DriverEvent::NativeTurn { native_id });
         }
+        if let Size::Asked { holds, .. } = &mut self.size {
+            *holds = false;
+        }
         self.context(out);
     }
 
@@ -1402,11 +1463,16 @@ impl Mapper {
     }
 
     fn context(&mut self, out: &mut Mapped) {
-        let window = self
-            .main_model
-            .as_ref()
-            .and_then(|model| self.windows.get(model));
-        let (Some(used), Some(&window)) = (self.used, window) else {
+        let window = match &self.size {
+            Size::Told(size) => Some(*size),
+            // What the model takes would show too low a share until the answer comes.
+            Size::Asked { holds: true, .. } => None,
+            _ => {
+                let model = self.main_model.as_ref();
+                model.and_then(|model| self.windows.get(model)).copied()
+            }
+        };
+        let (Some(used), Some(window)) = (self.used, window) else {
             return;
         };
         let context = Context { used, window };
@@ -1480,10 +1546,11 @@ impl Mapper {
                 let id = str_of(message, "id").unwrap_or_default();
                 self.blocks = (id.to_string(), 0);
                 self.block = None;
+                // First, since it can forget the model that Claude had.
+                self.is_by(str_of(message, "model"), out);
                 if let Some(model) = str_of(message, "model") {
                     self.main_model = Some(model.to_string());
                 }
-                self.is_by(str_of(message, "model"), out);
                 self.tries_again();
             }
             "content_block_start" => {
@@ -2353,6 +2420,18 @@ impl Mapper {
         }
         if self.model_requests.remove(id) && answer.is_ok() {
             (self.switched, self.left) = (None, None);
+            self.forget_size();
+        }
+        if matches!(&self.size, Size::Asked { by, .. } if by == id) {
+            let told = answer.as_ref().ok();
+            self.size = told.and_then(size_in).map_or(Size::Untold, Size::Told);
+            if let (Size::Told(_), None) = (&self.size, &self.answered_by) {
+                // So that a first reply by another model is a switch too. Where the two spell one
+                // model differently, that costs one more question.
+                let model = told.and_then(|answer| str_of(answer, "model"));
+                self.answered_by = model.map(|model| without_suffix(model).to_string());
+            }
+            self.context(out);
         }
         if self.interrupts.remove(id) {
             let cancelled = answer
