@@ -1,23 +1,33 @@
 // Pins hunk-scoped highlighting (src/features/diff/gap-isolation.ts): a
 // hunk-reconstructed buffer is tokenized per non-blank run, and the
 // placeholder-skipping processAST keeps the syntax entries proportional to
-// the hunk content rather than the padded buffer's length.
+// the hunk content rather than the padded buffer's length. Also pins how a line
+// the diff cut short is colored (line-rests.ts): with its rest, as in the whole
+// text, and how deep a tokenizer's tree may nest.
 //
 // The imports reach straight into `src/` under Node's type stripping. The
-// static import is the dependency-free gap-isolation.ts, so the installless
-// `guards` job runs the pure-logic suites; the vendor-parity and end-to-end
-// suites load @git-diff-view/core and Shiki dynamically and skip only when one
-// of those PACKAGES is unresolved. GD_EXPECT_DEPS turns that skip into a
-// failure on an installed, enforced run.
+// static imports need no package, so the installless `guards` job runs the
+// pure-logic suites; the vendor-parity and end-to-end suites load
+// @git-diff-view/core and Shiki dynamically and skip only when one of those
+// PACKAGES is unresolved. GD_EXPECT_DEPS turns that skip into a failure on an
+// installed, enforced run.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
+import {
+  DIFF_MAX_LINE_CHARS,
+  shortenLongLines,
+} from "../src/features/diff/cap-diff.ts";
 import {
   gapIsolatedAst,
   HUNK_SCOPED_MAX_LINES,
   hunkScopedProcessAST,
+  limitNesting,
+  MAX_NESTING,
   mergeSegments,
 } from "../src/features/diff/gap-isolation.ts";
+import { withLineRests } from "../src/features/diff/line-rests.ts";
 
 const DEP_PACKAGES =
   /Cannot find package '(@git-diff-view\/(core|lowlight)|lowlight|highlight\.js|@shikijs\/[\w-]+)'/;
@@ -388,4 +398,805 @@ test("CRLF hunks stay hunk-scoped on the Shiki path", { skip }, async () => {
       assert.equal(entry.value, rawFile[entry.lineNumber]);
     }
   }
+});
+
+// --- Lines the diff cut short -----------------------------------------------
+
+const flatten = (node) =>
+  node.type === "text" ? node.value : node.children.map(flatten).join("");
+
+/** Each line's tokens as [the classes or styles around it, its text]. */
+function tokensByLine(ast) {
+  const lines = [[]];
+  const walk = (nodes, path) => {
+    for (const node of nodes) {
+      if (node.type !== "text") {
+        const { className, style } = node.properties;
+        walk(node.children, [...path, className?.join(" ") ?? style]);
+        continue;
+      }
+      node.value.split("\n").forEach((part, i) => {
+        if (i > 0) lines.push([]);
+        if (part !== "") lines.at(-1).push([path, part]);
+      });
+    }
+  };
+  walk(ast.children, []);
+  return lines;
+}
+
+/** The first `length` characters of a line's tokens. */
+function headOf(tokens, length) {
+  const head = [];
+  let left = length;
+  for (const [path, text] of tokens) {
+    if (left <= 0) break;
+    head.push([path, text.slice(0, left)]);
+    left -= text.length;
+  }
+  return head;
+}
+
+/** What the app draws of a new file of `lines`, and the lines it cut. */
+function drawn(lines) {
+  const patch = lines.map((line) => `+${line}`).join("\n");
+  const { text, cutLines } = shortenLongLines(patch, DIFF_MAX_LINE_CHARS);
+  const shown = text.split("\n").map((line) => line.slice(1));
+  return { raw: shown.join("\n"), shown, cutLines };
+}
+
+const fileOf = (newText, oldText = "") => ({
+  _oldFileContent: oldText,
+  _newFileContent: newText,
+});
+
+/** Every line, a cut one as far as it is drawn, has the colors `engine` gives it
+ *  in the whole text. */
+function assertAsWhole(engine, lang, lines, context) {
+  const { raw, shown, cutLines } = drawn(lines);
+  assert.ok(
+    cutLines.some(({ rest }) => rest !== ""),
+    `${context}: a cut line`,
+  );
+  const ast = withLineRests(engine, fileOf(raw), cutLines).getAST(
+    raw,
+    "x",
+    lang,
+  );
+  assert.ok(flatten(ast) === raw, `${context}: the drawn text`);
+  const got = tokensByLine(ast);
+  tokensByLine(engine.getAST(lines.join("\n"), "x", lang)).forEach((whole, i) =>
+    assert.ok(
+      isDeepStrictEqual(got[i], headOf(whole, shown[i].length)),
+      `${context}: line ${i}`,
+    ),
+  );
+  return got;
+}
+
+const DATA = "QUJD".repeat(1500);
+const WORDS = "lorem ipsum ".repeat(500);
+const NAME = "a".repeat(5000);
+const TICK = "`";
+const BACKSLASH = String.fromCharCode(92);
+const CONSTRUCTS = [
+  ["json", ["{", `  "image": "${DATA}",`, '  "after": "b",', '  "n": 1', "}"]],
+  ["javascript", ["const a = 1;", `const i = "${DATA}";`, 'const b = "x";']],
+  // Two lines in a row that each close what the one before left open.
+  [
+    "javascript",
+    [
+      "/* one",
+      `*/ let ${NAME};`,
+      `const t = ${TICK}two`,
+      `end${TICK}; let ${NAME};`,
+      "const z = 1;",
+    ],
+  ],
+  ["javascript", ["let a = 1;", `/* ${WORDS}`, "still */ let b = 2;", "f(1);"]],
+  ["javascript", ["let a = 1;", `const t = ${TICK}${WORDS}`, `more${TICK};`]],
+  ["javascript", ["/* a", WORDS, WORDS, "b */", "const z = 1;"]],
+  ["javascript", ["/* a", `${WORDS} */ let q = 1;`, "const z = 1;"]],
+  [
+    "javascript",
+    [
+      "let a = 1;",
+      `function f(x){return x?${TICK}a$`.concat(`{x}${TICK}:'b'}`).repeat(200),
+      "const z = 1;",
+    ],
+  ],
+  // A closing line that is the last of its run.
+  ["javascript", ["/* a", `*/ let ${NAME};`, "", "const z = 1;"]],
+  ["javascript", ["/* a", `*/ let ${NAME};`]],
+  [
+    "yaml",
+    [
+      "data:",
+      "  c: |",
+      '    name: "app"',
+      `    cert: "${DATA}"`,
+      "    port: 8080",
+      "kind: X",
+    ],
+  ],
+  ["yaml", ["data:", "  c: |", `    ${DATA}`, '    kind: "x" # no', "b: 1"]],
+  ["yaml", ["a: 1", `img: "${DATA}"`, "b: 2"]],
+  ["markdown", ["---", "title: Hello", `image: ${NAME}`, "n: 1", "---", "# T"]],
+  // The script's language is detected from all of it, the cut line included.
+  [
+    "xml",
+    [
+      "<script>",
+      `function f() { return null; } // ${NAME}`,
+      "f();",
+      "</script>",
+      "<p>x</p>",
+    ],
+  ],
+  [
+    "xml",
+    [
+      "<script>",
+      "const a = true;",
+      `const i = "${DATA}";`,
+      "function f() { return null; }",
+      "</script>",
+    ],
+  ],
+  [
+    "xml",
+    [
+      "<script>",
+      "const a = true; function r() { return null; }",
+      `</script><p>${NAME}</p>`,
+      "<div>ok</div>",
+    ],
+  ],
+  ["xml", ["<a", `  src="${DATA}"`, '  b="c">', "<d/>"]],
+  [
+    "css",
+    ["a { color: red }", `b { background: url("${DATA}") }`, "c { top: 0 }"],
+  ],
+  [
+    "less",
+    ["@b: red;", "a {", `  background: url(${DATA});`, "  color: @b;", "}"],
+  ],
+  [
+    "dockerfile",
+    ["FROM a", `RUN echo ${DATA} ${BACKSLASH}`, "  && ls", "COPY . ."],
+  ],
+  ["cpp", [`#define A "${DATA}" ${BACKSLASH}`, "  + 1", "int a = 1;"]],
+  ["python", ["a = 1", `img = "${DATA}"`, 'b = "x"', "f(1)"]],
+  ["http", ["GET / HTTP/1.1", "Host: a", `Cookie: ${DATA}`, "Accept: b"]],
+  ["sql", ["SELECT 1;", `INSERT INTO t VALUES ('${DATA}');`, "SELECT 'a';"]],
+];
+
+test("highlight.js: a cut line leaves every color as in the whole text", {
+  skip,
+}, () => {
+  const { highlighter } = core;
+  const scoped = hljsGap.hunkScopedHljsHighlighter;
+  CONSTRUCTS.forEach(([lang, lines], n) => {
+    const name = `${lang} ${n}`;
+    assertAsWhole(highlighter, lang, lines, name);
+    // A hunk deep in a file, whose lines before it are blank placeholders.
+    const deep = [...new Array(200).fill(""), ...lines];
+    assertAsWhole(scoped, lang, deep, `${name}, holey`);
+    assertAsWhole(
+      highlighter,
+      lang,
+      lines.map((line) => `${line}\r`),
+      `${name}, CRLF`,
+    );
+  });
+  // Without the rest the release's fault is back, so the table can see it.
+  const { raw } = drawn(CONSTRUCTS[0][1]);
+  assert.notDeepEqual(
+    tokensByLine(highlighter.getAST(raw, "x", "json"))[2],
+    tokensByLine(
+      highlighter.getAST(CONSTRUCTS[0][1].join("\n"), "x", "json"),
+    )[2],
+  );
+});
+
+test("past the highlight.js line cap a cut line's hunk keeps its colors", {
+  skip,
+}, () => {
+  const lines = [...new Array(shiki.SYNTAX_LINE_CAP).fill("")];
+  lines.push(...CONSTRUCTS[0][1]);
+  const got = assertAsWhole(
+    hljsGap.hunkScopedHljsHighlighter,
+    "json",
+    lines,
+    "deep json",
+  );
+  assert.deepEqual(got.at(-3)[1], [["hljs-attr"], '"after"']);
+});
+
+test("a cut beside an emoji keeps the colors too", { skip }, () => {
+  const emoji = String.fromCodePoint(0x1f600);
+  const head = 'const i = "';
+  const fill = "a".repeat(DIFF_MAX_LINE_CHARS - 2 - head.length);
+  const lines = [`${head}${fill}${emoji}b";`, 'const b = "x";'];
+  assert.equal(drawn(lines).shown[0].length, DIFF_MAX_LINE_CHARS - 2);
+  assertAsWhole(core.highlighter, "javascript", lines, "emoji");
+});
+
+test("Shiki: a cut line leaves every color as in the whole text", {
+  skip,
+}, async () => {
+  const engine = shiki.shikiDiffHighlighter();
+  for (const [lang, lines] of [
+    ["rust", ["let a = 1;", `let i = "${DATA}";`, 'let b = "x"; // n']],
+    ["rust", ["/* one", `*/ let ${NAME};`, 'let b = "x";']],
+    ["rust", ["/* one", WORDS, "three */", 'let b = "x";']],
+    ["tsx", ["const a = <img", `  src="${DATA}"`, '  alt="x"', "/>;"]],
+    ["tsx", [`const t = ${TICK}${WORDS}${TICK};`, "const b = <p>x</p>;"]],
+    ["astro", ["---", `const i = "${DATA}";`, "f(1);", "---", "<p>{i}</p>"]],
+  ]) {
+    assert.equal(await shiki.ensureBuiltinShikiLang(lang), true);
+    assertAsWhole(engine, lang, lines, lang);
+    const deep = [...new Array(200).fill(""), ...lines];
+    assertAsWhole(engine, lang, deep, `${lang}, holey`);
+  }
+});
+
+/** A JavaScript comment's start, longer than what is drawn of a line. */
+const OPENS = `/* ${WORDS}`;
+
+/** The library's own file of `patch`, as the app cuts and colors it. */
+function builtFrom(patch, engine) {
+  const short = shortenLongLines(patch, DIFF_MAX_LINE_CHARS);
+  const side = { fileName: "x", fileLang: "javascript", content: null };
+  const file = core.DiffFile.createInstance({
+    oldFile: side,
+    newFile: side,
+    hunks: [short.text],
+  });
+  file.initRaw();
+  file.initSyntax({
+    registerHighlighter: withLineRests(engine, file, short.cutLines),
+  });
+  return { file, cutLines: short.cutLines };
+}
+
+const firstColor = ({ nodeList }) =>
+  nodeList.find(({ node }) => node.value !== "").wrapper.properties
+    .className[0];
+
+test("each side is colored with the rests of its own lines", { skip }, () => {
+  // Old and new agree up to the cut; only the old line ends its comment.
+  const body = [
+    "-const side = 1;",
+    "+const side = 2;",
+    `-${OPENS} */`,
+    `+${OPENS}`,
+    " const after = 3;",
+  ];
+  const patch = ["--- a/x", "+++ b/x", "@@ -1,3 +1,3 @@", ...body, ""];
+  for (const [name, text] of [
+    ["old ends it", patch.join("\n")],
+    [
+      "new ends it",
+      patch
+        .join("\n")
+        .replace(`-${OPENS} */`, `-${OPENS}`)
+        .replace(`+${OPENS}\n`, `+${OPENS} */\n`)
+        // The library keeps the colors of a text it has seen.
+        .replaceAll("side", "other"),
+    ],
+  ]) {
+    const { file, cutLines } = builtFrom(text, core.highlighter);
+    const [oldCut, newCut] = cutLines;
+    assert.ok(oldCut.kept === newCut.kept && oldCut.rest !== newCut.rest);
+    const ended = ["hljs-keyword", "hljs-comment"];
+    assert.deepEqual(
+      [
+        firstColor(file.getOldSyntaxLine(3)),
+        firstColor(file.getNewSyntaxLine(3)),
+      ],
+      name === "old ends it" ? ended : ended.reverse(),
+      name,
+    );
+  }
+});
+
+test("two sides drawn alike are colored with their rests only when these agree", {
+  skip,
+}, () => {
+  // The drawn line leaves its comment open, or has ended it.
+  const open = OPENS.slice(0, DIFF_MAX_LINE_CHARS - 1);
+  const ended = `/*${"x".repeat(DIFF_MAX_LINE_CHARS - 5)}*/`;
+  const [keyword, comment] = ["hljs-keyword", "hljs-comment"];
+  [
+    [open, " */", " b", comment],
+    [open, " b", " */", comment],
+    [open, " */", "", comment],
+    [open, " */", " */", keyword],
+    [ended, " /*", " // b", keyword],
+    [ended, " // b", " /*", keyword],
+    [ended, "", " /*", keyword],
+    [ended, " /*", " /*", comment],
+  ].forEach(([kept, oldRest, newRest, color], n) => {
+    const name = `${n}: ${oldRest} | ${newRest}`;
+    const patch = [
+      "--- a/x",
+      "+++ b/x",
+      "@@ -1,3 +1,3 @@",
+      // The library keeps the colors of a text it has seen.
+      ` let equal${n};`,
+      `-${kept}${oldRest}`,
+      "-const after = 3;",
+      `${BACKSLASH} No newline at end of file`,
+      `+${kept}${newRest}`,
+      "+const after = 3;",
+      "",
+    ].join("\n");
+    const { file } = builtFrom(patch, core.highlighter);
+    assert.ok(file._oldFileContent === file._newFileContent, name);
+    assert.deepEqual(
+      [
+        firstColor(file.getOldSyntaxLine(3)),
+        firstColor(file.getNewSyntaxLine(3)),
+      ],
+      [color, color],
+      name,
+    );
+  });
+});
+
+test("a cut line added deep in a file leaves the old side as it is", {
+  skip,
+}, () => {
+  const line = 50_000;
+  const calls = [];
+  const engine = Object.create(hljsGap.hunkScopedHljsHighlighter, {
+    getAST: {
+      value: (raw, ...args) => {
+        calls.push(raw);
+        return hljsGap.hunkScopedHljsHighlighter.getAST(raw, ...args);
+      },
+    },
+  });
+  const added = `/* ${"lorem, ".repeat(700)}*/`;
+  const { file } = builtFrom(
+    [
+      "--- a/x",
+      "+++ b/x",
+      `@@ -${line - 1},2 +${line - 1},3 @@`,
+      " let a = 1;",
+      `+${added}`,
+      " const z = 1;",
+      "",
+    ].join("\n"),
+    engine,
+  );
+  const before = `${"\n".repeat(line - 2)}let a = 1;\n`;
+  const drawnLine = added.slice(0, DIFF_MAX_LINE_CHARS - 1);
+  // The library gives both sides the same number of lines.
+  const oldText = `${before}const z = 1;\n\n`;
+  assert.ok(file._oldFileContent === oldText);
+  assert.ok(file._newFileContent === `${before}${drawnLine}\nconst z = 1;\n`);
+  // One pass for each side, the new one's with the rest.
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0] === oldText);
+  assert.ok(calls[1] === `${before}${added}\nconst z = 1;\n`);
+  assert.deepEqual(
+    [
+      file.getOldSyntaxLine(line - 1),
+      file.getOldSyntaxLine(line),
+      file.getNewSyntaxLine(line - 1),
+      file.getNewSyntaxLine(line),
+      file.getNewSyntaxLine(line + 1),
+    ].map(firstColor),
+    [
+      "hljs-keyword",
+      "hljs-keyword",
+      "hljs-keyword",
+      "hljs-comment",
+      "hljs-keyword",
+    ],
+  );
+});
+
+test("equal drawn lines of one side each keep their own rest", {
+  skip,
+}, () => {
+  const kept = OPENS.slice(0, DIFF_MAX_LINE_CHARS - 1);
+  const lines = [
+    // As long as a drawn line, so not cut: it leaves its comment open.
+    kept,
+    "a */ f(1);",
+    `${OPENS} */`,
+    "f(2);",
+    OPENS,
+    "b */ f(3);",
+  ];
+  const { shown } = drawn(lines);
+  assert.ok(shown[0] === shown[2] && shown[2] === shown[4]);
+  assertAsWhole(core.highlighter, "javascript", lines, "equal lines");
+});
+
+/** An engine that colors each digit and counts its calls. */
+function digitEngine(change = (text) => text) {
+  const calls = [];
+  return {
+    calls,
+    name: "digits",
+    getAST: (raw) => {
+      calls.push(raw);
+      const children = change(raw)
+        .split(/(\d)/)
+        .map((value, i) =>
+          i % 2 === 0
+            ? { type: "text", value }
+            : {
+                type: "element",
+                tagName: "span",
+                properties: { className: ["digit"] },
+                children: [{ type: "text", value }],
+              },
+        );
+      return { type: "root", children, data: { language: "digits" } };
+    },
+  };
+}
+
+test("the rest's own nodes are gone, and the tree's data stays", () => {
+  const { raw, cutLines } = drawn(["a1", `${"b".repeat(4000)}23 4`, "5c"]);
+  const engine = digitEngine();
+  const wrapped = withLineRests(engine, fileOf(raw), cutLines);
+  const ast = wrapped.getAST(raw);
+  assert.ok(flatten(ast) === raw);
+  assert.deepEqual(ast.data, { language: "digits" });
+  const digits = ast.children.filter((node) => node.type === "element");
+  assert.deepEqual(digits.map(flatten), ["1", "5"]);
+  assert.ok(ast.children.every((node) => flatten(node) !== ""));
+  // Everything else is the engine's own.
+  assert.equal(wrapped.name, "digits");
+  assert.equal(wrapped.type, engine.type);
+  assert.equal(engine.calls.length, 1);
+});
+
+test("an engine that loses text colors what is drawn", () => {
+  const { raw, cutLines } = drawn(["a1", `${NAME} 2`, "3c"]);
+  const lossy = digitEngine((text) =>
+    // One character for another: the length alone wouldn't tell.
+    text.length > raw.length ? text.replace("a", "z") : text,
+  );
+  const ast = withLineRests(lossy, fileOf(raw), cutLines).getAST(raw);
+  assert.ok(flatten(ast) === raw);
+  assert.ok(isDeepStrictEqual(lossy.calls.at(-1), raw));
+});
+
+test("nothing to put back: the engine itself, or its own answer", () => {
+  const engine = digitEngine();
+  const short = drawn(["a1", "b2"]);
+  assert.equal(
+    withLineRests(engine, fileOf(short.raw), short.cutLines),
+    engine,
+  );
+  // A text that is neither side's.
+  const { raw, cutLines } = drawn([NAME, "1"]);
+  const wrapped = withLineRests(engine, fileOf(raw), cutLines);
+  wrapped.getAST("another");
+  // A side that holds only one of its two cut lines.
+  const two = drawn([NAME, "1", `${NAME}b`]);
+  const half = two.raw.slice(0, two.raw.indexOf("\n") + 2);
+  withLineRests(engine, fileOf(half), two.cutLines).getAST(half);
+  assert.ok(isDeepStrictEqual(engine.calls, ["another", half]));
+});
+
+test("a text past a limit is colored as the drawn text alone", { skip }, () => {
+  // Each rest has about 13,000 characters; together they pass 64,000.
+  const many = new Array(6).fill(`/* ${"lorem, ipsum ".repeat(1300)}*/`);
+  // The first line opens a template, and the one that closes it is too long.
+  const opens = `${"f(1); ".repeat(700)}const t = ${TICK}open`;
+  const closes = `${"f(1); ".repeat(700)}${"w, ".repeat(6000)}${TICK};`;
+  for (const lines of [
+    [...many, "const z = 1;"],
+    ["let a = 1;", opens, "middle", closes, "const z = 1;"],
+  ]) {
+    const { raw, cutLines } = drawn(lines);
+    const engine = core.highlighter;
+    assert.equal(withLineRests(engine, fileOf(raw), cutLines), engine);
+  }
+});
+
+test("shortening a rest makes no comment mark, and keeps one beside a long word", {
+  skip,
+}, () => {
+  const pad = "f(1); ".repeat(700).slice(0, DIFF_MAX_LINE_CHARS - 1);
+  // A slash among what is dropped, in front of a star, and a comment glued to a
+  // long word, whose first word alone is longer than the kept end of a run.
+  const slash = `${"a".repeat(260)}/${"b".repeat(40)}`;
+  const glued = `${"a".repeat(300)}//generated-by-the-pattern-builder-v1, see ${TICK}y`;
+  for (const [lang, lines] of [
+    ["javascript", ["let a = 1;", `${pad} k = ${slash}*2;`, "let z = 1;"]],
+    ["css", ["a { top: 0 }", `b { --x:${pad} ${slash}*2 }`, "c { top: 0 }"]],
+    ["c", ["int a = 1;", `${pad} k = ${slash}*2;`, 'char *s = "x";']],
+    ["javascript", ["let a = 1;", `${pad} x=${glued}`, "let z = 1;"]],
+  ]) {
+    assertAsWhole(core.highlighter, lang, lines, lang);
+    const { raw, shown, cutLines } = drawn(lines);
+    const cut = lines[1].length - shown[1].length;
+    assert.ok(cutLines[0].rest.length < cut, `${lang}: a shortened rest`);
+    // The release gets these right, so the rest must not make them worse.
+    const last = tokensByLine(core.highlighter.getAST(raw, "x", lang)).at(-1);
+    const whole = core.highlighter.getAST(lines.join("\n"), "x", lang);
+    assert.deepEqual(last, tokensByLine(whole).at(-1));
+  }
+});
+
+/** `length` characters of base64, the same on every run. */
+function base64(length) {
+  const letters =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let seed = 7;
+  let text = "";
+  while (text.length < length) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    text += letters[seed >>> 26];
+  }
+  return text;
+}
+
+test("a large embedded image leaves every color as in the whole text", {
+  skip,
+}, () => {
+  const image = base64(300_000);
+  assert.ok(image.includes("//") && image.includes("+/"));
+  for (const [lang, lines] of [
+    [
+      "json",
+      ["{", `  "image": "${image}",`, '  "after": "b",', '  "n": 1', "}"],
+    ],
+    [
+      "javascript",
+      ["let a = 1;", `const i = "${image}";`, 'const b = "x"; // n', "f(b);"],
+    ],
+  ])
+    assertAsWhole(core.highlighter, lang, lines, lang);
+});
+
+test("a shortened run keeps its meaning for the lines after it", {
+  skip,
+}, () => {
+  const pad = (unit, length) =>
+    unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+  const blanks = " ".repeat(1532);
+  const value = pad("the value is not ", 1277);
+  const data = (length) => base64(length).replace(/[+/]/g, "A");
+  for (const [lang, lines] of [
+    // Underscores that open and close, with blanks between them.
+    [
+      "markdown",
+      [
+        `${pad("word ", 3844)}_${blanks}"${value}"""${"_".repeat(959)}`,
+        "",
+        `Some *text* and _more_ with ${TICK}code${TICK}.`,
+        "",
+        "## Title",
+        "- item [link](http://x.y)",
+      ],
+    ],
+    // A comment's mark between two stretches of bare data.
+    [
+      "javascript",
+      [
+        `${pad("f(1); ", 3999)}x = ${data(3000)}//${data(3000)} ${TICK}a`,
+        "const a = 1;",
+        "function f(b) { return b + 1; }",
+      ],
+    ],
+  ]) {
+    assertAsWhole(core.highlighter, lang, lines, lang);
+    assert.ok(restAndCut(lines).rest.length < restAndCut(lines).cut.length);
+  }
+});
+
+/** What the highlighter gets of a first line past the cut, and what was cut. */
+function restAndCut(lines) {
+  const { shown, cutLines } = drawn(lines);
+  return { rest: cutLines[0].rest, cut: lines[0].slice(shown[0].length) };
+}
+
+test("a mark that ends something is not lost in a long name", { skip }, () => {
+  const report = "See the report. ".repeat(249).padEnd(3999, " ");
+  const link = (path) => [
+    `${report} https://example.org/${path}`,
+    "",
+    "# Title",
+  ];
+  const hex = "0123456789abcdef";
+  const id = "9cebc43316f826c29f1d3e6203f762d4c4cf1f91";
+  const code = (rest) => [
+    `${"f(1); ".repeat(666)}   const ${rest}`,
+    "const z = 1;",
+  ];
+  // An expression with a comment right behind it, whose apostrophe opens nothing.
+  const expression = (comment, times = 60) =>
+    code(`re = /${"abcd".repeat(times)}${comment}, don't edit`);
+  const manyLengths = Array.from(
+    { length: 175 },
+    (_, i) => `a${"_".repeat(i + 1)}`,
+  ).join("");
+  for (const [lang, lines, isShorter] of [
+    [
+      "markdown",
+      link(`project/tests/__tests__/${hex.repeat(14)}/button.test.ts`),
+      false,
+    ],
+    [
+      "markdown",
+      link(
+        `assets/release-2026-12-31-x__tests__${hex.repeat(16)}/button.test.ts`,
+      ),
+      true,
+    ],
+    [
+      "markdown",
+      [
+        `${report}${"a".repeat(31)}${"_".repeat(300)}${"b".repeat(300)}`,
+        "",
+        "# Title",
+      ],
+      true,
+    ],
+    [
+      "javascript",
+      expression("/i//generated-by-the-pattern-builder-v1"),
+      false,
+    ],
+    ["javascript", expression(`///${id}`), false],
+    ["javascript", expression(`/i//src/${id}`), false],
+    ["javascript", expression(`/i//src/${id}`, 240), true],
+    ["typescript", code(`${manyLengths}z = 1;`), true],
+  ]) {
+    assertAsWhole(core.highlighter, lang, lines, lang);
+    const { rest, cut } = restAndCut(lines);
+    assert.equal(rest.length < cut.length, isShorter, lang);
+  }
+});
+
+test("cut lines cost no engine calls of their own", () => {
+  const { raw, cutLines } = drawn([
+    "/* a",
+    ...new Array(10).fill(WORDS),
+    "*/",
+    "f();",
+  ]);
+  const { tokenize, segments } = fakeTokenizer();
+  const engine = { getAST: (text) => gapIsolatedAst(text, tokenize) };
+  withLineRests(engine, fileOf(raw), cutLines).getAST(raw);
+  assert.equal(segments.length, 1);
+
+  const holey = [...new Array(200).fill(""), ...raw.split("\n")];
+  const deep = holey.join("\n");
+  withLineRests(engine, fileOf(deep), cutLines).getAST(deep);
+  assert.equal(segments.length, 2);
+});
+
+// --- Deep nesting -----------------------------------------------------------
+
+/** How deep the elements of `ast` nest, without recursion. */
+function depthOf(ast) {
+  let depth = 0;
+  let level = [ast];
+  for (;;) {
+    level = level.flatMap((n) => n.children.filter((c) => c.children));
+    if (level.length === 0) return depth;
+    depth++;
+  }
+}
+
+/** A tree of `levels` spans inside each other, each with text on both sides. */
+function nestedTree(levels) {
+  let node = { type: "text", value: "x" };
+  for (let level = levels; level >= 1; level--)
+    node = {
+      type: "element",
+      tagName: "span",
+      properties: { className: [`l${level}`] },
+      children: [
+        { type: "text", value: "a" },
+        node,
+        { type: "text", value: "b" },
+      ],
+    };
+  return { type: "root", children: [node] };
+}
+
+test("nesting past the limit becomes text of the element at the limit", () => {
+  const levels = 100_000;
+  const raw = `${"a".repeat(levels)}x${"b".repeat(levels)}`;
+  const ast = gapIsolatedAst(raw, () => nestedTree(levels));
+  assert.equal(depthOf(ast), MAX_NESTING);
+  assert.ok(flatten(ast) === raw);
+  let deepest = ast.children[0];
+  while (deepest.children[1]) deepest = deepest.children[1];
+  assert.deepEqual(deepest.properties.className, [`l${MAX_NESTING}`]);
+
+  // At the limit the tokenizer's own tree comes back, untouched.
+  const within = nestedTree(MAX_NESTING);
+  assert.equal(limitNesting(within), within);
+  assert.deepEqual(within, nestedTree(MAX_NESTING));
+});
+
+const OPEN = `${TICK}$`.concat("{");
+const CLOSE = `}${TICK}`;
+/** highlight.js as it is before a test puts the wrapper on it. */
+const plain = core && {
+  ...core.highlighter.getHighlighterEngine(),
+};
+
+test("a detected language's tree is limited too", { skip }, () => {
+  hljsGap.installHljsGapIsolation();
+  const engine = core.highlighter.getHighlighterEngine();
+  const code = [
+    "export default async function f(x) {",
+    "  if (typeof x === 'undefined') throw new Error(x);",
+    `  const t = ${OPEN.repeat(150)}1${CLOSE.repeat(150)};`,
+    "}",
+  ].join("\n");
+  for (const raw of [code, `${"\n".repeat(200)}${code}`]) {
+    const unlimited = plain.highlightAuto(raw);
+    assert.equal(unlimited.data.language, "javascript");
+    assert.ok(depthOf(unlimited) > MAX_NESTING);
+    const ast = engine.highlightAuto(raw);
+    assert.equal(depthOf(ast), MAX_NESTING);
+    assert.ok(flatten(ast) === raw);
+  }
+});
+
+test("a very deeply nested diff builds on every highlight.js route", {
+  skip,
+}, () => {
+  hljsGap.installHljsGapIsolation();
+  const build = (lines, highlighter) => {
+    const patch = [
+      "--- a/x.js",
+      "+++ b/x.js",
+      `@@ -0,0 +1,${lines.length} @@`,
+      ...lines.map((line) => `+${line}`),
+      "",
+    ].join("\n");
+    const side = { fileName: "x.js", fileLang: "javascript", content: null };
+    const short = shortenLongLines(patch, DIFF_MAX_LINE_CHARS);
+    const file = core.DiffFile.createInstance({
+      oldFile: side,
+      newFile: side,
+      hunks: [short.text],
+    });
+    file.initRaw();
+    file.initSyntax({
+      registerHighlighter: withLineRests(highlighter, file, short.cutLines),
+    });
+    file.buildUnifiedDiffLines();
+    return file.getNewSyntaxLine(lines.length);
+  };
+  const nested = (per, rows) => [
+    ...new Array(rows).fill(OPEN.repeat(per)),
+    "1",
+    ...new Array(rows).fill(CLOSE.repeat(per)),
+    "const z = 1;",
+  ];
+  // The control: the engine's own tree overflows the library's recursion.
+  const unlimited = {
+    ...hljsGap.hunkScopedHljsHighlighter,
+    processAST: core.processAST,
+    getAST: (raw) => plain.highlight("javascript", raw),
+  };
+  assert.throws(() => build(nested(1000, 5), unlimited), RangeError);
+
+  for (const lines of [
+    nested(1300, 1),
+    nested(1000, 5),
+    nested(30, 100),
+    nested(10, 400),
+    // Lines cut inside the nesting.
+    nested(2000, 2),
+  ])
+    for (const route of [core.highlighter, hljsGap.hunkScopedHljsHighlighter])
+      assert.equal(build(lines, route).value, "const z = 1;\n");
 });

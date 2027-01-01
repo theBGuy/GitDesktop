@@ -121,9 +121,9 @@ export function DeleteWorktreeDialog({
     onSuccess: () => onClose(),
     onError: (e: unknown, force: boolean) => {
       if (!worktree) return;
-      // The app's own refusal (another worktree inside the folder, or another
-      // checkout in its place): force doesn't override it, and it names a path the
-      // word test below would read.
+      // The app's own refusal (another worktree inside the folder, another checkout in
+      // its place, a listed worktree included, or a list of Git's that couldn't be read):
+      // force doesn't override it, and it names a path the word test below would read.
       if (isAppError(e) && e.kind === "invalidArgument") {
         toastError(e);
         return;
@@ -168,6 +168,7 @@ export function DeleteWorktreeDialog({
       path: worktree.path,
       name: worktree.branch || repoNameFromPath(worktree.path),
       branch: worktree.branch || null,
+      head: worktree.head,
       archiveWhenDone:
         archiveAfter && Boolean(worktree.branch) && !alreadyArchived,
       force,

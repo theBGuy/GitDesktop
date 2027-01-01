@@ -112,7 +112,7 @@ describe("removeWorktree's outcome facts", () => {
     });
   });
 
-  it("sends secondTry only for a second try", async () => {
+  it("sends the turn only when it is given, beside what the user was shown", async () => {
     const answer = {
       branchCleanup: "notRequested",
       branchTip: null,
@@ -122,13 +122,43 @@ describe("removeWorktree's outcome facts", () => {
     };
     vi.mocked(invoke).mockClear();
     const first = { repoPath: REPO, path: "C:/wt", branch: null, force: false };
-    for (const secondTry of [false, true]) {
+    const shown = { branch: "my/feat", head: "" };
+    for (const turn of [undefined, "first", "second"] as const) {
       vi.mocked(invoke).mockResolvedValueOnce(answer);
-      await removeWorktree(REPO, "C:/wt", null, false, undefined, secondTry);
+      await removeWorktree(REPO, "C:/wt", null, false, undefined, turn, shown);
     }
     expect(vi.mocked(invoke).mock.calls).toStrictEqual([
-      ["git_worktree_remove", first],
-      ["git_worktree_remove", { ...first, secondTry: true }],
+      ["git_worktree_remove", { ...first, shown }],
+      ["git_worktree_remove", { ...first, turn: "first", shown }],
+      ["git_worktree_remove", { ...first, turn: "second", shown }],
+    ]);
+  });
+
+  it("sends the worktree the user was shown only when it is given", async () => {
+    vi.mocked(invoke).mockClear();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      branchCleanup: "notRequested",
+      branchTip: null,
+      branchKeptLocal: null,
+      branchUpstream: null,
+      tipMoved: null,
+    });
+    const shown = { branch: "my/feat", head: TIP };
+    await removeWorktree(
+      REPO,
+      "C:/wt",
+      null,
+      true,
+      undefined,
+      undefined,
+      shown,
+    );
+    vi.mocked(invoke).mockResolvedValueOnce({ branchCleanup: "notRequested" });
+    await removeWorktree(REPO, "C:/wt", null, true);
+    const args = { repoPath: REPO, path: "C:/wt", branch: null, force: true };
+    expect(vi.mocked(invoke).mock.calls).toStrictEqual([
+      ["git_worktree_remove", { ...args, shown }],
+      ["git_worktree_remove", args],
     ]);
   });
 

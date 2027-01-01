@@ -2703,6 +2703,22 @@ test("a first line that says where the work stands outranks the missing author",
   assert.equal(clean.summary, IDENTITY_SUMMARY);
 });
 
+test("a refused abort leads with its one line and keeps the lists for Details", () => {
+  const lead =
+    "Git can't abort yet. Unstage README.md and 1 other file, move build/ and 1 other somewhere else, then abort again.";
+  const lists = [
+    "Unstage (the files on disk stay as they are):\n  README.md\n  package.json",
+    "Move somewhere else:\n  build/\n  notes.txt",
+  ].join("\n\n");
+  const gits =
+    "error: Entry 'README.md' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'HEAD'.";
+  const text = `${lead}\n\n${lists}\n\n${gits}`;
+  const p = presentError({ ...gitError(text), code: 128 });
+  assert.equal(p.summary, lead);
+  assert.equal(p.long, true);
+  assert.ok(p.fullText.includes(`${lists}\n\n${gits}`), p.fullText);
+});
+
 test("one composed error keeps where to fix it, several don't", () => {
   const error = gitError(NO_IDENTITY);
   assert.equal(composedErrorPresentation("T", [error]).fix, "git-identity");

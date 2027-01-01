@@ -972,13 +972,9 @@ fn a_row_that_no_longer_fits_is_named() {
         ]
     );
     // Another verb in a fn that is listed for one.
-    let checkout = r#"&["checkout", "--detach", "--force", sha]"#;
+    let checkout = "\"checkout\",\n        \"--no-recurse-submodules\",";
     assert_eq!(
-        with(
-            "git/compare.rs",
-            checkout,
-            r#"&["switch", "--detach", sha]"#
-        ),
+        with("git/compare.rs", checkout, "\"switch\","),
         [
             "git/compare.rs reuse_persistent_review_worktree: \"switch\" without a look ahead of \
              it",

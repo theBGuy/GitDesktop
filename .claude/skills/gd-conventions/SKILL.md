@@ -1990,13 +1990,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   registered worktree (an unreadable list counts as one); for a path git doesn't
   list, or lists only as prunable, `remove_worktree`'s fallback deletes the
   folder itself once git refuses, unless the folder holds a checkout of its own
-  (`holds_checkout`): then it refuses too. So does a plain unforced call while
-  the unlisted folder holds files. Not the second try (`secondTry`) after a
-  delete that a file in use stopped, nor a session's own removal (`Answered`),
-  which looks at the files itself. A forced removal always releases
-  first, except over another worktree, forced or not: for a worktree
-  `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
-  elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
+  or is a bare repository (`holds_checkout`): then it refuses too. So does an
+  unforced call while the unlisted folder holds files. The second try
+  (`turn: "second"`) after a delete that a file in use stopped goes on unasked
+  only while all in the folder is what that delete left (`keep_left_entries`),
+  or while it holds no file. A session's own removal (`Answered`) looks at the
+  files itself. The dialog's Remove and Force, Promote and Clean up branches
+  send the worktree that the user saw (`shown`) with every try, and another one
+  listed there by then stays. Git's `worktree` commands match a path by
+  `core.ignoreCase`, so a command that names a worktree needs
+  `-c core.ignoreCase=false` while the list holds another one whose path differs
+  in letter case alone. A forced removal always releases first, except over
+  another worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one
+  in the folder, one in git's data for it, or one elsewhere whose record is
+  there), for a submodule `worktreeInsideRefusal` (one
   inside the folder). The worktree dialog offers Force only for the refusals its
   classifier reads (dirty, locked), and git's submodule refusal is not among
   them. Every release first awaits the close of the terminals a previous page
@@ -4106,6 +4113,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
   scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
   link as one.
+- **The kept review folder is written to or deleted only once it is proven
+  ours:** a user can put a checkout, or a link to one, where the app keeps that
+  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts
+  in git's record of it before it fills the folder; no mark, or an error, is no
+  yes. `is_own_review_checkout` asks before git writes in it,
+  `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
+  the review a temporary checkout. A folder with files and no `.git` is never
+  proven ours, so `delete_review_checkout` deletes the `.git` last. The sweep at
+  the app's start asks for no proof. Name and age decide alone at the
+  released name, `gd-review-persistent`, which never had a mark. At today's name
+  they decide over what is no working checkout, and one without the mark stays
+  (`may_sweep_kept_review`), unless it is an add that was stopped before it was
+  used: a `.git` file alone, and no index in its record.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,
@@ -4141,6 +4161,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A link that stays in the repository and out of its Git folder is fine, a link
   that lies outside the working tree or in `.git` is the user's own, and what
   can't be told in the working tree is refused or an error.
+- **On Windows the app's own reads stop at a link above a repository path:** the
+  author of a commit picks where a committed link leads, and looking behind it
+  (`std::fs::metadata` on the link, or `symlink_metadata` on a path below it)
+  makes Windows sign in to a network place as the user. Look at what stands
+  above the path first, and answer "unknown" at a symbolic link. A junction is a
+  folder to Git (`is_folder_to_git` in `git/abort_losses.rs`). A guard ahead of
+  one git call protects nothing: Git looks at such a link itself when it creates
+  it, and every `status` looks behind one whose name differs from a tracked
+  folder's in letter case only.
 - **A file in `.git` that we replace by rename keeps the permissions Git gave
   it:** Git gives its files the rights that `core.sharedRepository` asks for, and
   a new file has only what the umask leaves, so the others in the group can lose

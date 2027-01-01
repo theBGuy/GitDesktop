@@ -153,13 +153,13 @@ const SITES = [
     proof: "direct",
   },
   {
-    // Both calls sit in its retry's `attempt` arrow; the release precedes it.
+    // The call sits in its retry's `attempt` arrow; the release precedes it.
     file: REMOVAL,
     name: "removeWorktreeFreeingBranch",
     head: /\basync function removeWorktreeFreeingBranch\(/g,
     params: true,
     callee: "removeWorktree",
-    count: 2,
+    count: 1,
     proof: "direct",
   },
   {

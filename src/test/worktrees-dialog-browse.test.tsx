@@ -822,6 +822,31 @@ describe("rowAtPath", () => {
     );
   });
 
+  // A case-sensitive folder can be on either system.
+  it("on a Mac picks the row written, in either order", () => {
+    const mac = { windows: false, caseInsensitive: true };
+    for (const listed of [rows, [...rows].reverse()]) {
+      expect(rowAtPath(listed, "/r/review/", mac)?.path).toBe("/r/review");
+      expect(rowAtPath(listed, "/r/Review/", mac)?.path).toBe("/r/Review");
+      expect(rowAtPath(listed, "/r/REVIEW/", mac)).toBe(
+        listed.find((w) => w.path !== "/r/main"),
+      );
+    }
+    expect(rowAtPath(rows, "/r/other", mac)).toBeUndefined();
+  });
+
+  it("on Windows picks the first one listed, as the backend does", () => {
+    for (const listed of [rows, [...rows].reverse()]) {
+      const first = listed.find((w) => w.path !== "/r/main");
+      for (const name of ["review", "Review", "REVIEW"]) {
+        const path = `\\r\\${name}\\`;
+        expect(rowAtPath(listed, path, { windows: true })).toBe(first);
+      }
+    }
+    const other = "\\r\\other";
+    expect(rowAtPath(rows, other, { windows: true })).toBeUndefined();
+  });
+
   it("holds keep folding everywhere, so they can only over-hold", () => {
     expect(folderKey("/r/Review")).toBe(folderKey("/r/review"));
   });

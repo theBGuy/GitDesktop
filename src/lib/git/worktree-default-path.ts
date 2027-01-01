@@ -89,13 +89,19 @@ export function sameOpenCheckout(
   return sameCheckout(landingPath, openPath, { caseInsensitive: isWindows });
 }
 
-/** The registered worktree at `path`, by `sameCheckout`. */
+/** The registered worktree at `path`, by `sameCheckout`. The row as written comes first, since
+ *  a volume on a Mac can hold two whose paths differ in letter case alone. On Windows neither
+ *  the page nor the backend tells two such apart. */
 export function rowAtPath(
   rows: UserWorktree[] | undefined,
   path: string,
   platform: PathPlatform = {},
 ): UserWorktree | undefined {
-  return rows?.find((w) => sameCheckout(w.path, path, platform));
+  const at = (by: PathPlatform) =>
+    rows?.find((w) => sameCheckout(w.path, path, by));
+  const { windows = isWindows } = platform;
+  if (windows) return at(platform);
+  return at({ ...platform, caseInsensitive: false }) ?? at(platform);
 }
 
 /** The default folder for a new worktree, or null until `rows` answer which checkout is

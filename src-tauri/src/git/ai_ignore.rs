@@ -96,7 +96,7 @@ fn actionable_lines(patterns: &[String]) -> (Vec<&str>, bool) {
 /// it raw computes false for those, which then FORCES `-c core.ignorecase=false`
 /// onto `check-ignore` — so a `Secrets.env` pattern stops hiding `secrets.env`
 /// (measured, git 2.51.1).
-async fn repo_ignorecase(repo_path: &str) -> bool {
+pub(super) async fn repo_ignorecase(repo_path: &str) -> bool {
     run_git_raw(
         Some(repo_path),
         &["config", "--type=bool", "--get", "core.ignorecase"],
