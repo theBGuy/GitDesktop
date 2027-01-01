@@ -661,13 +661,15 @@ async fn a_run_that_never_began_fails_in_its_own_words() {
     }
 }
 
-/// `show`'s own errors: a file that can't be read, one that can't be copied, and a folder that
-/// can't be cleared.
+/// The errors of a turn's files: a file that can't be read, one that can't be copied, and a
+/// folder that can't be cleared.
 fn refused_files(room: &std::path::Path) -> [AppError; 3] {
     let file = room.join("0123456789abcdef0123456789abcdef");
     std::fs::write(&file, "x").unwrap();
     let show = |folder: PathBuf, file: PathBuf| {
-        attached::show(crate::agent::AgentKind::Codex, &folder, &[file], &[]).unwrap_err()
+        let looked = attached::look(crate::agent::AgentKind::Codex, &folder, &[file], &[]);
+        let put_down = looked.and_then(|(_, copies)| copies.put_down());
+        put_down.unwrap_err()
     };
     let missing = room.join("fedcba9876543210fedcba9876543210");
     let unread = show(room.join("a"), missing);

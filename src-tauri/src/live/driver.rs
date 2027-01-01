@@ -108,6 +108,7 @@ pub struct TurnSettings {
 pub struct TurnInput {
     pub turn_id: String,
     pub text: String,
+    /// In the order in which `text` names them, since an agent can get a picture without its name.
     pub attachments: Vec<PathBuf>,
     /// The ids of the files that this conversation holds: only these may be in the folder that an
     /// agent gets which runs one turn at a time.

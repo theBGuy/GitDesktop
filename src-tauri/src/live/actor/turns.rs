@@ -860,8 +860,8 @@ impl<H: Host> Actor<H> {
         })
     }
 
-    /// Those of `files_due` that can be opened, with their paths. The turn says of each other one
-    /// that it stayed behind.
+    /// Those of `files_due` that can be opened, with their paths, in its order. The turn says of
+    /// each other one that it stayed behind, and names it by its id: `files_due` goes by that.
     fn files_along(&mut self, turn_id: &str) -> AppResult<(Vec<Attachment>, Vec<PathBuf>)> {
         let due = Prompt {
             attachments: files_due(&self.session.turns, turn_id),
@@ -880,9 +880,13 @@ impl<H: Host> Actor<H> {
                 Err(_) => "couldn't be read",
             };
             let name = names::plain_unquoted(&file.name);
-            let text = format!("{name} {why}, so it didn't go along.");
-            let code = FILE_GONE;
-            self.note_once(turn_id, CheckpointNote { code, text })?;
+            let item = Item::Note {
+                id: format!("{turn_id}{}", gone_mark(&file.id)),
+                code: FILE_GONE.into(),
+                text: format!("{name} {why}, so it didn't go along."),
+            };
+            let turn_id = turn_id.to_string();
+            self.record(SessionEvent::ItemUpserted { turn_id, item })?;
         }
         Ok((files, there))
     }
@@ -911,8 +915,8 @@ impl<H: Host> Actor<H> {
         };
         // Not in the logged prompt: the page would show them as this message's own, and a copy of
         // the session would have them twice.
-        let (files, mut attachments) = self.files_along(&id)?;
-        let gets = files.iter().chain(&prompt.attachments);
+        let (files, along) = self.files_along(&id)?;
+        let gets = prompt.attachments.iter().chain(&files);
         let gets: Vec<String> = gets.map(|file| file.id.clone()).collect();
         let record = &self.session.record;
         let conversation = record.conversations.get(&self.agent);
@@ -971,7 +975,9 @@ impl<H: Host> Actor<H> {
             }
         }
         let instructed = instructions.is_some();
-        attachments.extend(self.files(&prompt));
+        // The message's own ahead of the earlier ones, as the text names them.
+        let mut attachments = self.files(&prompt);
+        attachments.extend(along);
         let mut text = self.host.turn_text(&prompt);
         if let Some(earlier) = earlier_files_text(&files) {
             text = format!("{text}\n\n{earlier}");
@@ -1480,20 +1486,35 @@ fn has_note(turn: &Turn, wanted: &str) -> bool {
     items.any(|item| matches!(item, Item::Note { code, .. } if code == wanted))
 }
 
-/// The files that go along with `turn_id`'s message, the oldest message's first: those of the
-/// messages with a `FILES_WAIT` note since the last turn that has none. Which agents they were for
-/// plays no part: the page promises them to the next message, so its agent gets them, and an agent
-/// that the user switches to later gets none of them again.
+/// How the id of the note ends which says that the file `file_id` didn't go along.
+fn gone_mark(file_id: &str) -> String {
+    format!("/note-{FILE_GONE}-{file_id}")
+}
+
+/// Whether a turn that is still in the conversation says so. One that the user went back past, or
+/// that never ran, shows its note to nobody.
+fn is_gone(turns: &[Turn], file_id: &str) -> bool {
+    let mark = gone_mark(file_id);
+    let says_it = |item: &Item| matches!(item, Item::Note { id, .. } if id.ends_with(&mark));
+    let mut shown = turns.iter().filter(|turn| !turn.hidden);
+    shown.any(|turn| turn.items.iter().any(says_it))
+}
+
+/// The files that go along with `turn_id`'s message, behind its own and the oldest message's
+/// first: those of the messages with a `FILES_WAIT` note since the last turn that has none. Which
+/// agents they were for plays no part: the page promises them to the next message, so its agent
+/// gets them, and an agent that the user switches to later gets none of them again. One that
+/// couldn't be opened once is out for good, since the conversation says that it stayed behind.
 ///
 /// That turn ends the walk also when its agent has lost its whole memory (a new conversation, a
 /// moved folder). The words of every turn are told again then, and the files of those that were
 /// answered are not. This is a decision: one lost conversation would bring every file of the
 /// session otherwise.
 fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
-    let Some(turn) = turns.iter().find(|turn| turn.id == turn_id) else {
+    let Some(at) = turns.iter().position(|turn| turn.id == turn_id) else {
         return Vec::new();
     };
-    let earlier = turns.iter().take_while(|t| t.id != turn_id);
+    let earlier = turns[..at].iter();
     let earlier: Vec<&Turn> = earlier.filter(|t| can_bring_files(t)).collect();
     let mut walk = earlier.iter();
     let last = walk.rposition(|t| !has_note(t, FILES_WAIT));
@@ -1501,8 +1522,8 @@ fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
     let waiting = since.filter(|t| has_note(t, FILES_WAIT));
     let mut due: Vec<Attachment> = Vec::new();
     for file in waiting.flat_map(|t| &t.prompt.attachments) {
-        let mut known = turn.prompt.attachments.iter().chain(&due);
-        if !known.any(|one| one.id == file.id) {
+        let mut known = turns[at].prompt.attachments.iter().chain(&due);
+        if !known.any(|one| one.id == file.id) && !is_gone(&turns[..=at], &file.id) {
             due.push(file.clone());
         }
     }
@@ -1571,14 +1592,14 @@ impl LoadedSession {
         let mut events = Vec::new();
         for at in 0..self.turns.len() {
             let turn = &self.turns[at];
+            // The app can have gone between this note and the turn's end.
+            if turn.outcome.is_some() || has_note(turn, FILES_STAY) {
+                continue;
+            }
+            // Behind that, since it goes through all later turns.
             let conversation = self.record.conversations.get(&turn.agent);
             let last = conversation.and_then(|c| c.last_turn_id.as_ref());
             let is_heard = self.turns[at..].iter().any(|turn| Some(&turn.id) == last);
-            // The app can have gone between this note and the turn's end.
-            let stay = has_note(turn, FILES_STAY);
-            if turn.outcome.is_some() || stay {
-                continue;
-            }
             let code = match turn.withheld {
                 Some(why) => note_when_withheld(why),
                 None => (!is_heard).then_some(FILES_WAIT),

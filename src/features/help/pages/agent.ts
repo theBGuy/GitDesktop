@@ -42,7 +42,9 @@ While you write:
   \`/goal\` keeps the agent going until something is true (see *Goals*).
 - **Files and pictures** come in by pasting, by dropping them on the window or with the
   **Attach files** button, up to 50 MB each. opencode takes text files up to 256 KB and
-  PNG, JPEG, GIF or WebP pictures up to 3.75 MB.
+  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. When a message is cut off before the
+  agent starts to answer, its files go along with your next one, and the conversation
+  says so.
 
 The agent opens on your **Default agent** from **Settings → AI**. The model box lists
 what the agent's CLI reports. You can type another id, though Copilot and Antigravity
@@ -153,7 +155,7 @@ is. The page says what is missing when a container can't start, with a way to
 - It can read the files you attached in its conversation, but it can't change them, and
   it sees nothing else of the folders they came from.
 - After going back or forking it starts from a summary of the conversation, without the
-  files you attached before. Attach one again if it's needed.
+  files of messages it has answered. Attach one again if it's needed.
 - Settings, skills and commands it leaves for itself outside the session's folder are
   gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
 - When you switch it to Research or Plan it can only read, but Codex's commands can use

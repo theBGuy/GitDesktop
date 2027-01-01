@@ -1703,12 +1703,36 @@ async fn every_file_that_waits_goes_along_once_and_the_oldest_first() {
     rig.ends_by(turn_done(Outcome::Done)).await;
     let (text, files) = rig.arrives_with("four", &["f3", "f1"]).await;
     // One that the new message has itself is told with it alone.
-    assert_eq!(files, rig.all_stored(&["f2", "f3", "f1"]));
+    assert_eq!(files, rig.all_stored(&["f3", "f1", "f2"]));
     let told = with_earlier("[one+two+three+woke] four", &["f2"]);
     assert_eq!(text, told);
     rig.ends_by(ended_unread()).await;
     let (_, files) = rig.arrives_with("five", &[]).await;
     assert_eq!(files, rig.all_stored(&["f1", "f2", "f3"]));
+}
+
+/// The ids in the order in which the prompt `text` names them.
+fn named_in(text: &str) -> Vec<&str> {
+    let lines = text.lines().filter(|line| line.starts_with("- "));
+    let ids = lines.filter_map(|line| line.split_once(", here as "));
+    ids.map(|(_, id)| id).collect()
+}
+
+/// An agent can get a picture without its name, and then only its place says which one it is.
+#[tokio::test]
+async fn the_files_go_out_in_the_order_in_which_the_whole_prompt_names_them() {
+    for (waiting, own, expected) in [
+        (&[][..], &["f3", "f4"][..], &["f3", "f4"][..]),
+        (&["f1", "f2"], &[], &["f1", "f2"]),
+        (&["f1", "f2"], &["f3", "f4"], &["f3", "f4", "f1", "f2"]),
+    ] {
+        let rig = Rig::new(EDIT).await;
+        rig.tells_the_real_history();
+        rig.never_arrives("unread", "one", waiting).await;
+        let (text, files) = rig.arrives_with("two", own).await;
+        assert_eq!(named_in(&text), expected, "{text}");
+        assert_eq!(files, rig.all_stored(expected), "{text}");
+    }
 }
 
 /// Whatever the agent makes of them: a picture that a service refuses can't fail every message.
@@ -1717,7 +1741,7 @@ async fn files_that_arrived_with_a_failed_turn_dont_come_again() {
     let rig = Rig::new(EDIT).await;
     rig.never_arrives("unread", "one", &["f1"]).await;
     let (_, files) = rig.arrives_with("two", &["f2"]).await;
-    assert_eq!(files, rig.all_stored(&["f1", "f2"]));
+    assert_eq!(files, rig.all_stored(&["f2", "f1"]));
     rig.ends_by(turn_done(Outcome::Failed)).await;
     let (_, files) = rig.arrives_with("three", &[]).await;
     assert_eq!(files, rig.all_stored(&[]));
@@ -1747,7 +1771,7 @@ async fn a_withdrawn_message_keeps_its_file_and_older_ones_still_wait() {
         rig.handle.queue(QueueOp::Resume).await.unwrap();
     }
     let (_, files) = given(&rig.script, 4).await;
-    assert_eq!(files, rig.all_stored(&["f1", "f2"]));
+    assert_eq!(files, rig.all_stored(&["f2", "f1"]));
     rig.ends_by(turn_done(Outcome::Done)).await;
     let all = [vec![], notes(&[FILES_WAIT]), vec![], vec![]];
     assert_eq!(rig.notes(), all);
@@ -1839,15 +1863,108 @@ async fn a_turn_cut_off_with_a_note_of_ours_alone_still_owes_its_files() {
     rig.arrives_with("two", &["f2"]).await;
     rig.look().await;
     let rig = rig.killed(|_| true).await;
-    let gone = (
-        "fileGone",
-        "f1.png is no longer there, so it didn't go along.",
-    );
-    let two = notes(&[gone, FILES_WAIT]);
+    let two = notes(&[F1_GONE, FILES_WAIT]);
     let shown = [vec![], notes(&[FILES_WAIT]), two];
     assert_eq!(rig.shown_notes().await, shown);
     let (_, files) = rig.arrives_with("three", &[]).await;
     assert_eq!(files, rig.all_stored(&["f2"]));
+}
+
+const F1_GONE: (&str, &str) = (
+    "fileGone",
+    "f1.png is no longer there, so it didn't go along.",
+);
+
+/// Its turn said that it stayed behind, so it doesn't come along behind the user's back.
+#[tokio::test]
+async fn a_file_that_was_gone_once_stays_behind_although_it_is_back() {
+    for restarts in [false, true] {
+        for (others, waits) in [(&["f1"][..], &[][..]), (&["f1", "f2"], &["f2"])] {
+            let case = format!("{others:?}, restarts: {restarts}");
+            let rig = Rig::new(EDIT).await;
+            rig.never_arrives("unread", "one", others).await;
+            let bytes = std::fs::read(rig.stored("f1")).unwrap();
+            std::fs::remove_file(rig.stored("f1")).unwrap();
+            let (_, files) = rig.arrives_with("two", &[]).await;
+            assert_eq!(files, rig.all_stored(waits), "{case}");
+            rig.ends_by(ended_unread()).await;
+            // The line says that files go along only when one is left that does.
+            let two = match waits {
+                [] => notes(&[F1_GONE]),
+                _ => notes(&[F1_GONE, FILES_WAIT]),
+            };
+            let mut said = vec![notes(&[FILES_WAIT]), two];
+            assert_eq!(rig.file_notes(), said, "{case}");
+
+            std::fs::write(rig.stored("f1"), bytes).unwrap();
+            let rig = if restarts {
+                rig.handle.shutdown().await;
+                Rig::over(rig.root, rig.script).await
+            } else {
+                rig
+            };
+            let (text, files) = rig.arrives_with("three", &[]).await;
+            assert_eq!(files, rig.all_stored(waits), "{case}");
+            assert!(!text.contains("f1"), "{case}: {text}");
+            said.push(vec![]);
+            assert_eq!(rig.file_notes(), said, "{case}");
+        }
+    }
+}
+
+/// Nobody saw this end, so its next owner decides about the line, and writes none.
+#[tokio::test]
+async fn a_turn_the_app_was_killed_in_promises_no_file_when_all_are_gone() {
+    let rig = Rig::one_ends("stopped").await;
+    std::fs::remove_file(rig.stored("f1")).unwrap();
+    rig.arrives_with("two", &[]).await;
+    rig.look().await;
+    let rig = rig.killed(|_| true).await;
+    let mut said = vec![vec![], notes(&[FILES_WAIT]), notes(&[F1_GONE])];
+    assert_eq!(rig.shown_notes().await, said);
+    assert_eq!(rig.arrives_with("three", &[]).await.1, rig.all_stored(&[]));
+    said.push(vec![]);
+    assert_eq!(rig.file_notes(), said);
+}
+
+#[tokio::test]
+async fn two_files_of_one_name_that_are_gone_get_a_line_each() {
+    let rig = Rig::new(EDIT).await;
+    let mut prompt = rig.prompt_with("one", &["f1", "f2"]);
+    prompt.attachments[1].name = "f1.png".into();
+    let sent = rig.handle.send(prompt, Delivery::Auto, None).await;
+    assert_eq!(sent.unwrap(), Sent::Started);
+    given(&rig.script, 1).await;
+    rig.ends_by(ended_unread()).await;
+    for id in ["f1", "f2"] {
+        std::fs::remove_file(rig.stored(id)).unwrap();
+    }
+    assert_eq!(rig.arrives_with("two", &[]).await.1, rig.all_stored(&[]));
+    rig.ends_by(ended_unread()).await;
+    let both = notes(&[F1_GONE, F1_GONE]);
+    assert_eq!(rig.file_notes(), [notes(&[FILES_WAIT]), both]);
+}
+
+/// The message before it says again that its file goes along, and the note is out of sight.
+#[tokio::test]
+async fn a_file_goes_along_again_once_the_user_went_back_past_the_note_that_it_was_gone() {
+    let rig = Rig::new(EDIT).await;
+    rig.never_arrives("unread", "one", &["f1"]).await;
+    let one = rig.logged().turns[0].id.clone();
+    let bytes = std::fs::read(rig.stored("f1")).unwrap();
+    std::fs::remove_file(rig.stored("f1")).unwrap();
+    rig.arrives_with("two", &[]).await;
+    rig.ends_by(turn_done(Outcome::Done)).await;
+    std::fs::write(rig.stored("f1"), bytes).unwrap();
+    rig.handle.shutdown().await;
+    rig.write_as_another(SessionEvent::Rewound {
+        to_turn_id: Some(one),
+        restored_files: false,
+    })
+    .await;
+    let rig = Rig::over(rig.root, rig.script).await;
+    let (_, files) = rig.arrives_with("three", &[]).await;
+    assert_eq!(files, rig.all_stored(&["f1"]));
 }
 
 /// The app is killed between the note and the end of its turn: what was decided holds.
@@ -1984,7 +2101,7 @@ async fn a_blocked_messages_file_never_goes_along_and_older_ones_still_do() {
     let rig = Rig::new(EDIT).await;
     rig.never_arrives("unread", "one", &["f1"]).await;
     let (_, files) = rig.arrives_with("two", &["f2"]).await;
-    assert_eq!(files, rig.all_stored(&["f1", "f2"]));
+    assert_eq!(files, rig.all_stored(&["f2", "f1"]));
     let [why, end] = held_back(Outcome::Failed);
     rig.emit(why).await;
     rig.ends_by(end).await;
@@ -2003,7 +2120,7 @@ async fn the_files_of_a_flagged_message_stay_behind_with_those_that_came_along()
             let case = format!("{why:?}, heard: {heard}, switches: {switches}");
             let rig = Rig::one_ends("stopped").await;
             let (_, files) = rig.arrives_with("two", &["f2"]).await;
-            assert_eq!(files, rig.all_stored(&["f1", "f2"]), "{case}");
+            assert_eq!(files, rig.all_stored(&["f2", "f1"]), "{case}");
             if heard {
                 rig.emit(said("a word")).await;
             }
@@ -2251,11 +2368,7 @@ async fn a_file_that_is_gone_stays_behind_and_its_turn_says_so_once() {
     rig.emit(DriverEvent::Fresh { reason }).await;
     assert_eq!(given(&rig.script, 3).await.1, there);
     rig.ends_by(turn_done(Outcome::Done)).await;
-    let gone = (
-        "fileGone",
-        "f1.png is no longer there, so it didn't go along.",
-    );
-    let second = notes(&[gone, ("fresh", "gone")]);
+    let second = notes(&[F1_GONE, ("fresh", "gone")]);
     assert_eq!(rig.notes(), [notes(&[FILES_WAIT]), second]);
 }
 
@@ -2341,7 +2454,7 @@ async fn a_file_that_waits_goes_to_the_next_messages_agent_and_to_no_other_one()
     to("claude").await;
     let six = rig.arrives_with("six", &[]).await.1;
     let expected = [
-        ("nobody has read the first one", &["f1", "f2"][..]),
+        ("nobody has read the first one", &["f2", "f1"][..]),
         ("Codex has the first one", &["f3"]),
         ("the third one waited", &["f3"]),
         ("Claude has the third one", &["f5"]),

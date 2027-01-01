@@ -51,7 +51,7 @@ fn is_id(id: &str) -> bool {
     own.len() == 32 && own.bytes().all(hex) && ending.is_none_or(is_ending)
 }
 
-/// The id that a file with this `name` is kept under, when `show` gives such a name.
+/// The id that a file with this `name` is kept under, when `name_for` gives such a name.
 fn id_in(name: &str) -> Option<&str> {
     let (id, ending) = match name.split_once('.') {
         Some((id, ending)) => (id, Some(ending)),
@@ -120,9 +120,9 @@ fn name_for(agent: AgentKind, file: &Path) -> Option<(String, Kind)> {
     Some((name, kind))
 }
 
-/// Whether `show` failed for a file: it can't be read, or can't be copied. That fails every later
-/// message that brings the file, and none without one. A folder that can't be cleared fails them
-/// all.
+/// Whether `look` or `Copies::put_down` failed for a file: it can't be read, or can't be copied.
+/// That fails every later message that brings the file, and none without one. A folder that can't
+/// be cleared fails them all.
 pub(crate) fn is_about_a_file(error: &AppError) -> bool {
     matches!(error, AppError::Command(why) if why == UNREAD || why.starts_with(NOT_COPIED))
 }
@@ -141,48 +141,86 @@ pub(crate) fn is_too_long(error: &AppError) -> bool {
     }
 }
 
-/// Clears `folder` of all but the files whose ids are in `held`, then copies `files` (paths in the
-/// session's own store) into it under the names `agent` opens them by. It makes no folder for no
-/// files, removes none, and blocks.
-pub(crate) fn show(
+/// What `look` leaves to be done in the agent's folder. In a container's turn that is only once no
+/// earlier container of the session has the folder mounted: one would see the new files, and on
+/// Windows it can hold an old one open.
+#[must_use]
+#[derive(Debug, Clone)]
+pub(crate) struct Copies {
+    folder: PathBuf,
+    held: Vec<String>,
+    /// Each file in the session's own store, and its place in the folder.
+    files: Vec<(PathBuf, PathBuf)>,
+    /// Whether the turn is told of the folder.
+    is_named: bool,
+}
+
+fn refused(why: &str, e: std::io::Error) -> AppError {
+    AppError::Command(format!("{why} ({e})"))
+}
+
+/// What a turn is told of `files` (paths in the session's own store), which it opens in `folder`
+/// under the names that `agent` needs. Of the files whose ids are in `held`, the folder keeps those
+/// that are there already: nothing puts a missing one back. Writes nothing, and blocks.
+pub(crate) fn look(
     agent: AgentKind,
     folder: &Path,
     files: &[PathBuf],
     held: &[String],
-) -> AppResult<Attached> {
-    let refused = |why: &str, e: std::io::Error| AppError::Command(format!("{why} ({e})"));
-    let earlier = clear(folder, held).map_err(|e| refused(UNCLEARED, e))?;
-    // Every file is read before the first one is put down.
+) -> AppResult<(Attached, Copies)> {
+    let entries = entries(folder, held).map_err(|e| refused(UNCLEARED, e))?;
+    let is_named = !files.is_empty() || entries.iter().any(|(_, stays)| *stays);
     let named = files.iter().map(|file| name_for(agent, file));
     let named: Option<Vec<_>> = named.collect();
     let named = named.ok_or_else(|| AppError::Command(UNREAD.into()))?;
-    if !named.is_empty() {
-        std::fs::create_dir_all(folder).map_err(|e| refused(NOT_COPIED, e))?;
-    }
-    let mut placed = Vec::with_capacity(named.len());
-    for (file, (name, kind)) in files.iter().zip(named) {
-        let here = folder.join(&name);
-        put(file, &here).map_err(|e| refused(NOT_COPIED, e))?;
-        placed.push(Placed {
-            here,
-            inside: format!("{ATTACHMENTS}/{name}"),
-            kind,
-        });
-    }
-    Ok(Attached {
-        folder: (earlier || !placed.is_empty()).then(|| folder.to_path_buf()),
+    let placed = named.into_iter().map(|(name, kind)| Placed {
+        here: folder.join(&name),
+        inside: format!("{ATTACHMENTS}/{name}"),
+        kind,
+    });
+    let placed: Vec<Placed> = placed.collect();
+    let places = placed.iter().map(|file| file.here.clone());
+    let copies = Copies {
+        folder: folder.to_path_buf(),
+        held: held.to_vec(),
+        files: files.iter().cloned().zip(places).collect(),
+        is_named,
+    };
+    let attached = Attached {
+        folder: is_named.then(|| folder.to_path_buf()),
         files: placed,
-    })
+    };
+    Ok((attached, copies))
 }
 
-/// Removes what stands in `folder`'s place or in it and isn't a plain file with one of our names
-/// and an id in `held`, and answers whether a file is left. An agent on this computer can write
-/// there, and Copilot loads agents and skills from a folder it is given.
-fn clear(folder: &Path, held: &[String]) -> std::io::Result<bool> {
+impl Copies {
+    /// Clears the folder of all but the held files, then copies the turn's into it. It makes no
+    /// folder that the turn isn't told of, removes none, and blocks.
+    pub(crate) fn put_down(self) -> AppResult<()> {
+        clear(&self.folder, &self.held).map_err(|e| refused(UNCLEARED, e))?;
+        if self.is_named {
+            // Also when the last file in it went since `look`: the arguments name the folder, and
+            // Docker would make a missing one as root.
+            let why = match self.files.is_empty() {
+                true => UNCLEARED,
+                false => NOT_COPIED,
+            };
+            std::fs::create_dir_all(&self.folder).map_err(|e| refused(why, e))?;
+        }
+        for (from, to) in &self.files {
+            put(from, to).map_err(|e| refused(NOT_COPIED, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// What is in `folder`, each with whether it stays: a plain file with one of our names and an id in
+/// `held`. Nothing when no folder stands there, a link to one included.
+fn entries(folder: &Path, held: &[String]) -> std::io::Result<Vec<(PathBuf, bool)>> {
     match folder.symlink_metadata() {
         Ok(there) if there.is_dir() => {}
-        Ok(_) => return remove_entry(folder).map(|()| false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     }
     // By its plain path Windows can't remove a file named after a device, such as `nul`, or one
@@ -190,19 +228,29 @@ fn clear(folder: &Path, held: &[String]) -> std::io::Result<bool> {
     let folder = folder
         .canonicalize()
         .unwrap_or_else(|_| folder.to_path_buf());
-    let mut left = false;
-    for entry in std::fs::read_dir(folder)? {
+    let entries = std::fs::read_dir(folder)?.map(|entry| {
         let entry = entry?;
-        let name = entry.file_name();
+        let (name, path) = (entry.file_name(), entry.path());
         let id = name.to_str().and_then(id_in);
         let is_held = id.is_some_and(|id| held.iter().any(|one| one == id));
-        if is_held && entry.path().symlink_metadata()?.is_file() {
-            left = true;
-        } else {
-            remove_entry(&entry.path())?;
+        let stays = is_held && path.symlink_metadata()?.is_file();
+        Ok((path, stays))
+    });
+    entries.collect()
+}
+
+/// Removes what stands in `folder`'s place, and what is in it and doesn't stay. An agent on this
+/// computer can write there, and Copilot loads agents and skills from a folder it is given.
+fn clear(folder: &Path, held: &[String]) -> std::io::Result<()> {
+    if folder.symlink_metadata().is_ok_and(|there| !there.is_dir()) {
+        return remove_entry(folder);
+    }
+    for (path, stays) in entries(folder, held)? {
+        if !stays {
+            remove_entry(&path)?;
         }
     }
-    Ok(left)
+    Ok(())
 }
 
 /// Always a new copy: an agent that may edit can write in its folder, so what is there can have been
@@ -246,12 +294,13 @@ impl Placed {
 }
 
 impl Attached {
-    /// This turn's files, in the message's order.
+    /// This turn's files, in the order in which its prompt names them.
     pub(crate) fn files(&self) -> &[Placed] {
         &self.files
     }
 
-    /// The folder on this computer; `None` while it is missing or empty.
+    /// The folder on this computer, which is there once the copies are put down; `None` when no
+    /// file is to be in it.
     pub(crate) fn folder(&self) -> Option<&Path> {
         self.folder.as_deref()
     }
@@ -322,6 +371,7 @@ impl Attached {
     }
 }
 
+#[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +431,18 @@ mod tests {
         fn listing(&self) -> Vec<String> {
             names_in(&self.folder())
         }
+    }
+
+    /// Both halves, as a turn on this computer runs them.
+    fn show(
+        agent: AgentKind,
+        folder: &Path,
+        files: &[PathBuf],
+        held: &[String],
+    ) -> AppResult<Attached> {
+        let (attached, copies) = look(agent, folder, files, held)?;
+        copies.put_down()?;
+        Ok(attached)
     }
 
     fn names_in(folder: &Path) -> Vec<String> {
@@ -519,6 +581,140 @@ mod tests {
             assert_eq!(why, Err(UNREAD.to_string()), "{}", bad.display());
             assert!(!room.folder().exists(), "{}", bad.display());
         }
+    }
+
+    /// Everything below `root`, with what each file holds.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let there = path.symlink_metadata().unwrap();
+            if there.is_dir() {
+                all.extend(tree(&path));
+            }
+            let bytes = there.is_file().then(|| std::fs::read(&path).unwrap());
+            all.push((path, bytes));
+        }
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_look_writes_nothing_and_says_what_the_folder_will_hold() {
+        let room = Room::new();
+        let id = format!("{ONE}-txt");
+        let (sent, other) = (room.stored(&id, b"sent"), room.stored(TWO, b"other"));
+        let folder = room.folder();
+        let held = [id.clone(), TWO.to_string(), THREE.to_string()];
+        type Plants = fn(&Path);
+        let cases: [(&str, Plants, &[PathBuf], bool); 7] = [
+            ("nothing", |_| {}, &[], false),
+            (
+                "a file of this turn",
+                |_| {},
+                std::slice::from_ref(&other),
+                true,
+            ),
+            (
+                "an empty folder",
+                |at| std::fs::create_dir(at).unwrap(),
+                &[],
+                false,
+            ),
+            (
+                "a held file",
+                |at| {
+                    std::fs::create_dir(at).unwrap();
+                    std::fs::write(at.join(format!("{ONE}-txt.txt")), "changed").unwrap();
+                    std::fs::write(at.join("CLAUDE.md"), "x").unwrap();
+                },
+                &[],
+                true,
+            ),
+            (
+                "none that stays",
+                |at| {
+                    std::fs::create_dir_all(at.join(THREE)).unwrap();
+                    std::fs::write(at.join("CLAUDE.md"), "x").unwrap();
+                    std::fs::write(at.join(format!("{ONE}-csv.csv")), "x").unwrap();
+                },
+                &[],
+                false,
+            ),
+            (
+                "a file in its place",
+                |at| std::fs::write(at, "x").unwrap(),
+                &[],
+                false,
+            ),
+            (
+                "a link in its place",
+                |at| link_to_folder(at.parent().unwrap().join("store").as_path(), at),
+                &[],
+                false,
+            ),
+        ];
+        for (what, plant, files, is_named) in cases {
+            plant(&folder);
+            let before = tree(room.0.path());
+            let (attached, copies) = look(AgentKind::Claude, &folder, files, &held).unwrap();
+            assert_eq!(tree(room.0.path()), before, "{what}");
+            let named = is_named.then_some(folder.as_path());
+            assert_eq!(attached.folder(), named, "{what}");
+
+            copies.put_down().unwrap();
+            let is_there = folder.is_dir() && !room.listing().is_empty();
+            assert_eq!(is_there, is_named, "{what}");
+            let there = |file: &Placed| file.here.is_file();
+            assert!(attached.files().iter().all(there), "{what}");
+            std::fs::remove_dir_all(&folder).ok();
+        }
+        assert_eq!(std::fs::read(sent).unwrap(), b"sent");
+    }
+
+    /// The arguments name it by then, and Docker makes a missing one as root.
+    #[test]
+    fn a_folder_that_a_turn_is_told_of_is_there_although_its_last_file_went() {
+        for whole in [false, true] {
+            let room = Room::new();
+            let file = room.stored(ONE, b"sent");
+            room.show(AgentKind::Claude, &[file]);
+            let held = [ONE.to_string()];
+            let (attached, copies) = look(AgentKind::Claude, &room.folder(), &[], &held).unwrap();
+            assert_eq!(attached.folder(), Some(room.folder().as_path()));
+            match whole {
+                true => std::fs::remove_dir_all(room.folder()).unwrap(),
+                false => std::fs::remove_file(room.folder().join(ONE)).unwrap(),
+            }
+            copies.put_down().unwrap();
+            assert_eq!(room.listing(), [""; 0], "the folder itself: {whole}");
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_is_about_a_file_and_a_failed_folder_without_one_isnt() {
+        let room = Room::new();
+        let file = room.stored(ONE, b"sent");
+        room.show(AgentKind::Claude, std::slice::from_ref(&file));
+        let held = [ONE.to_string()];
+        let look = |files: &[PathBuf]| {
+            let looked = look(AgentKind::Claude, &room.folder(), files, &held);
+            looked.unwrap().1
+        };
+        let (sends, later) = (look(std::slice::from_ref(&file)), look(&[]));
+        std::fs::remove_file(&file).unwrap();
+        let error = sends.put_down().unwrap_err();
+        assert!(is_about_a_file(&error), "{error}");
+
+        // No folder can be made below a file. On Linux and macOS the clearing fails there first, so
+        // only Windows tests which reason `put_down` gives for a folder that it can't make.
+        let below = room.stored(TWO, b"x").join("agent");
+        let nowhere = Copies {
+            folder: below,
+            ..later
+        };
+        let error = nowhere.put_down().unwrap_err();
+        assert!(!is_about_a_file(&error), "{error}");
     }
 
     #[test]

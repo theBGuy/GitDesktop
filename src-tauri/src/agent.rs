@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use crate::agent_sandbox::SessionContainer;
 use crate::error::{AppError, AppResult};
 use crate::fsops::write_owner_only;
-use crate::live::launch::attached::Attached;
+use crate::live::launch::attached::{self, Attached};
 use crate::live::launch::CODEX_UNELEVATED;
 use crate::state::AppState;
 
@@ -7360,8 +7360,8 @@ pub(crate) struct RunLimits {
     /// Host Codex: its temporary folder. On Windows its sandbox first writes an access entry
     /// on every item below that folder, which takes minutes in a large one.
     pub(crate) codex_temp: Option<PathBuf>,
-    /// The files that go with this turn's message, those of earlier unanswered ones first, by
-    /// their paths in the session's own store.
+    /// The files that go with this turn's message, its own ahead of those of earlier unanswered
+    /// ones, by their paths in the session's own store.
     pub(crate) attached: Vec<PathBuf>,
     /// The ids of the files that the conversation holds: any other one leaves the agent's folder.
     pub(crate) held_files: Vec<String>,
@@ -7421,6 +7421,15 @@ const CODEX_HOOKS_OFF: &str = "features.hooks=false";
 /// user has set, so nothing above the repository counts. Only a managed configuration wins over
 /// it. Single quotes, since Codex refuses to start on a value whose quotes got lost.
 const CODEX_ROOT_AT_GIT: &str = "project_root_markers=['.git']";
+
+/// Runs a step over a turn's attached files on a blocking thread: they can be large, or on a slow
+/// drive.
+async fn over_files<T: Send + 'static>(
+    step: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    let done = tauri::async_runtime::spawn_blocking(step).await;
+    done.map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?
+}
 
 /// Runs one turn of a write-capable agent session: the CLI implements
 /// `user_prompt` full-auto inside `worktree_path` (a throwaway worktree — the
@@ -7541,15 +7550,17 @@ pub(crate) async fn agent_session(
     if let Some(e) = crate::agy::phase_one_refusal(kind, container, !mcp_specs.is_empty()) {
         return Err(e);
     }
-    // Ahead of every branch below, since each one hands the prompt on. So a turn that is refused
-    // further down has already put its files there.
+    // Ahead of every branch below, since each one hands the prompt on.
     let folder = crate::live::launch::attached_folder(&app, &session_id)?;
     let files = limits.attached.clone();
     let held = limits.held_files.clone();
-    let show = move || crate::live::launch::attached::show(kind, &folder, &files, &held);
-    let attached = tauri::async_runtime::spawn_blocking(show)
-        .await
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;
+    let look = move || attached::look(kind, &folder, &files, &held);
+    let (attached, copies) = over_files(look).await?;
+    // A container's turn puts them down once the session's last container is gone.
+    if !container {
+        let copies = copies.clone();
+        over_files(move || copies.put_down()).await?;
+    }
     let user_prompt = attached.told(kind, container, user_prompt);
     if kind == AgentKind::Antigravity {
         return Box::pin(agy_host_session(
@@ -7943,6 +7954,9 @@ pub(crate) async fn agent_session(
         if turn_cancel_fired(&cancel.notify) {
             return Ok(None);
         }
+        // Behind the removal and the clean start: a container that still ran would see these files,
+        // and could keep the old ones from being cleared.
+        over_files(move || copies.put_down()).await?;
         let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
@@ -21298,7 +21312,7 @@ opencode/x-preview-f-free
         const AFTER: &str = "the clean start after the leftover's removal";
         const BEFORE: &str = "the clean start ahead of the folder's check and the dispatch";
         const FILES: &str = "the clean start ahead of the sign-in, the tools and the npm cache";
-        const STOP: &str = "a look at the stop between the clean start and the folder's check";
+        const STOP: &str = "a look at the stop between the clean start and the attached files";
         const LOOK: &str = "if turn_cancel_fired(&cancel.notify) { return Ok(None); }";
         const REMOVAL: &str = "run_capture(&runtime, &[\"rm\", \"-f\", &name], DETECT_TIMEOUT)";
         let args = [
@@ -21319,12 +21333,14 @@ opencode/x-preview-f-free
             let puts = ["seed_session_home", "put_tools_file", "npm_cache_dir"];
             let own = starts.iter().all(|start| start.args_are(&args));
             let ends = lets.iter().any(|stmt| stmt.is(&whole));
-            let checks = scan.reach("ready_workspace");
+            // The first one is a turn's on this computer.
+            let copies = scan.methods("put_down").iter().nth(1);
             let stops = scan.nodes().kind(Kind::If).filter(|look| look.is(LOOK));
             let stops = stops.iter().any(|look| {
-                let (look, start, check) = (look.at(), starts.first(), checks.first());
+                let (look, start) = (look.at(), starts.first());
                 let after = start.is_some_and(|start| start.at().end < look.start);
-                after && check.is_some_and(|check| look.end < check.at().start)
+                let copies = copies.as_ref();
+                after && copies.is_some_and(|copies| look.end < copies.at().start)
             });
             first_failing(&[
                 (starts.len() == 1, ONE),
@@ -23686,7 +23702,9 @@ mod session_core_tests {
     /// What a turn does with its files, in the order that lets each branch have them.
     #[test]
     fn every_branch_of_a_turn_gets_its_attached_files() {
-        const SHOWN: &str = "this turn's files go into its conversation's folder";
+        const LOOKED: &str = "this turn's files are looked at, with what its conversation holds";
+        const HERE: &str = "on this computer they are put down right behind that";
+        const INSIDE: &str = "for a container once the earlier one is gone, ahead of its branches";
         const TOLD: &str = "the prompt names them ahead of every branch";
         const HANDED: &str = "every branch of its own gets them";
         const ADDED: &str = "the arguments right after the limits";
@@ -23695,9 +23713,13 @@ mod session_core_tests {
             "let folder = crate::live::launch::attached_folder(&app, &session_id)?;";
         const FILES: &str = "let files = limits.attached.clone();";
         const HELD: &str = "let held = limits.held_files.clone();";
-        const PUT: &str = "let attached = tauri::async_runtime::spawn_blocking(show)
-            .await
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))??;";
+        const LOOK: &str = "let look = move || attached::look(kind, &folder, &files, &held);";
+        const SEEN: &str = "let (attached, copies) = over_files(look).await?;";
+        const PUT_HERE: &str = "if !container {
+            let copies = copies.clone();
+            over_files(move || copies.put_down()).await?;
+        }";
+        const PUT: &str = "over_files(move || copies.put_down()).await?;";
         const TELL: &str = "let user_prompt = attached.told(kind, container, user_prompt);";
         const ADD: &str = "let inner = attached.add_to(kind, container, inner);";
         const LIMITS: &str = "let inner = limits.apply(kind, container, inner);";
@@ -23709,9 +23731,35 @@ mod session_core_tests {
         ];
         let check = |scan: &Scan| {
             let lets = |code: &str| scan.nodes().kind(Kind::Local).filter(|at| at.is(code));
-            let shown = scan
-                .calls("show")
-                .filter(|show| show.args_are(&["kind", "&folder", "&files", "&held"]));
+            let seen = lets(SEEN);
+            let here = seen.first().and_then(|seen| seen.next());
+            // The two of them; the body's own statements and those of the container's branch.
+            let puts = scan.nodes().kind(Kind::Stmt).filter(|at| at.is(PUT));
+            let of_container = scan.nodes().kind(Kind::If).filter(|branch| {
+                branch.cond().is_some_and(|cond| cond.is("container"))
+                    && !scan.calls("build_run_args").within(branch).is_empty()
+            });
+            let inside = of_container.first().map(|branch| puts.within(&branch));
+            let inside = inside.filter(|inside| inside.len() == 1);
+            let is_behind = inside.is_some_and(|inside| {
+                let put = inside.expect_one();
+                let ready = scan.reach("ready_workspace");
+                let ahead = ["wait_for_session_container", "clean_start"];
+                let holds = ahead.iter().all(|name| {
+                    let step = scan.reach(name);
+                    step.len() == 1 && scan.ordered(&[&step, &inside])
+                });
+                let removal = scan.calls("run_capture");
+                let removal = removal.filter(|call| call.src().contains("\"rm\""));
+                holds
+                    && removal.len() == 1
+                    && scan.ordered(&[&removal, &inside, &ready])
+                    && scan.ordered(&[&inside, &scan.calls(BRANCHES[2]), &lets(MOUNT)])
+                    // No condition of its own.
+                    && put.parent().is_some_and(|block| {
+                        !scan.reach("ready_workspace").within(&block).is_empty()
+                    })
+            });
             let told = lets(TELL);
             let handed = |name: &str| {
                 let calls = scan.calls(name);
@@ -23726,12 +23774,13 @@ mod session_core_tests {
             let after = scan.calls(BRANCHES[2]);
             first_failing(&[
                 (
-                    shown.len() == 1
-                        && [FOLDER, FILES, HELD, PUT]
-                            .iter()
-                            .all(|at| lets(at).len() == 1),
-                    SHOWN,
+                    [FOLDER, FILES, HELD, LOOK, SEEN]
+                        .iter()
+                        .all(|at| lets(at).len() == 1),
+                    LOOKED,
                 ),
+                (here.is_some_and(|stmt| stmt.is(PUT_HERE)), HERE),
+                (puts.len() == 2 && is_behind, INSIDE),
                 (
                     told.len() == 1
                         && BRANCHES
@@ -23757,14 +23806,51 @@ mod session_core_tests {
             without.replacen(behind, &format!("{behind}\n{stmt}"), 1)
         };
         let nothing = text.replacen("limits.attached.clone()", "Vec::new()", 1);
-        flips(&check, &scan, &nothing, "no files", SHOWN);
+        flips(&check, &scan, &nothing, "no files", LOOKED);
         let nothing = text.replacen("limits.held_files.clone()", "Vec::new()", 1);
-        flips(&check, &scan, &nothing, "none is held", SHOWN);
-        let answer = "Error::other(e.to_string())))??;";
-        assert_eq!(text.matches(answer).count(), 1);
-        let dropped = answer.replace("??;", "?.unwrap_or_default();");
-        let dropped = text.replacen(answer, &dropped, 1);
-        flips(&check, &scan, &dropped, "its answer thrown away", SHOWN);
+        flips(&check, &scan, &nothing, "none is held", LOOKED);
+        let puts = scan.nodes().kind(Kind::Stmt).filter(|at| at.is(PUT));
+        let [here, inside] = [puts.expect_first(), puts.last().expect("two")];
+        let here = scan
+            .nodes()
+            .kind(Kind::If)
+            .filter(|at| at.is(PUT_HERE) && at.at().end > here.at().end);
+        let (here, inside) = (here.expect_one().at(), inside.at());
+        let without_here = spliced(&text, here.clone(), "");
+        flips(&check, &scan, &without_here, "no copies here", HERE);
+        let branch = "let (opencode_v1_restart, opencode_v1_binary) =";
+        assert_eq!(text.matches(branch).count(), 1);
+        let late = without_here.replacen(branch, &format!("{PUT_HERE}\n{branch}"), 1);
+        flips(&check, &scan, &late, "behind Antigravity's branch", HERE);
+        let without_inside = spliced(&text, inside.clone(), "");
+        flips(
+            &check,
+            &scan,
+            &without_inside,
+            "none for a container",
+            INSIDE,
+        );
+        let unread = "let _ = over_files(move || copies.put_down()).await;";
+        for (at, clause) in [(here.clone(), HERE), (inside.clone(), INSIDE)] {
+            let swallowed = text[at.clone()].replacen(PUT, unread, 1);
+            let swallowed = spliced(&text, at, &swallowed);
+            flips(&check, &scan, &swallowed, "a refusal passed over", clause);
+        }
+        for anchor in [
+            "let Some(_container_hold) =",
+            "let _ = run_capture(&runtime, &[\"rm\"",
+            "let Some(()) = Box::pin(crate::agent_sandbox::clean_start(",
+            "let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;\n        // A container opencode",
+            "let home = crate::agent_sandbox::seed_session_home",
+        ] {
+            assert_eq!(without_inside.matches(anchor).count(), 1, "{anchor}");
+            let to = match anchor.contains("ready_workspace") {
+                true => format!("if read_only {{ {PUT} }}\n{anchor}"),
+                false => format!("{PUT}\n{anchor}"),
+            };
+            let moved = without_inside.replacen(anchor, &to, 1);
+            flips(&check, &scan, &moved, anchor, INSIDE);
+        }
         flips(&check, &scan, &moved(TELL, LIMITS), "told late", TOLD);
         for (nth, branch) in BRANCHES.into_iter().enumerate() {
             let at = text
