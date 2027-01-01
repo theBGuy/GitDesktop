@@ -261,8 +261,9 @@ edit and what the agent says about them. Steps of the same kind fold into one li
   {{key:mod+enter}} queues it for the next turn. Copilot can't be interrupted this way,
   nor can an agent that runs one turn at a time, so your message waits in the queue.
 - **The queue** stands above the box. Reorder it with {{key:alt+up}} and
-  {{key:alt+down}}, or use **Send now**, **Edit** and **Remove** on a message. After a
-  stop or a failure the queue waits until you press **Resume queue**.
+  {{key:alt+down}}, or use **Send now**, **Edit** and **Remove** on a message. Press
+  the icons with numbers on a message to see the files, comments and references that go
+  with it. After a stop or a failure the queue waits until you press **Resume queue**.
 - **Stop** ends the turn and keeps the edits it made. On Claude and opencode, **Stop
   this command** ends one command and lets the turn go on.
 - **The small meter** by the button shows how much of the agent's memory for this
