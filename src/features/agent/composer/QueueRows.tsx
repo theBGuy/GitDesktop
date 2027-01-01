@@ -9,7 +9,12 @@ import {
   WarningCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import type { RefObject } from "react";
+import { type RefObject, useRef } from "react";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import type { Prompt, Queued, QueueOp } from "@/features/agent/contract";
 import { changeQueue } from "@/features/agent/store/actions";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -134,7 +139,7 @@ export function QueueRows({
                 ) : null}
                 {/* What goes along moves below the message where the two don't fit side by
                     side: at any width and any count some of the message can be read. */}
-                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-0.5 py-1.75">
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 py-1.75">
                   <span
                     className="max-w-max min-w-0 flex-[1_1_4rem] truncate"
                     onMouseEnter={clipTitleFromText}
@@ -142,21 +147,7 @@ export function QueueRows({
                     {line}
                   </span>
                   {extras.length > 0 ? (
-                    <span className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-muted-foreground tabular-nums">
-                      {extras.map(({ icon: KindIcon, count, words, names }) => (
-                        <span
-                          key={words}
-                          // Takes the icon and the number out, so the label says both.
-                          role="img"
-                          aria-label={words}
-                          title={names.join("\n")}
-                          className="flex items-center gap-1"
-                        >
-                          <KindIcon aria-hidden className="size-3" />
-                          {count}
-                        </span>
-                      ))}
-                    </span>
+                    <Along id={id} line={line} along={along} extras={extras} />
                   ) : null}
                 </span>
               </span>
@@ -203,6 +194,80 @@ export function QueueRows({
         })
       }
     </Rows>
+  );
+}
+
+/** The signs of a message: one button that opens what they count, each by name. */
+function Along({
+  id,
+  line,
+  along,
+  extras,
+}: {
+  id: string;
+  line: string;
+  along: string;
+  extras: ReturnType<typeof extrasIn>;
+}) {
+  const openerRef = useRef<HTMLButtonElement>(null);
+  return (
+    <Popover
+      onOpenChange={(_, { reason }) => {
+        // Base UI gives focus back after the fade and without a scroll. The next key can
+        // come before that, and the list can have scrolled.
+        if (reason === "escape-key")
+          openerRef.current?.focus({ focusVisible: true });
+      }}
+    >
+      <PopoverTrigger
+        ref={openerRef}
+        data-row-control="along"
+        tabIndex={-1}
+        aria-label={`${along}: ${line}`}
+        // As high as the buttons beside it, without making the row higher.
+        className="-m-1 flex flex-wrap gap-x-2.5 gap-y-0.5 p-1 text-muted-foreground tabular-nums hover:bg-muted hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring aria-expanded:bg-muted aria-expanded:text-foreground"
+      >
+        {extras.map(({ icon: KindIcon, count, words, names }) => (
+          <span
+            key={words}
+            title={names.join("\n")}
+            className="flex items-center gap-1"
+          >
+            <KindIcon aria-hidden className="size-3" />
+            {count}
+          </span>
+        ))}
+      </PopoverTrigger>
+      <PopoverContent
+        // Away from the message box, which stands below.
+        side="top"
+        align="start"
+        aria-label={along}
+        // Focus in here is focus in the row: it lands on the next one when the row leaves.
+        data-row={id}
+        data-row-control="along"
+        className="relative max-h-[min(--spacing(60),var(--available-height))] gap-3 overflow-y-auto"
+      >
+        {extras.map(({ icon: KindIcon, words, names }) => (
+          <div key={words} className="flex flex-col gap-1">
+            <p className="flex items-center gap-1.5 font-medium">
+              <KindIcon
+                aria-hidden
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              {words}
+            </p>
+            <ul className="flex flex-col gap-1 pl-5 text-muted-foreground">
+              {names.map((name, index) => (
+                <li key={index} className="wrap-anywhere whitespace-pre-wrap">
+                  {name}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </PopoverContent>
+    </Popover>
   );
 }
 

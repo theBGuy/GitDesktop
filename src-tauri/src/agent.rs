@@ -4346,12 +4346,13 @@ fn run_dir(container: bool, worktree_path: &str) -> &str {
 ///
 /// Confinement: with NO `--allow-all-paths` the file tools reach the folder Copilot
 /// starts in, each `--add-dir` (the worktree, from here or `outside::arguments`, and
-/// the conversation's attached files, from `Attached::add_to`), the folders the user
-/// saved in Copilot itself, and the system's temporary folder. A `-p` run can't ask and
-/// denies what no rule allows, hence `--allow-all-tools`. A shell command could still
-/// escape, so the host tier is "soft" (like Claude): what keeps the user's checkout
-/// apart is the session's own worktree, where it has one. Multi-turn is deterministic:
-/// `--session-id <uuid>` then `--resume <uuid>`.
+/// the folder with the conversation's attached files, from `Attached::add_to`), the
+/// folders whose file access the user saved in Copilot for that repository or folder,
+/// and the system's temporary folder. A `-p` run can't ask and denies what no rule
+/// allows, hence `--allow-all-tools`. A shell command could still escape, so the host
+/// tier is "soft" (like Claude): what keeps the user's checkout apart is the session's
+/// own worktree, where it has one. Multi-turn is deterministic: `--session-id <uuid>`
+/// then `--resume <uuid>`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copilot_session_args(
     model: &str,

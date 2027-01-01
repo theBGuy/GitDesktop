@@ -84,6 +84,8 @@ export function Rows({
 
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
     const target = e.target as HTMLElement;
+    // React also brings the keys of a popover that a row opened.
+    if (!e.currentTarget.contains(target)) return;
     const row = target.closest<HTMLElement>("[data-row]");
     const index = ids.indexOf(row?.dataset.row ?? "");
     if (!row || index < 0) return;
