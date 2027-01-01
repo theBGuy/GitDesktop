@@ -20,16 +20,29 @@ async fn killed_once<T: Send + 'static>(
     there: &Path,
     task: impl Future<Output = AppResult<T>> + Send + 'static,
 ) {
+    ended(begun(there, task).await).await;
+}
+
+/// Runs `task` until its git has made the file `there`.
+async fn begun<T: Send + 'static>(
+    there: &Path,
+    task: impl Future<Output = AppResult<T>> + Send + 'static,
+) -> tokio::task::JoinHandle<AppResult<T>> {
     let task = tokio::spawn(task);
     appears(there).await;
     assert!(!task.is_finished());
+    task
+}
+
+/// Ends `task` with its git.
+async fn ended<T>(task: tokio::task::JoinHandle<AppResult<T>>) {
     task.abort();
     assert!(task.await.is_err_and(|e| e.is_cancelled()));
 }
 
 // ------------------------------------------------------------- a build
 
-/// Where a `git worktree add` was when it was killed.
+/// Where a `git worktree add`, or the app that took its work back, was when it was killed.
 #[derive(Debug, Clone, Copy)]
 enum Killed {
     /// Between two files: no index yet, and the entry locked as "initializing".
@@ -42,40 +55,93 @@ enum Killed {
     WithoutLink,
     /// After the last file, before it unlocked the entry.
     BeforeUnlock,
+    /// Its checkout had died first, so it had unlocked the entry, and the deleting came next.
+    Unlocked,
+    /// Later in that: the entry goes before the folder, which has lost a file already.
+    WithoutEntry,
+    /// After that: the entry and the folder are gone.
+    TakenBack,
+    /// The build had run out of time, and the app died while it took that back, the folder
+    /// first. The entry is still locked, so no prune takes it.
+    WithoutFolder,
 }
 
 /// A repository whose worktrees stop being built at the file `z.txt` once `slow` is on.
-async fn slow_to_build() -> (Rig, PathBuf) {
+async fn slow_to_build() -> Rig {
     let rig = Rig::new().await;
     let at = |name: &str| Path::new(&rig.repo).join(name);
     std::fs::write(at(".gitattributes"), "z.txt filter=slow\n").unwrap();
     std::fs::write(at("z.txt"), "z\n").unwrap();
     git(&rig.repo, &["add", "-A"]).await;
     git(&rig.repo, &["commit", "-m", "slow"]).await;
-    let there = rig.root.path().join("there");
-    (rig.watched().await, there)
+    rig.watched().await
+}
+
+/// Stops a git and all it started, found by the process id that its filter wrote to `pid_file`.
+/// A kill reaches one process after the other, and a git that outlives its child goes on:
+/// `worktree add` then deletes all it built. Windows has no such stop, so the order stays
+/// open there.
+#[cfg(unix)]
+fn stop_git(pid_file: &Path) {
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    let pid = pid.trim().parse().unwrap();
+    // SAFETY: these calls take plain integers and touch no memory of ours.
+    let (group, own) = unsafe { (libc::getpgid(pid), libc::getpgrp()) };
+    assert!(group > 1 && group != own, "the group of {pid}: {group}");
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::killpg(group, libc::SIGSTOP) }, 0);
+}
+
+/// Deletes a folder. Windows can hold one for a moment after a process in it ended.
+async fn deleted(folder: &Path) {
+    let began = std::time::Instant::now();
+    loop {
+        let result = std::fs::remove_dir_all(folder);
+        if crate::git::container_worktree::is_gone(folder) {
+            return;
+        }
+        assert!(began.elapsed() < HANG_GUARD, "{folder:?}: {result:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Git's entry for the session's worktree. Git's list can leave out a damaged one.
+fn entry_of(rig: &Rig, id: &str) -> PathBuf {
+    Path::new(&rig.repo).join(".git/worktrees").join(id)
+}
+
+/// The session's worktree on git's list.
+async fn listed(rig: &Rig, id: &str) -> Option<crate::git::worktree::WorktreeRecord> {
+    let records = list_worktree_records(&rig.repo).await.unwrap();
+    records.into_iter().find(|one| one.path.ends_with(id))
 }
 
 /// A kept session whose Resume was killed.
-async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspace) {
+async fn half_built(rig: &Rig, killed: Killed) -> (String, Workspace) {
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(rig, &id).await;
     rig.manager.keep(&id, false, None).await.unwrap();
-    let spelled = there.to_string_lossy().replace('\\', "/");
-    let smudge = format!("touch '{spelled}'; sleep 600");
+    // Git runs it in the worktree. A whole path could hold what git or the shell reads as its own.
+    let smudge = format!("echo $$ > ../{id}.pid; touch ../{id}.there; sleep 600");
+    let beside = |end: &str| PathBuf::from(format!("{}.{end}", folder.path));
     git(&rig.repo, &["config", "filter.slow.smudge", &smudge]).await;
-    let _ = std::fs::remove_file(there);
     let (manager, one) = (rig.manager.clone(), id.clone());
-    killed_once(there, async move { manager.resume(&one).await }).await;
+    let build = begun(&beside("there"), async move { manager.resume(&one).await }).await;
+    #[cfg(unix)]
+    stop_git(&beside("pid"));
+    ended(build).await;
     git(&rig.repo, &["config", "--unset", "filter.slow.smudge"]).await;
     rig.manager.handle(&id).await.unwrap().shutdown().await;
 
     let at = |name: &str| Path::new(&folder.path).join(name);
-    let admin = Path::new(&rig.repo).join(".git/worktrees").join(&id);
-    assert!(at("a.txt").exists() && at("b.txt").exists() && at(".git").exists());
-    assert!(!at("z.txt").exists() && !admin.join("index").exists());
-    let listed = list_worktree_records(&rig.repo).await.unwrap();
-    let own = listed.iter().find(|one| one.path.ends_with(&id)).unwrap();
+    let admin = entry_of(rig, &id);
+    let mut files = vec!["a.txt", "b.txt", "z.txt", ".git"];
+    files.retain(|name| at(name).exists());
+    let mut entry = vec!["HEAD", "locked", "index"];
+    entry.retain(|name| admin.join(name).exists());
+    let half = (vec!["a.txt", "b.txt", ".git"], vec!["HEAD", "locked"]);
+    assert_eq!((files, entry), half, "what git left, before {killed:?}");
+    let own = listed(rig, &id).await.unwrap();
     assert_eq!(own.locked.as_deref(), Some("initializing"));
     match killed {
         Killed::BetweenFiles => {}
@@ -91,23 +157,37 @@ async fn half_built(rig: &Rig, there: &Path, killed: Killed) -> (String, Workspa
             std::fs::remove_file(admin.join("index.lock")).unwrap();
             git(&folder.path, &["reset", "--hard"]).await;
         }
+        Killed::Unlocked => std::fs::remove_file(admin.join("locked")).unwrap(),
+        Killed::WithoutEntry => {
+            deleted(&admin).await;
+            std::fs::remove_file(at("a.txt")).unwrap();
+        }
+        Killed::TakenBack => {
+            deleted(&admin).await;
+            deleted(Path::new(&folder.path)).await;
+        }
+        Killed::WithoutFolder => deleted(Path::new(&folder.path)).await,
     }
     (id, folder)
 }
 
-const KILLED: [Killed; 5] = [
+const KILLED: [Killed; 9] = [
     Killed::BetweenFiles,
     Killed::InAFile,
     Killed::BeforeHead,
     Killed::WithoutLink,
     Killed::BeforeUnlock,
+    Killed::Unlocked,
+    Killed::WithoutEntry,
+    Killed::TakenBack,
+    Killed::WithoutFolder,
 ];
 
 #[tokio::test]
 async fn a_resume_that_was_killed_can_be_done_again() {
-    let (rig, there) = slow_to_build().await;
+    let rig = slow_to_build().await;
     for killed in KILLED {
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let row = rig.manager.standing(&id).await.unwrap().summary;
         assert_eq!(
             (row.kept, row.removing_by),
@@ -123,6 +203,10 @@ async fn a_resume_that_was_killed_can_be_done_again() {
             let file = Path::new(&folder.path).join(file);
             assert!(file.exists(), "{killed:?}: {file:?}");
         }
+        let own = listed(&rig, &id).await.unwrap();
+        assert_eq!((own.locked, own.prunable), (None, None), "{killed:?}");
+        let lock = entry_of(&rig, &id).join("index.lock");
+        assert!(!lock.exists(), "{killed:?}");
         assert_eq!(git(&folder.path, &["status", "--porcelain"]).await, "");
         let record = rig.logged(&id).record;
         assert_eq!((record.removing_since, record.removing_by), (None, None));
@@ -133,27 +217,29 @@ async fn a_resume_that_was_killed_can_be_done_again() {
 
 #[tokio::test]
 async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
-    let (rig, there) = slow_to_build().await;
+    let rig = slow_to_build().await;
     for killed in KILLED {
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let before = tip(&rig, &folder).await;
         rig.manager.keep(&id, true, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists(), "{killed:?}");
+        assert!(!entry_of(&rig, &id).exists(), "{killed:?}");
         assert_eq!(tip(&rig, &folder).await, before);
         assert!(rig.logged(&id).record.kept);
         rig.manager.resume(&id).await.unwrap();
 
-        let (id, folder) = half_built(&rig, &there, killed).await;
+        let (id, folder) = half_built(&rig, killed).await;
         let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{killed:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
+        assert!(!entry_of(&rig, &id).exists(), "{killed:?}");
     }
 }
 
 #[tokio::test]
 async fn what_the_user_did_in_a_half_built_folder_stays() {
-    let (rig, there) = slow_to_build().await;
-    let (id, folder) = half_built(&rig, &there, Killed::BetweenFiles).await;
+    let rig = slow_to_build().await;
+    let (id, folder) = half_built(&rig, Killed::BetweenFiles).await;
     let at = |name: &str| Path::new(&folder.path).join(name);
     std::fs::write(at("mine.txt"), "mine\n").unwrap();
     std::fs::write(at("a.txt"), "changed\n").unwrap();
