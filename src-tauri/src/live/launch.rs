@@ -17,6 +17,7 @@ use tauri::{AppHandle, Manager};
 use super::claude::Asker;
 use super::contract::{Access, Agent, Capabilities, Conversation, Isolation, SessionRecord};
 use super::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings};
+pub(crate) use super::one_shot::attached;
 use super::process::{LineProcess, Lines, ProcessHandle};
 use super::{acp, claude, codex, one_shot, opencode};
 use crate::agent::outside::{Away, Places};
@@ -217,6 +218,16 @@ fn opencode_start(root: &Path, conversation_id: &str) -> AppResult<PathBuf> {
     }
 }
 
+/// Where a conversation's attached files lie for its agent. One per conversation.
+pub(crate) fn attached_folder(app: &AppHandle, conversation_id: &str) -> AppResult<PathBuf> {
+    attached_in(&local_data(app)?, conversation_id)
+}
+
+fn attached_in(root: &Path, conversation_id: &str) -> AppResult<PathBuf> {
+    crate::sessions::validate_id(conversation_id)?;
+    Ok(root.join("agent-attached").join(conversation_id))
+}
+
 fn plain(program: PathBuf, cwd: &Path) -> Launch {
     Launch {
         program,
@@ -318,9 +329,9 @@ fn forget_container_files(data: &Path, conversation_id: &str) {
     }
 }
 
-/// For a conversation that is dropped or whose session is deleted: its files, Codex's
-/// temporary folder and the empty ones of Copilot and opencode. Never while a process of it can
-/// still run, which means after its connection has closed.
+/// For a conversation that is dropped or whose session is deleted: its files, the ones attached
+/// in it included, Codex's temporary folder and the empty ones of Copilot and opencode. Never
+/// while a process of it can still run, which means after its connection has closed.
 pub(crate) async fn forget_conversation(app: &AppHandle, conversation_id: &str) {
     forget_files(app, conversation_id);
     if let (Ok(root), Ok(places)) = (local_data(app), Places::of(app)) {
@@ -331,7 +342,8 @@ pub(crate) async fn forget_conversation(app: &AppHandle, conversation_id: &str) 
 async fn forget_folders(root: &Path, places: &Places, conversation_id: &str) {
     let codex = codex_temp_folder(root, conversation_id).ok();
     let opencode = opencode_folder(root, conversation_id).ok();
-    for folder in codex.into_iter().chain(opencode) {
+    let attached = attached_in(root, conversation_id).ok();
+    for folder in codex.into_iter().chain(opencode).chain(attached) {
         crate::agy::remove_dir_with_retry(&folder).await;
     }
     if crate::sessions::validate_id(conversation_id).is_ok() {

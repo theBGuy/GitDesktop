@@ -5534,6 +5534,7 @@ impl Fake {
             turn_id: "t".into(),
             text: text.into(),
             attachments: Vec::new(),
+            held_files: Vec::new(),
             settings: self.settings.clone(),
             instructions: instructions.map(String::from),
         };
@@ -8331,6 +8332,7 @@ impl Fake {
             turn_id: "t".into(),
             text: text.into(),
             attachments: vec![file.into()],
+            held_files: Vec::new(),
             settings: self.settings.clone(),
             instructions: None,
         };
@@ -8794,6 +8796,7 @@ async fn live_smoke() {
         turn_id: "t".into(),
         text: text.into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings: settings.clone(),
         instructions: None,
     };

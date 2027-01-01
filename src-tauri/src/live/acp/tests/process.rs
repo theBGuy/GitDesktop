@@ -160,6 +160,7 @@ fn input(folder: &Path) -> TurnInput {
         turn_id: "turn".into(),
         text: "Do it".into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings: request(folder, "", "").settings,
         instructions: None,
     }

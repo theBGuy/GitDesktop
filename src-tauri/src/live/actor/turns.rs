@@ -5,9 +5,12 @@ use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
 use super::*;
+use crate::live::contract::Attachment;
 use crate::live::driver::opened_without;
 use crate::live::names;
+use crate::live::one_shot::name_of;
 use crate::live::places::{from_folder, guarded_and_there, Kept};
+use crate::live::prompts::earlier_files_text;
 
 /// What hearing a turn moves on, as it was before.
 #[derive(Default)]
@@ -43,6 +46,54 @@ const NOT_EVERY: &str =
     "GitDesktop couldn't check every file that can start programs, so there may be more.";
 /// How many of them a notice names.
 const GUARDED_SHOWN: usize = 5;
+
+/// In a turn whose agent didn't answer and that had files with it: they go along with the next
+/// message. `files_due` goes by it, so they are still owed after a restart.
+const FILES_WAIT: &str = "filesWait";
+/// In such a turn when they stay behind: one of them can be why, and would be again.
+const FILES_STAY: &str = "filesStay";
+const FILE_GONE: &str = "fileGone";
+
+/// What is known of a message once its turn is over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct MessageEnd {
+    /// What held it back, by the turn's end: an agent that went on with it after all leaves none.
+    pub(super) withheld: Option<Withheld>,
+    /// Its driver says that the agent never got it.
+    pub(super) unread: bool,
+    /// The call that gives it to the driver has begun.
+    pub(super) handed: bool,
+    pub(super) heard: bool,
+    pub(super) outcome: Outcome,
+}
+
+/// The note its turn gets about the files that were with it. `None` = the agent has them, or
+/// nobody ever gets them. Every end that somebody saw is decided here.
+pub(super) fn note_of_files(end: MessageEnd) -> Option<&'static str> {
+    if let Some(why) = end.withheld {
+        return note_when_withheld(why);
+    }
+    let is_answered = end.heard || matches!(end.outcome, Outcome::Done | Outcome::Declined);
+    if is_answered && !end.unread {
+        return None;
+    }
+    let was_cut_off = matches!(end.outcome, Outcome::Stopped | Outcome::Interrupted);
+    if end.unread || !end.handed || was_cut_off {
+        return Some(FILES_WAIT);
+    }
+    // One of them can be why it failed, and would fail every later message too.
+    Some(FILES_STAY)
+}
+
+/// The same for a message that was held back, whether its agent was heard or not: one that is
+/// flagged was read, and the agent can have worked on it.
+fn note_when_withheld(why: Withheld) -> Option<&'static str> {
+    match why {
+        Withheld::Hook => None,
+        // One of them can be what the check stopped.
+        Withheld::Flagged | Withheld::Unknown => Some(FILES_STAY),
+    }
+}
 
 impl<H: Host> Actor<H> {
     pub(super) fn new_turn(&mut self, id: String, prompt: Prompt, trigger: Trigger) -> Turn {
@@ -809,6 +860,48 @@ impl<H: Host> Actor<H> {
         })
     }
 
+    /// Those of `files_due` that open as plain files, with their paths, in its order. The turn
+    /// says of each other one that it stayed behind, and names it by its id: `files_due` goes by
+    /// that.
+    fn files_along(&mut self, turn_id: &str) -> AppResult<(Vec<Attachment>, Vec<PathBuf>)> {
+        let due = Prompt {
+            attachments: files_due(&self.session.turns, turn_id),
+            ..plain_prompt("")
+        };
+        let paths = self.files(&due);
+        let (mut files, mut there) = (Vec::new(), Vec::new());
+        for (file, path) in due.attachments.into_iter().zip(paths) {
+            let why = match opens_as_a_file(&path) {
+                Ok(true) => {
+                    files.push(file);
+                    there.push(path);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "is no longer there",
+                Ok(false) | Err(_) => "couldn't be read",
+            };
+            let name = names::plain_unquoted(&file.name);
+            let item = Item::Note {
+                id: gone_id(turn_id, &file.id),
+                code: FILE_GONE.into(),
+                text: format!("{name} {why}, so it didn't go along."),
+            };
+            let turn_id = turn_id.to_string();
+            self.record(SessionEvent::ItemUpserted { turn_id, item })?;
+        }
+        Ok((files, there))
+    }
+
+    fn note_files(&mut self, turn_id: &str, code: &'static str) -> AppResult<()> {
+        let Some(item) = files_note(&self.session.turns, turn_id, code) else {
+            return Ok(());
+        };
+        self.record(SessionEvent::ItemUpserted {
+            turn_id: turn_id.to_string(),
+            item,
+        })
+    }
+
     /// Hands the turn to the driver, with what its agent hasn't been told.
     pub(super) fn start(&mut self) -> AppResult<()> {
         let mut unasked = self.turn.iter().filter(|turn| !turn.asked);
@@ -821,6 +914,11 @@ impl<H: Host> Actor<H> {
         }) else {
             return Ok(());
         };
+        // Not in the logged prompt: the page would show them as this message's own, and a copy of
+        // the session would have them twice.
+        let (files, along) = self.files_along(&id)?;
+        let gets = prompt.attachments.iter().chain(&files);
+        let gets: Vec<String> = gets.map(|file| file.id.clone()).collect();
         let record = &self.session.record;
         let conversation = record.conversations.get(&self.agent);
         let earlier: Vec<Turn> = {
@@ -846,7 +944,13 @@ impl<H: Host> Actor<H> {
             };
             let asks = &ready.parent_asks;
             // The record can name another one by now, picked for the next message.
-            self.host.digest(&told_of, self.agent, &earlier, told, asks)
+            let (is_live, windows) = (self.capabilities.live, self.host.is_windows());
+            let reader = Reader {
+                agent: self.agent,
+                limit: Limit::of(self.agent, is_live, windows),
+                gets: &gets,
+            };
+            self.host.digest(&told_of, reader, &earlier, told, asks)
         };
         let running = self.turn_record(&id);
         let current = running.map_or((record.access, record.research_style), |turn| {
@@ -872,10 +976,18 @@ impl<H: Host> Actor<H> {
             }
         }
         let instructed = instructions.is_some();
+        // The message's own ahead of the earlier ones, as the text names them.
+        let mut attachments = self.files(&prompt);
+        attachments.extend(along);
+        let mut text = self.host.turn_text(&prompt);
+        if let Some(earlier) = earlier_files_text(&files) {
+            text = format!("{text}\n\n{earlier}");
+        }
         let input = TurnInput {
             turn_id: id.clone(),
-            text: self.host.turn_text(&prompt),
-            attachments: self.files(&prompt),
+            text,
+            attachments,
+            held_files: held_files(&self.session.turns, &id),
             settings: ready.settings,
             instructions,
         };
@@ -975,6 +1087,8 @@ impl<H: Host> Actor<H> {
         let turn = Turn {
             index: self.session.turns.last().map_or(0, |turn| turn.index + 1),
             started_at: Some(self.host.now_ms()),
+            // Nobody sees what a hidden turn says, and `is_gone` doesn't count it.
+            items: gone_notes(&sent, &new),
             access: sent.access,
             permission: sent.permission,
             research_style: sent.research_style,
@@ -1116,6 +1230,17 @@ impl<H: Host> Actor<H> {
             self.close_connection();
         }
         self.log_unlogged()?;
+        // Ahead of the turn's end, so that no crash between the two lines loses it.
+        let of_files = note_of_files(MessageEnd {
+            withheld: turn.withheld,
+            unread: end.unread,
+            handed: turn.sent || turn.on_its_way,
+            heard: turn.heard,
+            outcome,
+        });
+        if let Some(code) = of_files {
+            self.note_files(&turn.id, code)?;
+        }
         self.in_log.clear();
         self.settle_steers(outcome, &end.held)?;
         self.log_meter(&turn.id, end.cost_usd)?;
@@ -1352,6 +1477,174 @@ pub(super) fn mode_of(turn: &Turn) -> Mode {
 pub(in crate::live) fn was_asked(turn: &Turn) -> bool {
     !matches!(&turn.checkpoint, Some(Checkpoint::None { detail: Some(detail), .. })
         if detail == NEVER_ASKED)
+}
+
+/// Whether the conversation holds its files. The CLI's own turn brings none.
+fn can_bring_files(turn: &Turn) -> bool {
+    !turn.hidden && turn.withheld != Some(Withheld::Hook) && turn.trigger != Trigger::Agent
+}
+
+fn has_note(turn: &Turn, wanted: &str) -> bool {
+    let mut items = turn.items.iter();
+    items.any(|item| matches!(item, Item::Note { code, .. } if code == wanted))
+}
+
+/// How the id of the note ends which says that the file `file_id` didn't go along.
+fn gone_mark(file_id: &str) -> String {
+    format!("/note-{FILE_GONE}-{file_id}")
+}
+
+fn gone_id(turn_id: &str, file_id: &str) -> String {
+    format!("{turn_id}{}", gone_mark(file_id))
+}
+
+/// What `from` says of files that didn't go along, as the turn `to` says it.
+fn gone_notes(from: &Turn, to: &str) -> Vec<Item> {
+    let of_from = gone_id(&from.id, "");
+    let notes = from.items.iter().filter_map(|item| match item {
+        Item::Note { id, code, text } => Some(Item::Note {
+            id: gone_id(to, id.strip_prefix(&of_from)?),
+            code: code.clone(),
+            text: text.clone(),
+        }),
+        _ => None,
+    });
+    notes.collect()
+}
+
+/// A folder opens without an error on Unix. The kind is asked first, since opening a pipe waits for
+/// its other end.
+fn opens_as_a_file(path: &Path) -> std::io::Result<bool> {
+    let is_file = std::fs::metadata(path)?.is_file();
+    if is_file {
+        std::fs::File::open(path)?;
+    }
+    Ok(is_file)
+}
+
+/// Whether a turn that is still in the conversation says so. One that the user went back past, or
+/// that never ran, shows its note to nobody.
+fn is_gone(turns: &[Turn], file_id: &str) -> bool {
+    let mark = gone_mark(file_id);
+    let says_it = |item: &Item| matches!(item, Item::Note { id, .. } if id.ends_with(&mark));
+    let mut shown = turns.iter().filter(|turn| !turn.hidden);
+    shown.any(|turn| turn.items.iter().any(says_it))
+}
+
+/// The files that go along with `turn_id`'s message, behind its own and the oldest message's
+/// first: those of the messages with a `FILES_WAIT` note since the last turn that has none. Which
+/// agents they were for plays no part: the page promises them to the next message, so its agent
+/// gets them, and an agent that the user switches to later gets none of them again. One that
+/// couldn't be opened once is out for good, since the conversation says that it stayed behind.
+///
+/// That turn ends the walk also when its agent has lost its whole memory (a new conversation, a
+/// moved folder). The words of every turn are told again then, and the files of those that were
+/// answered are not. This is a decision: one lost conversation would bring every file of the
+/// session otherwise.
+fn files_due(turns: &[Turn], turn_id: &str) -> Vec<Attachment> {
+    let Some(at) = turns.iter().position(|turn| turn.id == turn_id) else {
+        return Vec::new();
+    };
+    let earlier = turns[..at].iter();
+    let earlier: Vec<&Turn> = earlier.filter(|t| can_bring_files(t)).collect();
+    let mut walk = earlier.iter();
+    let last = walk.rposition(|t| !has_note(t, FILES_WAIT));
+    let since = earlier.iter().skip(last.map_or(0, |at| at + 1));
+    let waiting = since.filter(|t| has_note(t, FILES_WAIT));
+    let mut due: Vec<Attachment> = Vec::new();
+    for file in waiting.flat_map(|t| &t.prompt.attachments) {
+        let mut known = turns[at].prompt.attachments.iter().chain(&due);
+        if !known.any(|one| one.id == file.id) && !is_gone(&turns[..=at], &file.id) {
+            due.push(file.clone());
+        }
+    }
+    due
+}
+
+/// The ids of the files that the conversation holds up to `turn_id`'s message, whichever agents
+/// they were for. Those of `files_due` are among them.
+fn held_files(turns: &[Turn], turn_id: &str) -> Vec<String> {
+    let last = turns.iter().position(|turn| turn.id == turn_id);
+    let turns = turns.iter().take(last.map_or(0, |at| at + 1));
+    let files = turns.filter(|turn| can_bring_files(turn));
+    let files = files.flat_map(|turn| &turn.prompt.attachments);
+    files.map(|file| file.id.clone()).collect()
+}
+
+/// Whether `turn_id` read a message with a file that was sent into it, or into another turn.
+fn read_a_file(turns: &[Turn], turn_id: &str) -> bool {
+    let of_it = |of: &Turn, item: &Item| match item {
+        Item::Steer {
+            prompt,
+            state: SteerState::Read,
+            read_in,
+            ..
+        } => !prompt.attachments.is_empty() && *read_in.as_ref().unwrap_or(&of.id) == turn_id,
+        _ => false,
+    };
+    turns
+        .iter()
+        .any(|of| of.items.iter().any(|item| of_it(of, item)))
+}
+
+/// The line about the files of `turn_id`'s message and those that were due with it. Those that
+/// stay behind can also have come with a message sent into a turn; `files_due` never brings such a
+/// one, so no line says that it waits. `None` when there are none. One id for each `code`, so that
+/// writing it again changes nothing.
+fn files_note(turns: &[Turn], turn_id: &str, code: &'static str) -> Option<Item> {
+    let turn = turns.iter().find(|turn| turn.id == turn_id)?;
+    let has_own = can_bring_files(turn)
+        && !(turn.prompt.attachments.is_empty() && files_due(turns, turn_id).is_empty());
+    // The CLI's own turn can begin with such a message, though it brings no file itself.
+    let has_read = code == FILES_STAY && !turn.hidden && read_a_file(turns, turn_id);
+    if !has_own && !has_read {
+        return None;
+    }
+    let then = match code {
+        FILES_STAY => "Attach the files again if the next one needs them.",
+        _ => "The attached files go along with the next one.",
+    };
+    let name = name_of(turn.agent);
+    Some(Item::Note {
+        id: format!("{turn_id}/note-{code}"),
+        code: code.into(),
+        text: format!("{name} didn't answer this message. {then}"),
+    })
+}
+
+impl LoadedSession {
+    /// The word about the files of turns whose end nobody saw. What held a message back decides
+    /// first, as it does at an end that somebody saw. Of the others, those that their agent hasn't
+    /// heard of say that the files wait. The agent's memory decides that, as it does for the words:
+    /// that a turn holds no item says nothing, since one can be heard without any, and our own
+    /// notes are items.
+    /// Applied here, and returned for the log.
+    pub(in crate::live) fn note_files_cut_off(&mut self) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        for at in 0..self.turns.len() {
+            let turn = &self.turns[at];
+            // The app can have gone between this note and the turn's end.
+            if turn.outcome.is_some() || has_note(turn, FILES_STAY) {
+                continue;
+            }
+            // Behind that, since it goes through all later turns.
+            let conversation = self.record.conversations.get(&turn.agent);
+            let last = conversation.and_then(|c| c.last_turn_id.as_ref());
+            let is_heard = self.turns[at..].iter().any(|turn| Some(&turn.id) == last);
+            let code = match turn.withheld {
+                Some(why) => note_when_withheld(why),
+                None => (!is_heard).then_some(FILES_WAIT),
+            };
+            let Some(item) = code.and_then(|code| files_note(&self.turns, &turn.id, code)) else {
+                continue;
+            };
+            let turn_id = turn.id.clone();
+            let event = SessionEvent::ItemUpserted { turn_id, item };
+            self.apply(None, &event);
+            events.push(event);
+        }
+        events
+    }
 }
 
 /// Which MCP servers and which instructions a turn runs with. Fails before anything starts.

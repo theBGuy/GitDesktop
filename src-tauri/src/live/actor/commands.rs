@@ -327,6 +327,8 @@ impl<H: Host> Actor<H> {
             self.pause(Paused::Failed)?;
         }
         let mut events = self.session.settle_for_owner();
+        // Ahead of the turn's end, as `finish` logs it.
+        events.extend(self.session.note_files_cut_off());
         for request in &self.session.requests {
             if let (Some(id), true) = (request.id(), is_blocking(request)) {
                 events.push(closed(id, ClosedBy::Lost, None));

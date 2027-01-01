@@ -1043,7 +1043,9 @@ impl Rig {
 
 /// What another agent is told of "two" of `after_a_flagged_one`.
 fn told_in_full() -> String {
-    format!("### Turn 2\n{WORDS}\n{FLAGGED}\nUser: a pineapple too\nAgent: (wrote a plan) T")
+    let files = "(This message came with files that you don't have: pineapple.png)";
+    let words = WORDS.replacen('\n', &format!("\n{files}\n"), 1);
+    format!("### Turn 2\n{words}\n{FLAGGED}\nUser: a pineapple too\nAgent: (wrote a plan) T")
 }
 
 /// `with_a_word_everywhere`, as it is told.
@@ -1055,7 +1057,7 @@ impl Rig {
     fn hears(&self, reader: Agent, turn_id: &str) -> String {
         let (turns, asks, _) = fork::turns_until(&self.root.path().join("s1"), turn_id);
         let record = self.logged().record;
-        match crate::live::digest::build(&record, reader, &turns, None, &asks).unwrap() {
+        match digest::build(&record, reads(reader), &turns, None, &asks).unwrap() {
             ContextBlock::Digest { body, .. } => body.split_once("\n\n").unwrap().1.to_string(),
             other => panic!("{other:?}"),
         }

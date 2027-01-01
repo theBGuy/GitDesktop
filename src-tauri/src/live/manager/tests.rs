@@ -300,7 +300,7 @@ impl Host for TestHost {
     fn digest(
         &self,
         _: &SessionRecord,
-        _: Agent,
+        _: crate::live::digest::Reader,
         _: &[Turn],
         _: Option<&str>,
         _: &[Request],

@@ -41,6 +41,7 @@ use super::contract::{
     Seen, Sent, SessionEvent, SessionPatch, SessionRecord, Snapshot, SteerState, SubagentStatus,
     TitleSource, ToolOutput, ToolStatus, Trigger, Turn, Usage, Withheld, Workspace, WorkspaceMode,
 };
+use super::digest::{Limit, Reader};
 use super::driver::{
     Applied, Connection, DeltaField, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest,
     ResolvedMcp, TurnInput, TurnSettings,
@@ -184,6 +185,11 @@ pub(crate) trait Host: Send + Sync + 'static {
 
     fn app(&self) -> Option<tauri::AppHandle>;
 
+    /// Asked here, so that a test runs the rules of Windows everywhere.
+    fn is_windows(&self) -> bool {
+        cfg!(windows)
+    }
+
     /// Refuses while the user hides AI, or when nobody can say whether they do.
     fn shows_ai(&self) -> impl Future<Output = AppResult<()>> + Send;
 
@@ -208,7 +214,7 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn digest(
         &self,
         record: &SessionRecord,
-        reader: Agent,
+        reader: Reader,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],

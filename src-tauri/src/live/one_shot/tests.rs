@@ -101,6 +101,7 @@ fn turn_of(text: &str, settings: TurnSettings) -> TurnInput {
         turn_id: "t".into(),
         text: text.into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings,
         instructions: None,
     }
@@ -143,7 +144,7 @@ impl Rig {
         });
         let cancel: Cancel = Arc::new(move |run_id| cancels.of(run_id).notify_one());
         let (sink, events) = DriverSink::channel();
-        let (driver, capabilities) = OneShot::with(request, sink, runner, cancel, own);
+        let (driver, capabilities) = OneShot::with(request, sink, (runner, cancel), own);
         Self {
             driver: Some(driver),
             capabilities,
@@ -193,7 +194,7 @@ impl Rig {
         assert!(self.events.try_recv().is_err(), "one more event");
     }
 
-    /// Nothing more comes, now that every run has ended.
+    /// Nothing more has come. That nothing more will come it proves only once every run has ended.
     fn assert_quiet(&mut self) {
         if let Ok(event) = self.events.try_recv() {
             panic!("one more event: {event:?}");
@@ -660,6 +661,83 @@ async fn a_run_that_never_began_fails_in_its_own_words() {
     }
 }
 
+/// The errors of a turn's files: a file that can't be read, one that can't be copied, and a
+/// folder that can't be cleared.
+fn refused_files(room: &std::path::Path) -> [AppError; 3] {
+    let file = room.join("0123456789abcdef0123456789abcdef");
+    std::fs::write(&file, "x").unwrap();
+    let show = |folder: PathBuf, file: PathBuf| {
+        let looked = attached::look(crate::agent::AgentKind::Codex, &folder, &[file], &[]);
+        let put_down = looked.and_then(|(_, copies)| copies.put_down());
+        put_down.unwrap_err()
+    };
+    let missing = room.join("fedcba9876543210fedcba9876543210");
+    let unread = show(room.join("a"), missing);
+    let under_a_file = file.join("a");
+    #[cfg(windows)]
+    let (uncopied, uncleared) = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = room.join("b");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("x"), "x").unwrap();
+        let mut alone = std::fs::OpenOptions::new();
+        let alone = alone.read(true).share_mode(0);
+        let _held = alone.open(folder.join("x")).unwrap();
+        (show(under_a_file, file.clone()), show(folder, file))
+    };
+    #[cfg(unix)]
+    let (uncopied, uncleared) = {
+        let nowhere = room.join("b");
+        std::os::unix::fs::symlink(room.join("nowhere"), &nowhere).unwrap();
+        let uncopied = show(nowhere.join("a"), file.clone());
+        (uncopied, show(under_a_file, file))
+    };
+    [unread, uncopied, uncleared]
+}
+
+/// As unread it would come with every later message, and none of them would ever start.
+#[tokio::test]
+async fn a_message_that_a_file_keeps_from_starting_doesnt_count_as_unread() {
+    let room = tempfile::tempdir().unwrap();
+    let [unread, uncopied, uncleared] = refused_files(room.path());
+    let docker = "Docker is installed but its engine isn't running. Start it, then try again.";
+    let program = std::env::current_exe().unwrap();
+    let mut long = std::process::Command::new(program);
+    let too_long = long.arg("x".repeat(3_000_000)).spawn().unwrap_err();
+    for (error, why) in [
+        (unread, "Failed: An attached file couldn't be read."),
+        (
+            uncopied,
+            "Failed: GitDesktop couldn't copy an attached file",
+        ),
+        (
+            uncleared,
+            "Failed unread: GitDesktop couldn't clear the folder",
+        ),
+        (
+            AppError::Io(too_long),
+            "Failed: Codex couldn't be started because its message is too long. Send fewer files or a shorter message.",
+        ),
+        // On Windows it has the kind of the one above.
+        (
+            AppError::Io(std::io::Error::from_raw_os_error(123)),
+            "Failed unread: The agent couldn't be started: ",
+        ),
+        (
+            AppError::Command(docker.into()),
+            "Failed unread: Docker is installed but",
+        ),
+    ] {
+        let error = Mutex::new(Some(error));
+        let mut rig = Rig::open(request(Agent::Codex, None, plan()), move |_| {
+            let error = error.lock().unwrap().take().unwrap();
+            Box::pin(async move { Err(error) })
+        });
+        let lines = rig.turn("hi", plan()).await;
+        assert!(lines.len() == 1 && lines[0].starts_with(why), "{lines:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_conversation_is_named_once_and_replaced_only_when_told() {
     let lines = one_turn(
@@ -792,7 +870,7 @@ async fn a_turn_ends_once_after_every_event() {
             || Err(AppError::Command("gone".into())),
             "Failed: gone",
         ),
-        (vec![], || Ok(None), "Stopped"),
+        (vec![], || Ok(None), "Stopped unread"),
     ];
     for (events, end, wanted) in ends {
         let mut rig = Rig::open(request(Agent::Codex, Some(OLD), plan()), move |play| {
@@ -860,7 +938,7 @@ async fn a_conversation_that_never_answered_is_not_named() {
             .await
             .unwrap();
         rig.driver().interrupt().await.unwrap();
-        assert_eq!(rig.rest().await, ["Stopped"]);
+        assert_eq!(rig.rest().await, ["Stopped unread"]);
     }
     assert!(!rig.run(1).resume);
     assert_ne!(rig.run(0).cli_id, rig.run(1).cli_id);
@@ -942,23 +1020,26 @@ async fn new_instructions_go_in_front_of_a_message_that_resumes() {
 }
 
 #[tokio::test]
-async fn files_go_by_path_and_stay_out_of_a_container() {
-    let mut on_host = Rig::open(request(Agent::Codex, None, plan()), says(vec![done("x")]));
-    let mut input = turn_of("look", plan());
-    input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
-    on_host.driver().start_turn(input.clone()).await.unwrap();
-    on_host.rest().await;
-    assert_eq!(
-        on_host.run(0).prompt,
-        "look\n\nAttached file: a.png\n\nAttached file: b.txt"
-    );
-    let mut request = request(Agent::Codex, None, plan());
-    request.launch.container = Some("gd-agent-x".into());
-    let mut inside = Rig::open(request, says(vec![done("x")]));
-    inside.driver().start_turn(input).await.unwrap();
-    assert!(inside.rest().await[0].starts_with("note attachments: "));
-    assert_eq!(inside.run(0).prompt, "look");
-    assert!(inside.run(0).container);
+async fn the_runner_gets_a_turns_files_here_and_in_a_container() {
+    for container in [None, Some("gd-agent-x".to_string())] {
+        let mut open = request(Agent::Codex, None, plan());
+        open.launch.container = container.clone();
+        let mut rig = Rig::open(open, says(vec![done("x")]));
+        let mut input = turn_of("look", plan());
+        input.attachments = vec![PathBuf::from("a.png"), PathBuf::from("b.txt")];
+        input.held_files = vec!["earlier".into(), "a".into(), "b".into()];
+        rig.driver().start_turn(input.clone()).await.unwrap();
+        let lines = rig.rest().await;
+        let run = rig.run(0);
+        assert_eq!(run.limits.attached, input.attachments, "{container:?}");
+        assert_eq!(run.limits.held_files, input.held_files, "{container:?}");
+        assert_eq!(run.prompt, "look");
+        assert_eq!(run.container, container.is_some());
+        let said = |line: &String| line.starts_with("note attachments");
+        assert!(!lines.iter().any(said), "{lines:?}");
+        rig.turn("again", plan()).await;
+        assert!(rig.run(1).limits.attached.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1156,9 +1237,10 @@ async fn a_message_a_hook_stopped_is_no_answer() {
     for text in [blocked, stopped] {
         // The conversation exists all the same.
         let lines = one_turn(Agent::Claude, None, vec![done(text)]).await;
-        assert!(lines[0].starts_with("native "), "{lines:?}");
+        assert_eq!(lines[0], "withheld Hook");
+        assert!(lines[1].starts_with("native "), "{lines:?}");
         let end = format!("Failed unread: {text}");
-        assert_eq!(lines[1..], ["withheld Hook".to_string(), end], "{text}");
+        assert_eq!(lines[2..], ["withheld Hook".to_string(), end], "{text}");
 
         // An answer that quotes it was streamed, or came after a step.
         let quoted = [delta(&text[..9]), tool("read", Some("a.txt"))];
@@ -1173,14 +1255,28 @@ async fn a_message_a_hook_stopped_is_no_answer() {
     }
 }
 
+/// Claude has said it, and its process still runs.
+#[tokio::test]
+async fn a_hooks_block_is_told_before_the_run_ends_and_holds_for_a_stop() {
+    let blocked = done("UserPromptSubmit operation blocked by hook: Not this one");
+    let mut rig = Rig::open(request(Agent::Claude, None, plan()), works(vec![blocked]));
+    let turn = turn_of("hi", plan());
+    rig.driver().start_turn(turn).await.unwrap();
+    assert_eq!(line(&rig.next().await), "withheld Hook");
+    rig.assert_quiet();
+    rig.driver().interrupt().await.unwrap();
+    assert_eq!(rig.rest().await, ["Stopped"]);
+}
+
 /// The runner reads such words as Claude's usage limit, and hands them on as an error.
 #[tokio::test]
 async fn a_hook_that_names_a_limit_is_no_limit() {
     let text = "Operation stopped by hook: Daily limit reached, resets tomorrow";
     let lines = one_turn(Agent::Claude, None, vec![bad(text)]).await;
-    assert!(lines[0].starts_with("native "), "{lines:?}");
+    assert_eq!(lines[0], "withheld Hook");
+    assert!(lines[1].starts_with("native "), "{lines:?}");
     let end = format!("Failed unread $0.5: {text}");
-    assert_eq!(lines[1..], ["withheld Hook".to_string(), end]);
+    assert_eq!(lines[2..], ["withheld Hook".to_string(), end]);
 
     // Claude had begun to answer, so it is no word of a hook's.
     let lines = one_turn(Agent::Claude, None, vec![delta("a"), bad(text)]).await;
@@ -1371,7 +1467,7 @@ async fn stop_returns_before_the_run_does() {
         })
     ));
     hold.add_permits(1);
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
     assert_eq!(rig.runs.lock().unwrap().len(), 1);
 }
 
@@ -1407,7 +1503,7 @@ async fn stop_after_a_lost_conversation_ends_the_turn() {
     );
     assert!(rig.turn("hi", plan()).await[0].starts_with("fresh"));
     rig.driver().interrupt().await.unwrap();
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
     rig.driver().interrupt().await.unwrap();
     rig.assert_quiet();
 }
@@ -1433,7 +1529,7 @@ async fn a_stop_during_a_lost_conversation_ends_it_as_stopped() {
     said.notified().await;
     rig.driver().interrupt().await.unwrap();
     end.notify_one();
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
 }
 
 #[tokio::test]
@@ -1620,7 +1716,6 @@ fn each_agent_says_what_it_cant_do() {
                     "reasoning",
                     "tasks",
                     "subagents",
-                    "attachments",
                     "usage",
                     "limits",
                 ];
@@ -1659,6 +1754,31 @@ fn each_agent_says_what_it_cant_do() {
 }
 
 #[test]
+fn every_known_agent_takes_pictures_and_other_files_everywhere() {
+    for (agent, takes) in [
+        (Agent::Claude, true),
+        (Agent::Codex, true),
+        (Agent::Copilot, true),
+        (Agent::Opencode, true),
+        (Agent::Antigravity, true),
+        (Agent::Unknown, false),
+    ] {
+        for container in [false, true] {
+            for access in [Access::Research, Access::Plan, Access::Edit] {
+                let can = capabilities(agent, container, access, None);
+                let both = AttachmentSupport {
+                    images: takes,
+                    files: takes,
+                };
+                assert_eq!(can.attachments, both, "{agent:?} {container} {access:?}");
+                let about_files = |note: &CapabilityNote| note.feature.starts_with("attachments");
+                assert!(!can.notes.iter().any(about_files), "{agent:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn whole_values_of_two_sessions() {
     let codex = capabilities(Agent::Codex, false, Access::Edit, None);
     let wanted = json!({
@@ -1666,7 +1786,7 @@ fn whole_values_of_two_sessions() {
         "questions": "none", "declineFeedback": false, "permissions": ["editFreely"],
         "permissionLive": false, "modelLive": false, "accessLive": false, "moveFolder": true,
         "fork": false, "rewind": false, "tasks": false, "subagents": false, "reasoning": false,
-        "toolOutput": false, "attachments": { "images": false, "files": false }, "mcp": false,
+        "toolOutput": false, "attachments": { "images": true, "files": true }, "mcp": false,
         "web": true, "goal": false, "usage": false, "limits": false,
     });
     let mut value = serde_json::to_value(&codex).unwrap();
@@ -1934,5 +2054,5 @@ async fn nothing_about_a_lost_conversation_overtakes_it() {
         .is_err());
     drop(held);
     rig.driver = Some(stop.await.unwrap());
-    assert_eq!(rig.rest().await, ["Stopped"]);
+    assert_eq!(rig.rest().await, ["Stopped unread"]);
 }
