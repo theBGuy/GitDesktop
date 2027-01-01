@@ -284,6 +284,34 @@ const restOf = (tail) => {
   return cutLines[0].rest;
 };
 
+test("a run of one character keeps its count by twelve", () => {
+  const same = (char, count) => restOf(`"${char.repeat(count)}"`);
+  const emoji = String.fromCodePoint(0x1f600);
+  for (const char of ["_", " ", "\t", "-", "=", "'", "/", ".", emoji]) {
+    assert.equal(same(char, 256), `"${char.repeat(256)}"`);
+    for (const [count, kept] of [
+      [257, 65],
+      [258, 66],
+      [259, 67],
+      [261, 69],
+      [264, 60],
+    ])
+      assert.equal(same(char, count), `"${char.repeat(kept)}"`, `${count}`);
+  }
+  assert.equal(restOf(`x${'"'.repeat(261)}`), `x${'"'.repeat(69)}`);
+  // Two characters by turns are no such run, and brackets have to match.
+  const turns = "-=".repeat(300);
+  assert.equal(restOf(turns), turns);
+  for (const char of "()[]{}<>")
+    assert.equal(restOf(char.repeat(999)), char.repeat(999));
+  // Between two letters it belongs to the name or to the words.
+  const [name, blanks] = ["_".repeat(31), " ".repeat(31)];
+  assert.equal(
+    restOf(`a${"_".repeat(300)}b${" ".repeat(1200)}c`),
+    `a${name}0${name}b${blanks}0${blanks}c`,
+  );
+});
+
 test("a rest's long data and names keep their two ends", () => {
   const a = "a".repeat(32);
   const b = "b".repeat(32);
@@ -311,6 +339,66 @@ test("a rest's long data and names keep their two ends", () => {
   const half = "h".repeat(200);
   for (const mark of ["//", "/*", "*/", "=", ".", "--", "++", '"', " ", " / "])
     assert.equal(restOf(`${half}${mark}${half}`), `${half}${mark}${half}`);
+});
+
+test("no rest holds half of a character", () => {
+  const wide = String.fromCodePoint(0x20000);
+  const emoji = String.fromCodePoint(0x1f600);
+  for (const [text, isShorter] of [
+    [`a${wide.repeat(200)}`, false],
+    [`${wide.repeat(200)}a`, false],
+    [`${wide}${"a".repeat(300)}${wide}`, true],
+    [`a${emoji.repeat(300)}a`, true],
+  ]) {
+    const rest = restOf(text);
+    assert.equal(rest.length < text.length, isShorter);
+    assert.ok(rest.isWellFormed());
+  }
+});
+
+test("a rest's image data keeps its two ends and a comment's mark", () => {
+  // `mark` after every 98 characters, and a letter at the end.
+  const data = (mark, length) =>
+    `${("c".repeat(98) + mark).repeat(200).slice(0, length - 1)}x`;
+  const c = "c".repeat(32);
+  for (const [mark, middle] of [
+    ["//", "0//0"],
+    ["+/", "0/0"],
+    ["++", "0"],
+  ]) {
+    // A rest of 16,000 characters is colored as it is.
+    assert.ok(restOf(data(mark, 16_000)) === data(mark, 16_000));
+    const text = data(mark, 16_001);
+    assert.equal(restOf(text), `${c}${middle}${text.slice(-32)}`);
+  }
+  // One more slash makes their number odd.
+  const odd = data("//", 16_001).replace("ccc//", "c/c//");
+  assert.equal(restOf(odd), `${c}0/0//0${odd.slice(-32)}`);
+  // A comment's mark that an end cuts in two.
+  const cut = `${c.slice(1)}//${"c".repeat(15_968)}`;
+  assert.equal(restOf(cut), `${c.slice(1)}/0/0//0${c}`);
+  // Without a doubled mark it is shortened as a name is.
+  const single = data("/c", 16_001);
+  assert.equal(restOf(single), `${c}0/0${single.slice(-32)}`);
+  // Any other character ends it.
+  const long = data("//", 16_001);
+  const short = data("//", 600);
+  assert.equal(
+    restOf(`${long}=${short}`),
+    `${c}0//0${long.slice(-32)}=${short}`,
+  );
+});
+
+test("an embedded image of any size keeps a short rest", () => {
+  const letters =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let seed = 7;
+  const image = Array.from({ length: 1_000_000 }, () => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return letters[seed >>> 26];
+  }).join("");
+  for (const mark of ["//", "+/", "/+", "++"]) assert.ok(image.includes(mark));
+  assert.ok(restOf(`"${image}==", b`).length < 200);
 });
 
 test("a rest's bare words stay until their run is very long", () => {

@@ -111,8 +111,10 @@ export interface CutLine {
   marker: string;
   /** The drawn line, without its marker. */
   kept: string;
-  /** What was cut, for the highlighter alone: {@link CutLine.kept} and this
-   *  color the lines after it as the whole line would. Empty for an uncut line. */
+  /** What was cut, its long runs shortened (see `shortenRuns`), for the
+   *  highlighter alone: after {@link CutLine.kept}, it colors the lines that
+   *  follow as the whole line would, but for what a shortened run loses. Empty
+   *  for an uncut line. */
   rest: string;
 }
 
@@ -133,30 +135,65 @@ const PAIRED_MARKS = ["/", "_", "$"];
 /** Bare words between blanks. */
 const WORD_RUN = /[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+)*/g;
 const WORD_RUN_MAX_CHARS = 1_000;
+/** A doubled `+` or `/` breaks image data into many joined runs, which together
+ *  can pass the limit of a rest. Only a stretch over that limit is taken whole: a
+ *  shorter one fits without it, and may be code, where a `//` opens a comment or
+ *  ends an expression. */
+const DATA_RUN = /[A-Za-z0-9+/]+/g;
+const DOUBLED_MARK = /[+/]{2}/;
+/** One character again and again, by its first 32, since a length limit in the
+ *  expression would count every shorter run over and over. Brackets stay: their
+ *  number has to match the ones already drawn. */
+const SAME_RUN = /([^\p{L}\p{N}()[\]{}<>])\1{31,}/gu;
+const SAME_RUN_MAX_CHARS = 256;
+/** What is left of one: a count that divides by two, three and four as before,
+ *  for the marks that come in pairs, in threes or in fours. */
+const SAME_RUN_KEPT = 60;
+const SAME_RUN_CYCLE = 12;
 
 /** The two ends of `run` around `middle`, which keeps them from joining. */
 const endsOf = (run: string, middle: string) =>
   `${run.slice(0, 32)}${middle}${run.slice(-32)}`;
+
+/** The marks that `run` loses an odd number of, each followed by a `0`. */
+function oddMarks(run: string): string {
+  const dropped = run.slice(32, -32);
+  const odd = PAIRED_MARKS.filter(
+    (mark) => dropped.split(mark).length % 2 === 0,
+  );
+  return odd.map((mark) => `${mark}0`).join("");
+}
 
 /**
  * `rest` with its long runs shortened to their ends: highlight.js can take time
  * that grows with the square of one. Of the marks that open and close something,
  * an odd number stays odd. What a run over its limit holds in its middle is lost
  * to the highlighter: a keyword, or part of a delimiter longer than that.
+ *
+ * Image data keeps a `//`, which may open a comment. Rows of one character come
+ * last, so that only those no name and no words hold are left.
  */
 function shortenRuns(rest: string): string {
   return rest
-    .replace(JOINED_RUN, (run) => {
-      if (run.length <= JOINED_RUN_MAX_CHARS) return run;
-      const dropped = run.slice(32, -32);
-      const odd = PAIRED_MARKS.filter(
-        (mark) => dropped.split(mark).length % 2 === 0,
-      );
-      return endsOf(run, `0${odd.map((mark) => `${mark}0`).join("")}`);
+    .replace(DATA_RUN, (run) => {
+      if (run.length <= REST_MAX_CHARS || !DOUBLED_MARK.test(run)) return run;
+      const comment = run.includes("//") ? "//0" : "";
+      return endsOf(run, `0${oddMarks(run)}${comment}`);
     })
+    .replace(JOINED_RUN, (run) =>
+      run.length > JOINED_RUN_MAX_CHARS
+        ? endsOf(run, `0${oddMarks(run)}`)
+        : run,
+    )
     .replace(WORD_RUN, (run) =>
       run.length > WORD_RUN_MAX_CHARS ? endsOf(run, "0") : run,
-    );
+    )
+    .replace(SAME_RUN, (run, char: string) => {
+      const count = run.length / char.length;
+      return count > SAME_RUN_MAX_CHARS
+        ? char.repeat(SAME_RUN_KEPT + (count % SAME_RUN_CYCLE))
+        : run;
+    });
 }
 
 /** The rests of `cutLines` as one text: with the drawn text, it tells whether

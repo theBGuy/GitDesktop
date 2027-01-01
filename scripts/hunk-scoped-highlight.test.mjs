@@ -799,11 +799,14 @@ test("a text past a limit is colored as the drawn text alone", { skip }, () => {
   }
 });
 
-test("shortening a rest never makes or drops a mark", { skip }, () => {
+test("shortening a rest makes no comment mark, and keeps one beside a long word", {
+  skip,
+}, () => {
   const pad = "f(1); ".repeat(700).slice(0, DIFF_MAX_LINE_CHARS - 1);
-  // A slash in front of a star, and a comment glued to a long word.
-  const slash = `${"a".repeat(63)}/${"b".repeat(10)}`;
-  const glued = `${"a".repeat(70)}//see ${TICK}y`;
+  // A slash among what is dropped, in front of a star, and a comment glued to a
+  // long word, whose first word alone is longer than the kept end of a run.
+  const slash = `${"a".repeat(260)}/${"b".repeat(40)}`;
+  const glued = `${"a".repeat(300)}//generated-by-the-pattern-builder-v1, see ${TICK}y`;
   for (const [lang, lines] of [
     ["javascript", ["let a = 1;", `${pad} k = ${slash}*2;`, "let z = 1;"]],
     ["css", ["a { top: 0 }", `b { --x:${pad} ${slash}*2 }`, "c { top: 0 }"]],
@@ -811,11 +814,144 @@ test("shortening a rest never makes or drops a mark", { skip }, () => {
     ["javascript", ["let a = 1;", `${pad} x=${glued}`, "let z = 1;"]],
   ]) {
     assertAsWhole(core.highlighter, lang, lines, lang);
+    const { raw, shown, cutLines } = drawn(lines);
+    const cut = lines[1].length - shown[1].length;
+    assert.ok(cutLines[0].rest.length < cut, `${lang}: a shortened rest`);
     // The release gets these right, so the rest must not make them worse.
-    const { raw } = drawn(lines);
     const last = tokensByLine(core.highlighter.getAST(raw, "x", lang)).at(-1);
     const whole = core.highlighter.getAST(lines.join("\n"), "x", lang);
     assert.deepEqual(last, tokensByLine(whole).at(-1));
+  }
+});
+
+/** `length` characters of base64, the same on every run. */
+function base64(length) {
+  const letters =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let seed = 7;
+  let text = "";
+  while (text.length < length) {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    text += letters[seed >>> 26];
+  }
+  return text;
+}
+
+test("a large embedded image leaves every color as in the whole text", {
+  skip,
+}, () => {
+  const image = base64(300_000);
+  assert.ok(image.includes("//") && image.includes("+/"));
+  for (const [lang, lines] of [
+    [
+      "json",
+      ["{", `  "image": "${image}",`, '  "after": "b",', '  "n": 1', "}"],
+    ],
+    [
+      "javascript",
+      ["let a = 1;", `const i = "${image}";`, 'const b = "x"; // n', "f(b);"],
+    ],
+  ])
+    assertAsWhole(core.highlighter, lang, lines, lang);
+});
+
+test("a shortened run keeps its meaning for the lines after it", {
+  skip,
+}, () => {
+  const pad = (unit, length) =>
+    unit.repeat(Math.ceil(length / unit.length)).slice(0, length);
+  const blanks = " ".repeat(1532);
+  const value = pad("the value is not ", 1277);
+  const data = (length) => base64(length).replace(/[+/]/g, "A");
+  for (const [lang, lines] of [
+    // Underscores that open and close, with blanks between them.
+    [
+      "markdown",
+      [
+        `${pad("word ", 3844)}_${blanks}"${value}"""${"_".repeat(959)}`,
+        "",
+        `Some *text* and _more_ with ${TICK}code${TICK}.`,
+        "",
+        "## Title",
+        "- item [link](http://x.y)",
+      ],
+    ],
+    // A comment's mark between two stretches of bare data.
+    [
+      "javascript",
+      [
+        `${pad("f(1); ", 3999)}x = ${data(3000)}//${data(3000)} ${TICK}a`,
+        "const a = 1;",
+        "function f(b) { return b + 1; }",
+      ],
+    ],
+  ]) {
+    assertAsWhole(core.highlighter, lang, lines, lang);
+    assert.ok(restAndCut(lines).rest.length < restAndCut(lines).cut.length);
+  }
+});
+
+/** What the highlighter gets of a first line past the cut, and what was cut. */
+function restAndCut(lines) {
+  const { shown, cutLines } = drawn(lines);
+  return { rest: cutLines[0].rest, cut: lines[0].slice(shown[0].length) };
+}
+
+test("a mark that ends something is not lost in a long name", { skip }, () => {
+  const report = "See the report. ".repeat(249).padEnd(3999, " ");
+  const link = (path) => [
+    `${report} https://example.org/${path}`,
+    "",
+    "# Title",
+  ];
+  const hex = "0123456789abcdef";
+  const id = "9cebc43316f826c29f1d3e6203f762d4c4cf1f91";
+  const code = (rest) => [
+    `${"f(1); ".repeat(666)}   const ${rest}`,
+    "const z = 1;",
+  ];
+  // An expression with a comment right behind it, whose apostrophe opens nothing.
+  const expression = (comment, times = 60) =>
+    code(`re = /${"abcd".repeat(times)}${comment}, don't edit`);
+  const manyLengths = Array.from(
+    { length: 175 },
+    (_, i) => `a${"_".repeat(i + 1)}`,
+  ).join("");
+  for (const [lang, lines, isShorter] of [
+    [
+      "markdown",
+      link(`project/tests/__tests__/${hex.repeat(14)}/button.test.ts`),
+      false,
+    ],
+    [
+      "markdown",
+      link(
+        `assets/release-2026-12-31-x__tests__${hex.repeat(16)}/button.test.ts`,
+      ),
+      true,
+    ],
+    [
+      "markdown",
+      [
+        `${report}${"a".repeat(31)}${"_".repeat(300)}${"b".repeat(300)}`,
+        "",
+        "# Title",
+      ],
+      true,
+    ],
+    [
+      "javascript",
+      expression("/i//generated-by-the-pattern-builder-v1"),
+      false,
+    ],
+    ["javascript", expression(`///${id}`), false],
+    ["javascript", expression(`/i//src/${id}`), false],
+    ["javascript", expression(`/i//src/${id}`, 240), true],
+    ["typescript", code(`${manyLengths}z = 1;`), true],
+  ]) {
+    assertAsWhole(core.highlighter, lang, lines, lang);
+    const { rest, cut } = restAndCut(lines);
+    assert.equal(rest.length < cut.length, isShorter, lang);
   }
 });
 

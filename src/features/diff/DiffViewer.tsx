@@ -2621,7 +2621,7 @@ function StagingDiffView({
   const shownHighlighter = useRetained(workerHighlighter, !holdingBuild);
   // A hold over a view that never built (a cold mount's first reads, or a
   // grammar that was still loading) has nothing to keep, so it renders nothing.
-  // A held slot with no build keeps its "No changes" placeholder instead.
+  // A held slot with no build keeps its message (`noBuildMessage`) instead.
   const holdBlank = readsHold && diffFile === null;
 
   // The library can expand collapsed context but offers no way back, so a

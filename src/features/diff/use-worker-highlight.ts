@@ -95,7 +95,8 @@ interface WorkerInputs {
   filePath: string;
   lang: string;
   text: string;
-  /** The cut lines' rests. With `text`, they give the whole lines. */
+  /** The cut lines' rests as the worker gets them: long runs shortened, empty
+   *  when they are left out. */
   rests: string;
   oldText: string;
   newText: string;
