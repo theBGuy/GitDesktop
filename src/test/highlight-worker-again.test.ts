@@ -84,11 +84,13 @@ it("colors two sides drawn alike by rests that agree, else as drawn", async () =
     const text = [
       "--- a/x.rs",
       "+++ b/x.rs",
-      "@@ -1,2 +1,2 @@",
+      "@@ -1,3 +1,3 @@",
       `-${open}${oldEnd}`,
+      // Between the two, so that they are no pair: each side has two such lines.
+      ` ${open}${oldEnd}`,
+      `+${open}${newEnd}`,
       "-let after = 1;",
       "\\ No newline at end of file",
-      `+${open}${newEnd}`,
       "+let after = 1;",
       "",
     ].join("\n");

@@ -2,8 +2,8 @@
 // hunk-reconstructed buffer is tokenized per non-blank run, and the
 // placeholder-skipping processAST keeps the syntax entries proportional to
 // the hunk content rather than the padded buffer's length. Also pins how a line
-// the diff cut short is colored (line-rests.ts): with its rest, as in the whole
-// text, and how deep a tokenizer's tree may nest.
+// the diff cut short is colored (line-rests.ts): with its head and rest, as in the
+// whole text, and how deep a tokenizer's tree may nest.
 //
 // The imports reach straight into `src/` under Node's type stripping. The
 // static imports need no package, so the installless `guards` job runs the
@@ -425,16 +425,19 @@ function tokensByLine(ast) {
   return lines;
 }
 
-/** The first `length` characters of a line's tokens. */
-function headOf(tokens, length) {
-  const head = [];
-  let left = length;
+/** `length` characters of a line's tokens, from character `from` on. */
+function partOf(tokens, from, length) {
+  const part = [];
+  let at = 0;
   for (const [path, text] of tokens) {
-    if (left <= 0) break;
-    head.push([path, text.slice(0, left)]);
-    left -= text.length;
+    const value = text.slice(
+      Math.max(0, from - at),
+      Math.max(0, from + length - at),
+    );
+    if (value !== "") part.push([path, value]);
+    at += text.length;
   }
-  return head;
+  return part;
 }
 
 /** What the app draws of a new file of `lines`, and the lines it cut. */
@@ -467,7 +470,7 @@ function assertAsWhole(engine, lang, lines, context) {
   const got = tokensByLine(ast);
   tokensByLine(engine.getAST(lines.join("\n"), "x", lang)).forEach((whole, i) =>
     assert.ok(
-      isDeepStrictEqual(got[i], headOf(whole, shown[i].length)),
+      isDeepStrictEqual(got[i], partOf(whole, 0, shown[i].length)),
       `${context}: line ${i}`,
     ),
   );
@@ -666,34 +669,37 @@ const firstColor = ({ nodeList }) =>
 
 test("each side is colored with the rests of its own lines", { skip }, () => {
   // Old and new agree up to the cut; only the old line ends its comment.
-  const body = [
-    "-const side = 1;",
-    "+const side = 2;",
-    `-${OPENS} */`,
-    `+${OPENS}`,
+  const ends = `${OPENS}${WORDS} */`;
+  const open = `${OPENS};${WORDS}`;
+  const bodyOf = (name, ...lines) => [
+    `-const ${name} = 1;`,
+    `+const ${name} = 2;`,
+    ...lines,
     " const after = 3;",
   ];
-  const patch = ["--- a/x", "+++ b/x", "@@ -1,3 +1,3 @@", ...body, ""];
-  for (const [name, text] of [
-    ["old ends it", patch.join("\n")],
-    [
-      "new ends it",
-      patch
-        .join("\n")
-        .replace(`-${OPENS} */`, `-${OPENS}`)
-        .replace(`+${OPENS}\n`, `+${OPENS} */\n`)
-        // The library keeps the colors of a text it has seen.
-        .replaceAll("side", "other"),
-    ],
+  // The library keeps the colors of a text it has seen, so each has its own name.
+  for (const [name, count, isPair, body] of [
+    ["old ends it", 3, true, bodyOf("a", `-${ends}`, `+${open}`)],
+    ["new ends it", 3, true, bodyOf("b", `-${open}`, `+${ends}`)],
+    // A line between the two: both are cut at their end.
+    ["old ends it", 4, false, bodyOf("c", `-${ends}`, " f();", `+${open}`)],
   ]) {
+    const text = [
+      "--- a/x",
+      "+++ b/x",
+      `@@ -1,${count} +1,${count} @@`,
+      ...body,
+      "",
+    ].join("\n");
     const { file, cutLines } = builtFrom(text, core.highlighter);
     const [oldCut, newCut] = cutLines;
-    assert.ok(oldCut.kept === newCut.kept && oldCut.rest !== newCut.rest);
+    assert.ok((oldCut.kept === newCut.kept) !== isPair);
+    assert.ok(oldCut.rest !== newCut.rest);
     const ended = ["hljs-keyword", "hljs-comment"];
     assert.deepEqual(
       [
-        firstColor(file.getOldSyntaxLine(3)),
-        firstColor(file.getNewSyntaxLine(3)),
+        firstColor(file.getOldSyntaxLine(count)),
+        firstColor(file.getNewSyntaxLine(count)),
       ],
       name === "old ends it" ? ended : ended.reverse(),
       name,
@@ -722,13 +728,15 @@ test("two sides drawn alike are colored with their rests only when these agree",
     const patch = [
       "--- a/x",
       "+++ b/x",
-      "@@ -1,3 +1,3 @@",
+      "@@ -1,4 +1,4 @@",
       // The library keeps the colors of a text it has seen.
       ` let equal${n};`,
       `-${kept}${oldRest}`,
+      // Between the two, so that they are no pair: each side has two such lines.
+      ` ${kept}${oldRest}`,
+      `+${kept}${newRest}`,
       "-const after = 3;",
       `${BACKSLASH} No newline at end of file`,
-      `+${kept}${newRest}`,
       "+const after = 3;",
       "",
     ].join("\n");
@@ -736,13 +744,48 @@ test("two sides drawn alike are colored with their rests only when these agree",
     assert.ok(file._oldFileContent === file._newFileContent, name);
     assert.deepEqual(
       [
-        firstColor(file.getOldSyntaxLine(3)),
-        firstColor(file.getNewSyntaxLine(3)),
+        firstColor(file.getOldSyntaxLine(4)),
+        firstColor(file.getNewSyntaxLine(4)),
       ],
       [color, color],
       name,
     );
   });
+});
+
+test("two sides drawn alike from near their changes are colored as drawn", {
+  skip,
+}, () => {
+  // Each side draws the same four lines. The first and the second open a comment
+  // out of sight, the one on the old side, the other on the new one.
+  const opens = `/* ${PAD}`;
+  const short = PAD.slice(-200);
+  const patch = [
+    "--- a/x",
+    "+++ b/x",
+    "@@ -1,4 +1,4 @@",
+    `-${opens}2`,
+    `+${short}2`,
+    `+${opens}3 // */`,
+    ` ${short}3 // */`,
+    `-${short}3 // */`,
+    "-const shifted = 4;",
+    `${BACKSLASH} No newline at end of file`,
+    "+const shifted = 4;",
+    "",
+  ].join("\n");
+  const { file, cutLines } = builtFrom(patch, core.highlighter);
+  assert.ok(file._oldFileContent === file._newFileContent);
+  assert.equal(cutLines.filter(({ head }) => head !== "").length, 2);
+  for (const { nodeList } of [
+    file.getOldSyntaxLine(1),
+    file.getNewSyntaxLine(1),
+    file.getOldSyntaxLine(2),
+    file.getNewSyntaxLine(2),
+  ]) {
+    const number = nodeList.find(({ node }) => node.value === "1");
+    assert.deepEqual(number?.wrapper.properties.className, ["hljs-number"]);
+  }
 });
 
 test("a cut line added deep in a file leaves the old side as it is", {
@@ -817,6 +860,163 @@ test("equal drawn lines of one side each keep their own rest", {
   assertAsWhole(core.highlighter, "javascript", lines, "equal lines");
 });
 
+/** A hunk that changes `was` to `now` and nothing else: both sides' lines, drawn
+ *  from near the change, have the colors `engine` gives them in the whole text. */
+function assertPairAsWhole(engine, lang, [before, was, now, after], context) {
+  const text = [
+    ...before.map((line) => ` ${line}`),
+    `-${was}`,
+    `+${now}`,
+    ...after.map((line) => ` ${line}`),
+  ].join("\n");
+  const short = shortenLongLines(text, DIFF_MAX_LINE_CHARS);
+  assert.equal(short.nearChange, 2, context);
+  const sideOf = (from, marker) =>
+    from
+      .split("\n")
+      .filter((line) => line[0] === marker || line[0] === " ")
+      .map((line) => line.slice(1));
+  const [oldRaw, newRaw] = ["-", "+"].map((marker) =>
+    sideOf(short.text, marker).join("\n"),
+  );
+  const wrapped = withLineRests(engine, fileOf(newRaw, oldRaw), short.cutLines);
+  for (const [raw, marker] of [
+    [oldRaw, "-"],
+    [newRaw, "+"],
+  ]) {
+    const ast = wrapped.getAST(raw, "x", lang);
+    assert.ok(flatten(ast) === raw, `${context}: the drawn text`);
+    const got = tokensByLine(ast);
+    const shown = raw.split("\n");
+    const lines = sideOf(text, marker);
+    tokensByLine(engine.getAST(lines.join("\n"), "x", lang)).forEach(
+      (whole, i) => {
+        const from =
+          i === before.length
+            ? short.cutLines.find(
+                (line) => line.marker === marker && line.head !== "",
+              ).head.length
+            : 0;
+        assert.ok(
+          isDeepStrictEqual(got[i], partOf(whole, from, shown[i].length)),
+          `${context}: line ${i} of side ${marker}`,
+        );
+      },
+    );
+  }
+}
+
+/** Plain marks, which stay as they are in front of and behind what is drawn. */
+const PAD = "1, ".repeat(1500);
+const PAIRS = [
+  ["json", ["{"], (n) => `  "a": [${PAD}"b${n}", ${PAD}2],`, ['"c": "d"', "}"]],
+  // Inside a string, which also starts and ends out of sight.
+  ["json", ["{"], (n) => `  "a": "${PAD}${n}${PAD}",`, ['"c": "d"', "}"]],
+  [
+    "javascript",
+    ["let a = 1;"],
+    (n) => `f([${PAD}2]); /* ${PAD}${n}${PAD} */ let b = "x";`,
+    ["let c = 2;"],
+  ],
+  // The first line of its side.
+  ["javascript", [], (n) => `/* ${PAD}${n} */ let b = 1;`, ["let c = 2;"]],
+  // After a comment that ends out of sight, and in front of one that stays open.
+  [
+    "javascript",
+    ["/* a"],
+    (n) => `${PAD} */ f([${PAD}"${n}"]); /* ${PAD}`,
+    ["b */ let c = 2;"],
+  ],
+  [
+    "css",
+    ["a { top: 0 }"],
+    (n) => `/* ${PAD}*/ b { top: ${n}px }`,
+    ["c { left: 0 }"],
+  ],
+  ["python", ["a = 1"], (n) => `b = [${PAD}"${n}"] # ${PAD}`, ['c = "x"']],
+  ["xml", ["<a>"], (n) => `<!-- ${PAD}--><b c="${n}">${PAD}</b>`, ["</a>"]],
+];
+
+test("highlight.js: a pair drawn from near its change is colored as the whole lines", {
+  skip,
+}, () => {
+  for (const [n, [lang, before, line, after]] of PAIRS.entries()) {
+    const name = `${lang} ${n}`;
+    const rows = [before, line("old"), line("new"), after];
+    assertPairAsWhole(core.highlighter, lang, rows, name);
+    const deep = [...new Array(200).fill(""), ...before];
+    assertPairAsWhole(
+      hljsGap.hunkScopedHljsHighlighter,
+      lang,
+      [deep, ...rows.slice(1)],
+      `${name}, holey`,
+    );
+    const crlf = [
+      before.map((text) => `${text}\r`),
+      `${line("old")}\r`,
+      `${line("new")}\r`,
+      after.map((text) => `${text}\r`),
+    ];
+    assertPairAsWhole(core.highlighter, lang, crlf, `${name}, CRLF`);
+  }
+});
+
+test("Shiki: a pair drawn from near its change is colored as the whole lines", {
+  skip,
+}, async () => {
+  const engine = shiki.shikiDiffHighlighter();
+  for (const [lang, before, line, after] of [
+    ["rust", ["let a = 1;"], (n) => `let i = "${PAD}${n}${PAD}";`, ["f(1);"]],
+    ["rust", ["/* a"], (n) => `${PAD}*/ f("${n}"); /* ${PAD}`, ["b */ g(1);"]],
+    ["tsx", ["let a = ["], (n) => `${PAD}<p b="${n}">x</p>, ${PAD}`, ["];"]],
+  ]) {
+    assert.equal(await shiki.ensureBuiltinShikiLang(lang), true);
+    const rows = [before, line("old"), line("new"), after];
+    assertPairAsWhole(engine, lang, rows, lang);
+  }
+});
+
+test("a file's header that reads like one of a pair doesn't take its place", {
+  skip,
+}, () => {
+  // Drawn, the old line is the header without its first dash.
+  const path = `-- a/${"p".repeat(195)}`;
+  const line = (n) => `/* ${PAD}${path}${n} */ let b = 1;`;
+  const patch = [
+    `-${path}1 */ let b = 1;`,
+    "+++ b/x",
+    "@@ -1,2 +1,2 @@",
+    `-${line(1)}`,
+    `+${line(2)}`,
+    " const headers = 3;",
+    "",
+  ].join("\n");
+  const { file, cutLines } = builtFrom(patch, core.highlighter);
+  assert.ok(patch.startsWith(`-${cutLines[0].kept}\n`));
+  for (const drawnLine of [file.getOldSyntaxLine(1), file.getNewSyntaxLine(1)])
+    assert.equal(firstColor(drawnLine), "hljs-comment");
+});
+
+test("an uncut line that reads like one of a pair keeps its own colors", {
+  skip,
+}, () => {
+  // Drawn, the pair's comments look like bare words, as these two lines are.
+  const line = (n) => `/* ${PAD}let ${n} = 1;`;
+  const { text } = shortenLongLines(
+    `-${line("old")}\n+${line("new")}`,
+    DIFF_MAX_LINE_CHARS,
+  );
+  const [was, now] = text.split("\n");
+  assert.ok(was.slice(1).endsWith("let old = 1;"));
+  const rows = [
+    [was.slice(1), now.slice(1), "let a = 1;"],
+    line("old"),
+    line("new"),
+    ["b */ let c = 2;"],
+  ];
+  assertPairAsWhole(core.highlighter, "javascript", rows, "twins");
+});
+
 /** An engine that colors each digit and counts its calls. */
 function digitEngine(change = (text) => text) {
   const calls = [];
@@ -856,6 +1056,17 @@ test("the rest's own nodes are gone, and the tree's data stays", () => {
   assert.equal(wrapped.name, "digits");
   assert.equal(wrapped.type, engine.type);
   assert.equal(engine.calls.length, 1);
+});
+
+test("a listed line that isn't in the text leaves the later ones their place", () => {
+  const line = (kept, rest) => ({ marker: "+", head: "", kept, rest });
+  const engine = digitEngine();
+  withLineRests(engine, fileOf("b\na"), [
+    line("a", ""),
+    line("b", "1"),
+    line("a", "2"),
+  ]).getAST("b\na");
+  assert.deepEqual(engine.calls, ["b1\na2"]);
 });
 
 test("an engine that loses text colors what is drawn", () => {

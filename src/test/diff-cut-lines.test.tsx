@@ -1,6 +1,12 @@
 import { _cacheMap } from "@git-diff-view/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 import {
   afterAll,
@@ -11,13 +17,23 @@ import {
   it,
   vi,
 } from "vitest";
+import { drawnRows } from "@/features/agent/panel/lines";
 import {
   type CutLine,
+  DIFF_LINE_CAP,
   DIFF_MAX_LINE_CHARS,
   shortenLongLines,
 } from "@/features/diff/cap-diff";
-import { createDiffFile, GitDiffView } from "@/features/diff/DiffSurface";
+import {
+  createDiffFile,
+  GitDiffView,
+  type LineWidget,
+} from "@/features/diff/DiffSurface";
 import { DiffViewer } from "@/features/diff/DiffViewer";
+import {
+  LINE_COMPOSER_KEEP_ID,
+  useKeptDraft,
+} from "@/features/diff/editor-keep";
 import {
   HIGHLIGHT_MAX_CHARS_HLJS,
   HIGHLIGHT_MAX_CHARS_SHIKI,
@@ -30,8 +46,11 @@ import type {
 import {
   ensureBuiltinShikiLang,
   SYNTAX_LINE_CAP,
+  shikiDiffHighlighter,
 } from "@/features/diff/shiki-highlighter";
 import {
+  gitApplyPartial,
+  gitApplyPatch,
   gitBlobSizes,
   gitDiffFile,
   gitFileBase64,
@@ -51,6 +70,8 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitApplyPartial: vi.fn(async () => undefined),
+  gitApplyPatch: vi.fn(async () => undefined),
   gitBlobSizes: vi.fn(),
   gitDiffFile: vi.fn(),
   gitFileBase64: vi.fn(),
@@ -399,6 +420,81 @@ const textOf = (node: object): string => {
     : "";
 };
 
+describe("a diff that only the worker colors", () => {
+  it("takes its answer over the colors of an earlier diff that reads alike", async () => {
+    expect(await ensureBuiltinShikiLang("rust")).toBe(true);
+    // Past the line cap no pass runs before the worker's answer.
+    const at = 20_000;
+    const open = `/* ${"ab ".repeat(1400)}`.slice(0, DIFF_MAX_LINE_CHARS - 1);
+    const text = (first: string, pad: number) => {
+      const of = (marker: string, lines: string[]) =>
+        lines.map((line) => marker + line);
+      const rows = Array.from({ length: 40 }, (_, i) => `let b${i} = ${i};`);
+      return [
+        "--- a/x.rs",
+        "+++ b/x.rs",
+        `@@ -${at},2 +${at},40 @@`,
+        ...of("-", [first, "let after = 1;"]),
+        ...of(
+          "+",
+          rows.map((row) => `${row} // ${"y".repeat(pad)}`),
+        ),
+        "",
+      ].join("\n");
+    };
+    // The same old side as drawn: one ends its comment past the cut, one never.
+    const long = text(`${open}*/`, 3800);
+    const short = shortenLongLines(long, DIFF_MAX_LINE_CHARS);
+    const answer = await handle({
+      id: 1,
+      filePath: "x.rs",
+      lang: "rust",
+      hunkText: short.text,
+      cutLines: short.cutLines,
+      content: null,
+      tmGrammar: null,
+    });
+    // The worker has a cache of its own.
+    _cacheMap.clear();
+    const first = build("x.rs", text(open, 10));
+    expect(colorsOf(first, "old", at + 1)[0]?.[0]).toContain("comment");
+    const file = build("x.rs", long);
+    expect(file._oldFileContent).toBe(first._oldFileContent);
+    file.initSyntax({
+      registerHighlighter: {
+        ...shikiDiffHighlighter(),
+        getAST: (raw) => {
+          const side = answer?.sides.find((one) => one.raw === raw);
+          if (!side) throw new Error("not a side of the answer");
+          return side.ast;
+        },
+      },
+    });
+    expect(colorsOf(file, "old", at + 1)[0]).toEqual(AFTER_RUST);
+  });
+});
+
+/** The Changes pane over `path`, whose diff read answers `text`. */
+function changes(path: string, text: string) {
+  readsAs(path, text);
+  vi.mocked(gitBlobSizes).mockResolvedValue({ oldSize: 7, newSize: 7 });
+  vi.mocked(gitStatus).mockResolvedValue({
+    branch: { name: "main", detached: false, oid: null, upstream: null },
+    entries: [{ path, staged: null, unstaged: "modified" }],
+  } as unknown as RepoStatus);
+  useUiStore.setState({
+    selectedFile: { path, staged: false, untracked: false },
+  });
+  return render(wrap(<DiffViewer repoPath="/repo" />));
+}
+const readsAs = (path: string, text: string) =>
+  vi.mocked(gitDiffFile).mockResolvedValue({
+    filePath: path,
+    text,
+    isBinary: false,
+    isTruncated: false,
+  });
+
 describe("a pane that shows a cut line", () => {
   /** The colored tokens the pane draws for `text`. */
   const tokens = (container: HTMLElement, text: string) =>
@@ -445,27 +541,6 @@ describe("a pane that shows a cut line", () => {
       isColored();
     }
   });
-
-  /** The Changes pane over `path`, whose diff read answers `text`. */
-  function changes(path: string, text: string) {
-    readsAs(path, text);
-    vi.mocked(gitBlobSizes).mockResolvedValue({ oldSize: 7, newSize: 7 });
-    vi.mocked(gitStatus).mockResolvedValue({
-      branch: { name: "main", detached: false, oid: null, upstream: null },
-      entries: [{ path, staged: null, unstaged: "modified" }],
-    } as unknown as RepoStatus);
-    useUiStore.setState({
-      selectedFile: { path, staged: false, untracked: false },
-    });
-    return render(wrap(<DiffViewer repoPath="/repo" />));
-  }
-  const readsAs = (path: string, text: string) =>
-    vi.mocked(gitDiffFile).mockResolvedValue({
-      filePath: path,
-      text,
-      isBinary: false,
-      isTruncated: false,
-    });
 
   it("hands the rests to the Changes pane's build", async () => {
     const { container } = changes("x.json", json("changes"));
@@ -550,4 +625,360 @@ describe("a pane that shows a cut line", () => {
     const rests = asked[0].cutLines.map(({ rest }: CutLine) => rest !== "");
     expect(rests).toEqual([true]);
   }, 20_000);
+});
+
+describe("a change past the cut", () => {
+  /** A line that goes on with `end` past the cut, and what is drawn of it. */
+  const long = (end: string) => `data = "${"ab ".repeat(1400)}${end}`;
+  const near = (end: string) => `${long("").slice(-200)}${end}`;
+  const changed = (path: string, was: string, now: string, first = "f();") =>
+    [
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      "@@ -1,4 +1,4 @@",
+      ` ${first}`,
+      " let before = 1;",
+      `-${was}`,
+      `+${now}`,
+      " let after = 1;",
+      "",
+    ].join("\n");
+  /** The lines the pane draws, in order. */
+  const rows = (container: HTMLElement) =>
+    [
+      ...container.querySelectorAll(
+        ".diff-line-content-raw, .diff-line-syntax-raw",
+      ),
+    ].map((el) => el.textContent?.replace(/[\r\n]+$/, ""));
+  const NOTE =
+    "2 long lines shortened for performance, shown from near the change";
+
+  it.each([
+    [
+      "the diff pane",
+      (path: string, text: string) =>
+        render(wrap(<GitDiffView filePath={path} text={text} />)),
+    ],
+    ["the Changes pane", changes],
+  ])("is drawn in %s, when nothing else changed", async (name, open) => {
+    const path = `${name.replaceAll(" ", "-")}.js`;
+    const { container } = open(path, changed(path, long('old"'), long('new"')));
+    await waitFor(() =>
+      expect(rows(container)).toEqual([
+        "f();",
+        "let before = 1;",
+        near('old"'),
+        near('new"'),
+        "let after = 1;",
+      ]),
+    );
+    expect(screen.getByText(NOTE)).toBeInTheDocument();
+  });
+
+  it("leaves the note alone where no line is drawn from near a change", async () => {
+    const text = changed("x.js", "let a = 1;", long('new"'));
+    render(wrap(<GitDiffView filePath="x.js" text={text} />));
+    expect(
+      await screen.findByText("1 long line shortened for performance"),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    [0, 0, 0, NOTE],
+    [0, DIFF_LINE_CAP, 8, "2 long lines shortened, shown from near the change"],
+    [
+      1,
+      0,
+      0,
+      "3 long lines shortened for performance, 2 of them shown from near the change",
+    ],
+    [
+      1,
+      DIFF_LINE_CAP,
+      9,
+      "3 long lines shortened, 2 of them shown from near the change",
+    ],
+  ])(
+    "is named in the note, with %i other long lines and %i short ones, %i hidden",
+    async (others, more, hidden, note) => {
+      const text = changed("x.js", long('old"'), long('new"'))
+        .replace("@@ -1,4 +1,4 @@", `@@ -1,4 +1,${4 + others + more} @@`)
+        .concat(`+${long("other")}\n`.repeat(others))
+        .concat("+f();\n".repeat(more));
+      render(wrap(<GitDiffView filePath="x.js" text={text} />));
+      expect(await screen.findByText(note)).toBeInTheDocument();
+      const button = screen.queryByRole("button", { name: "Show full diff" });
+      expect(button?.parentElement?.firstChild?.textContent).toBe(
+        hidden > 0 ? `${hidden} more lines hidden for performance` : undefined,
+      );
+    },
+  );
+
+  it("stages the whole lines, as a hunk and one by one", async () => {
+    const text = changed("x.js", long('old" + 1'), long('new" + 1'));
+    const { container } = changes("x.js", text);
+    await waitFor(() => expect(rows(container)).toContain(near('new" + 1')));
+    fireEvent.click(screen.getByRole("button", { name: /^Stage hunk/ }));
+    await waitFor(() => expect(gitApplyPatch).toHaveBeenCalledTimes(1));
+    const [, patched, cached, reverse] = vi.mocked(gitApplyPatch).mock.calls[0];
+    expect([cached, reverse]).toEqual([true, false]);
+    expect(patched.split("\n")).toEqual(
+      expect.arrayContaining([`-${long('old" + 1')}`, `+${long('new" + 1')}`]),
+    );
+
+    const gutter = container
+      .querySelector('span[data-line-new-num="3"]')
+      ?.closest(".diff-line-num");
+    if (!gutter) throw new Error("no line number");
+    await waitFor(() => {
+      fireEvent.mouseDown(gutter, { button: 0, buttons: 1 });
+      fireEvent.mouseUp(document);
+      expect(screen.getByTitle("1 line selected")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Stage" }));
+    await waitFor(() =>
+      expect(gitApplyPartial).toHaveBeenCalledWith(
+        "/repo",
+        text,
+        [{ side: "new", line: 3 }],
+        true,
+        false,
+      ),
+    );
+  });
+
+  it("drops a line selection when the lines move", async () => {
+    const text = (was: string) => changed("x.js", long(was), long("new, 2"));
+    const { container } = changes("x.js", text("old, 2"));
+    await waitFor(() => expect(rows(container)).toContain(near("new, 2")));
+    const gutter = container.querySelector('span[data-line-new-num="3"]');
+    fireEvent.mouseDown(gutter as Element, { button: 0, buttons: 1 });
+    fireEvent.mouseUp(document);
+    expect(await screen.findByTitle("1 line selected")).toBeInTheDocument();
+    readsAs("x.js", text("new, 1"));
+    await act(() => client.invalidateQueries());
+    // The new line's text is the same, but its change is further on.
+    await waitFor(() =>
+      expect(rows(container)).toContain(`${near("new, 2").slice(5)}`),
+    );
+    expect(screen.queryByTitle("1 line selected")).toBeNull();
+  });
+
+  function Composer({ onClose }: { onClose: () => void }) {
+    const { text, setText, forget } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
+    return (
+      <>
+        <textarea
+          aria-label="Comment"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
+        <button
+          type="button"
+          onClick={() => {
+            forget();
+            onClose();
+          }}
+        >
+          Close comment
+        </button>
+      </>
+    );
+  }
+  const lineWidget: LineWidget = {
+    enabled: true,
+    render: ({ onClose }) => <Composer onClose={onClose} />,
+  };
+
+  it("keeps an open comment on its line, or the rows until it closes", async () => {
+    const onRowsHeld = vi.fn();
+    const pane = (was: string, first?: string) =>
+      wrap(
+        <GitDiffView
+          filePath="x.js"
+          text={changed("x.js", long(was), long("new, 2"), first)}
+          lineWidget={lineWidget}
+          onRowsHeld={onRowsHeld}
+          forceUnified
+          forgePatch={{ source: null, scope: "one" }}
+        />,
+      );
+    const { container, rerender } = render(pane("old, 2"));
+    const line = () =>
+      container.querySelector('span[data-line-new-num="3"]')?.closest("tr");
+    await waitFor(() => expect(line()).toBeTruthy());
+    fireEvent.mouseOver(line()?.querySelector(".diff-line-num") as Element);
+    fireEvent.mouseDown(line()?.querySelector(".diff-add-widget") as Element);
+    fireEvent.change(await screen.findByLabelText("Comment"), {
+      target: { value: "kept" },
+    });
+
+    // Another line changes: new rows, the comment back on its line.
+    rerender(pane("old, 2", "g();"));
+    await waitFor(() => expect(rows(container)).toContain("g();"));
+    expect(screen.getByLabelText("Comment")).toHaveValue("kept");
+
+    // The old line changes, and with it the place both are drawn from.
+    expect(onRowsHeld).not.toHaveBeenCalledWith(true);
+    rerender(pane("new, 1", "g();"));
+    await waitFor(() => expect(onRowsHeld).toHaveBeenLastCalledWith(true));
+    expect(rows(container)).toContain(near("old, 2"));
+    expect(screen.getByLabelText("Comment")).toHaveValue("kept");
+    fireEvent.click(screen.getByRole("button", { name: "Close comment" }));
+    await waitFor(() =>
+      expect(rows(container)).toContain(near("new, 1").slice(5)),
+    );
+    expect(rows(container)).toContain(near("new, 2").slice(5));
+  });
+});
+
+describe("the changed lines of a diff drawn from its hunks alone", () => {
+  const long = (end: string) => `data = "${"ab ".repeat(1400)}${end}`;
+  /** Two rows, the second the first one's end. */
+  const [row, end] = [long(""), long("").slice(-200)];
+  const AT = 2998;
+  const textOf = (path: string, body: string[]) => {
+    const count = (side: string) =>
+      body.filter((line) => line[0] === side || line[0] === " ").length;
+    return [
+      `--- a/${path}`,
+      `+++ b/${path}`,
+      `@@ -${AT},${count("-")} +${AT},${count("+")} @@`,
+      ...body,
+      "",
+    ].join("\n");
+  };
+  /** The changed lines on screen, as a sign and a line number. */
+  const changed = (container: HTMLElement) =>
+    drawnRows(container)
+      .flatMap((row) => [
+        row.old?.kind === "removed" ? `-${row.old.line}` : [],
+        row.new?.kind === "added" ? `+${row.new.line}` : [],
+      ])
+      .flat()
+      .sort();
+  const inLayout = (diffViewMode: "unified" | "split") => {
+    const settings = { ...DEFAULT_SETTINGS, diffViewMode };
+    vi.mocked(loadSettings).mockResolvedValue(settings);
+    client.setQueryData(settingsKeys.settings, settings);
+  };
+
+  describe.each(["unified", "split"] as const)("in the %s layout", (layout) => {
+    it.each([
+      ["a blank line added at the end", [" a", " b", "+"], ["+3000"]],
+      ["a blank line removed at the end", [" a", " b", "-"], ["-3000"]],
+      ["a blank line added beside one", [" a", " ", "+"], ["+3000"]],
+      [
+        "a context line between two with its start",
+        [`-${row}1`, ` ${row}2`, `+${row}3`],
+        ["+2999", "-2998"],
+      ],
+    ])("draws %s", async (name, body, want) => {
+      inLayout(layout);
+      const path = `${name.replaceAll(/\W/g, "-")}.txt`;
+      const { container } = render(
+        wrap(<GitDiffView filePath={path} text={textOf(path, body)} />),
+      );
+      await waitFor(() => expect(changed(container)).toEqual(want));
+      const split = container.querySelector("td[data-side]") !== null;
+      expect(split).toBe(layout === "split");
+    });
+
+    it("shows which of two rows moved, with a blank line beside them", async () => {
+      inLayout(layout);
+      const body = [`-${row}1`, `-${end}2`, `+${end}1`, `+${row}2`, "+"];
+      const text = textOf("swap.txt", body);
+      const { container } = render(
+        wrap(<GitDiffView filePath="swap.txt" text={text} />),
+      );
+      await waitFor(() =>
+        expect(changed(container)).toEqual([
+          "+2998",
+          "+2999",
+          "+3000",
+          "-2998",
+          "-2999",
+        ]),
+      );
+      const textsOf = (side: "old" | "new") =>
+        drawnRows(container).flatMap((drawn) => drawn[side]?.text ?? []);
+      // The long row from its beginning: first on the old side, second on the new.
+      const start = row.slice(0, DIFF_MAX_LINE_CHARS - 1);
+      expect(textsOf("old")).toEqual([start, `${end}2`]);
+      expect(textsOf("new")).toEqual([`${end}1`, start, ""]);
+    });
+
+    it("draws nothing where no line changed", async () => {
+      inLayout(layout);
+      // An empty build looks like one still under way, so a diff that mounts after
+      // it says when both are done.
+      const { container } = render(
+        wrap(
+          <>
+            <GitDiffView
+              filePath="x.txt"
+              text={textOf("x.txt", [" a", " b"])}
+            />
+            <GitDiffView
+              filePath="y.txt"
+              text={textOf("y.txt", [" a", " b", "+"])}
+            />
+          </>,
+        ),
+      );
+      await waitFor(() => expect(changed(container)).toEqual(["+3000"]));
+      const views = container.querySelectorAll<HTMLElement>(
+        '[data-component="git-diff-view"]',
+      );
+      expect(views).toHaveLength(2);
+      expect(drawnRows(views[0])).toEqual([]);
+    });
+
+    it("opens a comment on the added line's own side and number", async () => {
+      inLayout(layout);
+      const { container } = render(
+        wrap(
+          <GitDiffView
+            filePath="comment.txt"
+            text={textOf("comment.txt", [" a", " b", "+"])}
+            lineWidget={{
+              enabled: true,
+              render: ({ side, line }) => <p>{`Comment on ${side} ${line}`}</p>,
+            }}
+          />,
+        ),
+      );
+      await waitFor(() => expect(changed(container)).toEqual(["+3000"]));
+      const number = container.querySelector(
+        layout === "split"
+          ? 'td[data-side="new"] [data-line-num="3000"]'
+          : '[data-line-new-num="3000"]',
+      );
+      fireEvent.mouseOver(number?.closest("td") as Element);
+      fireEvent.mouseDown(
+        number?.closest("tr")?.querySelector(".diff-add-widget") as Element,
+      );
+      expect(await screen.findByText("Comment on new 3000")).toBeVisible();
+    });
+  });
+
+  it("stages a blank line added at the end by its number", async () => {
+    const text = textOf("stage.txt", [" a", " b", "+"]);
+    const { container } = changes("stage.txt", text);
+    await waitFor(() => expect(changed(container)).toEqual(["+3000"]));
+    const number = container.querySelector('[data-line-new-num="3000"]');
+    fireEvent.mouseDown(number as Element, { button: 0, buttons: 1 });
+    fireEvent.mouseUp(document);
+    expect(await screen.findByTitle("1 line selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stage" }));
+    await waitFor(() =>
+      expect(gitApplyPartial).toHaveBeenCalledWith(
+        "/repo",
+        text,
+        [{ side: "new", line: 3000 }],
+        true,
+        false,
+      ),
+    );
+  });
 });

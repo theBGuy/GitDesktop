@@ -241,8 +241,9 @@ function sameTexts(was: LineTexts, now: LineTexts): boolean {
  *  edge matches itself; a line either build has no real text for (a gap
  *  placeholder, past a hunk-only build's hunks) never matches, so a composer
  *  is never restored onto code it was not written against. The texts are the
- *  DRAWN ones, shortened past `DIFF_MAX_LINE_CHARS`: a change past the cut on
- *  a longer line restores, since that tail is never displayed anywhere. */
+ *  DRAWN ones: what `shortenLongLines` leaves out is displayed nowhere, so a
+ *  change there alone restores. A line drawn from another place restores only if
+ *  it reads the same there. */
 function textsPlaced(r: KeptRecord, file: DiffFile): boolean {
   return (
     sameTexts(r.lineTexts, lineTextsOf(file, r.span)) &&

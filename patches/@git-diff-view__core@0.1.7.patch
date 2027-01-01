@@ -1,5 +1,5 @@
 diff --git a/dist/cjs/index.development.js b/dist/cjs/index.development.js
-index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6abc1a60a2c6ab541d469ff9bbafb8bf12dcea99 100644
+index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6ead42cf6a2ab8c831f29469d84a6dc4a4f031b8 100644
 --- a/dist/cjs/index.development.js
 +++ b/dist/cjs/index.development.js
 @@ -1586,7 +1586,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -11,7 +11,18 @@ index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6abc1a60a2c6ab541d469ff9bbafb8bf
              unifiedLines.push({ type: exports.DiffFileLineType.content, index, lineNumber: index + 1, unifiedLine: unifiedLine });
          }
      });
-@@ -2975,12 +2975,6 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
+@@ -2800,6 +2800,10 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
+                 newFileContent += "\n";
+                 newFilePlaceholderLines[newIndex] = true;
+             }
++            // an added or deleted line is a change, also when both sides read the same
++            if (!hasSymbolChanged) {
++                hasSymbolChanged = DiffLine.prototype.isIncludeableLine.call(oldDiffLine || {}) || DiffLine.prototype.isIncludeableLine.call(newDiffLine || {});
++            }
+             if (!hasSymbolChanged && oldDiffLine && newDiffLine) {
+                 hasSymbolChanged = hasSymbolChanged || oldDiffLine.noTrailingNewLine !== newDiffLine.noTrailingNewLine;
+             }
+@@ -2975,12 +2979,6 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
                  _newStartIndex: +Number(newNumStartIndex),
                  _newLength: Number(newNumLength),
              };
@@ -24,7 +35,7 @@ index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6abc1a60a2c6ab541d469ff9bbafb8bf
              prevHunkLine = typedI;
          }
          else if (typedI.type === exports.DiffLineType.Context) {
-@@ -3391,7 +3385,10 @@ class DiffMultiSelectManager {
+@@ -3391,7 +3389,10 @@ class DiffMultiSelectManager {
          __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
              if (id)
                  clearTimeout(id);
@@ -37,7 +48,7 @@ index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6abc1a60a2c6ab541d469ff9bbafb8bf
          Object.defineProperty(this, "__v_skip", { value: true });
      }
 diff --git a/dist/cjs/index.production.js b/dist/cjs/index.production.js
-index 4596d25e7cdeab2ad47c664056e362fd267ced27..db83c67565044126382304dfe85272db5a113514 100644
+index 4596d25e7cdeab2ad47c664056e362fd267ced27..68eb781fe6c0d0a6359f12a837d538a1b1dbcb51 100644
 --- a/dist/cjs/index.production.js
 +++ b/dist/cjs/index.production.js
 @@ -1539,7 +1539,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -49,7 +60,18 @@ index 4596d25e7cdeab2ad47c664056e362fd267ced27..db83c67565044126382304dfe85272db
              unifiedLines.push({ type: exports.DiffFileLineType.content, index, lineNumber: index + 1, unifiedLine: unifiedLine });
          }
      });
-@@ -3249,7 +3249,10 @@ class DiffMultiSelectManager {
+@@ -2714,6 +2714,10 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
+                 newFileContent += "\n";
+                 newFilePlaceholderLines[newIndex] = true;
+             }
++            // an added or deleted line is a change, also when both sides read the same
++            if (!hasSymbolChanged) {
++                hasSymbolChanged = DiffLine.prototype.isIncludeableLine.call(oldDiffLine || {}) || DiffLine.prototype.isIncludeableLine.call(newDiffLine || {});
++            }
+             if (!hasSymbolChanged && oldDiffLine && newDiffLine) {
+                 hasSymbolChanged = hasSymbolChanged || oldDiffLine.noTrailingNewLine !== newDiffLine.noTrailingNewLine;
+             }
+@@ -3249,7 +3253,10 @@ class DiffMultiSelectManager {
          __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
              if (id)
                  clearTimeout(id);
@@ -62,7 +84,7 @@ index 4596d25e7cdeab2ad47c664056e362fd267ced27..db83c67565044126382304dfe85272db
          Object.defineProperty(this, "__v_skip", { value: true });
      }
 diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
-index a79513a24289e7584a8e72942b9613a5e0cc5789..46c453b731623464245e89585fce5d9d0796fa75 100644
+index a79513a24289e7584a8e72942b9613a5e0cc5789..8f741c376fbcc870343bc965840d57d5d0ad3082 100644
 --- a/dist/esm/index.mjs
 +++ b/dist/esm/index.mjs
 @@ -1585,7 +1585,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -74,7 +96,18 @@ index a79513a24289e7584a8e72942b9613a5e0cc5789..46c453b731623464245e89585fce5d9d
              unifiedLines.push({ type: DiffFileLineType.content, index, lineNumber: index + 1, unifiedLine: unifiedLine });
          }
      });
-@@ -2974,13 +2974,6 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
+@@ -2799,6 +2799,10 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
+                 newFileContent += "\n";
+                 newFilePlaceholderLines[newIndex] = true;
+             }
++            // an added or deleted line is a change, also when both sides read the same
++            if (!hasSymbolChanged) {
++                hasSymbolChanged = DiffLine.prototype.isIncludeableLine.call(oldDiffLine || {}) || DiffLine.prototype.isIncludeableLine.call(newDiffLine || {});
++            }
+             if (!hasSymbolChanged && oldDiffLine && newDiffLine) {
+                 hasSymbolChanged = hasSymbolChanged || oldDiffLine.noTrailingNewLine !== newDiffLine.noTrailingNewLine;
+             }
+@@ -2974,13 +2978,6 @@ _DiffFile_oldFileResult = new WeakMap(), _DiffFile_newFileResult = new WeakMap()
                  _newStartIndex: +Number(newNumStartIndex),
                  _newLength: Number(newNumLength),
              };
@@ -88,7 +121,7 @@ index a79513a24289e7584a8e72942b9613a5e0cc5789..46c453b731623464245e89585fce5d9d
              prevHunkLine = typedI;
          }
          else if (typedI.type === DiffLineType.Context) {
-@@ -3391,7 +3384,10 @@ class DiffMultiSelectManager {
+@@ -3391,7 +3388,10 @@ class DiffMultiSelectManager {
          __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
              if (id)
                  clearTimeout(id);
