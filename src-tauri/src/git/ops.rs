@@ -1600,7 +1600,7 @@ pub(super) async fn op_abort_as_shown(
         };
         if out.code != 0 {
             // These lead, since the frontend shows the first line.
-            let advice = staged_file_advice(repo_path, op, &out.stderr).await;
+            let advice = crate::git::abort_losses::refusal_advice(repo_path, op, &out.stderr).await;
             return Err(AppError::Git {
                 code: out.code,
                 stderr: set_aside.sentence().unwrap_or_default()
@@ -1634,9 +1634,6 @@ pub(super) async fn op_abort_as_shown(
     }
     Ok(None)
 }
-
-/// How git's refusal to reset a staged file ends, right behind the file's name.
-const NOT_UPTODATE: &str = "' not uptodate. Cannot merge.";
 
 /// What became of the edits in a merge's autostash when its abort failed.
 #[derive(Debug, PartialEq)]
@@ -1737,64 +1734,6 @@ async fn keep_autostash(repo_path: &str, id: String, run: &AppResult<GitOutput>)
         Ok(out) if out.code == 0 => SetAside::Stashed,
         _ => SetAside::Loose(id),
     }
-}
-
-/// What to do about an abort that git refused over a staged file. Git won't throw one away
-/// whose working copy or file time differs from the index, and unstaging keeps the file as it
-/// is. `None` for another refusal, for a file with nothing staged, and where unstaging isn't
-/// enough ([`series_left_alone`]).
-async fn staged_file_advice(repo_path: &str, op: &str, stderr: &str) -> Option<String> {
-    let path = stderr.lines().find_map(|line| {
-        let named = line.strip_prefix("error: Entry '")?;
-        Some(named.rsplit_once(NOT_UPTODATE)?.0)
-    })?;
-    let spec = format!(":(top,literal){path}");
-    let args = [
-        "diff",
-        "--cached",
-        "--no-ext-diff",
-        "--quiet",
-        "--ignore-submodules",
-        "--",
-        &spec,
-    ];
-    let staged = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
-    // A merge goes back to `HEAD`, whatever series a crash left beside it.
-    let helps = matches!(staged, Ok(out) if out.code == 1)
-        && (op == "merge" || series_left_alone(repo_path, &spec).await);
-    helps.then(|| {
-        format!(
-            "Git can't abort while {path} is staged. Unstage it, then abort again. The file on \
-             disk stays as it is.\n"
-        )
-    })
-}
-
-/// Whether `spec` is the same at `HEAD` as where the running series of picks or reverts began.
-/// An abort goes back to that commit, so git refuses over an unstaged file that differs. True
-/// without a series, whose abort goes back to `HEAD`; false where the start can't be read.
-async fn series_left_alone(repo_path: &str, spec: &str) -> bool {
-    let Some(git_dir) = absolute_git_dir(repo_path).await else {
-        return false;
-    };
-    if matches!(git_dir.join("sequencer/head").try_exists(), Ok(false)) {
-        return true;
-    }
-    let Some(began_at) = sequencer_commit(repo_path, "head").await else {
-        return false;
-    };
-    let args = [
-        "diff",
-        "--no-ext-diff",
-        "--quiet",
-        "--ignore-submodules",
-        &began_at,
-        "HEAD",
-        "--",
-        spec,
-    ];
-    let same = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await;
-    matches!(same, Ok(out) if out.code == 0)
 }
 
 /// [`op_abort_as_shown`]'s budget. A rebase's abort restores the pre-rebase tree, which can be
@@ -45190,82 +45129,18 @@ mod tests {
         }
     }
 
-    /// Unstaging helps with neither: `n` is only marked as new, and `g` came with the first
-    /// commit of the sequence.
+    /// The abort goes back ahead of the first commit of the series, and no earlier commit touched
+    /// `two.txt`.
     #[tokio::test]
-    async fn op_abort_over_a_file_with_nothing_staged_gives_gits_words_alone() {
-        let picks = ["cherry-pick", "other~1", "other~2"];
-        for (file, args) in [("n", &["cherry-pick", "other~2"][..]), ("g", &picks)] {
-            let (dir, repo) = stopped_operation("abort-nothing-staged", args).await;
-            std::fs::write(dir.path().join(file), "mine\n").unwrap();
-            if file == "n" {
-                git(&repo, &["add", "-N", "n"]).await;
-            }
-            let answer = op_abort(&AppState::default(), &repo, "cherry-pick").await;
-            let said = refused_abort(answer);
-            let gits = format!("error: Entry '{file}' not uptodate. Cannot merge.\n");
-            assert!(said.starts_with(&gits), "{said}");
-            assert_eq!(tree_text(dir.path(), file), "mine\n");
-        }
-    }
-
-    /// `g` came with the first pick and `y` went with the first revert, and the abort goes back
-    /// ahead of both. No earlier commit touched `two.txt`.
-    #[tokio::test]
-    async fn op_abort_of_a_series_advises_only_over_a_file_the_series_left_alone() {
+    async fn op_abort_of_a_series_advises_to_unstage_a_file_the_series_left_alone() {
         const PICKS: &[&str] = &["cherry-pick", "other~1", "other~2"];
         const REVERTS: &[&str] = &["revert", "--no-edit", "main~3", "main~4"];
-        for (op, args, changed) in [("cherry-pick", PICKS, "g"), ("revert", REVERTS, "y")] {
-            let (dir, repo) = stopped_beside_two_hunks("abort-series", args).await;
-            std::fs::write(dir.path().join(changed), "mine\n").unwrap();
-            git(&repo, &["add", changed]).await;
-            std::fs::write(dir.path().join(changed), "mine again\n").unwrap();
-            let said = refused_abort(op_abort(&AppState::default(), &repo, op).await);
-            let gits = format!("error: Entry '{changed}' not uptodate. Cannot merge.\n");
-            assert!(said.starts_with(&gits), "{op}: {said}");
-            assert_eq!(tree_text(dir.path(), changed), "mine again\n");
-
+        for (op, args) in [("cherry-pick", PICKS), ("revert", REVERTS)] {
             let (dir, repo) = stopped_beside_two_hunks("abort-series", args).await;
             apply_first_hunk(&repo, "two.txt", "--cached").await;
-            let head = dir.path().join(".git/sequencer/head");
-            let noted = std::fs::read(&head).unwrap();
-            std::fs::write(&head, "no commit\n").unwrap();
-            let gits = "error: Entry 'two.txt' not uptodate. Cannot merge.\n";
-            assert_eq!(staged_file_advice(&repo, op, gits).await, None);
-            std::fs::write(&head, noted).unwrap();
             assert_abort_advice_keeps(dir.path(), &repo, op, "two.txt").await;
             let status = git(&repo, &["status", "--porcelain"]).await;
             assert_eq!(status, " M two.txt\n", "{op}");
-        }
-    }
-
-    /// Git names the file from the repository's root, raw.
-    #[tokio::test]
-    async fn staged_file_advice_takes_the_whole_name_of_one_staged_file() {
-        let (dir, repo) = setup_repo("abort-odd-names").await;
-        let sub = dir.path().join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        std::fs::write(sub.join("b.txt"), "b\n").unwrap();
-        git(&repo, &["add", "-A"]).await;
-        let odd = "it's [a-z]' not uptodate. Cannot merge.é.txt";
-        let said =
-            |path: &str| format!("error: Entry '{path}' not uptodate. Cannot merge.\nfatal: x");
-        // A glob that names the staged file, and is none itself.
-        let advice = |from: String, path: &str| {
-            let said = said(path);
-            async move { staged_file_advice(&from, "merge", &said).await }
-        };
-        assert_eq!(advice(repo.clone(), "sub/[b].txt").await, None);
-        assert_eq!(advice(repo.clone(), odd).await, None);
-        std::fs::write(dir.path().join(odd), "odd\n").unwrap();
-        git(&repo, &["add", "-A"]).await;
-        for from in [dir.path(), &sub] {
-            for path in ["sub/b.txt", odd] {
-                let advice = advice(from.to_string_lossy().into_owned(), path).await;
-                let lead = staged_refusal(path);
-                let lead = lead.split_inclusive('\n').next();
-                assert_eq!(advice.as_deref(), lead);
-            }
         }
     }
 

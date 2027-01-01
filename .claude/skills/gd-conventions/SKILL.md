@@ -4070,6 +4070,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A link that stays in the repository and out of its Git folder is fine, a link
   that lies outside the working tree or in `.git` is the user's own, and what
   can't be told in the working tree is refused or an error.
+- **On Windows the app's own reads stop at a link above a repository path:** the
+  author of a commit picks where a committed link leads, and looking behind it
+  (`std::fs::metadata` on the link, or `symlink_metadata` on a path below it)
+  makes Windows sign in to a network place as the user. Look at what stands
+  above the path first, and answer "unknown" at a symbolic link. A junction is a
+  folder to Git (`is_folder_to_git` in `git/abort_losses.rs`). A guard ahead of
+  one git call protects nothing: Git looks at such a link itself when it creates
+  it, and every `status` looks behind one whose name differs from a tracked
+  folder's in letter case only.
 - **A file in `.git` that we replace by rename keeps the permissions Git gave
   it:** Git gives its files the rights that `core.sharedRepository` asks for, and
   a new file has only what the umask leaves, so the others in the group can lose
