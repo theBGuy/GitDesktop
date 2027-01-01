@@ -17,6 +17,10 @@ use crate::git::ops::{absolute_git_dir_strict, changed_on_disk, validate_op};
 use crate::git::pathspec;
 use crate::git::runner::{run_git, run_git_raw, worktree_toplevel, DEFAULT_TIMEOUT};
 
+mod refusal;
+
+pub(super) use refusal::refusal_advice;
+
 /// How long the whole read may take, since the user waits for it in front of the question.
 const READ_BUDGET: Duration = Duration::from_secs(10);
 
@@ -363,7 +367,12 @@ const ABSENT: &str = "000000";
 
 /// Every path that the index and `tree` differ in, submodules left out.
 async fn index_against(top: &str, tree: &str) -> AppResult<BTreeMap<String, Change>> {
-    let args = [
+    index_diff(top, tree, &[]).await
+}
+
+/// [`index_against`] with `more` options for git.
+async fn index_diff(top: &str, tree: &str, more: &[&str]) -> AppResult<BTreeMap<String, Change>> {
+    let mut args = vec![
         "diff",
         "--no-ext-diff",
         "--cached",
@@ -372,9 +381,9 @@ async fn index_against(top: &str, tree: &str) -> AppResult<BTreeMap<String, Chan
         "-z",
         "--no-renames",
         "--ignore-submodules",
-        tree,
-        "--",
     ];
+    args.extend(more);
+    args.extend([tree, "--"]);
     let out = run_git(Some(top), &args, DEFAULT_TIMEOUT).await?;
     let mut fields = records(&out.stdout);
     let mut found = BTreeMap::new();
@@ -627,8 +636,8 @@ async fn edited_on_disk(
 async fn untracked_in(top: &str, in_the_way: &InTheWay) -> AppResult<BTreeSet<String>> {
     let repositories = &in_the_way.repositories;
     let (mut files, any) = tokio::try_join!(
-        untracked_files(top, &in_the_way.ignored, repositories, true),
-        untracked_files(top, &in_the_way.any, repositories, false),
+        untracked_files(top, &in_the_way.ignored, repositories, Untracked::Ignored),
+        untracked_files(top, &in_the_way.any, repositories, Untracked::All),
     )?;
     files.extend(any);
     Ok(files)
@@ -651,37 +660,72 @@ async fn changed_files(
     unlike_any(top, files, blobs).await
 }
 
-/// The untracked files at or under `places`, or of those the ones that git ignores. A
-/// repository inside is one entry that ends in a slash.
+/// Which untracked files are asked for.
+#[derive(Clone, Copy)]
+enum Untracked {
+    All,
+    Ignored,
+    /// `in_any_case` matches the letters of a place in either case.
+    NotIgnored {
+        in_any_case: bool,
+    },
+}
+
+/// `path` as it compares with others where the letter case may not matter to the disk. Git folds
+/// ASCII letters alone as well.
+fn folded(path: &str, in_any_case: bool) -> String {
+    match in_any_case {
+        true => path.to_ascii_lowercase(),
+        false => path.to_string(),
+    }
+}
+
+/// The untracked files at or under `places` that `which` asks for. A repository inside is one
+/// entry that ends in a slash.
 async fn untracked_files(
     top: &str,
     places: &BTreeSet<String>,
     repositories: &BTreeSet<String>,
-    only_ignored: bool,
+    which: Untracked,
 ) -> AppResult<BTreeSet<String>> {
     if places.is_empty() {
         return Ok(BTreeSet::new());
     }
     let mut args = vec!["ls-files", "--others", "-z"];
-    if only_ignored {
-        args.extend(["--ignored", "--exclude-standard"]);
+    match which {
+        Untracked::All => {}
+        Untracked::Ignored => args.extend(["--ignored", "--exclude-standard"]),
+        Untracked::NotIgnored { .. } => args.push("--exclude-standard"),
     }
     args.push("--");
-    let specs = pathspecs(&places.iter().cloned().collect::<Vec<_>>());
+    let in_any_case = matches!(which, Untracked::NotIgnored { in_any_case: true });
+    let mut specs = pathspecs(&places.iter().cloned().collect::<Vec<_>>());
+    if in_any_case {
+        for spec in &mut specs {
+            *spec = spec.replacen(":(literal)", ":(literal,icase)", 1);
+        }
+    }
     args.extend(specs.iter().map(String::as_str));
     let out = run_git(Some(top), &args, DEFAULT_TIMEOUT).await?;
+    let wanted = places.iter().map(|place| folded(place, in_any_case));
+    let wanted: BTreeSet<String> = wanted.collect();
     let mut found = BTreeSet::new();
     for file in records(&out.stdout) {
         let file = utf8(file)?;
         // Asked about everything, git prints files elsewhere too.
-        if is_at_or_under(file, places) {
+        if is_at_or_under(&folded(file, in_any_case), &wanted) {
             found.insert(file.to_string());
         }
     }
     // Git doesn't print a repository that has the name of a file in the index.
     for repository in places.intersection(repositories) {
         let repository = format!("{repository}/");
-        if !only_ignored || is_ignored(top, &repository).await? {
+        let is_wanted = match which {
+            Untracked::All => true,
+            Untracked::Ignored => is_ignored(top, &repository).await?,
+            Untracked::NotIgnored { .. } => !is_ignored(top, &repository).await?,
+        };
+        if is_wanted {
             found.insert(repository);
         }
     }
@@ -707,6 +751,12 @@ async fn same_in_both(
     other: &str,
     paths: &BTreeSet<String>,
 ) -> AppResult<bool> {
+    let changed = changed_between(top, one, other).await?;
+    Ok(!paths.iter().any(|path| changed.contains(path.as_bytes())))
+}
+
+/// The paths that differ between two commits, as git's bytes.
+async fn changed_between(top: &str, one: &str, other: &str) -> AppResult<HashSet<Vec<u8>>> {
     let args = [
         "diff",
         "--no-ext-diff",
@@ -719,8 +769,7 @@ async fn same_in_both(
         "--",
     ];
     let out = run_git(Some(top), &args, DEFAULT_TIMEOUT).await?;
-    let changed: HashSet<&[u8]> = records(&out.stdout).collect();
-    Ok(!paths.iter().any(|path| changed.contains(path.as_bytes())))
+    Ok(records(&out.stdout).map(<[u8]>::to_vec).collect())
 }
 
 #[cfg(not(test_half = "2"))]
@@ -732,6 +781,8 @@ mod tests {
         run_git_raw, run_git_raw_env, run_git_raw_input, TEST_GIT_HANG_GUARD,
     };
     use crate::state::AppState;
+
+    mod refused;
 
     async fn git(repo: &str, args: &[&str]) -> String {
         let out = run_git(Some(repo), args, TEST_GIT_HANG_GUARD).await;
