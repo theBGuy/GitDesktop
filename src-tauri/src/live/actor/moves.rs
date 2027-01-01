@@ -520,23 +520,28 @@ fn loses_nothing(turn: &Turn, turns: &[Turn]) -> bool {
     was_sent(turn) && did_nothing(turn, turns) && !turn.outlived_others
 }
 
-/// The CLI didn't begin it by itself. What it was told then, such as what a task in the background
-/// came to, is in its agent's memory alone.
+/// The CLI didn't begin it by itself, or only with messages that went back to the user. What it was
+/// told otherwise, such as what a task in the background came to, is in its agent's memory alone.
 fn was_sent(turn: &Turn) -> bool {
-    !matches!(turn.trigger, Trigger::Agent | Trigger::Unknown)
+    turn.taken_back || !matches!(turn.trigger, Trigger::Agent | Trigger::Unknown)
 }
 
-/// No tool with a row ran, no subagent, and no steer was read, its own or an earlier turn's. A
-/// plan, a task list and an answer to a question come from a tool that has no row of its own. A
-/// lookup that has none either, such as `ToolSearch` or `TaskGet`, can have run: nothing worth
-/// keeping is lost with it.
+/// No tool with a row ran, no subagent, and no steer was read, its own or an earlier turn's, but for
+/// one that went back to the user together with what the turn was asked. A plan, a task list and an
+/// answer to a question come from a tool that has no row of its own. A lookup that has none either,
+/// such as `ToolSearch` or `TaskGet`, can have run: nothing worth keeping is lost with it.
 fn did_nothing(turn: &Turn, turns: &[Turn]) -> bool {
+    let went_back = |item: &Item| match item {
+        Item::Steer { state, .. } => turn.taken_back && *state == SteerState::TakenBack,
+        _ => false,
+    };
     let was_read_here = |item: &Item| match item {
-        Item::Steer { read_in, .. } => read_in.as_ref() == Some(&turn.id),
+        Item::Steer { read_in, .. } => read_in.as_ref() == Some(&turn.id) && !went_back(item),
         _ => false,
     };
     let mut earlier = turns.iter().flat_map(|turn| &turn.items);
-    turn.items.iter().all(is_nothing) && !earlier.any(was_read_here)
+    let mut own = turn.items.iter();
+    own.all(|item| is_nothing(item) || went_back(item)) && !earlier.any(was_read_here)
 }
 
 pub(super) fn is_nothing(item: &Item) -> bool {

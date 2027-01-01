@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use super::contract::{Agent, Capabilities, Isolation, SessionRecord, AGENTS_ID, CAN_ASK};
 use super::door::{Door, SERVER_NAME};
-use super::driver::ResolvedMcp;
+use super::driver::{ResolvedMcp, WhenFlagged};
 use super::redact::filled_in;
 use crate::app_data_stores::{is_away, is_marked, newest_kept, UNCHECKED};
 use crate::error::{AppError, AppResult};
@@ -191,6 +191,17 @@ pub(super) fn is_on(setting: Option<&Value>) -> bool {
 /// Whether agents may ask other agents.
 pub(super) fn lets_agents_ask(settings: &Settings) -> bool {
     is_on(settings.get("letAgentsAskAgents"))
+}
+
+/// What Claude does when it flags a message. KEEP IN SYNC with `FLAGGED_CHOICES` in the page's
+/// `lib/settings/heal.ts`: anything else is no choice.
+pub(super) fn when_flagged(settings: &Settings) -> WhenFlagged {
+    let choice = settings.get("agentFlaggedMessage").and_then(Value::as_str);
+    match choice {
+        Some("ask") => WhenFlagged::Ask,
+        Some("switch") => WhenFlagged::Switch,
+        _ => WhenFlagged::AsInClaude,
+    }
 }
 
 // ----------------------------------------------------------------- servers
@@ -640,6 +651,27 @@ mod tests {
         std::fs::write(&path, r#"{"settings":{"globalInstructions":"g"}}"#).unwrap();
         let read = read_file(&path).await.unwrap();
         assert_eq!(global_instructions(&read).unwrap(), "g");
+    }
+
+    /// The page heals the same list in `agent-restart-setting.test.tsx`.
+    #[test]
+    fn only_a_known_choice_about_flagged_messages_counts() {
+        assert_eq!(when_flagged(&Map::new()), WhenFlagged::AsInClaude);
+        for (stored, wanted) in [
+            (json!(null), WhenFlagged::AsInClaude),
+            (json!(""), WhenFlagged::AsInClaude),
+            (json!("Ask"), WhenFlagged::AsInClaude),
+            (json!(1), WhenFlagged::AsInClaude),
+            (json!(true), WhenFlagged::AsInClaude),
+            (json!("other"), WhenFlagged::AsInClaude),
+            (json!("claude"), WhenFlagged::AsInClaude),
+            (json!("ask"), WhenFlagged::Ask),
+            (json!("switch"), WhenFlagged::Switch),
+        ] {
+            let mut settings = Map::new();
+            settings.insert("agentFlaggedMessage".into(), stored.clone());
+            assert_eq!(when_flagged(&settings), wanted, "{stored}");
+        }
     }
 
     #[tokio::test]

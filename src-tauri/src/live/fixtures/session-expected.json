@@ -281,11 +281,23 @@
           "id": "t2/a1",
           "name": "Explorer",
           "status": "stopped"
+        },
+        {
+          "type": "steer",
+          "id": "t2/s1",
+          "prompt": {
+            "text": "And the discounts",
+            "attachments": [],
+            "comments": [],
+            "context": []
+          },
+          "state": "takenBack"
         }
       ],
       "outcome": "stopped",
       "endedAt": 3500,
       "withheld": "flagged",
+      "takenBack": true,
       "checkpoint": {
         "type": "snapshot",
         "hash": "ccc333",
@@ -414,5 +426,5 @@
     ],
     "costUsd": 0.25
   },
-  "seq": 51
+  "seq": 55
 }

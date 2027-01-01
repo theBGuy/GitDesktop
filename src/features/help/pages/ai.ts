@@ -62,9 +62,9 @@ sessions open on. On **Auto** they follow the AI provider above whenever it's an
 CLI (and start on Claude when it isn't), so choosing Codex as your provider starts your
 sessions on Codex too. Pick an agent explicitly to pin it whatever the provider is.
 Either way it's only the starting point: each session can pick another. The same group
-holds **Continue sessions after a restart**, **Let agents ask other agents**, **Move
-finished sessions to Earlier** and the isolation new sessions start with (see *Agent
-sessions*).
+holds **Continue sessions after a restart**, **Let agents ask other agents**, **When
+Claude flags a message**, **Move finished sessions to Earlier** and the isolation new
+sessions start with (see *Agent sessions*).
 
 **Custom & LAN servers — allowed hosts.** To reach an Ollama or OpenAI-compatible server
 that isn't \`localhost\` (a box on your network, or a self-hosted endpoint), enter its URL in

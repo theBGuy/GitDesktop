@@ -64,6 +64,32 @@ pub struct ProcessHandle {
 /// One line and where to say whether it was written.
 type Write = (Vec<u8>, oneshot::Sender<std::io::Result<()>>);
 
+/// One line for a process's input. Made by itself, so that a long one costs no time under a lock.
+pub struct Line(Vec<u8>);
+
+impl Line {
+    pub fn new(json: &str) -> AppResult<Self> {
+        if json.contains('\n') {
+            return Err(AppError::InvalidArgument(
+                "a message to an agent must be one line".into(),
+            ));
+        }
+        Ok(Self(format!("{json}\n").into_bytes()))
+    }
+}
+
+/// A line that waits for its turn. It is written whether or not anybody waits for that.
+pub struct Queued(oneshot::Receiver<std::io::Result<()>>);
+
+impl Queued {
+    pub async fn written(self) -> AppResult<()> {
+        match self.0.await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(no_longer_listening()),
+        }
+    }
+}
+
 impl LineProcess {
     /// Starts `launch` with `extra_args` after its own, for work in `repo`, which it needn't
     /// start in. `Launch::container` is not read here.
@@ -181,30 +207,21 @@ impl ProcessHandle {
     /// It waits as long as the CLI doesn't read, and a CLI whose stdout nobody reads may not:
     /// the task that reads `Lines` must never await this.
     pub async fn write_line(&self, json: &str) -> AppResult<()> {
-        if json.contains('\n') {
-            return Err(AppError::InvalidArgument(
-                "a message to an agent must be one line".into(),
-            ));
-        }
-        let Some(written) = self.queue_line(json) else {
-            return Err(no_longer_listening());
-        };
-        match written.await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(no_longer_listening()),
-        }
+        self.queue(Line::new(json)?)?.written().await
     }
 
-    /// `None` once the process or its input has ended.
-    fn queue_line(&self, json: &str) -> Option<oneshot::Receiver<std::io::Result<()>>> {
+    /// The first half of `write_line`, which waits for nothing. It fails once the process or its
+    /// input has ended. A driver may call it under a lock of its own, so nothing here asks for one.
+    pub fn queue(&self, line: Line) -> AppResult<Queued> {
         if self.exit.borrow().is_some() {
-            return None;
+            return Err(no_longer_listening());
         }
         let (written, result) = oneshot::channel();
         let stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
-        let line = format!("{json}\n").into_bytes();
-        stdin.as_ref()?.send((line, written)).ok()?;
-        Some(result)
+        match stdin.as_ref().map(|stdin| stdin.send((line.0, written))) {
+            Some(Ok(())) => Ok(Queued(result)),
+            _ => Err(no_longer_listening()),
+        }
     }
 
     /// Ends the process's input once the lines already sent are written.

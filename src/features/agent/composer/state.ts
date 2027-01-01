@@ -5,6 +5,7 @@ import type {
   Request,
   SessionRecord,
   SessionSummary,
+  Snapshot,
   Turn,
 } from "@/features/agent/contract";
 import { AGENT_LABEL } from "@/features/agent/words/copy";
@@ -262,14 +263,29 @@ export function hasReadyPlan(session: ComposerSession): boolean {
 const isInterrupted = (session: ComposerSession) =>
   session.phase === "idle" && lastTurn(session)?.outcome === "interrupted";
 
+/** Whether a message can go into the turn that runs. As long as the question about a flagged
+ *  one is open, answered here or not, the engine queues every other: a new message would end
+ *  the question. And once the user takes that message back, until the turn is over. */
+export const takesSteer = ({
+  capabilities,
+  requests,
+  takingBack,
+}: Pick<Snapshot, "capabilities" | "requests" | "takingBack">): boolean =>
+  capabilities.steer &&
+  takingBack === undefined &&
+  !requests.some((one) => one.type === "question" && one.flagged);
+
 /** The state without the request, the kept or the held strips: how a message would be
  *  delivered. One for another agent never goes into the turn that runs. */
-function runState(session: ComposerSession): ComposerStateName {
+function runState(
+  session: ComposerSession,
+  canSteer: boolean,
+): ComposerStateName {
   switch (session.phase) {
     case "starting":
     case "running":
     case "waiting":
-      return session.capabilities.steer && agentBefore(session) === null
+      return canSteer && agentBefore(session) === null
         ? "runningSteer"
         : "runningQueue";
     case "committing":
@@ -283,7 +299,7 @@ function runState(session: ComposerSession): ComposerStateName {
 }
 
 /** Tested in this order: the first that applies wins. */
-function nameOf(input: ComposerInput): ComposerStateName {
+function nameOf(input: ComposerInput, canSteer: boolean): ComposerStateName {
   const { sessionId, session, summary } = input;
   if (session?.heldElsewhere ?? summary?.heldElsewhere) return "heldElsewhere";
   if (session?.record.kept ?? summary?.kept) return "kept";
@@ -291,9 +307,9 @@ function nameOf(input: ComposerInput): ComposerStateName {
   if (sessionId === null) return "new";
   if (!session) return "opening";
   if (input.editing) return "editingQueued";
-  if (input.command) return runState(session);
+  if (input.command) return runState(session, canSteer);
   const reply = replyOf(session, input);
-  if (!reply) return runState(session);
+  if (!reply) return runState(session, canSteer);
   return reply.action === "decline" ? "approval" : "question";
 }
 
@@ -318,10 +334,13 @@ function placeholderOf(name: ComposerStateName, input: ComposerInput): string {
 
 /** The way into a turn that runs, once the next message is for another agent. A turn that
  *  still starts takes none: the message would wait and go to the other one. */
-function steerBefore(session: ComposerSession): ComposerView["second"] {
+function steerBefore(
+  session: ComposerSession,
+  canSteer: boolean,
+): ComposerView["second"] {
   const before = agentBefore(session);
   const takesOne = session.phase === "running" || session.phase === "waiting";
-  return before && session.capabilities.steer && takesOne
+  return before && canSteer && takesOne
     ? { label: `Steer ${AGENT_LABEL[before]} now`, action: "steer" }
     : null;
 }
@@ -407,7 +426,8 @@ export function composerState(all: ComposerInput): ComposerView {
   const session = all.session && withoutAnswered(all.session, all.answered);
   const input = { ...all, session, aim: session && openAim(session, all) };
   const { hasContent, hasText, wantsFolder } = input;
-  const name = nameOf(input);
+  const canSteer = all.session !== undefined && takesSteer(all.session);
+  const name = nameOf(input, canSteer);
   const command = NO_COMMANDS.has(name) ? undefined : input.command;
   const view: ComposerView = {
     name,
@@ -480,7 +500,7 @@ export function composerState(all: ComposerInput): ComposerView {
       view.second = { label: "Queue for the next turn", action: "queue" };
       return sends("steer", "queue");
     case "runningQueue":
-      view.second = session ? steerBefore(session) : null;
+      view.second = session ? steerBefore(session, canSteer) : null;
       return sends("queue");
     case "stopping":
       return sends("send");

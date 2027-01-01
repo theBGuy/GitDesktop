@@ -30,6 +30,7 @@ pub(super) async fn close(connection: Connection) {
 pub(super) async fn ask(
     mut connection: Connection,
     ask: Ask,
+    may_set_model: bool,
     cancelled: oneshot::Receiver<()>,
 ) -> Finished {
     let result = {
@@ -39,11 +40,13 @@ pub(super) async fn ask(
                     connection.start_turn(TurnInput::clone(input)).await?;
                 }
                 Ask::Configure { settings, .. } => {
-                    return connection.configure(settings).await.map(Said::Applied)
+                    let applied = connection.configure(settings, may_set_model).await;
+                    return applied.map(Said::Applied);
                 }
                 Ask::Adjust { settings, .. } => {
                     if let Some(settings) = settings {
-                        return connection.configure(settings).await.map(Said::Applied);
+                        let applied = connection.configure(settings, may_set_model).await;
+                        return applied.map(Said::Applied);
                     }
                 }
                 Ask::Steer {
@@ -94,6 +97,9 @@ impl<H: Host> Actor<H> {
             return Ok(());
         }
         while let Some(mut next) = self.asks.pop_front() {
+            // Counted before the model is read: an event that comes in between then counts as new,
+            // and no switch is lost.
+            let waiting = self.kept.len() + self.events.as_ref().map_or(0, mpsc::Receiver::len);
             let model = self.connection.as_ref().and_then(Connection::model);
             if let Ask::Adjust {
                 change,
@@ -123,22 +129,27 @@ impl<H: Host> Actor<H> {
                 self.give_up(next);
                 continue;
             }
-            // A pick, also of the model that the driver was last known to have.
-            let names_model = matches!(&next, Ask::Adjust { change, .. } if change.model.is_some());
+            // A change sets a model only when it names one, also the one that the driver was last
+            // known to have. Without one it goes along with the driver's own, however unsure that is.
+            let names_model = match &next {
+                Ask::Adjust { change, .. } => Some(change.model.is_some()),
+                _ => None,
+            };
             let mut tells = match &mut next {
                 Ask::Start { input, .. } => Some(&mut input.settings),
                 Ask::Configure { settings, .. } => Some(settings),
                 Ask::Adjust { settings, .. } => settings.as_mut(),
                 _ => None,
             };
-            let may_set_model = |told: &&mut TurnSettings| names_model || self.may_set_model(told);
+            let may_set_model =
+                |told: &&mut TurnSettings| names_model.unwrap_or_else(|| self.may_set_model(told));
             self.may_set_model = tells.as_ref().is_some_and(may_set_model);
             // The agent can have gone to another model that nobody here has heard of yet. A call
             // that brings none would take the old one back.
-            if let (Some(told), Some(model), false) = (&mut tells, model, self.may_set_model) {
-                if told.model != model {
-                    told.model.clone_from(&model);
-                    self.model_switched(model)?;
+            if let (Some(told), Some(model), false) = (&mut tells, &model, self.may_set_model) {
+                if told.model != *model {
+                    told.model.clone_from(model);
+                    self.model_switched(model.clone(), None)?;
                 }
             }
             let tells = tells.cloned();
@@ -166,7 +177,9 @@ impl<H: Host> Actor<H> {
                 cancel: Some(cancel),
                 closing: false,
                 tells,
-                future: Box::pin(ask(connection, next, cancelled)),
+                waiting,
+                model,
+                future: Box::pin(ask(connection, next, self.may_set_model, cancelled)),
             });
             return Ok(());
         }
@@ -379,6 +392,8 @@ impl<H: Host> Actor<H> {
                 cancel: None,
                 closing: true,
                 tells: None,
+                waiting: 0,
+                model: None,
                 future: Box::pin(async move {
                     close(connection).await;
                     Finished::Closed { ask: None }
@@ -406,7 +421,7 @@ impl<H: Host> Actor<H> {
                 self.applies(settings);
                 self.set_capabilities(capabilities);
                 if let Some(model) = self.switched.take() {
-                    self.model_switched(model)?;
+                    self.model_switched(model, None)?;
                 }
                 self.drain()?;
                 self.opened(kind)
@@ -732,6 +747,9 @@ impl<H: Host> Actor<H> {
                 if let Some(answer) = answer {
                     let _ = answer.send(Err(e));
                 }
+                if flagged_in(&request).is_some() {
+                    self.withdraw_steers()?;
+                }
                 self.record(SessionEvent::RequestOpened { request })
             }
         }
@@ -873,8 +891,12 @@ impl<H: Host> Actor<H> {
         self.show(SessionEvent::ItemUpserted { turn_id, item });
     }
 
-    /// The user's answer, as an item of the turn that asked.
+    /// The user's answer, as an item of the turn that asked. Not one about a flagged message: the
+    /// turn says what came of it, and the agent doesn't go back to before a turn that holds one.
     pub(super) fn answered(&mut self, request: &Request, reply: &Reply) -> AppResult<()> {
+        if flagged_in(request).is_some() {
+            return Ok(());
+        }
         let (Some(id), Some(turn_id)) = (request.id(), turn_of(request)) else {
             return Ok(());
         };

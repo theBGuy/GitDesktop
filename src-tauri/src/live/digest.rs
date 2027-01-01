@@ -231,13 +231,15 @@ fn indented(words: &str) -> String {
 }
 
 /// Whether `reader` is told none of the turn's words. Claude's safety check would stop them again,
-/// and nobody can tell which part it was. What a newer build held one back for, nobody knows here.
+/// and nobody can tell which part it was. The user writes anew what they took back. What a newer
+/// build held one back for, nobody knows here.
 fn tells_nothing(turn: &Turn, reader: Reader) -> bool {
-    match turn.withheld {
-        Some(Withheld::Flagged) => reader.agent == Agent::Claude,
-        Some(Withheld::Unknown) => true,
-        Some(Withheld::Hook) | None => false,
-    }
+    turn.taken_back
+        || match turn.withheld {
+            Some(Withheld::Flagged) => reader.agent == Agent::Claude,
+            Some(Withheld::Unknown) => true,
+            Some(Withheld::Hook) | None => false,
+        }
 }
 
 /// The same for a message sent into the turn that another one of `all` read: also one that isn't
@@ -352,7 +354,9 @@ impl TurnText {
         let items = turn.items.iter();
         for item in items.filter(|item| !is_silent && !leaves_out(item, all, reader)) {
             match item {
-                Item::Steer { prompt, state, .. } if *state != SteerState::Returned => {
+                Item::Steer { prompt, state, .. }
+                    if !matches!(state, SteerState::Returned | SteerState::TakenBack) =>
+                {
                     prompt_parts(prompt, reader, &mut before);
                 }
                 Item::Answered { summary, .. } => {
@@ -1070,6 +1074,60 @@ mod tests {
             let end = format!("{flagged}{changed}\n\nFiles touched:\n- a.ts (edited)");
             assert!(told.ends_with(&end), "{told}");
             assert!(!told.contains("SECRET"), "{told}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_was_taken_back_is_told_to_nobody() {
+        let line = "(Claude's safety check stopped this message, so it was not answered)";
+        let steer = |read_in: Option<&str>| {
+            json!({ "type": "steer", "id": "s", "state": "takenBack", "prompt": said("SECRET"),
+                "readIn": read_in })
+        };
+        let flagged = |index: u32, prompt: Value, items: Value, is_taken_back: bool| -> Turn {
+            let mut turn = turn(index, prompt, "failed", items);
+            (turn.withheld, turn.taken_back) = (Some(Withheld::Flagged), is_taken_back);
+            turn
+        };
+        let mut prompt = said("SECRET");
+        prompt["comments"] = json!([{ "path": "SECRET", "side": "new", "line": 1,
+            "excerpt": "SECRET", "text": "SECRET" }]);
+        let items = json!([
+            steer(None),
+            tool(
+                "edit",
+                "done",
+                "SECRET",
+                json!([{ "path": "SECRET", "change": "edit" }])
+            ),
+            plan("SECRET", "SECRET", "ready"),
+            answer("SECRET"),
+        ]);
+        let mut whole = flagged(0, prompt, items, true);
+        whole.checkpoint = serde_json::from_value(json!({ "type": "commit", "hash": "c" })).ok();
+        assert_eq!(whole.items.len(), 4, "each one is read");
+        let held = json!([steer(Some("t1")), answer("Yes")]);
+        let mut own = flagged(1, said(""), json!([]), true);
+        own.trigger = Trigger::Agent;
+        let alone = json!([steer(None)]);
+        let first = format!("### Turn 1\n{line}");
+        let with_files = format!("{first}\n(Files were changed before that.)");
+        let behind_one = format!("### Turn 1\nUser: one\nAgent: Yes\n\n### Turn 2\n{line}");
+        let turns = vec![turn(0, said("one"), "done", held), own];
+        for (what, turns, codexs, claudes) in [
+            ("the whole turn", vec![whole], &with_files, &with_files),
+            ("a turn of Claude's own", turns, &behind_one, &behind_one),
+            (
+                "a message sent into a turn",
+                vec![flagged(0, said("hello"), alone, false)],
+                &format!("### Turn 1\nUser: hello\n{line}"),
+                &first,
+            ),
+        ] {
+            for (reader, told) in [(Agent::Codex, codexs), (Agent::Claude, claudes)] {
+                let expected = format!("{INTRO}\n\n{told}");
+                assert_eq!(told_to(reader, &turns), expected, "{what}, {reader:?}");
+            }
         }
     }
 

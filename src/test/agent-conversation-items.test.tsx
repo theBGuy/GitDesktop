@@ -208,6 +208,19 @@ describe("items", () => {
     },
   };
 
+  it("say of a message that the user took back why it came back", () => {
+    drawItems([
+      {
+        type: "steer",
+        id: "steer",
+        prompt: prompt("Only the totals"),
+        state: "takenBack",
+      },
+    ]);
+    screen.getByText("Only the totals");
+    screen.getByText("· Flagged, so it came back to you");
+  });
+
   it.each(Object.entries(SHOWN))("show %s", async (_, { item, look }) => {
     drawItems([item]);
     // A plan or a report shows once the user's folders were looked up.

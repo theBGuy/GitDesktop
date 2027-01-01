@@ -163,6 +163,7 @@ fn input(folder: &Path) -> TurnInput {
         held_files: Vec::new(),
         settings: request(folder, "", "").settings,
         instructions: None,
+        when_flagged: Default::default(),
     }
 }
 

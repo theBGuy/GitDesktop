@@ -28,7 +28,9 @@ use crate::live::contract::{
     Checkpoint, ContextBlock, Item, NewSession, Outcome, Phase, Request, ResearchStyle,
     SessionEvent, SessionSummary, Turn, Workspace, WorkspaceMode,
 };
-use crate::live::driver::{DriverEvent, DriverKind, Launch, ResolvedMcp, TurnSettings};
+use crate::live::driver::{
+    DriverEvent, DriverKind, Launch, ResolvedMcp, TurnSettings, WhenFlagged,
+};
 use crate::live::fake::{self, Call, Script, HANG_GUARD};
 use crate::live::mcp_resolve;
 use crate::live::prompts::Role;
@@ -312,6 +314,13 @@ impl Host for TestHost {
         match record.is_side_chat() {
             true => Ok(Vec::new()),
             false => Ok(self.world(|world| world.mcp.clone())),
+        }
+    }
+
+    async fn when_flagged(&self) -> WhenFlagged {
+        match self.world(|world| world.settings_file.clone()) {
+            Some(file) => host::when_flagged(mcp_resolve::settings_at(&file).await),
+            None => WhenFlagged::default(),
         }
     }
 

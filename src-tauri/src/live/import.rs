@@ -588,6 +588,7 @@ fn events_of(mut turn: Turn) -> Vec<SessionEvent> {
         cost_usd: turn.cost_usd.take(),
         ended_at: turn.ended_at.take(),
         withheld: None,
+        taken_back: false,
     };
     let mut events = vec![SessionEvent::TurnStarted { turn }];
     events.extend(items.into_iter().map(|item| SessionEvent::ItemUpserted {
@@ -816,6 +817,7 @@ fn new_turn(record: &SessionRecord, index: usize, text: &str) -> Turn {
         outcome: None,
         error: None,
         withheld: None,
+        taken_back: false,
         outlived_others: false,
         items: Vec::new(),
         usage: None,

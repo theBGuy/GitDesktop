@@ -93,7 +93,8 @@ export interface DraftContent {
  *  - `replaced`: something else took its place in the box;
  *  - `otherWindow`: another window wrote it into the same new-session draft;
  *  - `unread`, `stopped`: the agent it was sent to ended its turn, or was stopped, before it
- *    read it. `unread` is also one that a hook of the user's refused while the turn goes on. */
+ *    read it. `unread` is also one that a hook of the user's refused while the turn goes on;
+ *  - `flagged`: Claude's safety check flagged it, and the user took it back to edit it. */
 export type UnsentWhy =
   | "failed"
   | "answerFailed"
@@ -102,7 +103,8 @@ export type UnsentWhy =
   | "replaced"
   | "otherWindow"
   | "unread"
-  | "stopped";
+  | "stopped"
+  | "flagged";
 
 /** A text the app has to give back. It waits above the box until the user takes it, and
  *  is always a message. */
@@ -119,7 +121,8 @@ export interface Unsent extends DraftContent {
   lost?: string[];
   /** The window whose box holds this text, too: the row follows that box. */
   copyOf?: string;
-  /** For one that an agent never read: the item it is in its turn, and that agent. */
+  /** For a message that went out and came back: the item it is in its turn, or the turn whose
+   *  own message it is, and that turn's agent. */
   steer?: { id: string; agent: Agent };
 }
 
