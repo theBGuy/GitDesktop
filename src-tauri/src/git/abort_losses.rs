@@ -563,22 +563,28 @@ fn file_above(
 fn is_folder_to_git(_top: &str, _folder: &str, found: &std::fs::Metadata) -> AppResult<bool> {
     #[cfg(windows)]
     if found.is_symlink() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        };
-        let link = Path::new(_top).join(_folder);
-        // `is_junction` says yes to a link that it can't open. This opens the link itself.
-        let _open = std::fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&link)?;
-        return match crate::git::junctions::is_junction(&link) {
+        return match is_junction(&Path::new(_top).join(_folder))? {
             true => Ok(true),
             false => Err(unreadable("what is behind a link")),
         };
     }
     Ok(found.is_dir())
+}
+
+/// Whether `link` is a junction, and an error where it can't be opened: the check in `junctions`
+/// says yes to that.
+#[cfg(windows)]
+fn is_junction(link: &Path) -> AppResult<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    // The link itself, not what it leads to.
+    let _open = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(link)?;
+    Ok(crate::git::junctions::is_junction(link))
 }
 
 /// The files of `paths` whose bytes git would check out for none of their blobs in `trees`.

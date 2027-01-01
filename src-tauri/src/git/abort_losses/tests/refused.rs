@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(unix)]
+use crate::git::abort_losses::refusal::disk_keys;
+#[cfg(windows)]
+use crate::git::abort_losses::refusal::look_as_git;
 use crate::git::abort_losses::refusal::{advice_within, refused_over, what_stops, Stopping};
 
 type Repo = (tempfile::TempDir, String);
@@ -453,27 +457,96 @@ async fn takes_two_letter_cases_for_one_name_to_move() {
     }
 }
 
-/// Git takes these for two names, and the disk for one: with the user's file unstaged, the abort
-/// writes over it where git ignores it, and is refused again where it doesn't.
+/// Pairs of names that are two to git, and one to some disks: by a letter that isn't ASCII, by a
+/// letter with two small forms, by an accent that is a character of its own, and by letter case
+/// where git is told that it matters. The second of each is the user's. It sorts first, so the
+/// advice has its spelling where git lists both.
+const TWO_TO_GIT: [(&str, &str); 4] = [
+    ("\u{e4}", "\u{c4}"),
+    ("\u{3c3}", "\u{3c2}"),
+    ("\u{e9}", "e\u{301}"),
+    ("case", "CASE"),
+];
+
+/// [`MERGE`] where `deleted` was a file in `HEAD`, and `mine` is staged and edited again.
+async fn stopped_without(deleted: &str, mine: &str) -> Repo {
+    let first = async |repo: &str| {
+        // Else git itself writes the accent in one way on macOS.
+        git(repo, &["config", "core.precomposeunicode", "false"]).await;
+        if deleted.is_ascii() {
+            git(repo, &["config", "core.ignorecase", "false"]).await;
+        }
+        write(repo, deleted, "original\n");
+        git(repo, &["add", "-f", deleted]).await;
+        commit(repo, "with").await;
+    };
+    let (dir, repo) = stopped_over(MERGE, first).await;
+    git(&repo, &["rm", "-q", deleted]).await;
+    stage_and_edit(&repo, mine).await;
+    (dir, repo)
+}
+
+/// With the user's file unstaged, the abort writes over it where git ignores it, and is refused
+/// again where it doesn't.
 #[tokio::test]
 async fn moves_a_file_whose_name_only_the_disk_takes_for_another() {
-    if !disk_takes_for_one("ä", "Ä") {
-        return;
+    for (name, other) in TWO_TO_GIT {
+        if !disk_takes_for_one(name, other) {
+            continue;
+        }
+        for ending in ["txt", "log"] {
+            let (deleted, mine) = (format!("{name}.{ending}"), format!("{other}.{ending}"));
+            let make = async || stopped_without(&deleted, &mine).await;
+            assert_advice_ends_it("merge", make, stopping(&[], &[&mine])).await;
+        }
     }
-    for (deleted, mine) in [("ä.txt", "Ä.txt"), ("ä.log", "Ä.log")] {
-        let make = async || {
-            let first = async |repo: &str| {
-                write(repo, deleted, "original\n");
-                git(repo, &["add", "-f", deleted]).await;
-                commit(repo, "with").await;
-            };
-            let (dir, repo) = stopped_over(MERGE, first).await;
-            git(&repo, &["rm", "-q", deleted]).await;
-            stage_and_edit(&repo, mine).await;
-            (dir, repo)
-        };
-        assert_advice_ends_it("merge", make, stopping(&[], &[mine])).await;
+}
+
+/// With the ignored file in it unstaged, the abort deletes the folder.
+#[tokio::test]
+async fn moves_a_folder_whose_name_only_the_disk_takes_for_a_file() {
+    for (name, folder) in TWO_TO_GIT {
+        if !disk_takes_for_one(name, folder) {
+            continue;
+        }
+        let make = async || stopped_without(name, &format!("{folder}/mine.log")).await;
+        let expected = stopping(&[], &[&format!("{folder}/")]);
+        assert_advice_ends_it("merge", make, expected).await;
     }
+}
+
+/// One file under two names, on a disk that takes no two spellings for one.
+#[cfg(unix)]
+#[tokio::test]
+async fn moves_a_file_that_the_disk_has_under_a_second_name() {
+    let make = async || {
+        let (dir, repo) = stopped_without("second.log", "mine.log").await;
+        let second = dir.path().join("second.log");
+        std::fs::hard_link(dir.path().join("mine.log"), second).unwrap();
+        (dir, repo)
+    };
+    assert_advice_ends_it("merge", make, stopping(&[], &["mine.log"])).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gives_the_names_of_one_file_one_key_and_follows_no_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().to_string_lossy().into_owned();
+    for file in ["real/a", "real/other"] {
+        write(&repo, file, "mine\n");
+    }
+    std::fs::hard_link(dir.path().join("real/a"), dir.path().join("second")).unwrap();
+    std::os::unix::fs::symlink("real", dir.path().join("link")).unwrap();
+    let asked = ["real/a", "real/other", "second", "link/a", "gone/a"];
+    let asked = asked.map(str::to_string).into();
+    let on_disk = look_on_disk(&repo, asked).await.unwrap();
+    let keys = disk_keys(&repo, &on_disk).await.unwrap();
+    assert_eq!(keys["second"], keys["real/a"]);
+    assert_ne!(keys["real/other"], keys["real/a"]);
+    assert_ne!(keys["link"], keys["real"]);
+    assert_eq!(keys.get("link/a"), None);
+    assert_eq!((&*keys["gone/a"], &*keys["gone"]), ("gone/a", "gone"));
 }
 
 #[tokio::test]
@@ -548,6 +621,22 @@ async fn leaves_what_a_junction_leads_to() {
             assert_eq!(files(&target.path().to_string_lossy())[file], b"theirs\n");
         }
     }
+}
+
+/// The system still says that it is a link, and not which kind.
+#[cfg(windows)]
+#[tokio::test]
+async fn cant_tell_which_kind_a_link_is_that_cant_be_opened() {
+    let (dir, repo) = stopped(MERGE).await;
+    let _target = junction_at(&repo, "gone", "new.txt");
+    let link = dir.path().join("gone");
+    let look = async || look_as_git(&repo, BTreeSet::from(["gone".to_string()])).await;
+    assert!(look().await.unwrap()["gone"] == OnDisk::Folder);
+    let denied = Denied(&link);
+    let done = denied.icacls(&["/deny", "*S-1-1-0:(S)"]).unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(look().await.is_err(), "taken for a junction");
 }
 
 /// Where git would write to what a junction leads to, the app stops ahead of git and says so
@@ -960,4 +1049,12 @@ fn keeps_a_name_with_a_line_break_on_one_line() {
         "{text}"
     );
     assert!(text.ends_with("else:\n  m\\n/\n\n"), "{text}");
+}
+
+#[test]
+fn tells_a_line_break_in_a_name_from_a_backslash_and_an_n() {
+    let text = |name: &str| stopping(&[name], &[]).text().unwrap();
+    assert!(text("a\nb").contains(r"while a\nb is"));
+    assert_ne!(text("a\nb"), text(r"a\nb"));
+    assert!(text(r"a\nb").contains(r"while a\\nb is"));
 }

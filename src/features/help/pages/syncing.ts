@@ -257,8 +257,8 @@ During a **merge**, **rebase**, **cherry-pick**, or **revert**, a slim banner ap
 remain (a rebase paused for an edit or a break, or stopped after an exec step or for
 another reason, says so instead), with **Abort** and a finish control named for the
 operation (**Finish merge**, **Continue rebase**, **Continue cherry-pick**,
-**Continue revert**). If Git refuses to abort because files would be lost, the message says
-what to do about each of them: unstage it, which leaves the file on disk as it is, or move
+**Continue revert**). If Git refuses to abort because files would be lost, the message
+names them and says what to do: unstage a file, which leaves it on disk as it is, or move
 it somewhere else. **Details** lists them when there are many. Then abort again. **Abort**
 asks first. Its question names the other files whose changes would be lost, such as those
 you staged since the operation stopped, and in a rebase also those you didn't stage. Where

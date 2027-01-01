@@ -122,15 +122,8 @@ pub(super) async fn what_stops(repo: &str, op: &str, named: Option<&str>) -> App
         },
         async { Ok(repo_ignorecase(&top).await) },
     )?;
-    // Unlike git's listing, which `folded` follows, the disk folds letters beyond ASCII as well.
-    // Where it doesn't, the file is moved though unstaging would do. Each letter goes by itself,
-    // since `str::to_lowercase` writes a sigma at the end of a word in another way.
-    let fold = |path: &str| -> String {
-        match in_any_case {
-            true => path.chars().flat_map(char::to_lowercase).collect(),
-            false => path.to_string(),
-        }
-    };
+    let keys = disk_keys(&top, &on_disk).await?;
+    let key = |path: &str| keys.get(path).cloned().unwrap_or_else(|| path.to_string());
 
     let is_folder = |there: &OnDisk| matches!(there, OnDisk::Folder | OnDisk::Repository);
     let (mut asked, mut repositories) = (BTreeSet::new(), BTreeSet::new());
@@ -153,15 +146,15 @@ pub(super) async fn what_stops(repo: &str, op: &str, named: Option<&str>) -> App
             asked.insert(place.to_string());
         }
         if status != b'A' && is_folder(there) {
-            torn_folders.insert(fold(place));
-        } else if place != path || !names.insert(fold(path)) {
-            torn_files.insert(fold(place));
+            torn_folders.insert(key(place));
+        } else if place != path || !names.insert(key(path)) {
+            torn_files.insert(key(place));
         }
     }
     let untracked = holding_untracked(&top, asked, &repositories, in_any_case).await?;
 
     let mut staged = BTreeSet::new();
-    // By their folded names, since two spellings are one thing to move.
+    // By their keys, since two spellings are one thing to move.
     let mut in_the_way = BTreeMap::new();
     for (path, there) in &on_disk {
         let status = moved[path].status;
@@ -181,14 +174,14 @@ pub(super) async fn what_stops(repo: &str, op: &str, named: Option<&str>) -> App
         }
         let folders = std::iter::successors(folder_of(path), |folder| folder_of(folder));
         let torn_above = folders
-            .filter(|folder| torn_folders.contains(&fold(folder)))
+            .filter(|folder| torn_folders.contains(&key(folder)))
             .last();
         // The app shows no Unstage for a file that is only marked as new. Unstaging one whose
         // name is torn leaves a deletion beside a folder, and discarding that takes the folder.
         let can_unstage = *there == OnDisk::File
             && !is_rebase
             && unlike_index.get(path) != Some(&b'A')
-            && !torn_files.contains(&fold(path))
+            && !torn_files.contains(&key(path))
             && !changed_since.contains(path.as_bytes());
         let to_move = match torn_above {
             Some(folder) => format!("{folder}/"),
@@ -199,13 +192,14 @@ pub(super) async fn what_stops(repo: &str, op: &str, named: Option<&str>) -> App
             None if is_folder(there) => format!("{path}/"),
             None => place.to_string(),
         };
-        in_the_way.entry(fold(&to_move)).or_insert(to_move);
+        let moves = key(to_move.trim_end_matches('/'));
+        in_the_way.entry(moves).or_insert(to_move);
     }
     // What lies under a folder that is to be moved goes with it.
     let stays = |path: &String| {
-        let path = fold(path.trim_end_matches('/'));
-        let mut above = std::iter::successors(folder_of(&path), |folder| folder_of(folder));
-        !above.any(|folder| in_the_way.contains_key(&format!("{folder}/")))
+        let path = path.trim_end_matches('/');
+        let mut above = std::iter::successors(folder_of(path), |folder| folder_of(folder));
+        !above.any(|folder| in_the_way.contains_key(&key(folder)))
     };
     staged.retain(stays);
     let in_the_way = in_the_way.values().filter(|path| stays(path));
@@ -223,6 +217,46 @@ fn place_of<'a>(path: &'a str, there: &'a OnDisk) -> &'a str {
     }
 }
 
+/// What two names of one file or folder share, for all that [`look_on_disk`] found and the folders
+/// above. The disk is asked, since each folds letters and accents by rules of its own. Two hard
+/// links count as one file.
+pub(super) async fn disk_keys(
+    top: &str,
+    on_disk: &BTreeMap<String, OnDisk>,
+) -> AppResult<HashMap<String, String>> {
+    let mut paths = HashSet::new();
+    for (path, there) in on_disk {
+        // Not below a place that is no folder: that could be a link, and the system follows it.
+        let mut left = Some(place_of(path, there));
+        while let Some(path) = left.filter(|path| paths.insert(path.to_string())) {
+            left = folder_of(path);
+        }
+    }
+    let top = top.to_string();
+    let look = move || {
+        let keyed = |path: String| disk_key(&top, &path).map(|key| (path, key));
+        paths.into_iter().map(keyed).collect()
+    };
+    let looked = tokio::task::spawn_blocking(look).await;
+    looked.map_err(|e| AppError::Command(e.to_string()))?
+}
+
+/// The file's number, led by a slash as no path is. Without a file, the path itself.
+#[cfg(unix)]
+fn disk_key(top: &str, path: &str) -> AppResult<String> {
+    use std::os::unix::fs::MetadataExt;
+    let found = metadata(top, path)?;
+    let number = found.map(|found| format!("/{}/{}", found.dev(), found.ino()));
+    Ok(number.unwrap_or_else(|| path.to_string()))
+}
+
+/// NTFS folds by letter alone, and a file's number would take a handle for each path. Each letter
+/// goes by itself, since `str::to_lowercase` writes a sigma at the end of a word in another way.
+#[cfg(windows)]
+fn disk_key(_top: &str, path: &str) -> AppResult<String> {
+    Ok(path.chars().flat_map(char::to_lowercase).collect())
+}
+
 #[cfg(not(windows))]
 async fn look_as_git(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<String, OnDisk>> {
     look_on_disk(top, paths).await
@@ -230,7 +264,10 @@ async fn look_as_git(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<S
 
 /// [`look_on_disk`], with a junction as the folder that it is to git.
 #[cfg(windows)]
-async fn look_as_git(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<String, OnDisk>> {
+pub(super) async fn look_as_git(
+    top: &str,
+    paths: BTreeSet<String>,
+) -> AppResult<BTreeMap<String, OnDisk>> {
     let mut on_disk = look_on_disk(top, paths).await?;
     let top = top.to_string();
     let look = move || {
@@ -238,7 +275,7 @@ async fn look_as_git(top: &str, paths: BTreeSet<String>) -> AppResult<BTreeMap<S
             // `look_on_disk` answered, so no link but a junction stands above any path.
             if *there == OnDisk::File
                 && metadata(&top, path)?.is_some_and(|found| found.is_symlink())
-                && crate::git::junctions::is_junction(&Path::new(&top).join(path))
+                && is_junction(&Path::new(&top).join(path))?
             {
                 *there = OnDisk::Folder;
             }
@@ -390,9 +427,10 @@ fn sentence(staged: &[String], moved: &[String], naming: Naming) -> String {
     }
 }
 
-/// `name` as it is, or escaped where a control character could end the line.
+/// `name` as it is, or escaped where a control character could end the line. A backslash is
+/// escaped as well, or a name that holds one could look like an escaped one.
 fn on_one_line(name: &str) -> String {
-    match name.contains(char::is_control) {
+    match name.contains(|c: char| c.is_control() || c == '\\') {
         true => name.escape_debug().to_string(),
         false => name.to_string(),
     }
