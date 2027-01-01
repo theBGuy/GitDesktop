@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { textCopiedBy } from "@/components/markdown/markdown-code-copy";
 import { discardPromptReturnsTo } from "@/components/use-discard-guard";
 import { focusIsLost } from "@/lib/focus-lost";
 import { patchLines } from "@/lib/git/diff-split";
@@ -40,12 +41,16 @@ export const LINE_COMPOSER_KEEP_ID = "line";
  *  comment, whatever else a held save added to the row meanwhile. */
 export const KEEP_ID_ATTR = "data-keep-id";
 
-/** A focused field or control: its label, the keep id of the comment it sits
- *  in (null outside a marked one), and its place among the same-labelled ones
- *  of that comment, or of the whole row when it has no id. */
+/** A focused field or control, by what it shares with its `peers` and its place
+ *  among them. */
 interface FocusMark {
   label: string;
+  /** The keep id of the comment it sits in, null outside a marked one. */
   id: string | null;
+  /** What a Copy code button copies, null on anything else: a rebuild can draw a
+   *  diagram whose source was open, which takes that source's button out of the
+   *  comment and moves the place of those after it. */
+  code: string | null;
   index: number;
 }
 
@@ -136,32 +141,32 @@ function keepIdOf(el: Element): string | null {
   return el.closest(`[${KEEP_ID_ATTR}]`)?.getAttribute(KEEP_ID_ATTR) ?? null;
 }
 
-/** The same-labelled elements of the comment `id` names, or, without an id, of
- *  the whole row. */
+/** The elements `mark` could name: same-labelled, copying the same code, and of
+ *  the same comment, or, without an id, of the whole row. */
 function peers(
   node: Element,
-  label: string,
+  { label, id, code }: Omit<FocusMark, "index">,
   field: boolean,
-  id: string | null,
 ) {
-  const all = labelled(node, label, field);
-  return id === null ? all : all.filter((el) => keepIdOf(el) === id);
+  return labelled(node, label, field).filter(
+    (el) => (id === null || keepIdOf(el) === id) && textCopiedBy(el) === code,
+  );
 }
 
 function markOf(node: Element, el: HTMLElement, label: string): FocusMark {
-  const id = keepIdOf(el);
+  const mark = { label, id: keepIdOf(el), code: textCopiedBy(el) };
   const field = el instanceof HTMLTextAreaElement;
-  return { label, id, index: peers(node, label, field, id).indexOf(el) };
+  return { ...mark, index: peers(node, mark, field).indexOf(el) };
 }
 
-/** The element a mark names in `node`: by its place among its comment's own
- *  when that has a keep id (none when that comment is gone), else in the row. */
+/** The element a mark names in `node`, none when its comment, or the code it
+ *  copies, is gone. */
 function findMark(
   node: Element,
   mark: FocusMark,
   field: boolean,
 ): HTMLElement | undefined {
-  return peers(node, mark.label, field, mark.id)[mark.index];
+  return peers(node, mark, field)[mark.index];
 }
 
 function plainLine(

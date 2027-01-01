@@ -370,6 +370,17 @@ describe("a re-parse", () => {
     expect(document.activeElement).toBe(root.querySelector(".markdown-body"));
   });
 
+  it("lands it there as well when the button can't take it back", () => {
+    const { root, write } = draw(text("a"));
+    const button = only(root);
+    button.focus();
+    // What a browser does in a `details` that the re-parse closed.
+    const refused = vi.spyOn(button, "focus").mockReturnValue();
+    write(text("a b"));
+    expect(refused).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(root.querySelector(".markdown-body"));
+  });
+
   it("takes no focus that had left the button", async () => {
     const { root, write } = draw(text("a"));
     const button = only(root);
@@ -416,6 +427,11 @@ describe("a re-parse", () => {
 // A browser sends no click once the pressed node has left the document, so
 // these send only what one does.
 describe("a press that a re-parse interrupts", () => {
+  /** The browser's own click at the end of a pointer's press. */
+  const click = (el: Element, pointerType: string) => {
+    const init = { bubbles: true, detail: 1, pointerType };
+    fireEvent(el, new PointerEvent("click", init));
+  };
   const text = (more: string) => `\`\`\`\none\n\`\`\`\n\n${more}`;
 
   it("copies once when it ends on the button", () => {
@@ -450,15 +466,19 @@ describe("a press that a re-parse interrupts", () => {
     (_, parses) => {
       const { root, write } = draw(text("a"), true);
       const button = only(root);
-      // jsdom lays nothing out: the button stands here as each press begins.
-      button.getBoundingClientRect = () => new DOMRect(100, 50, 24, 24);
+      // jsdom lays nothing out: the button stands here.
+      const standsAt = (top: number) => {
+        button.getBoundingClientRect = () => new DOMRect(100, top, 24, 24);
+      };
       const press = (x: number, y: number, more: string) => {
+        standsAt(50);
         fireEvent.pointerDown(button, {
           pointerType: "mouse",
           button: 0,
           clientX: 112,
           clientY: 62,
         });
+        standsAt(0);
         if (parses) write(text(more), true);
         fireEvent.pointerUp(document.body, { clientX: x, clientY: y });
       };
@@ -491,8 +511,49 @@ describe("a press that a re-parse interrupts", () => {
     write(text("a b"), true);
     fireEvent.pointerUp(only(root));
     expect(copied()).toEqual([]);
-    fireEvent.click(only(root));
+    click(only(root), "touch");
     expect(copied()).toEqual(["one"]);
+  });
+
+  it("copies nothing for a tap that began on another block, or on the text", () => {
+    const { root, write } = draw(text("a"), true);
+    const down = (el: Element) =>
+      fireEvent.pointerDown(el, { pointerType: "touch", button: 0 });
+    // The browser clicks what stands under the finger as it is lifted.
+    down(only(root));
+    write(text("a").replace("one", "two"), true);
+    click(only(root), "touch");
+    expect(copied()).toEqual([]);
+    down(only(root));
+    click(only(root), "touch");
+    expect(copied()).toEqual(["two"]);
+    down(root.querySelector("p") as Element);
+    click(only(root), "touch");
+    expect(copied()).toEqual(["two"]);
+  });
+
+  it("outlives a finger that comes and goes while the mouse is held", () => {
+    const { root, write } = draw(text("a"), true);
+    const mouse = { pointerType: "mouse", pointerId: 1, button: 0 };
+    const finger = { pointerType: "touch", pointerId: 2, button: 0 };
+    const visit = () => {
+      fireEvent.pointerDown(document.body, finger);
+      fireEvent.pointerUp(document.body, finger);
+      fireEvent.pointerDown(document.body, finger);
+      fireEvent.pointerCancel(document.body, finger);
+    };
+    fireEvent.pointerDown(only(root), mouse);
+    write(text("a b"), true);
+    visit();
+    expect(copied()).toEqual([]);
+    fireEvent.pointerUp(only(root), mouse);
+    expect(copied()).toEqual(["one"]);
+    // And one that the browser finishes, the finger still on the screen.
+    fireEvent.pointerDown(only(root), mouse);
+    fireEvent.pointerDown(document.body, finger);
+    fireEvent.pointerUp(only(root), mouse);
+    click(only(root), "mouse");
+    expect(copied()).toEqual(["one", "one"]);
   });
 
   it("copies nothing for a press the browser cancels", () => {
@@ -509,12 +570,21 @@ describe("a press that a re-parse interrupts", () => {
     only(root).focus();
     fireEvent.keyDown(only(root), { key: " " });
     write(text("a b"), true);
-    fireEvent.keyDown(only(root), { key: " ", repeat: true });
+    // Prevented, or the browser would click for the repeat as well.
+    const repeat = { key: " ", repeat: true };
+    expect(fireEvent.keyDown(only(root), repeat)).toBe(false);
     fireEvent.keyUp(only(root), { key: "Shift" });
     expect(copied()).toEqual([]);
-    // Prevented, or the browser would click for the repeat as well.
-    expect(fireEvent.keyUp(only(root), { key: " " })).toBe(false);
+    fireEvent.keyUp(only(root), { key: " " });
     expect(copied()).toEqual(["one"]);
+  });
+
+  it("leaves Enter to the browser, but not its repeats", () => {
+    const { root } = draw(text("a"));
+    const enter = (repeat: boolean) =>
+      fireEvent.keyDown(only(root), { key: "Enter", repeat });
+    // False once prevented, which is what keeps the browser's click away.
+    expect([enter(false), enter(true)]).toEqual([true, false]);
   });
 
   it("leaves a press nothing interrupts to the browser", () => {
@@ -522,7 +592,7 @@ describe("a press that a re-parse interrupts", () => {
     fireEvent.pointerDown(only(root), { pointerType: "mouse", button: 0 });
     fireEvent.pointerUp(only(root));
     expect(copied()).toEqual([]);
-    fireEvent.click(only(root));
+    click(only(root), "mouse");
     expect(copied()).toEqual(["one"]);
   });
 

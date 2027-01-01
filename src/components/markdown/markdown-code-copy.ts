@@ -97,6 +97,10 @@ function showsWhole(pre: Element, root: Element): boolean {
 const copyButtons = new WeakSet<Element>();
 export const isCodeCopyButton = (el: Element) => copyButtons.has(el);
 
+/** What a press of `el` copies; null on anything but a copy button in its block. */
+export const textCopiedBy = (el: Element): string | null =>
+  isCodeCopyButton(el) && el.parentElement ? codeText(el.parentElement) : null;
+
 interface Instance {
   /** The blocks of the last parse that may have a button, in order, whether or
    *  not they stand in the document: a drawn diagram takes its own out. */
@@ -111,6 +115,8 @@ interface Instance {
   focused: { button: HTMLButtonElement } | null;
   /** The press under way, and whether a re-parse moved its button meanwhile. */
   press: { button: HTMLButtonElement; moved: boolean } | null;
+  /** The button a pointer last went down on, until one goes down again. */
+  down: HTMLButtonElement | null;
 }
 
 /** Whether `e` happened inside `rect`. */
@@ -120,27 +126,32 @@ const isWithin = (rect: DOMRect, e: MouseEvent) =>
   e.clientY >= rect.top &&
   e.clientY < rect.bottom;
 
+/** The finger, the mouse or the key that an event is about. */
+const sourceOf = (e: PointerEvent | KeyboardEvent) =>
+  "key" in e ? e.key : e.pointerId;
+
 /**
  * Finishes a press the browser loses while an answer streams under it. It drops
  * the click once a re-parse has taken the pressed node out of the document, and
  * gives it to another element once the view, following the newest text, has
  * scrolled the button away from a pointer that stood still: a release where the
- * button was pressed is a press of it. A press of Space comes with its
- * `keydown`, which is no press once the app has prevented it. A touch has no part
- * in this: the browser sends its click to what is under the finger at the end.
+ * button was pressed is a press of it. `began` is the `pointerdown` or, for
+ * Space, the `keydown`, which is no press once the app has prevented it. A touch
+ * has no part in this: the browser sends its click after all.
  */
 function watchPress(
   inst: Instance,
   button: HTMLButtonElement,
-  keydown?: KeyboardEvent,
+  began: PointerEvent | KeyboardEvent,
 ) {
+  const keydown = "key" in began ? began : null;
   const press = { button, moved: false };
   inst.press = press;
   const doc = button.ownerDocument;
   const pressedAt = button.getBoundingClientRect();
   const ends = keydown ? ["keyup"] : ["pointerup", "pointercancel"];
   const end = (e: Event) => {
-    if (keydown && (e as KeyboardEvent).key !== " ") return;
+    if (sourceOf(e as typeof began) !== sourceOf(began)) return;
     for (const type of ends) doc.removeEventListener(type, end, true);
     if (inst.press !== press) return;
     inst.press = null;
@@ -151,9 +162,6 @@ function watchPress(
       // The browser sends this click itself.
       if (!press.moved) return;
     } else if (keydown || !isWithin(pressedAt, e as PointerEvent)) return;
-    // A held key repeats, which starts the browser's own press on the button
-    // that is back.
-    if (keydown) e.preventDefault();
     button.click();
   };
   for (const type of ends) doc.addEventListener(type, end, true);
@@ -180,14 +188,33 @@ function buildButton(inst: Instance): HTMLButtonElement {
   button.addEventListener("click", (e) => {
     // A host that activates on a click beneath it never sees this one.
     e.stopPropagation();
-    const pre = button.parentElement;
-    if (pre) void copyText(codeText(pre), COPIED);
+    // A finger's click goes to what is under it at its end, which a re-parse can
+    // have made another block's button. A mouse's never does, and a key's click,
+    // or a script's, has no detail.
+    const taps = e.detail > 0 && e.pointerType !== "mouse";
+    if (taps && inst.down !== button) return;
+    const text = textCopiedBy(button);
+    if (text !== null) void copyText(text, COPIED);
   });
   button.addEventListener("pointerdown", (e) => {
-    if (e.button === 0 && e.pointerType === "mouse") watchPress(inst, button);
+    inst.down = button;
+    const end = () => {
+      if (inst.down === button) inst.down = null;
+    };
+    // Meets only the next one, like the `focusin` below.
+    button.ownerDocument.addEventListener("pointerdown", end, {
+      capture: true,
+      once: true,
+    });
+    if (e.button === 0 && e.pointerType === "mouse")
+      watchPress(inst, button, e);
   });
   button.addEventListener("keydown", (e) => {
-    if (e.key === " " && !e.repeat) watchPress(inst, button, e);
+    if (e.key !== " " && e.key !== "Enter") return;
+    // A held key is one press. The browser takes each repeat for another: Enter's
+    // clicks at once, Space's as it is let go.
+    if (e.repeat) e.preventDefault();
+    else if (e.key === " ") watchPress(inst, button, e);
   });
   // `focusin`, so the listener it adds meets only the next one: focus that moves
   // on ends the record even where a removed node sends no blur.
@@ -217,7 +244,8 @@ function buildButton(inst: Instance): HTMLButtonElement {
 }
 
 /** Puts a button into every block that is complete, and takes back the focus a
- *  re-parse dropped: onto the same button, else onto `root`. */
+ *  re-parse dropped: onto the same button, else (it is gone, or its `details` are
+ *  closed again) onto `root`. */
 function equip(
   inst: Instance,
   root: HTMLElement,
@@ -244,12 +272,12 @@ function equip(
 
   const held = inst.focused?.button;
   if (held === undefined || document.activeElement === held) return;
-  if (!focusIsLost()) inst.focused = null;
-  else if (held.isConnected) held.focus({ preventScroll: true });
-  else {
-    inst.focused = null;
+  if (focusIsLost()) {
+    held.focus({ preventScroll: true });
+    if (document.activeElement === held) return;
     rescueFocus(root);
   }
+  inst.focused = null;
 }
 
 /**
@@ -279,6 +307,7 @@ export function useCodeCopy(
       buttons: new Map(),
       focused: null,
       press: null,
+      down: null,
     });
     if (inst.walked !== htmlProp) {
       inst.walked = htmlProp;

@@ -313,15 +313,17 @@ function showDiagram(
   let entered = false;
   // Read before the swap: removing the focused node moves focus to the
   // document before the node leaves it.
-  let focused = false;
+  let focused: FocusControl | null = null;
   if (!block.shown && block.element) {
-    focused = block.pre.contains(document.activeElement);
+    const active = document.activeElement;
+    if (block.pre.contains(active))
+      focused = controlOf(block, block.pre, active);
     block.pre.replaceWith(block.element);
     block.shown = true;
     entered = true;
   }
   if (arrange(block) || entered) markIfLoaded(inst, img);
-  if (focused) land(inst, block.key, block, "source", root, rescueFocus);
+  if (focused) land(inst, block.key, block, focused, root, rescueFocus);
 }
 
 /** Whether focus is on nothing or on `<body>`. */

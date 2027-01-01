@@ -3357,9 +3357,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
   editor's keep id, so a restore refocuses that comment's field or the control
   that had focus (its Comment actions menu, a pending draft's Edit), never a
-  same-labelled one of another comment in the row, and among several of its own
-  (Copy code on two blocks) the one at the same place. A control is recorded only
-  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  same-labelled one of another comment in the row. Among several of its own it is
+  the one at the same place, and for Copy code first the one that copies the same
+  text, since a diagram drawn again takes its button away. Only a control with an
+  `aria-label` is recorded, so each of these carries one. Focus a guard's discard
   prompt holds counts as on the element the prompt hands it back to
   (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
   way. A tab hide follows the same rule whether or not an editor is open: on the

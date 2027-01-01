@@ -1913,7 +1913,7 @@ describe("round zero: keep records", () => {
   it("A9: and among a comment's own code blocks, on the same one's Copy code", () => {
     const keep = createEditorKeep();
     const file = build(TEXT);
-    const row = (ids: string[]) => (
+    const row = (ids: string[], codes: string[]) => (
       <QueryClientProvider client={client}>
         <KeptRow
           keep={keep}
@@ -1925,7 +1925,9 @@ describe("round zero: keep records", () => {
         >
           {ids.map((id) => (
             <div key={id} data-keep-id={id}>
-              <Markdown>{"```\none\n```\n\n```\ntwo\n```"}</Markdown>
+              <Markdown>
+                {codes.map((code) => `~~~\n${code}\n~~~`).join("\n\n")}
+              </Markdown>
             </div>
           ))}
         </KeptRow>
@@ -1935,10 +1937,26 @@ describe("round zero: keep records", () => {
       document.querySelectorAll<HTMLElement>(
         `[data-keep-id="${id}"] [aria-label="Copy code"]`,
       )[nth];
-    const { rerender } = render(row(["edit:a", "edit:b"]));
+    const { rerender } = render(row(["edit:a", "edit:b"], ["one", "two"]));
     act(() => copyOf("edit:b", 1).focus());
-    rerender(<div />);
-    rerender(row(["edit:new", "edit:a", "edit:b"]));
+    const rebuild = (...codes: string[]) => {
+      rerender(<div />);
+      rerender(row(["edit:new", "edit:a", "edit:b"], codes));
+    };
+    rebuild("one", "two");
+    expect(document.activeElement).toBe(copyOf("edit:b", 1));
+    // One button fewer above it, as where a diagram's source was open and the
+    // rebuild draws the diagram.
+    rebuild("two", "three");
+    expect(document.activeElement).toBe(copyOf("edit:b", 0));
+    // Its own block gone: no other block's button.
+    rebuild("one", "three");
+    expect(copyOf("edit:b", 1)).toBeDefined();
+    expect(document.activeElement).toBe(document.body);
+    // Two blocks of one text: by their place.
+    rebuild("same", "same");
+    act(() => copyOf("edit:b", 1).focus());
+    rebuild("same", "same");
     expect(document.activeElement).toBe(copyOf("edit:b", 1));
   });
 

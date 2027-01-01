@@ -94,7 +94,7 @@ function loadAsViewerImage(img: HTMLImageElement) {
 }
 
 /** Expects the failed state: the parse output, the note under it, no image
- *  and no control. */
+ *  and no view switch. */
 function expectFailed(root: ParentNode) {
   const pre = sourcePre(root);
   expect(pre).not.toBeNull();
@@ -1069,7 +1069,7 @@ describe("a source holding focus when its diagram settles", () => {
     await settle();
     expect(engine).toHaveBeenCalledTimes(1);
     const code = focusSource(view.container);
-    // The block's diagram is pending, so it has no control yet.
+    // The block's diagram is pending, so it has no view switch yet.
     view.rerender(<Markdown>{text("Two.")}</Markdown>);
     expect(code.isConnected).toBe(false);
     expect(buttonsIn(view.container)).toHaveLength(0);
@@ -1131,27 +1131,32 @@ describe("a source holding focus when its diagram settles", () => {
     expect(engine).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps focus on a source in Show source view when a settle draws its block again", async () => {
-    const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
-    await settle();
-    const [img] = diagramsIn(view.container);
-    const [button] = buttonsIn(view.container);
-    fireEvent.click(button);
-    const dark = deferred<string>();
-    engine.mockImplementationOnce(() => dark.promise);
-    document.documentElement.className = "dark";
-    await flush();
-    // The light drawing breaks while the dark one is pending: plain code.
-    img.dispatchEvent(new Event("error"));
-    await flush();
-    expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
-    const code = focusSource(view.container);
-    dark.resolve(MERMAID_SVG);
-    await flush();
-    expect(button.textContent).toBe("Show diagram");
-    expect(code.closest("[data-mermaid-block]")).toBe(button.parentElement);
-    expect(document.activeElement).toBe(code);
-  });
+  it.each(["source", "copy button"])(
+    "keeps focus on a %s in Show source view when a settle draws its block again",
+    async (held) => {
+      const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);
+      await settle();
+      const [img] = diagramsIn(view.container);
+      const [button] = buttonsIn(view.container);
+      fireEvent.click(button);
+      const dark = deferred<string>();
+      engine.mockImplementationOnce(() => dark.promise);
+      document.documentElement.className = "dark";
+      await flush();
+      // The light drawing breaks while the dark one is pending: plain code.
+      img.dispatchEvent(new Event("error"));
+      await flush();
+      expect(view.container.querySelector("[data-mermaid-block]")).toBeNull();
+      const code = focusSource(view.container);
+      const control = held === "source" ? code : code.nextElementSibling;
+      (control as HTMLElement).focus();
+      dark.resolve(MERMAID_SVG);
+      await flush();
+      expect(button.textContent).toBe("Show diagram");
+      expect(code.closest("[data-mermaid-block]")).toBe(button.parentElement);
+      expect(document.activeElement).toBe(control);
+    },
+  );
 
   it("hands focus to the diagram when its image is a viewer image", async () => {
     const view = renderWithClient(<Markdown>{fence(fresh())}</Markdown>);

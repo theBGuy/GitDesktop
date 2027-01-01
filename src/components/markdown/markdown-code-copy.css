@@ -2,7 +2,8 @@
    markdown-highlight.css, so these outrank the body's `[&_pre]:` utilities. The
    `pre` is only the frame and the `code` scrolls inside it, so the button beside
    it neither covers the code nor scrolls away with it. A tag that the body left
-   open can stand between the two: such a block stays an ordinary `pre`. */
+   open can stand between the two: such a block stays an ordinary `pre`, unless
+   that tag is a `code` too, which then scrolls in this one's place. */
 .markdown-body pre[data-code-block]:has(> code) {
   display: flex;
   overflow-x: visible;
