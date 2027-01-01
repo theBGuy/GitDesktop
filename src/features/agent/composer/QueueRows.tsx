@@ -33,10 +33,7 @@ const KINDS: {
     icon: ChatTextIcon,
     noun: "comment",
     namesOf: ({ comments }) =>
-      comments.map(
-        ({ path, line, text }) =>
-          `${path}:${line} ${text.trim().replace(/\s+/g, " ")}`,
-      ),
+      comments.map(({ path, line, text }) => `${path}:${line} ${text.trim()}`),
   },
   {
     icon: NoteIcon,
@@ -53,7 +50,10 @@ const KINDS: {
 const extrasIn = (prompt: Prompt) =>
   prompt.text.trim()
     ? KINDS.flatMap(({ icon, noun, namesOf }) => {
-        const names = namesOf(prompt);
+        // One line each, and otherwise as written: two files can differ by a space alone.
+        const names = namesOf(prompt).map((name) =>
+          (name.match(/.+/g) ?? []).join(" "),
+        );
         const count = names.length;
         if (count === 0) return [];
         const words = `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -125,32 +125,40 @@ export function QueueRows({
                 .join(". ")}
             >
               <RowIcon icon={QueueIcon} isFirst={index === 0} />
-              {index === 0 ? (
-                // In the narrowest pane its icon says it, and the message gets the room.
-                <span className="shrink-0 text-muted-foreground @max-[20rem]/composer:hidden">
-                  Next:
-                </span>
-              ) : null}
-              <span className="flex min-w-0 flex-1 items-center gap-2.5">
-                <span
-                  className="min-w-0 truncate"
-                  onMouseEnter={clipTitleFromText}
-                >
-                  {line}
-                </span>
-                {extras.map(({ icon: KindIcon, count, words, names }) => (
-                  <span
-                    key={words}
-                    // Takes the icon and the number out, so the label says both.
-                    role="img"
-                    aria-label={words}
-                    title={names.join("\n")}
-                    className="flex shrink-0 items-center gap-1 text-muted-foreground tabular-nums"
-                  >
-                    <KindIcon aria-hidden className="size-3" />
-                    {count}
+              <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                {index === 0 ? (
+                  // In the narrowest pane its icon says it, and the message gets the room.
+                  <span className="shrink-0 text-muted-foreground @max-[20rem]/composer:hidden">
+                    Next:
                   </span>
-                ))}
+                ) : null}
+                {/* What goes along moves below the message where the two don't fit side by
+                    side: at any width and any count some of the message can be read. */}
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-0.5 py-1.75">
+                  <span
+                    className="max-w-max min-w-0 flex-[1_1_4rem] truncate"
+                    onMouseEnter={clipTitleFromText}
+                  >
+                    {line}
+                  </span>
+                  {extras.length > 0 ? (
+                    <span className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-muted-foreground tabular-nums">
+                      {extras.map(({ icon: KindIcon, count, words, names }) => (
+                        <span
+                          key={words}
+                          // Takes the icon and the number out, so the label says both.
+                          role="img"
+                          aria-label={words}
+                          title={names.join("\n")}
+                          className="flex items-center gap-1"
+                        >
+                          <KindIcon aria-hidden className="size-3" />
+                          {count}
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
+                </span>
               </span>
               {id === editing ? (
                 <span className="shrink-0 px-2 text-muted-foreground">

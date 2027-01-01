@@ -1,6 +1,14 @@
 import "./fixtures/agent/composer-mocks";
 import { act, screen, within } from "@testing-library/react";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type {
   ContextBlock,
   RemovingBy,
@@ -58,7 +66,10 @@ const rows = () =>
 const signs = (index: number) =>
   within(rows()[index])
     .queryAllByRole("img")
-    .map((one) => [one.getAttribute("aria-label"), one.textContent, one.title]);
+    .map((one) => {
+      expect(one.querySelector("svg")).not.toBeNull();
+      return [one.getAttribute("aria-label"), one.textContent, one.title];
+    });
 const ops = () => sent("changeQueue").map(([, op]) => op);
 const queueIs = (...ids: string[]) =>
   happens("a", {
@@ -107,6 +118,19 @@ describe("the queue", () => {
     const { length } = ops();
     await user.keyboard("{Alt>}{ArrowUp}{/Alt}");
     expect(ops()).toHaveLength(length);
+  });
+
+  it("scrolls to a row that moves with focus, and to no other", async () => {
+    const { user } = await drawComposer([busy()]);
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    onTestFinished(() => scrolled.mockRestore());
+    await queueIs("two", "one", "three");
+    expect(scrolled).not.toHaveBeenCalled();
+    act(() => button("Edit: Message one").focus());
+    await user.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await queueIs("two", "three", "one");
+    expect(scrolled.mock.contexts).toEqual([rows()[2]]);
+    expect(button("Edit: Message one")).toHaveFocus();
   });
 
   it("walks the rows with the arrows alone", async () => {
@@ -183,15 +207,18 @@ describe("the queue", () => {
 
   it("counts each kind by itself", async () => {
     const full = queued("one");
-    full.prompt.attachments = [attachment("shot")];
+    full.prompt.attachments = [{ ...attachment("a"), name: "a \nb  c.png" }];
     full.prompt.comments = [
       { ...comment(12), text: "Rename this\n\nand add a test" },
       comment(40),
     ];
-    full.prompt.context = [ISSUE, { type: "quote", title: "Claude", body: "" }];
+    full.prompt.context = [
+      ISSUE,
+      { type: "quote", title: "Claude", body: "It rounds down." },
+    ];
     await drawComposer([busy({ queue: [full] })]);
     expect(signs(0)).toEqual([
-      ["1 file", "1", "shot.png"],
+      ["1 file", "1", "a  b  c.png"],
       [
         "2 comments",
         "2",

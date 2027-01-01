@@ -62,6 +62,15 @@ export function Rows({
   const [tabStop, setTabStop] = useState<string | null>(null);
   const landing = useRowLanding(ids, inputRef);
   const listRef = useRef<HTMLElement | null>(null);
+  // Undefined in a list whose rows can't be moved: what it scrolls to is `newest`'s business.
+  const order = onMove && ids.join("\n");
+  useLayoutEffect(() => {
+    if (order === undefined) return;
+    // React leaves the list scrolled as it was, which can hide a row that moved with focus.
+    const focused = document.activeElement;
+    if (focused && listRef.current?.contains(focused))
+      focused.closest("[data-row]")?.scrollIntoView({ block: "nearest" });
+  }, [order]);
   useLayoutEffect(() => {
     if (newest !== undefined && listRef.current)
       listRef.current.scrollTop = listRef.current.scrollHeight;
