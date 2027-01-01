@@ -547,6 +547,43 @@ async fn an_answer_the_driver_never_got_still_counts() {
     }
 }
 
+/// No page sends one. The driver takes none of them, so they give nothing back either.
+#[tokio::test]
+async fn an_answer_that_isnt_edit_alone_gives_nothing_back() {
+    let answers = |answers: Value| -> Reply {
+        serde_json::from_value(json!({ "type": "answer", "answers": answers })).unwrap()
+    };
+    let one = |labels: &[&str]| json!({ "questionId": "0", "labels": labels });
+    let mut typed = one(&[EDIT_MESSAGE]);
+    typed["text"] = json!("Hello");
+    let mut elsewhere = one(&[EDIT_MESSAGE]);
+    elsewhere["questionId"] = json!("1");
+    for reply in [
+        answers(json!([one(&[SWITCH, EDIT_MESSAGE])])),
+        answers(json!([one(&[EDIT_MESSAGE]), one(&[SWITCH])])),
+        answers(json!([typed])),
+        answers(json!([elsewhere])),
+    ] {
+        let case = format!("{reply:?}");
+        let (rig, _) = Rig::after_one_with("a pineapple").await;
+        let question = rig.is_asked(true, &[]).await;
+        rig.script.fail("reply", "that reply doesn't fit");
+        assert!(rig.picks(&question, reply).await.is_err(), "{case}");
+        rig.emit(gone()).await;
+        rig.ends_after(2, declined()).await;
+        assert_eq!(rig.last_marks(), STAYS, "{case}");
+    }
+    // Nor does Edit where it wasn't offered.
+    let DriverEvent::Request { mut request } = asks_about(true, &[]) else {
+        unreachable!()
+    };
+    assert!(takes_back(&request, &edit()));
+    if let Request::Question(question) = &mut request {
+        question.questions[0].options.truncate(1);
+    }
+    assert!(!takes_back(&request, &edit()));
+}
+
 /// Claude Code has given up waiting, and the user presses before anyone here knows of that.
 #[tokio::test]
 async fn an_edit_that_crosses_the_deadline_gives_the_message_back() {
@@ -1021,6 +1058,23 @@ async fn a_message_on_its_way_stays_when_the_question_comes() {
     assert_eq!(first.await.unwrap().unwrap(), Sent::Steered);
     assert_eq!(second.await.unwrap().unwrap(), Sent::Queued);
     rig.look().await;
+    assert_eq!(rig.steer_calls(), 1);
+}
+
+/// Its driver was still reading its files when the question came.
+#[tokio::test]
+async fn a_message_that_the_driver_refuses_goes_back_to_the_queue() {
+    let (rig, _) = Rig::after_one_with("a pineapple").await;
+    rig.script.hold("steer");
+    let sending = rig.sends_behind_it(plain_prompt("more"), None).await;
+    rig.script.called("steer", 1).await;
+    let question = rig.is_asked(true, &[]).await;
+    rig.script.fail("steer", "it was flagged");
+    rig.script.release("steer");
+    assert_eq!(sending.await.unwrap().unwrap(), Sent::Queued);
+    assert!(rig.is_open(&question).await);
+    assert_eq!(rig.steer_states(), [(SteerState::Returned, None)]);
+    assert_eq!(rig.waiting_texts(), ["more"]);
     assert_eq!(rig.steer_calls(), 1);
 }
 

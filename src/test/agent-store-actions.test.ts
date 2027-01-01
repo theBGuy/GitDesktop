@@ -1,3 +1,5 @@
+import { render } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   Item,
@@ -730,6 +732,7 @@ describe("a flagged message that the user took back", () => {
       kind: "turnEnded",
       turnId: "t1",
       outcome: "failed",
+      withheld: "flagged",
       ...change,
     });
 
@@ -828,7 +831,14 @@ describe("a flagged message that the user took back", () => {
 
   it("stays where it is when its turn ends without the mark", async () => {
     const page = await opened();
-    end({ withheld: "flagged" });
+    end({});
+    expect(draft(page)).toBeUndefined();
+  });
+
+  it("isn't looked for when a turn ends that wasn't flagged", async () => {
+    const page = await opened();
+    tell(steerOf("t1/m1", "takenBack"));
+    end({ outcome: "done", withheld: undefined });
     expect(draft(page)).toBeUndefined();
   });
 
@@ -1005,6 +1015,115 @@ describe("a flagged message that the user took back", () => {
       end({});
       expect(draft(page).text).toBe("");
       expect(rows(page)).toEqual([steerRow("t1/m1", "unread")]);
+    });
+
+    /** The message as it was sent, and the queue with the copy the user rewrote there. */
+    const rewritten = (state: SteerState) => {
+      const item = steerOf("t1/m1", state);
+      item.prompt.attachments = [attachment("shot")];
+      const prompt = own({ text: "Other words", attachments: [] });
+      return { item, queue: [{ id: "m1", prompt, at: 1 }] };
+    };
+    const offers = async (item: ReturnType<typeof steerOf>) => {
+      const { PutInBox } = await import(
+        "@/features/agent/conversation/items/ItemRow"
+      );
+      const { StepScopeContext } = await import(
+        "@/features/agent/conversation/context"
+      );
+      const value = {
+        sessionId: "a",
+        folder: "",
+        folders: [],
+        canStopItem: false,
+        rewindHold: null,
+        forkHold: null,
+        isCommitting: false,
+      };
+      const row = createElement(PutInBox, {
+        turnId: "t1",
+        item,
+        prompt: item.prompt,
+      });
+      const { queryByRole, unmount } = render(
+        createElement(StepScopeContext, { value }, row),
+      );
+      const isThere =
+        queryByRole("button", { name: "Put it in the box" }) !== null;
+      unmount();
+      return isThere;
+    };
+
+    it("comes back as it was sent although a rewritten copy waits in the queue", async () => {
+      const page = await opened();
+      const { item, queue } = rewritten("takenBack");
+      channelOf("a").emit({ kind: "queueChanged", queue });
+      page.get().setDraft("a", { text: "Typed meanwhile" });
+      tell(item);
+      end({});
+      expect(rows(page)).toEqual([steerRow("t1/m1")]);
+      expect(draft(page).unsent?.[0].attachments).toEqual([attachment("shot")]);
+      expect(page.get().open.a.queue).toEqual(queue);
+      expect(await offers(item)).toBe(true);
+    });
+
+    it("stays in the queue when the same words wait there", async () => {
+      const page = await opened();
+      const item = steerOf("t1/m1", "takenBack");
+      const queue = [{ id: "m1", prompt: item.prompt, at: 1 }];
+      channelOf("a").emit({ kind: "queueChanged", queue });
+      tell(item);
+      end({});
+      expect(draft(page)).toBeUndefined();
+      expect(await offers(item)).toBe(false);
+    });
+
+    it("is what the user made of it in the queue when no agent read it", async () => {
+      const page = await opened();
+      const { item, queue } = rewritten("returned");
+      channelOf("a").emit({ kind: "queueChanged", queue });
+      tell(item);
+      end({});
+      expect(draft(page)).toBeUndefined();
+      expect(await offers(item)).toBe(false);
+    });
+
+    describe("into a turn that ended before its send was over", () => {
+      const WORDS = {
+        text: "Words of t1/m1",
+        attachments: [attachment("shot")],
+        context: [issueBlock("#7")],
+      };
+      // That send leaves the words in the box until its answer.
+      const sentBefore = async () => {
+        const page = await opened();
+        page.get().setDraft("a", WORDS);
+        const going = page.actions.steerBefore("a");
+        const files = { prompt: own({ ...WORDS, comments: [] }) };
+        tell({ ...steerOf("t1/m1", "read"), ...files });
+        tell({ ...steerOf("t1/m1", "takenBack"), ...files });
+        end({});
+        expect(draft(page)).toMatchObject(WORDS);
+        expect(rows(page)).toBeUndefined();
+        return { page, going };
+      };
+
+      it("waits above the box that its send has emptied", async () => {
+        const { page, going } = await sentBefore();
+        await callsOf("sendToSession")[0].resolve("steered");
+        await going;
+        expect(draft(page)).toMatchObject({ text: "", attachments: [] });
+        expect(rows(page)).toEqual([steerRow("t1/m1")]);
+        expect(draft(page).unsent?.[0]).toMatchObject(WORDS);
+      });
+
+      it("stays in the box when its send failed", async () => {
+        const { page, going } = await sentBefore();
+        await callsOf("sendToSession")[0].reject("no");
+        await going;
+        expect(draft(page)).toMatchObject(WORDS);
+        expect(rows(page)).toBeUndefined();
+      });
     });
 
     it("isn't there twice when its own send gave it back", async () => {

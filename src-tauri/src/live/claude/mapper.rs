@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::super::artifacts::title_of;
 use super::super::contract::{
-    Access, Answer, Context, DeltaField, Flagged, Item, Outcome, PlanState, RateLimit, Reply,
+    picked, Access, Context, DeltaField, Flagged, Item, Outcome, PlanState, RateLimit, Reply,
     Request, SubagentStatus, ToolKind, ToolOutput, ToolStatus, Usage, Withheld, EDIT_MESSAGE,
     FLAGGED,
 };
@@ -425,9 +425,18 @@ impl Mapper {
         self.turn = Turn::Copying(uuid.to_string());
     }
 
+    /// Anything new would make Claude Code drop the question about a flagged message, and nothing is
+    /// read any more once the user took that back. A question still on its way here when a message is
+    /// queued ends all the same: nobody knows of it yet.
     pub fn add_steer(&mut self, uuid: &str, item_id: &str) -> AppResult<()> {
         if !matches!(self.turn, Turn::Ours(_) | Turn::Cli) {
             return Err(AppError::Command("Claude isn't working right now.".into()));
+        }
+        let mut open = self.requests.iter();
+        if self.edited || open.any(|one| matches!(one.pending, Pending::Flagged { .. })) {
+            return Err(AppError::Command(
+                "Claude's safety check flagged the last message, so this wasn't sent.".into(),
+            ));
         }
         self.steers.push(Steer {
             uuid: uuid.to_string(),
@@ -552,7 +561,8 @@ impl Mapper {
                 (json!({ "behavior": "cancelled" }), false)
             }
             (Pending::Flagged { switch, edits, .. }, Reply::Answer { answers }) => {
-                let result = match picked(answers) {
+                let is_its = answers.iter().all(|answer| answer.question_id == "0");
+                let result = match picked(answers).filter(|_| is_its) {
                     Some(label) if label == switch => "retry_fallback",
                     Some(EDIT_MESSAGE) if *edits => "edit_prompt",
                     _ => return mismatch(),
@@ -922,8 +932,8 @@ impl Mapper {
     }
 
     /// All the words of the refused reply, for a turn in which nothing more comes; its thoughts and
-    /// tool rows stay. What it had only streamed goes too, unless the block was finished and is
-    /// named.
+    /// tool rows stay. What it had only streamed goes too; a block that was finished and is named has
+    /// gone already.
     fn take_reply_back(&mut self, retracted: &[String]) -> Vec<DriverEvent> {
         let mut events = self.take_words_back(retracted);
         if let Some(open) = self.block.take_if(|block| block.text && block.shown) {
@@ -2424,16 +2434,6 @@ fn prose(text: bool, id: String, words: String, whole: bool) -> Item {
 fn emptied(id: String) -> DriverEvent {
     DriverEvent::Item {
         item: prose(true, id, String::new(), true),
-    }
-}
-
-/// The one label picked for a question that has one part and takes no text.
-fn picked(answers: &[Answer]) -> Option<&str> {
-    let [answer] = answers else { return None };
-    let typed = answer.text.as_deref().unwrap_or_default();
-    match answer.labels.as_slice() {
-        [label] if answer.question_id == "0" && typed.trim().is_empty() => Some(label),
-        _ => None,
     }
 }
 

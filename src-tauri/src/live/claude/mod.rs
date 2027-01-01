@@ -36,6 +36,7 @@ use super::driver::{
 };
 use super::one_shot::{cant_take_over, NotReady};
 use super::places::{hooks_seen_from, Hooks};
+use super::process::Line;
 use super::redact::Secrets;
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 
@@ -651,8 +652,13 @@ impl Claude {
         }
     }
 
-    pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
-        self.live()?.configure(next, CONTROL_LIMIT).await
+    pub async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+    ) -> AppResult<Applied> {
+        let live = self.live()?;
+        live.configure(next, may_set_model, CONTROL_LIMIT).await
     }
 
     /// An empty `doubt` names no other permission that the process may be at.
@@ -853,15 +859,18 @@ impl Live {
     async fn steer(&mut self, item_id: &str, text: &str, attached: &[PathBuf]) -> AppResult<()> {
         let mut content = Vec::new();
         let (uuid, by_path) = self.compose(&mut content, text, attached).await?;
-        {
+        let line = Line::new(&protocol::user_message(&uuid, content).to_string())?;
+        let queued = {
+            // One lock for both: this would end a question that is read between them.
             let mut mapper = self.wire.mapper();
             mapper.add_steer(&uuid, item_id)?;
             mapper.allow_read(&uuid, by_path);
-        }
-        let sent = self
-            .wire
-            .write(&protocol::user_message(&uuid, content))
-            .await;
+            self.wire.queue(line)
+        };
+        let sent = match queued {
+            Ok(queued) => queued.written().await,
+            Err(e) => Err(e),
+        };
         if sent.is_err() {
             self.wire.mapper().drop_steer(&uuid);
         }
@@ -906,9 +915,20 @@ impl Live {
         Ok(steps)
     }
 
-    /// `limit` = how long the CLI may take over each answer.
-    async fn configure(&mut self, next: &TurnSettings, limit: Duration) -> AppResult<Applied> {
+    /// `limit` = how long the CLI may take over each answer. Without `may_set_model` the one in
+    /// `next` can be from before a switch that nobody has heard of yet, so Claude's own stays.
+    async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+        limit: Duration,
+    ) -> AppResult<Applied> {
         self.follow_switch();
+        let mut next = next.clone();
+        if !may_set_model {
+            next.model.clone_from(&self.settings.model);
+        }
+        let next = &next;
         if lacks_auto(&self.models, next) {
             return Err(not_held(next.permission));
         }

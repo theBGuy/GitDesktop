@@ -7,6 +7,7 @@ import {
   type Item,
   type Meter,
   type PageEvent,
+  type Question,
   type Reply,
   type SessionPatch,
   type SessionRecord,
@@ -92,7 +93,8 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
       const turn = state.turns.find((one) => one.id === closed.turnId);
       // Any other close leaves it: the engine keeps the user's choice then.
       if (by !== "user" || !reply || !turn || turn.outcome) return next;
-      return { ...next, takingBack: takesBack(reply) ? turn.id : undefined };
+      const isBack = takesBack(closed, reply);
+      return { ...next, takingBack: isBack ? turn.id : undefined };
     }
     case "queueChanged":
       return { ...state, queue: event.queue, paused: event.paused };
@@ -118,9 +120,22 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
   }
 }
 
-const takesBack = (reply: Reply): boolean =>
-  reply.type === "answer" &&
-  reply.answers.some(({ labels }) => labels.includes(EDIT_MESSAGE));
+/** Edit alone, and only where it was offered: the driver refuses anything else. KEEP IN SYNC with
+ *  the engine's `takes_back`. */
+function takesBack({ questions }: Question, reply: Reply): boolean {
+  if (reply.type !== "answer" || reply.answers.length !== 1) return false;
+  const [{ questionId, labels, text }] = reply.answers;
+  return (
+    labels.length === 1 &&
+    labels[0] === EDIT_MESSAGE &&
+    !text?.trim() &&
+    questions.some(
+      ({ id, options }) =>
+        id === questionId &&
+        options.some(({ label }) => label === EDIT_MESSAGE),
+    )
+  );
+}
 
 /** What a newer build wrote and this one can't read. */
 const isUnknown = ({ type }: { type: string }) => type === "unknown";

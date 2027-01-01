@@ -5078,6 +5078,7 @@ fn fake_cli() {
     let mut queued: Option<Value> = None;
     let mut last_words = None;
     let mut asks: Option<(Value, bool)> = None;
+    let mut asks_late = false;
     let gives_up = |uuid: &Value| {
         say(refused_by("<synthetic>", ERROR));
         say(ends_declined(json!({ "user_message_uuids": [uuid] })));
@@ -5127,6 +5128,9 @@ fn fake_cli() {
             }
             // Anything new takes the question back.
             if let Some((asked, _)) = asks.take() {
+                if std::mem::take(&mut asks_late) {
+                    say(dialog(json!(["half-uuid"])));
+                }
                 say(takes_back("d"));
                 gives_up(&asked);
             }
@@ -5192,7 +5196,11 @@ fn fake_cli() {
                     say(tool_result("t", json!("a"), Value::Null));
                 }
                 say(words("half", "Half a pine"));
-                say(dialog(json!(["half-uuid"])));
+                // The next message is written by the time this question comes.
+                asks_late = text == "asks late";
+                if !asks_late {
+                    say(dialog(json!(["half-uuid"])));
+                }
                 if text == "asks and gives up" {
                     say(takes_back("d"));
                     gives_up(&uuid);
@@ -5782,7 +5790,10 @@ async fn settings_reach_the_running_process() {
     let mut next = fake.settings.clone();
     next.model = "small".into();
     next.effort = "high".into();
-    assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+    assert_eq!(
+        fake.claude.configure(&next, true).await.unwrap(),
+        Applied::Now
+    );
     // What it can do is said once, for all its models.
     assert!(fake.events.try_recv().is_err());
     let models = fake.capabilities.auto_models.as_deref().unwrap();
@@ -5792,12 +5803,12 @@ async fn settings_reach_the_running_process() {
         permission: Permission::Auto,
         ..next.clone()
     };
-    assert!(fake.claude.configure(&auto).await.is_err());
+    assert!(fake.claude.configure(&auto, true).await.is_err());
     let missing = TurnSettings {
         model: "none".into(),
         ..next.clone()
     };
-    let error = fake.claude.configure(&missing).await.unwrap_err();
+    let error = fake.claude.configure(&missing, true).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't switch the model: Model 'none' not found"
@@ -5808,7 +5819,7 @@ async fn settings_reach_the_running_process() {
         ..next.clone()
     };
     assert_eq!(
-        fake.claude.configure(&moved).await.unwrap(),
+        fake.claude.configure(&moved, true).await.unwrap(),
         Applied::Reopen
     );
 
@@ -5850,11 +5861,14 @@ async fn a_refused_permission_takes_its_rules_back() {
     };
     let mut fake = Fake::open("no-edits", Permission::Full, None).await;
     let freely = with(&fake.settings, Permission::EditFreely);
-    let refused = fake.claude.configure(&freely).await.unwrap_err();
+    let refused = fake.claude.configure(&freely, true).await.unwrap_err();
     let words = "Claude Code can't run this session at “Accept edits”.";
     assert_eq!(refused.to_string(), words);
     let full = fake.settings.clone();
-    assert_eq!(fake.claude.configure(&full).await.unwrap(), Applied::Now);
+    assert_eq!(
+        fake.claude.configure(&full, true).await.unwrap(),
+        Applied::Now
+    );
     let given = fake.ask("Hello").await;
     assert_eq!(changes_heard(&given), ["rules", "acceptEdits", "no rules"]);
 
@@ -5865,10 +5879,10 @@ async fn a_refused_permission_takes_its_rules_back() {
     ] {
         let mut stuck = Fake::open("stuck", Permission::Full, None).await;
         let freely = with(&stuck.settings, Permission::EditFreely);
-        let refused = stuck.claude.configure(&freely).await.unwrap_err();
+        let refused = stuck.claude.configure(&freely, true).await.unwrap_err();
         assert_eq!(refused.to_string(), words);
         let next = with(&stuck.settings, next);
-        assert_eq!(stuck.claude.configure(&next).await.unwrap(), answer);
+        assert_eq!(stuck.claude.configure(&next, true).await.unwrap(), answer);
         stuck.is_given_up().await;
     }
 }
@@ -5886,7 +5900,7 @@ impl Fake {
 
     /// Gives the stand-in less time to answer than a session does.
     async fn change(&mut self, next: &TurnSettings) -> Result<Applied, AppError> {
-        self.live().configure(next, NO_ANSWER).await
+        self.live().configure(next, true, NO_ANSWER).await
     }
 
     /// A turn on this process, also when the driver starts none with it any more.
@@ -6027,12 +6041,12 @@ async fn a_permission_without_an_answer_is_not_forgotten() {
     };
     let live = claude.live().unwrap();
     let limit = Duration::from_millis(300);
-    let error = live.configure(&freely, limit).await.unwrap_err();
+    let error = live.configure(&freely, true, limit).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't change the permission: Claude Code didn't answer."
     );
-    let back = live.configure(&manual, HANG_GUARD).await.unwrap();
+    let back = live.configure(&manual, true, HANG_GUARD).await.unwrap();
     assert_eq!(back, Applied::InPart);
     fake.is_given_up().await;
     let heard = fake.overheard().await;
@@ -6331,13 +6345,16 @@ async fn auto_is_reached_without_our_rules() {
     };
     let mut fake = Fake::open("cli", Permission::EditFreely, None).await;
     let auto = at(&fake, Permission::Auto);
-    let configured = fake.claude.configure(&auto).await.unwrap();
+    let configured = fake.claude.configure(&auto, true).await.unwrap();
     assert_eq!(configured, Applied::Reopen, "it was started with them");
 
     let mut fake = Fake::open("cli", Permission::Auto, None).await;
     for next in [Permission::EditFreely, Permission::Auto] {
         let next = at(&fake, next);
-        assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+        assert_eq!(
+            fake.claude.configure(&next, true).await.unwrap(),
+            Applied::Now
+        );
     }
     let given = fake.ask("Hello").await;
     let args = given["args"].as_array().unwrap();
@@ -6354,10 +6371,10 @@ async fn auto_is_reached_without_our_rules() {
     // A copy starts at the level in force, so it is bound as a new process is.
     let mut fake = Fake::open("cli", Permission::Auto, Some("s1")).await;
     let freely = at(&fake, Permission::EditFreely);
-    fake.claude.configure(&freely).await.unwrap();
+    fake.claude.configure(&freely, true).await.unwrap();
     assert!(fake.claude.rewind(Some("m3")).await.unwrap());
     let auto = at(&fake, Permission::Auto);
-    let configured = fake.claude.configure(&auto).await.unwrap();
+    let configured = fake.claude.configure(&auto, true).await.unwrap();
     assert_eq!(configured, Applied::Reopen);
 }
 
@@ -8401,12 +8418,13 @@ fn a_stop_while_it_asks_sends_the_interrupt_alone() {
     }
 }
 
-/// Its own time is up, or a new message takes the question back.
+/// Its own time is up, or a message that was written before it came takes the question back.
 #[test]
 fn a_question_that_runs_out_ends_as_a_refusal() {
     for steers in [vec![], vec!["s"]] {
-        let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+        let mut played = Played::plays(&[asking(&["u1"])]);
         steers.iter().for_each(|steer| played.act(&sends(steer)));
+        played.json(dialog(json!([])));
         let gone = played.json(takes_back("d"));
         assert_eq!(gone, [json!({ "kind": "requestGone", "requestId": "d" })]);
         // An answer that crosses it changes nothing.
@@ -8424,6 +8442,32 @@ fn a_question_that_runs_out_ends_as_a_refusal() {
             (&json!("failed"), &json!(ERROR))
         );
         assert_eq!(end["heldSteers"], json!(steers));
+    }
+}
+
+/// It would end the question, or go into a turn whose message the user took back.
+#[test]
+fn nothing_new_goes_into_a_turn_that_asks_about_its_message() {
+    let words = "Claude's safety check flagged the last message, so this wasn't sent.";
+    let is_refused = |played: &mut Played| {
+        let refused = played.mapper.add_steer("s", "s").unwrap_err();
+        assert_eq!(refused.to_string(), words);
+    };
+    for (label, result) in [(SWITCH, "retry_fallback"), (EDIT, "edit_prompt")] {
+        let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+        is_refused(&mut played);
+        assert_eq!(played.written, [Value::Null; 0]);
+        assert_eq!(played.replies(picks(&[label])).0, completed(result));
+        if label == SWITCH {
+            // Claude goes on, and reads what comes.
+            played.act(&sends("s"));
+            continue;
+        }
+        is_refused(&mut played);
+        let events = played.json(ends_edited(true));
+        assert_eq!(events.last().unwrap()["heldSteers"], json!([]));
+        played.more(&[json!({ "do": "turn", "uuid": "u2" }), asking(&["u2"])]);
+        played.act(&sends("s"));
     }
 }
 
@@ -8480,17 +8524,21 @@ async fn the_stand_in_asks_and_each_answer_is_carried_out() {
     let taken_back = vec![half, "withheld", "request", "gone", "withheld", refused];
     let mut then_next = taken_back.clone();
     then_next.extend(["claude's own", "its answer", "Done None"]);
+    let refused_words = "Claude's safety check flagged the last message, so this wasn't sent.";
     for (text, reply, expected) in [
         ("asks first", Some(picks(&[SWITCH])), &switched),
         ("asks first", Some(picks(&[EDIT])), &edited),
         ("asks first behind a tool", Some(picks(&[EDIT])), &edited),
         ("asks first", Some(Reply::Skip), &said_no),
         ("asks and gives up", None, &taken_back),
-        ("asks first", None, &then_next),
+        ("asks late", None, &then_next),
     ] {
         let mut fake = Fake::open("cli", Permission::AskAll, None).await;
         fake.turn(text, None).await.unwrap();
-        let is_steered = text == "asks first" && reply.is_none();
+        let is_steered = text == "asks late";
+        if is_steered {
+            fake.claude.steer("s", "Hello", &[]).await.unwrap();
+        }
         let mut told: Vec<String> = Vec::new();
         let mut ends = 0;
         while ends < if is_steered { 2 } else { 1 } {
@@ -8518,9 +8566,9 @@ async fn the_stand_in_asks_and_each_answer_is_carried_out() {
             told.push(line);
             if let DriverEvent::Request { request } = &event {
                 if let Some(reply) = &reply {
+                    let steered = fake.claude.steer("s", "Hello", &[]).await;
+                    assert_eq!(steered.unwrap_err().to_string(), refused_words);
                     fake.claude.reply(request, reply).await.unwrap();
-                } else if is_steered {
-                    fake.claude.steer("s", "Hello", &[]).await.unwrap();
                 }
             }
         }
@@ -8654,6 +8702,40 @@ async fn a_switch_during_a_change_counts_only_behind_its_model() {
         // Picked again, it goes out.
         assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
         fake.settings = next;
+        assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
+    }
+}
+
+/// Between the two a question could be read that the message then ends.
+#[tokio::test]
+async fn a_message_is_queued_under_the_lock_of_its_check() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.turn("wait", None).await.unwrap();
+    super::process::QUEUED_UNDER_LOCK.set(None);
+    // Every task runs on this thread, and none while the sender does: only it can hold the lock.
+    fake.claude.steer("s", "Hello", &[]).await.unwrap();
+    assert_eq!(super::process::QUEUED_UNDER_LOCK.get(), Some(true));
+    fake.claude.close().await;
+}
+
+/// The switch came after the change was made ready, so that one names the model from before it.
+#[tokio::test]
+async fn a_change_that_may_set_no_model_leaves_the_one_claude_went_to() {
+    for (may_set_model, model, heard) in [
+        (false, UNLISTED, &["low"][..]),
+        (true, "fable", &["fable", "low"]),
+    ] {
+        let freely = Permission::EditFreely;
+        let mut fake = Fake::with_model("switches", "fable", freely, "2.1.354").await;
+        fake.goes_to(UNLISTED, UNLISTED).await;
+        let next = fake.at_low("fable");
+        let live = fake.live();
+        let applied = live.configure(&next, may_set_model, NO_ANSWER).await;
+        assert_eq!(applied.unwrap(), Applied::Now);
+        assert_eq!(fake.claude.model().as_deref(), Some(model));
+        let has = fake.at_low(model);
+        assert!(fake.live().settings == has);
+        fake.settings = has;
         assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
     }
 }
@@ -9570,7 +9652,7 @@ async fn an_exit_is_told_once_after_everything_else() {
     );
     let mut next = fake.settings.clone();
     next.model = "small".into();
-    let error = fake.claude.configure(&next).await.unwrap_err();
+    let error = fake.claude.configure(&next, true).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't switch the model: Claude Code didn't answer."
@@ -9690,9 +9772,12 @@ async fn live_smoke() {
 
     let mut next = settings.clone();
     next.permission = Permission::EditFreely;
-    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Now);
+    assert_eq!(claude.configure(&next, true).await.unwrap(), Applied::Now);
     next.permission = Permission::Full;
-    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Reopen);
+    assert_eq!(
+        claude.configure(&next, true).await.unwrap(),
+        Applied::Reopen
+    );
 
     let fork = claude.fork(Some(&first)).await.unwrap().expect("a fork");
     assert_ne!(fork, native_id);

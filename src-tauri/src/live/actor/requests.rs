@@ -1,7 +1,7 @@
 //! Requests as the page and the driver know them, and what became of them in words.
 
 use super::*;
-use crate::live::contract::EDIT_MESSAGE;
+use crate::live::contract::{picked, EDIT_MESSAGE};
 
 pub(super) fn closed(request_id: &str, by: ClosedBy, reply: Option<Reply>) -> SessionEvent {
     SessionEvent::RequestClosed {
@@ -72,13 +72,20 @@ pub(super) fn flagged_in(request: &Request) -> Option<&Flagged> {
     }
 }
 
-/// Whether the user takes that back. An option of any other question can read the same.
+/// Whether the user takes that back. An option of any other question can read the same, and an
+/// answer that the driver refuses must not count.
 pub(super) fn takes_back(request: &Request, reply: &Reply) -> bool {
-    let Reply::Answer { answers } = reply else {
+    let (Request::Question(question), Reply::Answer { answers }) = (request, reply) else {
         return false;
     };
-    let mut labels = answers.iter().flat_map(|answer| &answer.labels);
-    flagged_in(request).is_some() && labels.any(|label| label == EDIT_MESSAGE)
+    let is_meant = |id: &str| answers.iter().all(|answer| answer.question_id == id);
+    let mut asked = question
+        .questions
+        .iter()
+        .filter(|asked| is_meant(&asked.id));
+    question.flagged.is_some()
+        && picked(answers) == Some(EDIT_MESSAGE)
+        && asked.any(|asked| asked.options.iter().any(|one| one.label == EDIT_MESSAGE))
 }
 
 /// The question on one line, then what the user chose: it has to make sense far from the

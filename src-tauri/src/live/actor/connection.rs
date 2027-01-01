@@ -30,6 +30,7 @@ pub(super) async fn close(connection: Connection) {
 pub(super) async fn ask(
     mut connection: Connection,
     ask: Ask,
+    may_set_model: bool,
     cancelled: oneshot::Receiver<()>,
 ) -> Finished {
     let result = {
@@ -39,11 +40,13 @@ pub(super) async fn ask(
                     connection.start_turn(TurnInput::clone(input)).await?;
                 }
                 Ask::Configure { settings, .. } => {
-                    return connection.configure(settings).await.map(Said::Applied)
+                    let applied = connection.configure(settings, may_set_model).await;
+                    return applied.map(Said::Applied);
                 }
                 Ask::Adjust { settings, .. } => {
                     if let Some(settings) = settings {
-                        return connection.configure(settings).await.map(Said::Applied);
+                        let applied = connection.configure(settings, may_set_model).await;
+                        return applied.map(Said::Applied);
                     }
                 }
                 Ask::Steer {
@@ -176,7 +179,7 @@ impl<H: Host> Actor<H> {
                 tells,
                 waiting,
                 model,
-                future: Box::pin(ask(connection, next, cancelled)),
+                future: Box::pin(ask(connection, next, self.may_set_model, cancelled)),
             });
             return Ok(());
         }

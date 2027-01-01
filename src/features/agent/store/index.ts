@@ -760,17 +760,31 @@ function steerMoved(id: string, turnId: string, item: Steer) {
     returnSteer(id, turn, item);
 }
 
+/** Whether the queue holds what became of this steer. A message the user rewrote there keeps the
+ *  id. That one still stands for a steer nobody read, but not for the words an agent had read and
+ *  the user took back. */
+export const isInQueue = (
+  queue: Snapshot["queue"],
+  turnId: string,
+  { id, state, prompt }: Steer,
+): boolean =>
+  queue.some(
+    (one) =>
+      `${turnId}/${one.id}` === id &&
+      (state !== "takenBack" ||
+        isSamePrompt(asTyped(one.prompt), asTyped(prompt))),
+  );
+
 /** Puts a steer of `turn` above the box, unless it is there, waits in the queue, or its own
- *  send gives it back. */
+ *  send gives it back. Put off for that send, it goes there whatever the box holds: the words in
+ *  the box can be that send's own, which leave it once it has worked. */
 function returnSteer(id: string, turn: Turn, item: Steer) {
   const { open, drafts } = get();
   if (drafts[id]?.unsent?.some(({ steer }) => steer?.id === item.id)) return;
-  if (open[id].queue.some((one) => `${turn.id}/${one.id}` === item.id)) return;
-  const giveBack = () => {
-    if (item.state === "returned" || !isInBox(id, item.prompt))
-      returnMessage(id, turn, item);
-  };
-  if (!isAnsweredFor(id, item, giveBack)) giveBack();
+  if (isInQueue(open[id].queue, turn.id, item)) return;
+  const giveBack = () => returnMessage(id, turn, item);
+  if (isAnsweredFor(id, item, giveBack)) return;
+  if (item.state === "returned" || !isInBox(id, item.prompt)) giveBack();
 }
 
 /** The one place that fills a box without a press on it: the user chose to edit a flagged
@@ -783,6 +797,8 @@ function turnEnded(
   event: Extract<PageEvent, { kind: "turnEnded" }>,
   before: Snapshot | undefined,
 ) {
+  // Nothing comes back from a turn without one of these, and a session can hold many items.
+  if (event.withheld !== "flagged" && !event.takenBack) return;
   const isIt = (one: Turn) => one.id === event.turnId;
   const session = get().open[id];
   if (!session || session.heldElsewhere) return;

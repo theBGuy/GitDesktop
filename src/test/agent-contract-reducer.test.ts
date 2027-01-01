@@ -142,6 +142,13 @@ describe("applyEvent", () => {
   });
 
   describe("the turn whose flagged message the user takes back", () => {
+    const offering = (...labels: string[]): Question["questions"][0] => ({
+      id: "0",
+      text: "What now?",
+      multi: false,
+      allowText: false,
+      options: labels.map((label) => ({ label, recommended: false })),
+    });
     const ask = (id: string, change: Partial<Question> = {}): PageEvent => ({
       kind: "requestOpened",
       request: {
@@ -150,7 +157,7 @@ describe("applyEvent", () => {
         turnId: "t2",
         at: 1,
         blocking: true,
-        questions: [],
+        questions: [offering("Switch to Opus 5.5", EDIT_MESSAGE)],
         flagged: { own: true, steers: [] },
         ...change,
       },
@@ -160,6 +167,16 @@ describe("applyEvent", () => {
       answers: [{ questionId: "0", labels: [label] }],
     });
     const EDIT = picked(EDIT_MESSAGE);
+    const replied = (
+      ...answers: [labels: string[], text?: string][]
+    ): Reply => ({
+      type: "answer",
+      answers: answers.map(([labels, text]) => ({
+        questionId: "0",
+        labels,
+        text,
+      })),
+    });
     const closed = (requestId: string, reply?: Reply): PageEvent => ({
       kind: "requestClosed",
       requestId,
@@ -180,6 +197,45 @@ describe("applyEvent", () => {
         "isn't after a switch",
         undefined,
         [ask("q"), closed("q", picked("Switch to Opus 5.5"))],
+      ],
+      [
+        "isn't after both answers at once",
+        undefined,
+        [
+          ask("q"),
+          closed("q", replied([["Switch to Opus 5.5", EDIT_MESSAGE]])),
+        ],
+      ],
+      [
+        "isn't after Edit beside another answer",
+        undefined,
+        [
+          ask("q"),
+          closed("q", replied([[EDIT_MESSAGE]], [["Switch to Opus 5.5"]])),
+        ],
+      ],
+      [
+        "isn't after Edit with words of its own",
+        undefined,
+        [ask("q"), closed("q", replied([[EDIT_MESSAGE], "Hello"]))],
+      ],
+      [
+        "isn't after Edit for another question",
+        undefined,
+        [
+          ask("q", {
+            questions: [{ ...offering(EDIT_MESSAGE), id: "1" }],
+          }),
+          closed("q", EDIT),
+        ],
+      ],
+      [
+        "isn't after Edit where it wasn't offered",
+        undefined,
+        [
+          ask("q", { questions: [offering("Switch to Opus 5.5")] }),
+          closed("q", EDIT),
+        ],
       ],
       [
         "isn't after a skip",

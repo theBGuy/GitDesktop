@@ -9,7 +9,7 @@ import { editInBox } from "@/features/agent/composer/pending";
 import type { Access, Item, Prompt } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import { isSamePrompt } from "@/features/agent/store/drafts";
-import { rowOfReturned } from "@/features/agent/store/index";
+import { isInQueue, rowOfReturned } from "@/features/agent/store/index";
 import { openAsked } from "@/features/agent/store/side";
 import { askedSaid, askedState } from "@/features/agent/words/asked";
 import {
@@ -152,7 +152,7 @@ export function PutInBox({
     return (
       record.kept ||
       heldElsewhere ||
-      queue.some((one) => `${turnId}/${one.id}` === item?.id) ||
+      (item !== undefined && isInQueue(queue, turnId, item)) ||
       // The queue sent it since, or the user.
       turns
         .slice(at + 1)

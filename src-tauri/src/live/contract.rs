@@ -1273,6 +1273,17 @@ pub struct Answer {
     pub text: Option<String>,
 }
 
+/// The one label picked for a question that has one part and takes no text, as the question about a
+/// flagged message does. KEEP IN SYNC with `takesBack` in the page's reducer.
+pub fn picked(answers: &[Answer]) -> Option<&str> {
+    let [answer] = answers else { return None };
+    let typed = answer.text.as_deref().unwrap_or_default();
+    match answer.labels.as_slice() {
+        [label] if typed.trim().is_empty() => Some(label),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",

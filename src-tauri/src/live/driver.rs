@@ -331,8 +331,22 @@ impl Connection {
         each_driver!(self, driver => driver.reply(request, reply).await)
     }
 
-    pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
-        each_driver!(self, driver => driver.configure(next).await)
+    /// Without `may_set_model` a driver whose agent can go to another model by itself keeps that
+    /// one, whatever `next` names.
+    pub async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+    ) -> AppResult<Applied> {
+        match self {
+            Self::OneShot(driver) => driver.configure(next).await,
+            Self::Codex(driver) => driver.configure(next).await,
+            Self::Claude(driver) => driver.configure(next, may_set_model).await,
+            Self::Opencode(driver) => driver.configure(next).await,
+            Self::Acp(driver) => driver.configure(next).await,
+            #[cfg(test)]
+            Self::Fake(driver) => driver.configure(next).await,
+        }
     }
 
     /// Whether its process may run at another permission than the one it was last known to have.
@@ -420,7 +434,7 @@ mod tests {
             sendable(connection.interrupt());
             sendable(connection.stop_item(""));
             sendable(connection.reply(request, reply));
-            sendable(connection.configure(&settings()));
+            sendable(connection.configure(&settings(), true));
             sendable(connection.fork(None));
             sendable(connection.rewind(None));
         }
