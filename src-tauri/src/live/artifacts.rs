@@ -627,6 +627,7 @@ impl<'a> Answer<'a> {
 
     /// Whether the first block reads as code, though it was taken for a wrapper: it ends at the next
     /// fence and doesn't say Markdown, and no block holds a section, which would stand outside then.
+    /// In a block with a language such a line is a comment.
     fn begins_with_code(&self) -> bool {
         let ends_next = self
             .blocks
@@ -634,7 +635,8 @@ impl<'a> Answer<'a> {
             .is_some_and(|block| block.close == Some(1));
         let holds_section = |block: &Block| {
             let own = self.below(block.open);
-            lines_of(own).any(|line| is_lower_heading(&own[line]))
+            self.fences[block.open].may_wrap()
+                && lines_of(own).any(|line| is_lower_heading(&own[line]))
         };
         ends_next && !self.fences[0].is_markdown && !self.blocks.iter().any(holds_section)
     }
@@ -2393,6 +2395,18 @@ mod tests {
                 "a",
                 "",
                 "```\na\n```\nb\n```sh\n## c\n```\nd\n```\ne\n```",
+            ),
+            (
+                "~~~\n# a\nb\n~~~\n# r\n```sh\n## c\n```\nd\n~~~\ne\n~~~",
+                "r",
+                "~~~\n# a\nb\n~~~",
+                "# r\n```sh\n## c\n```\nd\n~~~\ne\n~~~",
+            ),
+            (
+                "```\n# a\n```\n# r\n## b\n```sh\n## c\n```\n```\nd\n```",
+                "r",
+                "```\n# a\n```",
+                "# r\n## b\n```sh\n## c\n```\n```\nd\n```",
             ),
             // A wrapper by its name, a section in it, a block with a language, or the empty lines.
             (
