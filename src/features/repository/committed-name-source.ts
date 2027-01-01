@@ -202,6 +202,14 @@ export function useCommittedNameSource(
   // must not read as "still loading" forever.
   const comparing =
     compared !== null && namedRev !== null && compared.rev !== namedRev;
+  // Where origin has no default branch, only the local list can name the base, so
+  // none found there counts only once that list answered.
+  const localDecides =
+    byDefault &&
+    Boolean(defaultName) &&
+    remoteBranchesSettled &&
+    !remoteBranches.isError &&
+    compared === null;
   // Never let the affordance claim there's no committed work on evidence it
   // doesn't have: while any input is in flight say so, and say so distinctly
   // when the lookup failed outright.
@@ -211,9 +219,11 @@ export function useCommittedNameSource(
       : (byDefault &&
             (!defaultBranchSettled ||
               (Boolean(defaultName) && !remoteBranchesSettled))) ||
+          (localDecides && branches.isPending) ||
           (comparing && ahead.isPending)
         ? "pending"
         : (byDefault && (defaultBranch.isError || remoteBranches.isError)) ||
+            (localDecides && branches.isError) ||
             (comparing && ahead.isError)
           ? "error"
           : "ready";

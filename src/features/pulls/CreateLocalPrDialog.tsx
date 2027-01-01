@@ -52,7 +52,7 @@ import {
 } from "@/lib/review-notes/queries";
 import { useAiEnabled } from "@/lib/settings/queries";
 import { originNoteFor } from "@/lib/stores/notifications";
-import { useUiStore } from "@/lib/stores/ui";
+import { type LocalPrSeed, useUiStore } from "@/lib/stores/ui";
 import {
   toastComposedError,
   toastError,
@@ -66,6 +66,12 @@ import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
+import {
+  type CreateMount,
+  isAskedNow,
+  useCreateMounts,
+  useLeaveWhenSpent,
+} from "./create-mounts";
 import { LinkedIssuesField } from "./LinkedIssuesField";
 import {
   BRANCH_PLACEHOLDER,
@@ -94,9 +100,10 @@ import {
   useLinkedIssueChips,
 } from "./useLinkedIssueChips";
 
-// Rendered exactly ONCE, hoisted in RepositoryView — never render it inside a tab
-// panel. Its success handler's `setRepoTab("pulls")` conceals a panel host with the
-// tab it left, so the close and unmount would wait until that tab is next shown.
+// Rendered by LocalPrCreateHost alone, hoisted in RepositoryView — never render it
+// inside a tab panel. Its success handler's `setRepoTab("pulls")` conceals a panel
+// host with the tab it left, so the close and unmount would wait until that tab is
+// next shown.
 export function CreateLocalPrDialog({
   repoPath,
   defaultBase,
@@ -105,17 +112,24 @@ export function CreateLocalPrDialog({
   stays,
   open,
   onOpenChange,
+  replaced = false,
+  mount,
 }: {
   repoPath: string;
   defaultBase?: string;
   defaultHead?: string;
   /** What a fresh draft's Title and Description start with. */
   seedText?: { title?: string; body?: string };
-  /** A create leaves the tab and the selection where they are. Belongs to an
-   *  opening that names a head or a base; any other keeps the draft's own. */
+  /** One branch's own dialog, for good: a create leaves the tab and the selection
+   *  where they are, and an opening never replaces a draft that waits. */
   stays?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Another dialog of the host took this one's place: a close that the user
+   *  didn't ask for, so the typed text waits for the next open. */
+  replaced?: boolean;
+  /** Given to a branch's own dialog, which goes once it holds nothing. */
+  mount?: CreateMount;
 }) {
   const status = useRepoStatus(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
@@ -124,16 +138,18 @@ export function CreateLocalPrDialog({
   const aiEnabled = useAiEnabled();
   // Closing mid-generation never cancels the run (a confirmed discard does):
   // it finishes into the retained form state, and this surfaces the result
-  // while the dialog is away. The host's onOpenChange only ever CLOSES, so the
-  // reopen goes through the store action — seedless, since the skip-seed latch
-  // keeps the retained draft.
+  // while the dialog is away. The shared dialog reopens seedless, since the
+  // skip-seed latch keeps the retained draft; a branch's own asks for itself.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
     close: () => onOpenChange(false),
     readyTitle: "PR description ready",
     readyDescription: "It's waiting in the dialog.",
-    reopen: () => useUiStore.getState().openLocalPrCreate(),
+    reopen: () => {
+      if (stays) onOpenChange(true);
+      else useUiStore.getState().openLocalPrCreate();
+    },
   });
   // Linked issues: real repo issues to reference. A local PR's `Closes #N` lines
   // survive promotion verbatim into the real forge PR, so these become real
@@ -182,7 +198,15 @@ export function CreateLocalPrDialog({
   // Set when this dialog's own draft failed to create while it was closed, so the
   // next open shows it again (unless a confirmed discard came first); that open
   // consumes it.
-  const failedWhileClosedRef = useRef(false);
+  const keepNextRef = useRef(false);
+  // The same for typed text that was taken off the screen by another dialog of the
+  // host or, in a branch's own dialog, by a switch of repository, which nobody asked
+  // to lose: the pairs it is kept for where an open names one, what its own opening
+  // asked for and what its pickers held.
+  const takenRef = useRef<{ head?: string; base?: string }[] | null>(null);
+  // A generation was running as the dialog closed. It latches whenever it ends,
+  // so this stands for the latch, which only a seed may spend.
+  const ranAtCloseRef = useRef(false);
   // Set by a confirmed discard, spent by the next seed: that seed resets the
   // form whatever keep arm is armed by then.
   const discardedRef = useRef(false);
@@ -200,10 +224,6 @@ export function CreateLocalPrDialog({
   const [failedClosed, setFailedClosed] = useState(false);
   const [holdsSent, setHoldsSent] = useState(false);
   const [wasOpen, setWasOpen] = useState(open);
-  // The head the form's draft was seeded for, whatever the user picked since.
-  const seededHeadRef = useRef<string | null>(null);
-  // Whether the draft's create stays put, as its latest naming opening said.
-  const [draftStays, setDraftStays] = useState(false);
 
   const currentName = status.data?.branch?.name ?? null;
   // Retained on `open`, not on the values: an unseeded next open must resync to
@@ -211,6 +231,9 @@ export function CreateLocalPrDialog({
   // open's archived branch listed and selectable in both pickers.
   const shownDefaultHead = useRetained(defaultHead, open);
   const shownDefaultBase = useRetained(defaultBase, open);
+  // A switch of repository closes the dialog, whose draft can wait: the fade mustn't
+  // put the other repository's reviewer note into it.
+  const openedIn = useRetained(repoPath, open);
 
   const form = useAppForm({
     defaultValues: { head: "", base: "", title: "", body: "", notes: "" },
@@ -301,9 +324,7 @@ export function CreateLocalPrDialog({
           description: originNote,
         });
         if (stillHere) {
-          // `draftStays` as the submit's render had it: a later opening doesn't
-          // move this create's landing.
-          if (!draftStays) {
+          if (!stays) {
             setRepoTab("pulls");
             selectPrWithAlign({ kind: "local", id: pr.id });
           }
@@ -337,7 +358,7 @@ export function CreateLocalPrDialog({
           draftRepoRef.current === repoPath &&
           createHold.holds(run.gen)
         ) {
-          failedWhileClosedRef.current = true;
+          keepNextRef.current = true;
           setFailedClosed(true);
         }
         // Read at the failure, not before it: a create that fails after a repo
@@ -362,16 +383,16 @@ export function CreateLocalPrDialog({
 
   // Decided in the open's first render, from the inputs the seed reads, so the
   // reopen that keeps the sent draft lists its pair from its first frame and no
-  // other open lists it at all: its repo, no head or base requested, and its
-  // create still running or failed while closed. A close drops it.
+  // other open lists it at all: its repo, no head or base requested (a branch's
+  // own dialog always names its own), and its create still running or failed while
+  // closed. A close drops it.
   if (open !== wasOpen) {
     setWasOpen(open);
     setHoldsSent(
       open &&
         sentPair !== null &&
         sentPair.repo === repoPath &&
-        defaultHead === undefined &&
-        defaultBase === undefined &&
+        (stays || (defaultHead === undefined && defaultBase === undefined)) &&
         (createHold.running || failedClosed),
     );
     if (open) setFailedClosed(false);
@@ -395,34 +416,30 @@ export function CreateLocalPrDialog({
   const seedOnOpen = useEffectEvent(() => {
     // A create still running in this repo keeps its draft with Create held
     // until the PR exists, and one that failed while closed keeps it to retry;
-    // a request naming a head or base still replaces it, and another repo resets.
+    // a request naming a head or base still replaces it, except in a branch's own
+    // dialog, and another repo resets. Text that was taken off the screen stays
+    // for a request of its own pair too.
     const sameRepoInFlight =
       createHold.isRunning() &&
       draftRepoRef.current === repoPath &&
       createdGenRef.current !== createHold.draft();
-    const keptFailure =
-      failedWhileClosedRef.current && draftRepoRef.current === repoPath;
-    failedWhileClosedRef.current = false;
+    const keepNext = keepNextRef.current && draftRepoRef.current === repoPath;
+    keepNextRef.current = false;
+    const taken = draftRepoRef.current === repoPath ? takenRef.current : null;
+    takenRef.current = null;
     const discarded = discardedRef.current;
     discardedRef.current = false;
     draftRepoRef.current = repoPath;
-    const isNewRequest = defaultHead !== undefined || defaultBase !== undefined;
-    if (isNewRequest) setDraftStays(stays === true);
-    // An opening that stays shows its own branch's draft or a fresh one, never
-    // a draft seeded for another head.
-    const otherHead =
-      stays === true &&
-      defaultHead !== undefined &&
-      seededHeadRef.current !== null &&
-      seededHeadRef.current !== defaultHead;
+    const isNewRequest =
+      !stays && (defaultHead !== undefined || defaultBase !== undefined);
     // A generation still streaming — or one that settled while the dialog was
     // closed — leaves the whole draft in form state, which this reset would blank
     // on reopen. After a discard a latch armed since goes with the draft.
     if (discarded) surface.consumeSkipSeed();
-    else if (otherHead) surface.discard();
     else if (
       surface.shouldSkipSeed(generating) ||
-      ((sameRepoInFlight || keptFailure) && !isNewRequest)
+      ((sameRepoInFlight || keepNext || taken !== null) && !isNewRequest) ||
+      taken?.some((t) => t.head === defaultHead && t.base === defaultBase)
     )
       return;
     createHold.nextDraft();
@@ -439,8 +456,6 @@ export function CreateLocalPrDialog({
       defaultBranch: defaultBranch.data,
       parentTarget: false,
     });
-    seededHeadRef.current = seeded.head;
-    setDraftStays(stays === true);
     const text = { title: seedText?.title ?? "", body: seedText?.body ?? "" };
     form.reset(
       {
@@ -645,14 +660,14 @@ export function CreateLocalPrDialog({
 
   const expand = useExpandableEditor(open);
   const popupRef = useRef<HTMLDivElement>(null);
-  const finalFocus = useCreatePrReturn(popupRef, open, draftStays);
+  const finalFocus = useCreatePrReturn(popupRef, open, stays === true);
   // Owned notes that differ from the head's cached deposit, emptied ones
   // included: the deposit is what a reopen on that head seeds again, and the
   // field's Clear empties it too.
   const notesTyped = (notes: string, notesHead: string) => {
     const deposit = notesHead
       ? queryClient.getQueryData(
-          reviewNoteOptions(repoPath, notesHead).queryKey,
+          reviewNoteOptions(openedIn, notesHead).queryKey,
         )
       : undefined;
     return notes.trim() !== (deposit?.body ?? "").trim();
@@ -660,16 +675,17 @@ export function CreateLocalPrDialog({
   // Only this mount's own create skips the prompt: its title, body and
   // reviewer notes are read-only while it runs, and the next open keeps its
   // draft until the PR exists.
+  const isDirty = () => {
+    if (createHold.isRunning()) return false;
+    const v = form.state.values;
+    return (
+      baseline.changed({ title: v.title, body: v.body }) ||
+      (notesOwnedRef.current && notesTyped(v.notes, v.head))
+    );
+  };
   const guard = useDiscardGuard({
     open,
-    isDirty: () => {
-      if (createHold.isRunning()) return false;
-      const v = form.state.values;
-      return (
-        baseline.changed({ title: v.title, body: v.body }) ||
-        (notesOwnedRef.current && notesTyped(v.notes, v.head))
-      );
-    },
+    isDirty,
     prompt: { kind: "draft" },
     onOpenChange,
     onDiscard: () => {
@@ -678,8 +694,41 @@ export function CreateLocalPrDialog({
       surface.discard();
     },
   });
+  // Both marks of a close, on its edge only.
+  const wasShownRef = useRef(open);
+  const markClose = useEffectEvent(() => {
+    if (discardedRef.current) return;
+    const wasLeft = mount !== undefined && openedIn !== repoPath;
+    if ((replaced || wasLeft) && isDirty())
+      takenRef.current = [
+        { head: shownDefaultHead, base: shownDefaultBase },
+        form.state.values,
+      ];
+    ranAtCloseRef.current = generating && draftRepoRef.current === repoPath;
+  });
+  useLayoutEffect(() => {
+    const closed = wasShownRef.current && !open;
+    wasShownRef.current = open;
+    if (open) ranAtCloseRef.current = false;
+    else if (closed) markClose();
+  }, [open]);
+  const onCloseComplete = useLeaveWhenSpent({
+    mount,
+    open,
+    popupRef,
+    isSending: isSubmitting,
+    isSpent: () =>
+      !createHold.isRunning() &&
+      !ranAtCloseRef.current &&
+      !keepNextRef.current &&
+      takenRef.current === null,
+  });
   return (
-    <Dialog open={open} onOpenChange={guard.onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={guard.onOpenChange}
+      onOpenChangeComplete={onCloseComplete}
+    >
       <DialogContent
         ref={popupRef}
         finalFocus={finalFocus}
@@ -903,7 +952,7 @@ export function CreateLocalPrDialog({
               <form.AppField name="notes">
                 {(field) => (
                   <ReviewerNotesField
-                    repoPath={repoPath}
+                    repoPath={openedIn}
                     head={head || null}
                     field={field}
                     ownedRef={notesOwnedRef}
@@ -950,5 +999,58 @@ export function CreateLocalPrDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** The create dialogs that `localPrCreate` opens, mounted once in RepositoryView
+ *  outside the tab panels: one for each branch a session asked for (`stays`), and
+ *  one that every other opener shares. */
+export function LocalPrCreateHost({ repoPath }: { repoPath: string }) {
+  const asked = useUiStore((s) => s.localPrCreate);
+  const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
+  const closeLocalPrCreate = useUiStore((s) => s.closeLocalPrCreate);
+  const own = asked?.stays ? asked : null;
+  const shared = asked?.stays ? null : asked;
+  const mounts = useCreateMounts(
+    repoPath,
+    own,
+    (seed: LocalPrSeed) => seed.defaultHead ?? "",
+    shared !== null,
+  );
+  return (
+    <>
+      <CreateLocalPrDialog
+        repoPath={repoPath}
+        defaultHead={shared?.defaultHead}
+        defaultBase={shared?.defaultBase}
+        seedText={shared ?? undefined}
+        open={shared !== null}
+        onOpenChange={(open) => {
+          if (!open && !useUiStore.getState().localPrCreate?.stays)
+            closeLocalPrCreate();
+        }}
+        replaced={own !== null}
+      />
+      {mounts.map(({ key, isOpen, last, seed, replaced, mount }) => (
+        <CreateLocalPrDialog
+          key={key}
+          repoPath={repoPath}
+          defaultHead={seed?.defaultHead}
+          defaultBase={seed?.defaultBase}
+          seedText={seed}
+          stays
+          open={isOpen}
+          onOpenChange={(open) => {
+            const { localPrCreate: now, repoPath: live } =
+              useUiStore.getState();
+            if (open) openLocalPrCreate(last);
+            else if (now?.stays && isAskedNow(key, now.defaultHead ?? "", live))
+              closeLocalPrCreate();
+          }}
+          replaced={replaced}
+          mount={mount}
+        />
+      ))}
+    </>
   );
 }

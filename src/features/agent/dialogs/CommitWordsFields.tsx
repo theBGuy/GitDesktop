@@ -17,6 +17,7 @@ import {
   GENERATE_WORDS,
   ONE_COMMIT,
   SET_UP_AI_WORDS,
+  STAGED_TOO,
   TITLE_REQUIRED,
 } from "@/features/agent/words/branch";
 import {
@@ -34,6 +35,7 @@ export function CommitWordsFields({
   part,
   form,
   onChange,
+  takesStaged,
   wasPressed,
   readOnly,
   children,
@@ -43,6 +45,8 @@ export function CommitWordsFields({
   part: CommitsPart;
   form: WordsForm;
   onChange: (change: Partial<WordsForm>) => void;
+  /** The one commit takes staged files along. */
+  takesStaged: boolean;
   /** The user tried to go on, so an untouched empty title is called missing too. */
   wasPressed: boolean;
   /** While the press runs, so that what shows is what was sent. */
@@ -58,6 +62,10 @@ export function CommitWordsFields({
   const { title, description } = shownWords(form, commits);
   const isMissing =
     title.trim() === "" && (form.title !== null || wasPressed) && !readOnly;
+  const notes = [
+    ...(isMissing ? [`${ids}-blank`] : []),
+    ...(takesStaged ? [`${ids}-staged`] : []),
+  ];
   return (
     <div
       className="flex min-w-0 flex-col gap-4"
@@ -94,7 +102,7 @@ export function CommitWordsFields({
               readOnly={readOnly}
               autoComplete="off"
               aria-invalid={isMissing || undefined}
-              aria-describedby={isMissing ? `${ids}-blank` : undefined}
+              aria-describedby={notes.join(" ") || undefined}
             />
             {isMissing && (
               <p id={`${ids}-blank`} className="text-destructive">
@@ -114,6 +122,14 @@ export function CommitWordsFields({
             />
           </div>
           <div className="-mt-2 empty:hidden">{children}</div>
+          {takesStaged && (
+            <p
+              id={`${ids}-staged`}
+              className="text-pretty text-muted-foreground"
+            >
+              {STAGED_TOO}
+            </p>
+          )}
         </>
       )}
     </div>

@@ -110,6 +110,14 @@ export function joinOf(
     : words;
 }
 
+/** Whether the press makes a commit that takes staged files along. */
+export const takesStaged = (
+  form: WordsForm,
+  commits: SessionCommits | undefined,
+  summary: SessionSummary,
+): boolean =>
+  commits?.staged === true && joinOf(form, commits, summary) !== undefined;
+
 const differs = (typed: string | null, given: string) =>
   typed !== null && typed.trim() !== given.trim();
 

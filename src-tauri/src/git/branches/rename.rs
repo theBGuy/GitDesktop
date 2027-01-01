@@ -25,7 +25,8 @@ pub(super) fn refuse_session_rename(old_name: &str, new_name: &str) -> AppResult
 /// Whose branch a rename moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Of<'a> {
-    /// Never one of a session's: nobody but the session's own engine moves those.
+    /// Never one that has a name of ours, which only its session's engine moves. One of a session's
+    /// that the user named goes this way too.
     TheUser,
     /// The one of the session with this id.
     ASession(&'a str),
@@ -128,27 +129,47 @@ async fn rename(
         }
         Ok(out)
     };
-    let renamed = match of {
-        Of::TheUser => run_minting_write(state, repo, &args, &new_name, replaced, repair).await?,
-        Of::ASession(session) => {
-            let domain = state.working_tree_lock(repo).await;
-            let label = holder_label(subcommand_of(&args));
-            let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+    let (renamed, session) = {
+        let domain = state.working_tree_lock(repo).await;
+        let label = holder_label(subcommand_of(&args));
+        let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+        let _network = match of {
+            Of::TheUser => None,
             // A push of the old name that still runs would set its upstream under that name.
-            let network = state.network_lock(repo).await;
-            let _network = acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, label).await?;
+            Of::ASession(_) => {
+                let network = state.network_lock(repo).await;
+                Some(acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, label).await?)
+            }
+        };
+        let session = match of {
+            Of::TheUser => branch_session(repo, &old_name).await?,
+            Of::ASession(session) => Some(session.to_string()),
+        };
+        // A mark that somebody typed can name no session.
+        let session = session.filter(|id| crate::sessions::validate_id(id).is_ok());
+        if let Some(session) = &session {
             // Without one git refuses by itself.
             if let Some(tip) = exact_branch_tip(repo, &old_name).await? {
-                note_renaming(repo, session, &tip).await?;
+                note_renaming(repo, session, &old_name, &tip).await?;
             }
-            run_minting_write_held(repo, &args, &new_name, replaced, repair).await?
         }
+        let renamed = run_minting_write_held(repo, &args, &new_name, replaced, repair).await;
+        (renamed.and_then(full_failure_verdict), session)
     };
-    full_failure_verdict(renamed)?;
-    if let Of::ASession(session) = of {
-        // One that stays says nothing beside a branch that is there.
-        let _ = forget_renaming(repo, session, &new_name).await;
+    if let Some(session) = &session {
+        let has_old = || async { matches!(exact_branch_tip(repo, &old_name).await, Ok(Some(_))) };
+        let name = match (&renamed, of) {
+            (Ok(_), _) => Some(&new_name),
+            // The log tells what came of the other kind.
+            (Err(_), Of::TheUser) if has_old().await => Some(&old_name),
+            (Err(_), _) => None,
+        };
+        if let Some(name) = name {
+            // One that stays says nothing beside a branch that is there.
+            let _ = forget_renaming(repo, session, name).await;
+        }
     }
+    renamed?;
     #[cfg(test)]
     rename_phase(RenamePhase::BeforeMoves).await;
     // Carry the branch's reviewer note over to the new name, keyed by the same identity
@@ -193,7 +214,7 @@ async fn rename(
 /// directory's spelling, so a directory change keeps `-m` and git's refusal), where ref
 /// names can alias ([`refs_can_alias_strict`]; a failed probe keeps `-m`) and no exact ref
 /// [`exact_branch_tip`] has the new name: git reads the old loose ref under the new spelling
-/// and `-m` refuses it. [`run_minting_write`] re-reads the exact ref inside its hold and
+/// and `-m` refuses it. [`run_minting_write_held`] re-reads the exact ref inside its hold and
 /// falls back to `-m`, so a branch of the new spelling created since this read is refused.
 async fn rename_mode(repo_path: &str, old_name: &str, new_name: &str) -> AppResult<&'static str> {
     let (old_dir, new_dir) = (old_name.rsplit_once('/'), new_name.rsplit_once('/'));
@@ -470,6 +491,47 @@ mod tests {
         assert_eq!(head.trim(), NEW);
         let key = format!("branch.{NEW}.gitdesktopSession");
         assert_eq!(run(&repo, &["config", "--get", &key]).await.trim(), "s1");
+    }
+
+    /// One that no session has is renamed by the gits it always took, and one read of its mark.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn only_a_sessions_branch_is_noted_for_a_rename() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_base, base) = temp_base("rename-noted");
+        let repo = base.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "r.txt").await;
+        let state = AppState::default();
+        for (mark, notes) in [("", 0), ("not an id", 0), ("s1", 2)] {
+            run(&repo, &["branch", "noted-src"]).await;
+            if !mark.is_empty() {
+                let key = "branch.noted-src.gitdesktopSession";
+                run(&repo, &["config", key, mark]).await;
+            }
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = {
+                let seen = seen.clone();
+                Arc::new(move |args: &[&str]| seen.lock().unwrap().push(args.join(" ")))
+            };
+            let rename = git_rename_branch_core(
+                &state,
+                repo.clone(),
+                "noted-src".into(),
+                "noted-dst".into(),
+            );
+            crate::git::runner::GIT_SPAWN_LOG
+                .scope(log, rename)
+                .await
+                .unwrap();
+            let seen = seen.lock().unwrap();
+            let count = |word: &str| seen.iter().filter(|args| args.contains(word)).count();
+            assert_eq!(count("update-ref"), notes, "{mark}: {seen:?}");
+            assert_eq!(count("gitdesktop(archived"), 1, "{mark}: {seen:?}");
+            run(&repo, &["branch", "-D", "noted-dst"]).await;
+        }
     }
 
     /// The guard runs before git: a refused rename leaves the branch where it was.

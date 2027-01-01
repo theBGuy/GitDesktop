@@ -240,26 +240,6 @@ where
     run_minting_write_held(repo_path, args, name, None, repair).await
 }
 
-/// [`run_minting_write_held`] under the working-tree domain, taken ONCE and held through
-/// git.
-pub(super) async fn run_minting_write<F, Fut>(
-    state: &AppState,
-    repo_path: &str,
-    args: &[&str],
-    name: &str,
-    replaces: Option<&str>,
-    repair: F,
-) -> AppResult<GitOutput>
-where
-    F: FnOnce(GitOutput, ConfigWriteHeld) -> Fut,
-    Fut: std::future::Future<Output = AppResult<GitOutput>>,
-{
-    let domain = state.working_tree_lock(repo_path).await;
-    let label = holder_label(subcommand_of(args));
-    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
-    run_minting_write_held(repo_path, args, name, replaces, repair).await
-}
-
 /// A write that mints the branch `name` (`replaces` is the branch a rename moves off), for
 /// a caller that holds the checkout's working-tree domain: this takes only the config-write
 /// mutex, held through git, with [`refuse_new_name_twin`] inside it, so a twin another

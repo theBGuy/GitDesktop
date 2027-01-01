@@ -32,6 +32,7 @@ import {
   gitRemotes,
   readRepoInstructions,
 } from "@/lib/git/api";
+import { branchesOptions } from "@/lib/git/queries";
 import type { ForgeStatus } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import type { PrAudit } from "@/lib/pulls/audit";
@@ -42,9 +43,9 @@ import { useUiStore } from "@/lib/stores/ui";
 import { type Feed, feedingClient } from "./ai-feed-client";
 import {
   callsOf,
-  commitsAre,
   fake,
   freshFake,
+  commitsAre as harnessCommitsAre,
   settle,
 } from "./fixtures/agent/store-harness";
 import {
@@ -134,6 +135,9 @@ vi.mock("sonner", () => ({
 const WORDS = { title: "Retry uploads", description: "Three times." };
 const TIP = "c".repeat(40);
 const NAMED = "fix/upload";
+/** Of the branch with a name of the user's, unless `change` says otherwise. */
+const commitsAre = (change: Parameters<typeof harnessCommitsAre>[0]) =>
+  harnessCommitsAre(change && { branch: NAMED, ...change });
 const done = (branch: string, more: object = {}) => ({
   branch,
   head: TIP,
@@ -694,6 +698,7 @@ describe("a branch that has its name", () => {
 
   it("goes by the name that the engine found", async () => {
     branchesAre({ name: "moved", upstream: null, upstreamGone: false });
+    commitsAre({ branch: "moved" });
     const user = await draw(named());
     await pick(user, LOCAL);
     await waitFor(() => expect(namings()).toHaveLength(1));
@@ -702,6 +707,154 @@ describe("a branch that has its name", () => {
     expect(localSeed()?.defaultHead).toBe("moved");
     expect(toast.info).toHaveBeenCalledWith("A note.");
   });
+
+  it.each<[string, object | null]>([
+    ["the read of its commits finds", { branch: "moved" }],
+    ["the branch list has its mark on", null],
+    ["the list has its mark on, whatever the read says", {}],
+  ])(
+    "goes by the name that %s once it is kept, not by a new branch of the old one",
+    async (_, commits) => {
+      commitsAre(commits);
+      const user = await draw(named({ kept: true }));
+      branchesAre(
+        { name: NAMED, upstream: `origin/${NAMED}`, upstreamGone: false },
+        { name: "moved", upstream: null, upstreamGone: false, session: "a" },
+      );
+      await pick(user, GITHUB);
+      await opened(forgeSeed);
+      expect(forgeSeed()).toMatchObject({ head: "moved", creates: true });
+    },
+  );
+
+  it.each<[string, object | null, string, boolean]>([
+    ["the old one was set aside in its folder", {}, NAMED, false],
+    ["the engine finds another name", { branch: "moved" }, "moved", true],
+    ["the engine can't answer", null, NAMED, false],
+  ])(
+    "goes by the engine while the session is open, whatever has the mark: %s",
+    async (_, commits, head, creates) => {
+      const user = await draw(named());
+      await pick(user, GITHUB);
+      await waitFor(() => expect(namings()).toHaveLength(1));
+      commitsAre(commits);
+      branchesAre(
+        { name: NAMED, upstream: `origin/${NAMED}`, upstreamGone: false },
+        { name: "moved", upstream: null, upstreamGone: false, session: "a" },
+      );
+      await answer(0, "resolve", done(NAMED));
+      await opened(forgeSeed);
+      expect(forgeSeed()).toMatchObject({ head, creates });
+    },
+  );
+
+  it("reads the branch list once the engine has answered", async () => {
+    const user = await draw(named({ kept: true }));
+    await wait();
+    fake.answers = {};
+    const asks = callsOf("sessionCommits").length;
+    const reads = vi.mocked(gitBranches).mock.calls.length;
+    await pick(user, GITHUB);
+    await waitFor(() =>
+      expect(callsOf("sessionCommits")).toHaveLength(asks + 1),
+    );
+    await wait();
+    expect(gitBranches).toHaveBeenCalledTimes(reads);
+    commitsAre({});
+    await act(() =>
+      callsOf("sessionCommits")[asks].resolve(fake.answers.sessionCommits),
+    );
+    await opened(forgeSeed);
+    expect(gitBranches).toHaveBeenCalledTimes(reads + 1);
+  });
+
+  it("takes no branch list that was begun before the engine answered", async () => {
+    const old = { name: NAMED, upstream: null, upstreamGone: false };
+    branchesAre({ ...old, session: "a" });
+    const user = await draw(named({ kept: true }));
+    await wait();
+    fake.answers = {};
+    const asks = callsOf("sessionCommits").length;
+    await pick(user, GITHUB);
+    await waitFor(() =>
+      expect(callsOf("sessionCommits")).toHaveLength(asks + 1),
+    );
+    let land = () => undefined as undefined;
+    vi.mocked(gitBranches).mockReturnValueOnce(
+      new Promise((resolve) => {
+        land = () =>
+          void resolve([{ ...old, session: "a" }] as never) as undefined;
+      }),
+    );
+    void queryClient.invalidateQueries(branchesOptions(REPO));
+    branchesAre({ ...old, name: "moved", session: "a" });
+    commitsAre({ branch: "moved" });
+    await act(() =>
+      callsOf("sessionCommits")[asks].resolve(fake.answers.sessionCommits),
+    );
+    await act(async () => void land());
+    await opened(forgeSeed);
+    expect(forgeSeed()).toMatchObject({ head: "moved" });
+  });
+
+  const UNSURE =
+    "GitDesktop couldn't tell which branch is this session's, so no pull request was started.";
+  const bare = (name: string, mark: string | null = null) => ({
+    name,
+    upstream: null,
+    upstreamGone: false,
+    session: mark,
+  });
+  it.each<[string, boolean, object[]]>([
+    ["another session's by now, kept", true, [bare(NAMED, "b")]],
+    ["another session's by now, open", false, [bare(NAMED, "b")]],
+    [
+      "one of two, where nothing has its name",
+      false,
+      [bare("one", "a"), bare("two", "a")],
+    ],
+    [
+      "one of several, none of them on record",
+      true,
+      [bare("one", "a"), bare("two", "a"), bare(NAMED)],
+    ],
+  ])(
+    "opens nothing and says so on a branch that is %s",
+    async (_, kept, rows) => {
+      const user = await draw(named({ kept }));
+      branchesAre(...rows);
+      await pick(user, GITHUB);
+      if (!kept) {
+        await waitFor(() => expect(namings()).toHaveLength(1));
+        await answer(0, "resolve", done(NAMED));
+      }
+      await waitFor(() =>
+        expect(vi.mocked(toast.error).mock.calls).toEqual([[UNSURE]]),
+      );
+      expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+    },
+  );
+
+  it.each([
+    ["wide", false, GITHUB],
+    ["narrow", true, "Create GitHub pull request"],
+  ])(
+    "does nothing once the repository changed before its menu had closed: %s",
+    async (_, narrow, name) => {
+      await draw(named({ kept: true }), { narrow });
+      await act(async () => void dispatchAction("agent-create-pr"));
+      const item = await screen.findByRole("menuitem", { name });
+      await act(async () => {
+        item.click();
+        useUiStore.setState({ repoPath: OTHER_REPO });
+        await settle();
+      });
+      await wait();
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await wait();
+      expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+    },
+  );
 
   it("opens one dialog for two presses", async () => {
     const reads: ((rows: unknown) => void)[] = [];
@@ -775,10 +928,41 @@ describe("what the create dialog starts with", () => {
       }),
     );
     vi.mocked(gitBranches).mockRejectedValue(new Error("no list"));
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { remote: "origin", name: "develop" },
+    ] as never);
     await pick(user, GITHUB);
     await opened(forgeSeed);
     // The base comes from the list that was read before.
     expect(forgeSeed()).toMatchObject({ creates: true, base: "develop" });
+  });
+
+  const NO_LIST = new Error("no list");
+  const onRemote = (remote: string) => [
+    { remote: "origin", name: "main" },
+    { remote, name: "develop" },
+  ];
+  it.each<[string, object[] | Error, string, string | undefined]>([
+    [
+      "leaves out a base that origin doesn't have",
+      onRemote("fork"),
+      GITHUB,
+      undefined,
+    ],
+    ["proposes one that origin has", onRemote("origin"), GITHUB, "develop"],
+    ["proposes it while nobody knows", NO_LIST, GITHUB, "develop"],
+    ["proposes it for a local one", onRemote("fork"), LOCAL, "develop"],
+  ])("%s", async (_, list, way, base) => {
+    if (list instanceof Error)
+      vi.mocked(gitRemoteBranches).mockRejectedValue(list);
+    else vi.mocked(gitRemoteBranches).mockResolvedValue(list as never);
+    const workspace = { ...named().workspace, startedFrom: "develop" };
+    const user = await draw(named({ kept: true, workspace }));
+    await pick(user, way);
+    await opened(way === LOCAL ? localSeed : forgeSeed);
+    expect(way === LOCAL ? localSeed()?.defaultBase : forgeSeed()?.base).toBe(
+      base,
+    );
   });
 
   it("has no words where several commits are sent", async () => {
@@ -850,6 +1034,16 @@ describe("the dialog that names the branch", () => {
     else expect(await title()).toHaveValue("Retry uploads");
   });
 
+  it("says that staged files go into the one commit", async () => {
+    commitsAre({ count: 3, all: 3, words: null, staged: true });
+    const user = await openName(session());
+    const staged =
+      "Files that are staged in this session's folder go into this commit too.";
+    expect(await title()).toHaveAccessibleDescription(staged);
+    await user.click(screen.getByRole("radio", { name: "All 3 commits" }));
+    expect(dialog()).not.toHaveTextContent(staged);
+  });
+
   it("names it, closes, and only then opens the host's dialog, on the same page", async () => {
     const user = await draw(session());
     const opener = trigger();
@@ -867,6 +1061,7 @@ describe("the dialog that names the branch", () => {
     });
     // The list hears of it first, and the commits are counted anew under that name.
     branchesAre({ name: "fix/my-upload", upstream: null, upstreamGone: false });
+    commitsAre({ branch: "fix/my-upload", words: WORDS, only: WORDS });
     act(() =>
       upsert(
         session({ workspace: { ...worktree("a"), branch: "fix/my-upload" } }),
@@ -1066,6 +1261,64 @@ describe("the dialog that names the branch", () => {
     expect(button("Continue")).toHaveFocus();
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  const TAKEN_NAME = {
+    kind: "command",
+    message: "This session's branch already has a name, fix/upload.",
+  };
+  const IN_THE_WAY = {
+    kind: "agentSession",
+    code: "branchName",
+    message: "A branch named retry-failed-uploads already exists.",
+  };
+  it.each<[string, boolean, object, string]>([
+    ["before the answer", true, TAKEN_NAME, TAKEN_NAME.message],
+    ["after the answer", false, TAKEN_NAME, TAKEN_NAME.message],
+    ["before the answer, a refused name", true, IN_THE_WAY, IN_THE_WAY.message],
+    ["after the answer, a refused name", false, IN_THE_WAY, IN_THE_WAY.message],
+    ["before the answer, a hook's", true, HOOK, "hook: refused"],
+  ])(
+    "says why a press failed once it closes by itself: named %s",
+    async (_, isFirst, error, text) => {
+      const user = await openName();
+      await title();
+      await goOn(user);
+      if (isFirst) act(() => upsert(named()));
+      await answer(0, "reject", error);
+      if (!isFirst) {
+        await waitFor(() => expect(dialog()).toHaveTextContent(text));
+        expect(toast.error).not.toHaveBeenCalled();
+        act(() => upsert(named()));
+      }
+      await waitFor(() => expect(dialog()).toBeNull());
+      expect(toast.error).toHaveBeenCalledOnce();
+      expect(JSON.stringify(vi.mocked(toast.error).mock.calls[0])).toContain(
+        text,
+      );
+      expect(forgeSeed()).toBeNull();
+    },
+  );
+
+  it.each<[string, () => HTMLElement]>([
+    ["name", nameField],
+    ["title", () => screen.getByLabelText("Commit title")],
+    ["description", () => screen.getByLabelText("Description (optional)")],
+  ])(
+    "takes back what it said of a failed press once the user changes the %s",
+    async (_, field) => {
+      const user = await openName();
+      await title();
+      await goOn(user);
+      await answer(0, "reject", TAKEN_NAME);
+      await screen.findByRole("alert");
+      await user.type(field(), "x");
+      expect(screen.queryByRole("alert")).toBeNull();
+      // Nothing is left to say of it either.
+      act(() => upsert(named()));
+      await waitFor(() => expect(dialog()).toBeNull());
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
 
   it.each<[string, Partial<SessionSummary>, string]>([
     ["works", { phase: "running" }, "The agent is still working."],
@@ -1324,9 +1577,26 @@ describe("a branch renamed here alone", () => {
     ]);
   });
 
+  it.each<[PrAudit["state"], PrAudit["state"], string]>([
+    ["merged", "open", "#128 open"],
+    ["closed", "merged", "#128 merged"],
+    ["open", "draft", "#200 open"],
+    ["merged", "closed", "#200 merged"],
+  ])(
+    "goes by the better one: its own %s, the old name's %s",
+    async (mine, old, text) => {
+      branchesAre(tracks());
+      audits.set(OLD, pull(128, old));
+      audits.set(NAMED, pull(200, mine));
+      await draw(named());
+      await wait();
+      expect(screen.getByText(text)).toBeVisible();
+    },
+  );
+
   it("goes by its own name's where both have one", async () => {
     branchesAre(tracks());
-    audits.set(OLD, pull(128));
+    audits.set(OLD, pull(128, "merged"));
     audits.set(NAMED, pull(200, "merged"));
     await draw(named());
     await wait();
@@ -1491,6 +1761,13 @@ describe("a kept session whose branch is gone", () => {
     await list([]);
     expect(offers()).toEqual([]);
     screen.getByText("#128 open");
+  });
+
+  it("counts one whose name another session has by now", async () => {
+    branchesAre({ ...mine, session: "b" });
+    await draw(named({ kept: true }));
+    await wait();
+    expect(offers()).toEqual([]);
   });
 
   it("counts one with the app's own name too", async () => {

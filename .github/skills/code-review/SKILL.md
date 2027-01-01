@@ -54,8 +54,9 @@ Linux, macOS, and Windows.
   reverts them). The vendored Button is deliberately square (`rounded-none`).
 - `gd/session/*` branches are filtered from every branch surface by design
   (agent sessions run on them); the filter is an invariant, not a bug. A
-  session's branch may have a name of the user's instead, which makes it an
-  ordinary branch.
+  session's branch may have a name of the user's instead. It is then listed
+  like any other branch, but Resume still needs it, and while the session is
+  open it can't be switched to or deleted.
 - Snowflake/u64 IDs cross the Tauri IPC boundary as strings (JS number
   precision loss above 2^53) — string-typed ID fields are intentional.
 - Help-guide content (`src/features/help/pages/<page>.ts`) uses

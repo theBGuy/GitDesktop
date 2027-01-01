@@ -3,7 +3,15 @@
 // without leaving the session. The host below wires them as RepositoryView does
 // (create-pr-hoist.test.tsx holds it to that).
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -17,12 +25,17 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
-import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
-import { ForgePrCreateHost } from "@/features/pulls/CreatePrDialog";
+import { LocalPrCreateHost } from "@/features/pulls/CreateLocalPrDialog";
+import {
+  CreatePrDialog,
+  ForgePrCreateHost,
+} from "@/features/pulls/CreatePrDialog";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { createAiClient } from "@/lib/ai/client";
 import { track } from "@/lib/analytics";
+import { attachmentDiscard, attachmentStage } from "@/lib/attachments/api";
 import {
+  forgePrComment,
   forgeStatus,
   gitBranchAhead,
   gitBranchDiff,
@@ -32,6 +45,7 @@ import {
   gitRemotes,
   gitStatus,
 } from "@/lib/git/api";
+import { branchesOptions } from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -40,6 +54,8 @@ import type {
   RepoStatus,
 } from "@/lib/git/types";
 import { createLocalPr } from "@/lib/pulls/local";
+import { reviewNoteKey } from "@/lib/review-notes/queries";
+import { getReviewNote } from "@/lib/review-notes/store";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -106,6 +122,10 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 }));
 vi.mock("@/lib/attachments/use-attachment-support", () => ({
   useAttachmentSupport: () => null,
+}));
+vi.mock("@/lib/attachments/api", () => ({
+  attachmentStage: vi.fn(),
+  attachmentDiscard: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
@@ -190,6 +210,10 @@ const branch = (name: string, over: Partial<Branch> = {}) =>
   }) as Branch;
 
 const ui = () => useUiStore.getState();
+const goTo = async (root: string) => {
+  act(() => ui().openRepo({ root, name: root.slice("C:/".length) }));
+  await settle();
+};
 const settle = (ms = 50) => act(() => new Promise((r) => setTimeout(r, ms)));
 
 const setRepoTab = vi.fn();
@@ -206,8 +230,6 @@ function Page({ marked }: { marked: boolean }) {
   const [shown, setShown] = useState({ visible: true, opener: true });
   page = (next) => act(() => setShown((s) => ({ ...s, ...next })));
   const repoPath = useUiStore((s) => s.repoPath) ?? REPO;
-  const local = useUiStore((s) => s.localPrCreate);
-  const closeLocal = useUiStore((s) => s.closeLocalPrCreate);
   return (
     <>
       <div style={{ display: "none" }}>
@@ -223,17 +245,7 @@ function Page({ marked }: { marked: boolean }) {
         </section>
       ) : null}
       <TabPanel active={shown.visible}>
-        <CreateLocalPrDialog
-          repoPath={repoPath}
-          defaultHead={local?.defaultHead}
-          defaultBase={local?.defaultBase}
-          seedText={local ?? undefined}
-          stays={local?.stays}
-          open={local !== null}
-          onOpenChange={(o) => {
-            if (!o) closeLocal();
-          }}
-        />
+        <LocalPrCreateHost repoPath={repoPath} />
         <ForgePrCreateHost repoPath={repoPath} />
       </TabPanel>
       <ConfirmDialogHost />
@@ -341,6 +353,18 @@ const readyView = () => {
   return call[1].action.onClick;
 };
 
+/** A reviewer note for `feat` in one repository, which the page has read before. */
+function noteWaitsIn(client: QueryClient, root: string) {
+  const note = {
+    body: "Words of the other one",
+    savedAt: new Date().toISOString(),
+  };
+  vi.mocked(getReviewNote).mockImplementation(
+    async (repo) => (repo === root ? note : null) as never,
+  );
+  client.setQueryData(reviewNoteKey(root, "feat"), note as never);
+}
+
 const realAsk = useConfirm.getState().ask;
 
 beforeEach(() => {
@@ -360,6 +384,7 @@ beforeEach(() => {
   });
   usePrCreateStore.setState({ byRepo: {} });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(getReviewNote).mockResolvedValue(null);
   vi.mocked(gitStatus).mockResolvedValue({
     branch: { name: "main" },
     entries: [],
@@ -591,7 +616,7 @@ describe("the forge dialog's claim on a new branch", () => {
 });
 
 describe("the forge dialog's kept draft", () => {
-  it("an open for another head drops the kept draft", async () => {
+  it("an open for another head has its own, and the kept one still waits", async () => {
     const { user } = await mount();
     await openForge(FEAT);
     await draftWaits(user);
@@ -599,6 +624,12 @@ describe("the forge dialog's kept draft", () => {
     expect(titleBox()).toHaveValue("Dev words");
     expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
       "dev",
+    );
+    await close(user);
+    await openForge(FEAT);
+    expect(titleBox()).toHaveValue("Written words");
+    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+      "feat",
     );
   });
 
@@ -733,6 +764,485 @@ describe("the forge dialog over a running create", () => {
   });
 });
 
+describe.each(["forge", "local"] as const)(
+  "two sessions' drafts in the %s dialog",
+  (kind) => {
+    const ask = ({ head, base, title, body }: ForgePrSeed) =>
+      open(() =>
+        kind === "forge"
+          ? ui().openForgePrCreate({ head, base, title, body, creates: true })
+          : ui().openLocalPrCreate({
+              defaultHead: head,
+              defaultBase: base,
+              title,
+              body,
+              stays: true,
+            }),
+      );
+    const asked = () =>
+      kind === "forge" ? ui().forgePrCreate : ui().localPrCreate;
+    const sent = () =>
+      kind === "forge" ? forgePrCreate : vi.mocked(createLocalPr);
+    const isHeadShown = (name: string) =>
+      expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+        name,
+      );
+
+    /** Presses Create for a create that waits, and closes over it. */
+    async function sendAndClose(user: User) {
+      const gate = deferred<void>();
+      const before = sent().mock.calls.length;
+      if (kind === "forge")
+        forgePrCreate.mockImplementationOnce(async () => {
+          await gate.promise;
+          return { number: 7, url: "https://github.com/me/project/pull/7" };
+        });
+      else {
+        const make = vi.mocked(createLocalPr).getMockImplementation();
+        vi.mocked(createLocalPr).mockImplementationOnce(async (...args) => {
+          await gate.promise;
+          if (!make) throw new Error("no create");
+          return make(...args);
+        });
+      }
+      await create(user);
+      await waitFor(() => expect(sent()).toHaveBeenCalledTimes(before + 1));
+      await close(user);
+      return {
+        land: async () => {
+          await act(async () => gate.resolve());
+          await settle();
+        },
+        fail: async () => {
+          await act(async () => gate.reject(new Error("push refused")));
+          await settle();
+        },
+      };
+    }
+
+    it("a create that fails behind the other's dialog shows its words again", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await user.type(titleBox(), " TYPED");
+      await user.type(bodyBox(), " More.");
+      const first = await sendAndClose(user);
+      await ask(DEV);
+      expect(titleBox()).toHaveValue("Dev words");
+      await first.fail();
+      expect(toast.error).toHaveBeenCalled();
+      expect(titleBox()).toHaveValue("Dev words");
+      isHeadShown("dev");
+      await close(user);
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates TYPED");
+      expect(bodyBox()).toHaveValue("Reads every format. More.");
+      isHeadShown("feat");
+    });
+
+    it("a running create keeps its draft, with Create held, past the other's dialog", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await user.type(titleBox(), " TYPED");
+      const first = await sendAndClose(user);
+      await ask(DEV);
+      await waitFor(() => expect(createButton()).toBeEnabled());
+      await close(user);
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates TYPED");
+      // While its create runs, Create reads as running.
+      expect(dialog()?.querySelector('[type="submit"]')).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      await first.fail();
+      expect(titleBox()).toHaveValue("Parse dates TYPED");
+      await waitFor(() => expect(createButton()).toBeEnabled());
+    });
+
+    it("a create that went leaves the other's dialog open, and its own next one fresh", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await user.type(titleBox(), " TYPED");
+      const first = await sendAndClose(user);
+      await ask(DEV);
+      await user.type(titleBox(), " too");
+      await first.land();
+      expect(asked()).not.toBeNull();
+      expect(titleBox()).toHaveValue("Dev words too");
+      await sendAndClose(user);
+      // The created lane holds a second forge create until the list shows it.
+      act(() => usePrCreateStore.setState({ byRepo: {} }));
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates");
+      expect(bodyBox()).toHaveValue("Reads every format.");
+    });
+
+    it("a generation goes on behind the other's dialog, and View leaves both texts", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      const finish = heldDraft();
+      await waitFor(() =>
+        expect(
+          inDialog().getByRole("button", { name: "Generate" }),
+        ).toBeEnabled(),
+      );
+      await user.click(inDialog().getByRole("button", { name: "Generate" }));
+      await waitFor(() =>
+        expect(
+          inDialog().getAllByRole("button", { name: "Cancel" }),
+        ).toHaveLength(2),
+      );
+      await user.click(
+        inDialog().getAllByRole("button", { name: "Cancel" }).at(-1) as Element,
+      );
+      await waitFor(() => expect(dialog()).toBeNull());
+      await ask(DEV);
+      await user.type(titleBox(), " too");
+      await finish();
+      await settle();
+      expect(titleBox()).toHaveValue("Dev words too");
+      await open(readyView());
+      await waitFor(() => isHeadShown("feat"));
+      expect(titleBox()).toHaveValue("Written words");
+      expect(prompt()).toBeNull();
+      // Its text was taken off screen by another dialog, not thrown away.
+      act(() =>
+        kind === "forge"
+          ? ui().closeForgePrCreate()
+          : ui().closeLocalPrCreate(),
+      );
+      await waitFor(() => expect(dialog()).toBeNull());
+      await ask(DEV);
+      expect(titleBox()).toHaveValue("Dev words too");
+    });
+
+    it("only the dialog that is open answers the submit chord", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      const first = await sendAndClose(user);
+      await first.fail();
+      await ask(DEV);
+      await waitFor(() => expect(createButton()).toBeEnabled());
+      await user.click(titleBox());
+      await user.keyboard("{Control>}{Enter}{/Control}");
+      await waitFor(() => expect(sent()).toHaveBeenCalledTimes(2));
+      await settle();
+      expect(sent()).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(sent().mock.calls[1])).toContain("dev");
+    });
+
+    it("a failed create waits in its own repository while another one is used", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await user.type(titleBox(), " TYPED");
+      const first = await sendAndClose(user);
+      act(() => ui().openRepo({ root: REPO_B, name: "repo-b" }));
+      await settle();
+      await first.fail();
+      await ask(FEAT);
+      // The same branch name there is another repository's.
+      expect(titleBox()).toHaveValue("Parse dates");
+      act(() => ui().openRepo({ root: REPO, name: "repo" }));
+      await settle();
+      await ask(DEV);
+      expect(titleBox()).toHaveValue("Dev words");
+      await close(user);
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates TYPED");
+    });
+
+    it("typed text waits in its own repository after a switch from the open dialog", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await user.type(titleBox(), " TYPED");
+      await goTo(REPO_B);
+      expect(dialog()).toBeNull();
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates");
+      await goTo(REPO);
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates TYPED");
+      // It waited for that one opening.
+      await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard draft" }),
+      );
+      await waitFor(() => expect(dialog()).toBeNull());
+      await ask(FEAT);
+      expect(titleBox()).toHaveValue("Parse dates");
+    });
+
+    it("an untouched dialog leaves on a switch", async () => {
+      const { user } = await mount();
+      await ask(FEAT);
+      await goTo(REPO_B);
+      await goTo(REPO);
+      await ask({ ...FEAT, title: "Newer words" });
+      expect(titleBox()).toHaveValue("Newer words");
+      await close(user);
+    });
+
+    it("the other repository's reviewer notes stay out of a draft that waits", async () => {
+      const { client, user } = await mount();
+      noteWaitsIn(client, REPO_B);
+      await ask(FEAT);
+      const gate = deferred<never>();
+      sent().mockReturnValueOnce(gate.promise);
+      await create(user);
+      await waitFor(() => expect(sent()).toHaveBeenCalledTimes(1));
+      await goTo(REPO_B);
+      await act(async () => gate.reject(new Error("push refused")));
+      await goTo(REPO);
+      await ask(FEAT);
+      const notes = screen.getByRole("button", { name: "Notes for reviewers" });
+      expect(notes).toHaveAttribute("aria-expanded", "false");
+      await user.click(notes);
+      expect(screen.queryByDisplayValue("Words of the other one")).toBeNull();
+    });
+
+    it("a dialog that closed with nothing to keep leaves, and one with a draft stays", async () => {
+      const { client, user } = await mount();
+      const observers = () =>
+        client
+          .getQueryCache()
+          .find({ queryKey: branchesOptions(REPO).queryKey })
+          ?.getObserversCount() ?? 0;
+      const none = observers();
+      await ask(FEAT);
+      expect(observers()).toBeGreaterThan(none);
+      await close(user);
+      await settle();
+      expect(observers()).toBe(none);
+      await ask(FEAT);
+      const one = observers();
+      const first = await sendAndClose(user);
+      await settle();
+      expect(observers()).toBe(one);
+      await first.land();
+      expect(observers()).toBe(none);
+    });
+  },
+);
+
+describe("a forge create whose follow-ups still run", () => {
+  it("leaves the next dialog of the same branch open when they end", async () => {
+    vi.mocked(getReviewNote).mockResolvedValue({
+      body: "Look here",
+    } as never);
+    const posted = deferred<{ failedAttachments: [] }>();
+    vi.mocked(forgePrComment).mockReturnValueOnce(posted.promise as never);
+    const { user } = await mount();
+    await openForge(FEAT);
+    await screen.findByDisplayValue("Look here");
+    await create(user);
+    await waitFor(() => expect(forgePrComment).toHaveBeenCalledTimes(1));
+    await close(user);
+    await settle();
+    await openForge(FEAT);
+    await user.type(titleBox(), " again");
+    await act(async () => posted.resolve({ failedAttachments: [] }));
+    await settle();
+    expect(ui().forgePrCreate).toBe(FEAT);
+    expect(titleBox()).toHaveValue("Parse dates again");
+  });
+});
+
+describe("two sessions' images", () => {
+  beforeEach(() => {
+    const names = new Map<string, number>();
+    let sessions = 0;
+    vi.mocked(attachmentStage).mockImplementation(async (session) => {
+      sessions += session === null ? 1 : 0;
+      const own = session ?? `session-${sessions}`;
+      const n = (names.get(own) ?? 0) + 1;
+      names.set(own, n);
+      return {
+        session: own,
+        name: `image-${n}.png`,
+        mime: "image/png",
+        size: 1,
+        width: 1,
+        height: 1,
+      };
+    });
+    vi.mocked(attachmentDiscard).mockResolvedValue(undefined);
+    URL.createObjectURL = vi.fn(() => "blob:staged");
+    URL.revokeObjectURL = vi.fn();
+  });
+
+  const chip = () =>
+    screen.queryByRole("button", { name: "Remove image-1.png" });
+  async function stageOne() {
+    fireEvent.paste(bodyBox(), {
+      clipboardData: {
+        files: [
+          new File([new Uint8Array([1])], "shot.png", { type: "image/png" }),
+        ],
+        types: ["Files"],
+        getData: () => "",
+      },
+    });
+    await waitFor(() => expect(chip()).not.toBeNull());
+  }
+  async function failClosed(user: User) {
+    const gate = deferred<never>();
+    const before = forgePrCreate.mock.calls.length;
+    forgePrCreate.mockReturnValueOnce(gate.promise);
+    await create(user);
+    await waitFor(() =>
+      expect(forgePrCreate).toHaveBeenCalledTimes(before + 1),
+    );
+    await close(user);
+    await act(async () => gate.reject(new Error("push refused")));
+    await settle();
+  }
+  const discarded = () =>
+    vi.mocked(attachmentDiscard).mock.calls.map(([session]) => session);
+
+  it("wait with their own drafts, and go with them", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await stageOne();
+    await failClosed(user);
+    await openForge(DEV);
+    expect(chip()).toBeNull();
+    await stageOne();
+    await failClosed(user);
+    expect(discarded()).toEqual([]);
+    await openForge(FEAT);
+    expect(chip()).not.toBeNull();
+    await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard draft" }),
+    );
+    await waitFor(() => expect(dialog()).toBeNull());
+    await waitFor(() => expect(discarded()).toEqual(["session-1"]));
+    await openForge(DEV);
+    expect(chip()).not.toBeNull();
+    expect(bodyBox()).toHaveValue("Dev body. ![image](image-1.png)");
+    expect(discarded()).toEqual(["session-1"]);
+  });
+
+  it("stay with the text that View takes off the screen", async () => {
+    const { user } = await mount();
+    await openForge(FEAT);
+    await draftWaits(user);
+    await openForge(DEV);
+    await stageOne();
+    vi.mocked(attachmentDiscard).mockClear();
+    await open(readyView());
+    await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+    act(() => ui().closeForgePrCreate());
+    await waitFor(() => expect(dialog()).toBeNull());
+    expect(discarded()).toEqual([]);
+    await openForge(DEV);
+    expect(chip()).not.toBeNull();
+  });
+
+  it.each(["typed", "sent"])(
+    "stay with a %s draft after a switch from the open dialog",
+    async (how) => {
+      const { user } = await mount();
+      await openForge(FEAT);
+      await stageOne();
+      vi.mocked(attachmentDiscard).mockClear();
+      const gate = deferred<never>();
+      if (how === "sent") {
+        forgePrCreate.mockReturnValueOnce(gate.promise);
+        await create(user);
+        await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+      }
+      await goTo(REPO_B);
+      expect(dialog()).toBeNull();
+      if (how === "sent")
+        await act(async () => gate.reject(new Error("push refused")));
+      await settle();
+      expect(discarded()).toEqual([]);
+      await goTo(REPO);
+      await openForge(FEAT);
+      expect(bodyBox()).toHaveValue(
+        "Reads every format. ![image](image-1.png)",
+      );
+      expect(chip()).not.toBeNull();
+    },
+  );
+
+  it("left behind by a page that is gone end with its next dialog, whichever branch", async () => {
+    const first = await mount();
+    await openForge(FEAT);
+    await stageOne();
+
+    await failClosed(first.user);
+    // An earlier test's own leftovers went with this page's first dialog.
+    vi.mocked(attachmentDiscard).mockClear();
+    cleanup();
+    await settle();
+    expect(discarded()).toEqual([]);
+    await mount();
+    await openForge(DEV);
+    await waitFor(() => expect(discarded()).toEqual(["session-1"]));
+  });
+});
+
+describe("a dialog that its panel keeps for good", () => {
+  let show: (open: boolean) => void;
+  function Panel() {
+    const [isOpen, setIsOpen] = useState(false);
+    show = setIsOpen;
+    return (
+      <CreatePrDialog
+        repoPath={useUiStore((s) => s.repoPath) ?? REPO}
+        defaultHead="feat"
+        open={isOpen}
+        onOpenChange={setIsOpen}
+        host="pull-requests"
+      />
+    );
+  }
+  async function mountPanel() {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <Panel />
+      </QueryClientProvider>,
+    );
+    await settle();
+    return { client, user: userEvent.setup() };
+  }
+
+  it("takes no reviewer notes of the repository that a switch shows", async () => {
+    const { client, user } = await mountPanel();
+    noteWaitsIn(client, REPO_B);
+    await open(() => show(true));
+    await user.type(titleBox(), "Mine");
+    const gate = deferred<never>();
+    forgePrCreate.mockReturnValueOnce(gate.promise);
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    await goTo(REPO_B);
+    expect(dialog()).toBeNull();
+    await act(async () => gate.reject(new Error("push refused")));
+    await goTo(REPO);
+    await open(() => show(true));
+    expect(titleBox()).toHaveValue("Mine");
+    const notes = screen.getByRole("button", { name: "Notes for reviewers" });
+    await user.click(notes);
+    expect(screen.queryByDisplayValue("Words of the other one")).toBeNull();
+  });
+
+  it("starts anew after a switch over typed text", async () => {
+    const { user } = await mountPanel();
+    await open(() => show(true));
+    await user.type(titleBox(), "Mine");
+    await goTo(REPO_B);
+    await goTo(REPO);
+    await open(() => show(true));
+    expect(titleBox()).toHaveValue("");
+  });
+});
+
 describe("the forge dialog across repositories and forks", () => {
   it("closes on a switch, and the next open there holds none of the text", async () => {
     const { user } = await mount();
@@ -798,17 +1308,121 @@ describe("the local dialog's seeds", () => {
     expect(ui().localPrCreate).toEqual({});
   });
 
-  it("an open that stays drops a draft seeded for another head", async () => {
+  it.each(["dev", "feat"])(
+    "an open that stays, for %s, has its own draft, and Compare's still waits",
+    async (head) => {
+      const { user } = await mount();
+      await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+      await draftWaits(user);
+      await open(() =>
+        ui().openLocalPrCreate({ ...SESSION_LOCAL, defaultHead: head }),
+      );
+      expect(titleBox()).toHaveValue("Parse dates");
+      expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
+        head,
+      );
+      await close(user);
+      await open(() => ui().openLocalPrCreate());
+      expect(titleBox()).toHaveValue("Written words");
+    },
+  );
+
+  /** Types into the shared dialog, and has View show a session's draft over it. */
+  async function takenOff(user: User, seed = {}, pickBase?: string) {
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await draftWaits(user);
+    await open(() => ui().openLocalPrCreate(seed));
+    await user.type(titleBox(), "Mine");
+    await user.type(bodyBox(), "And why");
+    if (pickBase) {
+      await user.click(screen.getByRole("combobox", { name: "Base" }));
+      await user.click(await screen.findByRole("option", { name: pickBase }));
+    }
+    await open(readyView());
+    await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+    act(() => ui().closeLocalPrCreate());
+    await waitFor(() => expect(dialog()).toBeNull());
+  }
+  const isMine = () => {
+    expect(titleBox()).toHaveValue("Mine");
+    expect(bodyBox()).toHaveValue("And why");
+  };
+
+  it.each<[string, object, object, string?]>([
+    ["Compare's for the same pair", COMPARE_LOCAL, { ...COMPARE_LOCAL }],
+    ["the list's", COMPARE_LOCAL, {}],
+    [
+      "Compare's, with another base picked since",
+      COMPARE_LOCAL,
+      { ...COMPARE_LOCAL },
+      "dev",
+    ],
+    [
+      "Compare's for the pair picked since",
+      COMPARE_LOCAL,
+      { defaultHead: "feat", defaultBase: "dev" },
+      "dev",
+    ],
+  ])(
+    "text typed in Compare's waits when View shows a session's draft over it, for %s opening",
+    async (_, seed, next, pickBase) => {
+      const { user } = await mount();
+      await takenOff(user, seed, pickBase);
+      await open(() => ui().openLocalPrCreate(next));
+      isMine();
+      // A close asks for it like for any other.
+      await user.click(inDialog().getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(prompt()).not.toBeNull());
+    },
+  );
+
+  it("Compare's opening for another pair is a new one", async () => {
+    const { user } = await mount();
+    await takenOff(user, COMPARE_LOCAL);
+    await open(() =>
+      ui().openLocalPrCreate({ defaultHead: "dev", defaultBase: "main" }),
+    );
+    expect(titleBox()).toHaveValue("");
+    expect(bodyBox()).toHaveValue("");
+  });
+
+  it("Compare's opening replaces a create that failed while closed", async () => {
+    const gate = deferred<never>();
+    vi.mocked(createLocalPr).mockReturnValueOnce(gate.promise);
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await user.type(titleBox(), "Mine");
+    await create(user);
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledOnce());
+    await close(user);
+    await act(async () => gate.reject(new Error("no room")));
+    await settle();
+    await open(() => ui().openLocalPrCreate({ ...COMPARE_LOCAL }));
+    expect(titleBox()).toHaveValue("");
+  });
+
+  it("a session's typed text waits when View shows Compare's draft over it", async () => {
     const { user } = await mount();
     await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
     await draftWaits(user);
-    await open(() =>
-      ui().openLocalPrCreate({ ...SESSION_LOCAL, defaultHead: "dev" }),
-    );
-    expect(titleBox()).toHaveValue("Parse dates");
-    expect(screen.getByRole("combobox", { name: "Merge" })).toHaveTextContent(
-      "dev",
-    );
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await user.type(titleBox(), " TYPED");
+    await open(readyView());
+    await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+    act(() => ui().closeLocalPrCreate());
+    await waitFor(() => expect(dialog()).toBeNull());
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    expect(titleBox()).toHaveValue("Parse dates TYPED");
+  });
+
+  it("Compare's typed text doesn't wait after a switch", async () => {
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await user.type(titleBox(), "Mine");
+    await goTo(REPO_B);
+    await goTo(REPO);
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    expect(titleBox()).toHaveValue("");
   });
 
   it("any other open keeps a waiting draft as before", async () => {
@@ -851,26 +1465,18 @@ describe("where a local create lands", () => {
     expect(ui().localPrCreate).toBeNull();
   });
 
-  it("an Agent opening over a kept draft of the same head stays", async () => {
-    const { user } = await mount();
-    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
-    await draftWaits(user);
-    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
-    expect(titleBox()).toHaveValue("Written words");
-    await create(user);
-    await landed();
-    expectStayed();
-  });
-
-  it("Compare's opening over a draft that stays moves", async () => {
+  it("Compare's opening beside a draft that stays moves, and leaves that one", async () => {
     const { user } = await mount();
     await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
     await draftWaits(user);
     await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
-    expect(titleBox()).toHaveValue("Written words");
+    expect(titleBox()).toHaveValue("");
+    await user.type(titleBox(), "Mine");
     await create(user);
     await landed();
     expectMoved();
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    expect(titleBox()).toHaveValue("Written words");
   });
 
   it("View's reopen keeps a draft that stays", async () => {
@@ -898,6 +1504,29 @@ describe("where a local create lands", () => {
     await create(user);
     await landed();
     expectMoved();
+  });
+
+  it("Compare's create that ends late leaves a session's dialog open", async () => {
+    const gate = deferred<void>();
+    const make = vi.mocked(createLocalPr).getMockImplementation();
+    vi.mocked(createLocalPr).mockImplementationOnce(async (...args) => {
+      await gate.promise;
+      if (!make) throw new Error("no create");
+      return make(...args);
+    });
+    const { user } = await mount();
+    await open(() => ui().openLocalPrCreate(COMPARE_LOCAL));
+    await user.type(titleBox(), "Mine");
+    await create(user);
+    await waitFor(() => expect(createLocalPr).toHaveBeenCalledOnce());
+    await close(user);
+    await open(() => ui().openLocalPrCreate(SESSION_LOCAL));
+    await user.type(titleBox(), " TYPED");
+    await act(async () => gate.resolve());
+    await settle();
+    expectMoved();
+    expect(ui().localPrCreate).toBe(SESSION_LOCAL);
+    expect(titleBox()).toHaveValue("Parse dates TYPED");
   });
 
   it("a later opening doesn't move a create already sent", async () => {

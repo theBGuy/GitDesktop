@@ -799,12 +799,21 @@ export interface Counted {
   told?: api.ToldGone;
 }
 
-/** What a session and all that goes along with it have done, to compare with later. Without
- *  its count of changes: git's answer to that can come long after the turn. */
+/** What a session and all that goes along with it have done, to compare with later. `last`
+ *  alone misses a turn that the user went back before. Without its count of changes: git's
+ *  answer to that can come long after the turn. */
 const didOf = (id: string): string =>
   JSON.stringify(
     [sessionAt(id), ...besideOf(get().summaries, id)].map(
-      (one) => one && [one.id, one.last, one.queued, one.workspace.path],
+      (one) =>
+        one && [
+          one.id,
+          one.last,
+          one.turns,
+          one.lastTurnId,
+          one.queued,
+          one.workspace.path,
+        ],
     ),
   );
 

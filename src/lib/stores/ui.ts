@@ -815,7 +815,7 @@ export interface ForgePrSeed {
   base?: string;
   title?: string;
   body?: string;
-  /** No branch of this name may be on the remote yet. */
+  /** Refuse the push when the remote has a branch of this name at another commit. */
   creates?: boolean;
 }
 

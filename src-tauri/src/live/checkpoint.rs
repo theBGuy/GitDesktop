@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use super::contract::{Changes, Checkpoint, NoCheckpoint, Turn};
+use super::log::has_session;
 use super::names;
 use super::places::{self, in_folder, Place};
 use super::rest::{links_of, verbatim};
@@ -31,6 +32,7 @@ use super::stamps::Stamps;
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{
     current_branch_name, exact_branch_tip, find_session_branch, FolderLock, Lookup, SessionAt,
+    Unfound,
 };
 use crate::git::history::unborn_head;
 use crate::git::junction_guard::{
@@ -86,6 +88,8 @@ pub(crate) struct Began {
 pub(crate) struct Logged<'a> {
     pub at: SessionAt<'a>,
     pub renaming_to: Option<&'a str>,
+    /// The folder of all sessions.
+    pub sessions: &'a Path,
     /// The last commit the session recorded, else the one it began at.
     pub head: &'a str,
     /// See `BranchNote`.
@@ -133,6 +137,7 @@ impl<'a> Logged<'a> {
                 session,
             },
             renaming_to: None,
+            sessions: Path::new("nowhere"),
             head,
             settles: false,
             joined: None,
@@ -367,9 +372,14 @@ pub(crate) async fn worktree_head(worktree: &str) -> AppResult<String> {
 /// The session's branch under the name it has now, with its commits back on it when a join of
 /// them was cut off. The error says why they aren't, while the branch stands where the join began:
 /// a commit there would make the next look take the join for over, and nothing would lead to them
-/// any more. Anything else that fails is doubt, and the turn goes on as if there was nothing. Only
+/// any more. Or it says why there is no branch to commit on. Anything else that fails is doubt, and
+/// the turn goes on as if there was nothing. `undone` names what an error keeps from happening. Only
 /// under the folder's working-tree lock.
-async fn look_at_branch(state: &AppState, of: &Logged<'_>) -> (BranchNote, AppResult<()>) {
+async fn look_at_branch(
+    state: &AppState,
+    of: &Logged<'_>,
+    undone: &str,
+) -> (BranchNote, AppResult<()>) {
     let how = match of.settles {
         true => Lookup::Settle {
             state,
@@ -381,9 +391,23 @@ async fn look_at_branch(state: &AppState, of: &Logged<'_>) -> (BranchNote, AppRe
         settles: of.settles,
         ..BranchNote::default()
     };
-    if let Ok(found) = find_session_branch(&of.at, of.renaming_to, how).await {
-        noted.branch = Some(found.branch).filter(|branch| branch != of.at.branch);
-        noted.renaming_to = found.settled_renaming.then_some(None);
+    match find_session_branch(&of.at, of.renaming_to, how).await {
+        Ok(found) => {
+            noted.renaming_to = found.settled_renaming.then_some(None);
+            if let Some(other) = &found.marked_for {
+                if has_session(of.sessions, other).await {
+                    return (noted, Err(anothers(&found.branch, undone)));
+                }
+            }
+            noted.branch = Some(found.branch).filter(|branch| branch != of.at.branch);
+        }
+        Err(Unfound::CutOff(e)) => return (noted, Err(e)),
+        Err(Unfound::Unsure(e)) => {
+            let tip = exact_branch_tip(of.at.repo_path, of.at.branch).await;
+            if matches!(tip, Ok(None)) {
+                return (noted, Err(e));
+            }
+        }
     }
     let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
     let branch = branch.to_string();
@@ -400,11 +424,16 @@ async fn look_at_branch(state: &AppState, of: &Logged<'_>) -> (BranchNote, AppRe
     (noted, is_back)
 }
 
-/// Whether the folder is on `branch`, and that where a join that was cut off began. What the join
-/// noted counts as a yes when it can't be read.
+/// It advises no Discard: both sessions can have the same folder.
+pub(super) fn anothers(branch: &str, undone: &str) -> AppError {
+    AppError::Command(format!("{branch} belongs to another agent session now, so nothing was {undone}. Copy what you need from this session's folder."))
+}
+
+/// Whether the folder is on `branch`, and that where a join that was cut off began. What can't be read
+/// counts as a yes.
 async fn is_where_a_join_began(at: &SessionAt<'_>, branch: &str) -> bool {
     let on = current_branch_name(at.path).await;
-    if !on.is_ok_and(|on| on.as_deref() == Some(branch)) {
+    if on.is_ok_and(|on| on.as_deref() != Some(branch)) {
         return false;
     }
     match cut_off_squash(at.path, at.session).await {
@@ -422,7 +451,7 @@ async fn is_where_a_join_began(at: &SessionAt<'_>, branch: &str) -> bool {
 pub(crate) async fn worktree_before(state: &AppState, of: &Logged<'_>) -> Began {
     let domain = state.working_tree_lock(of.at.path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "an agent session").await;
-    let (noted, _) = look_at_branch(state, of).await;
+    let (noted, _) = look_at_branch(state, of, "committed").await;
     Began {
         before: worktree_head(of.at.path).await.ok(),
         noted,
@@ -443,7 +472,7 @@ pub(crate) async fn commit_worktree(
 ) -> Taken {
     let domain = state.working_tree_lock(of.at.path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "an agent session commit").await;
-    let (noted, is_back) = look_at_branch(state, of).await;
+    let (noted, is_back) = look_at_branch(state, of, "committed").await;
     if let Err(e) = is_back {
         return Taken {
             noted,
@@ -772,7 +801,7 @@ pub(crate) async fn restore_worktree(
     crate::sessions::validate_id(session)?;
     let domain = state.working_tree_lock(worktree).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "going back in an agent session").await;
-    let (noted, is_back) = look_at_branch(state, of).await;
+    let (noted, is_back) = look_at_branch(state, of, "put back").await;
     is_back?;
     let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
     refuse_half_way(worktree, branch, "its files stay as they are", "go back").await?;
@@ -1548,33 +1577,46 @@ async fn gone_objects(
 
 /// Deletes a session's hidden refs, and only that session's.
 pub(crate) async fn delete_session_refs(checkout: &str, session: &str) -> AppResult<()> {
-    delete_refs(checkout, session, |_| true).await
+    delete_session_refs_but(checkout, session, &[]).await
 }
 
-/// All but those of a join that was cut off and couldn't be undone, and that of a rename that left
-/// no `branch`: nothing else leads to the session's commits then.
-pub(crate) async fn delete_session_refs_but_a_join(
+/// The hidden refs of a join that was cut off. Where its commits aren't back on the branch, nothing
+/// else leads to them.
+pub(crate) const JOIN_REFS: [&str; 2] = ["joining", "joining-from"];
+
+/// The hidden refs of renames whose commit isn't on the session's branch, which has the last commit
+/// `tip`: nothing else may lead to it. Without a branch that is each of them.
+pub(crate) async fn left_by_renames(
     checkout: &str,
     session: &str,
-    branch: &str,
-) -> AppResult<()> {
-    let has_branch = matches!(exact_branch_tip(checkout, branch).await, Ok(Some(_)));
-    let goes = |name: &str| match name {
-        "joining" | "joining-from" => false,
-        "renaming" => has_branch,
-        _ => true,
-    };
-    delete_refs(checkout, session, goes).await
+    tip: Option<&str>,
+) -> AppResult<Vec<String>> {
+    crate::sessions::validate_id(session)?;
+    let refs = ["renaming", "renamed-*"];
+    let refs = refs.map(|name| format!("refs/gitdesktop/checkpoints/{session}/{name}"));
+    let mut args = vec!["for-each-ref", "--format=%(refname:lstrip=4)"];
+    args.extend(tip.iter().flat_map(|tip| ["--no-merged", *tip]));
+    args.extend(refs.iter().map(String::as_str));
+    let listed = run_git(Some(checkout), &args, DEFAULT_TIMEOUT).await?;
+    Ok(listed.stdout_lossy().lines().map(String::from).collect())
 }
 
-async fn delete_refs(checkout: &str, session: &str, goes: impl Fn(&str) -> bool) -> AppResult<()> {
+/// All of them but those with the names in `stays`.
+pub(crate) async fn delete_session_refs_but(
+    checkout: &str,
+    session: &str,
+    stays: &[String],
+) -> AppResult<()> {
     crate::sessions::validate_id(session)?;
     // The closing slash keeps a session whose id only starts with this one out of the list.
     let prefix = format!("refs/gitdesktop/checkpoints/{session}/");
     let args = ["for-each-ref", "--format=%(refname)", &prefix];
     let listed = run_git(Some(checkout), &args, DEFAULT_TIMEOUT).await?;
     for name in listed.stdout_lossy().lines() {
-        let Some(rest) = name.strip_prefix(&prefix).filter(|rest| goes(rest)) else {
+        let Some(rest) = name
+            .strip_prefix(&prefix)
+            .filter(|rest| !stays.iter().any(|name| name == rest))
+        else {
             continue;
         };
         let args = [
@@ -1598,6 +1640,18 @@ mod tests {
     use crate::test_exec::write_executable;
 
     const BRANCH: &str = "gd/session/s1";
+
+    /// A turn that commits there takes the join for over.
+    #[tokio::test]
+    async fn a_folder_that_cant_be_read_is_where_a_join_began() {
+        let repo = Repo::new().await;
+        let (wt, base) = repo.worktree().await;
+        let of = Logged::plain(&wt, BRANCH, "s1", &base);
+        assert!(!is_where_a_join_began(&of.at, BRANCH).await);
+        let gone = format!("{wt}-gone");
+        let of = Logged::plain(&gone, BRANCH, "s1", &base);
+        assert!(is_where_a_join_began(&of.at, BRANCH).await);
+    }
 
     /// A join of all of the session's commits since `base`.
     async fn squash(state: &AppState, folder: &str, base: &str) -> AppResult<Squashed> {

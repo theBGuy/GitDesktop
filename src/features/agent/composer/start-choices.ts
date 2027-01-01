@@ -164,7 +164,7 @@ export interface StartPull {
 
 /** A session at whose newest commit a new worktree starts. */
 export interface StartSource {
-  /** The session's own branch. It goes with the session, so no start names it. */
+  /** The session's own branch. It can go with the session, so no start names it. */
   branch: string;
   title: string;
 }

@@ -1,8 +1,20 @@
 // What a press does to a session's branch while the session stays as it is.
+import { toast } from "sonner";
 import * as api from "@/features/agent/api";
-import { NAME_LEAD, pushCommits } from "@/features/agent/words/branch";
-import { createsOwnName } from "@/features/repository/branch-sync-state";
-import { branchesOptions, remotesOptions } from "@/lib/git/queries";
+import {
+  NAME_LEAD,
+  PULL_UNSURE,
+  pushCommits,
+} from "@/features/agent/words/branch";
+import {
+  createsOwnName,
+  remoteHasBranch,
+} from "@/features/repository/branch-sync-state";
+import {
+  branchesOptions,
+  remoteBranchesOptions,
+  remotesOptions,
+} from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type { Branch } from "@/lib/git/types";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
@@ -10,6 +22,7 @@ import { queryClient } from "@/lib/query-client";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { nameBranch, ownBusy } from "./actions";
+import { branchRowOf } from "./branch-row";
 import { type AgentDialog, useAgentDialogs } from "./dialogs";
 import { type EndHold, endHold } from "./groups";
 import { useAgentStore } from "./index";
@@ -66,11 +79,24 @@ function baseOf(
   )?.name;
 }
 
+/** The repository's branches, read from now on: `fetchQuery` alone would join a read that was
+ *  begun before. Undefined = they couldn't be read. */
+export async function readBranchesAnew(
+  repoPath: string,
+): Promise<Branch[] | undefined> {
+  const list = branchesOptions(repoPath);
+  await queryClient.cancelQueries({ queryKey: list.queryKey, exact: true });
+  return queryClient
+    .fetchQuery({ ...list, staleTime: 0, retry: false })
+    .catch(() => undefined);
+}
+
 let isOpening = false;
 
-/** Opens the app's own create dialog on the session's branch, which has its name by now. A read
- *  that fails costs the dialog only what it would have filled in. Opens nothing once the user
- *  is elsewhere or something else has opened. */
+/** Opens the app's own create dialog on the session's branch, which has its name by now: `branch`,
+ *  unless the engine finds it under another. A read that fails costs the dialog only what it
+ *  would have filled in. Opens nothing once the user is elsewhere or something else has opened,
+ *  and says so where the branch can't be told. */
 export async function openPullCreate(
   id: string,
   repoPath: string,
@@ -90,26 +116,46 @@ export async function openPullCreate(
   if (isOpening || !canOpen()) return;
   isOpening = true;
   try {
-    const list = branchesOptions(repoPath);
-    const [rows, commits] = await Promise.all([
-      queryClient
-        .fetchQuery({ ...list, staleTime: 0, retry: false })
-        .catch(() => undefined),
-      api.sessionCommits(id).catch(() => undefined),
+    const remotesRead =
+      place === "forge"
+        ? queryClient
+            .fetchQuery({ ...remoteBranchesOptions(repoPath), retry: false })
+            .catch(() => undefined)
+        : undefined;
+    const commits = await api.sessionCommits(id).catch(() => undefined);
+    // After the engine's answer, so that the list has the name it found.
+    const [rows, remotes] = await Promise.all([
+      readBranchesAnew(repoPath),
+      remotesRead,
     ]);
     if (!canOpen()) return;
-    const base = baseOf(
+    const named = commits?.branch || branch;
+    const { kept } = sessionAt(id);
+    const row =
+      rows && branchRowOf(rows, { id, kept, workspace: { branch: named } });
+    const head = row?.name ?? named;
+    // Another session's by now, or one of several with the mark.
+    if (!row && rows?.some((one) => one.name === head || one.session === id)) {
+      toast.error(PULL_UNSURE);
+      return;
+    }
+    const from = baseOf(
       id,
       repoPath,
-      branch,
-      rows ?? queryClient.getQueryData<Branch[]>(list.queryKey),
+      head,
+      rows ??
+        queryClient.getQueryData<Branch[]>(branchesOptions(repoPath).queryKey),
     );
+    // The host refuses a base that it doesn't have only after the push of the head.
+    const isOnlyHere =
+      from !== undefined && remoteHasBranch(remotes, "origin", from) === false;
+    const base = isOnlyHere ? undefined : from;
     const title = commits?.only?.title;
     const body = commits?.only?.description;
     const ui = useUiStore.getState();
     if (place === "local") {
       ui.openLocalPrCreate({
-        defaultHead: branch,
+        defaultHead: head,
         defaultBase: base,
         title,
         body,
@@ -117,9 +163,8 @@ export async function openPullCreate(
       });
       return;
     }
-    const row = rows?.find(({ name }) => name === branch);
     ui.openForgePrCreate({
-      head: branch,
+      head,
       base,
       title,
       body,

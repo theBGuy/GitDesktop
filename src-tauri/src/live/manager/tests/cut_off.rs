@@ -257,7 +257,7 @@ async fn a_kept_session_says_how_to_bring_its_branch_back() {
     let branch = &folder.branch;
     git(&rig.repo, &["branch", "-D", branch]).await;
     let refused = why(rig.manager.resume(&id).await);
-    assert_eq!(refused, format!("This session's branch {branch} is gone from this repository. Bring it back with Recover lost work, or delete the session."));
+    assert_eq!(refused, format!("This session's branch {branch} is gone from this repository. If you deleted it in GitDesktop, bring it back with Recover lost work. Otherwise make it again, or delete the session."));
     let record = rig.logged(&id).record;
     assert!(record.kept && record.removing_since.is_none());
 

@@ -864,6 +864,8 @@ export interface SessionCommits {
   canJoin: boolean;
   /** Null while they can. */
   whyNot: "nothing" | "shared" | "unknown" | null;
+  /** The one commit would also take along something staged that no commit has. */
+  staged: boolean;
   /** Of the one commit, when `count` is 1 and `canJoin`. */
   words: CommitWords | null;
   /** From the session's base to `tip`. */

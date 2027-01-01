@@ -1,14 +1,14 @@
-// RepositoryView mounts both hoisted create dialogs once, outside the tab
-// panels, and hands each what the ui store holds.
+// RepositoryView mounts the hosts of both hoisted create dialogs once, outside
+// the tab panels; each reads the ui store itself.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 /** A module whose every export is an inert component or hook; `seen` holds the
- *  props each dialog's mount last rendered with. */
+ *  props each host last rendered with. */
 const { stub, seen } = vi.hoisted(() => ({
   seen: { local: [] as object[], forge: [] as object[] },
   stub: () =>
@@ -23,7 +23,7 @@ const { stub, seen } = vi.hoisted(() => ({
 }));
 
 vi.mock("@/features/pulls/CreateLocalPrDialog", () => ({
-  CreateLocalPrDialog: (props: object) => {
+  LocalPrCreateHost: (props: object) => {
     seen.local.push(props);
     return <div data-testid="local" />;
   },
@@ -138,7 +138,7 @@ beforeEach(() => {
 });
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-it("hands both dialogs the store's seeds, from one mount each", () => {
+it("mounts each dialog's host once, outside every tab panel", () => {
   const view = render(
     <QueryClientProvider client={new QueryClient()}>
       <RepositoryView />
@@ -150,22 +150,5 @@ it("hands both dialogs the store's seeds, from one mount each", () => {
   for (const id of ["local", "forge"])
     expect(view.getByTestId(id).closest("main, aside")).toBeNull();
   expect(seen.forge.at(-1)).toEqual({ repoPath: REPO });
-  expect(seen.local.at(-1)).toMatchObject({ open: false });
-
-  const seed = {
-    defaultHead: "feat",
-    defaultBase: "main",
-    title: "Words",
-    body: "More words",
-    stays: true,
-  };
-  act(() => useUiStore.getState().openLocalPrCreate(seed));
-  expect(seen.local.at(-1)).toMatchObject({
-    repoPath: REPO,
-    defaultHead: "feat",
-    defaultBase: "main",
-    seedText: { title: "Words", body: "More words" },
-    stays: true,
-    open: true,
-  });
+  expect(seen.local.at(-1)).toEqual({ repoPath: REPO });
 });

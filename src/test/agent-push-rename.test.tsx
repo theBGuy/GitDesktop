@@ -50,12 +50,13 @@ import type { PrAudit } from "@/lib/pulls/audit";
 import { queryClient } from "@/lib/query-client";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
+import { usePrCreateStore } from "@/lib/stores/pr-create";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   callsOf,
-  commitsAre,
   fake,
   freshFake,
+  commitsAre as harnessCommitsAre,
   settle,
 } from "./fixtures/agent/store-harness";
 import {
@@ -65,8 +66,10 @@ import {
   worktree,
 } from "./fixtures/agent/summaries";
 
-const { audits, pushSpy, renameHost } = vi.hoisted(() => ({
+const { audits, pushSpy, renameHost, leftOver } = vi.hoisted(() => ({
   audits: new Map<string, unknown>(),
+  /** What a write without a wish does, which commits what is left over. */
+  leftOver: { commit: vi.fn(async () => undefined as unknown) },
   pushSpy: vi.fn(),
   renameHost: {
     props: undefined as
@@ -74,10 +77,22 @@ const { audits, pushSpy, renameHost } = vi.hoisted(() => ({
       | undefined,
   },
 }));
-vi.mock(
-  "@/features/agent/api",
-  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
-);
+// Only those with a wish are answered by a test.
+vi.mock("@/features/agent/api", async () => {
+  const { fakeApi } = await import("./fixtures/agent/store-harness");
+  const setSessionBranch = fakeApi.setSessionBranch as (
+    id: string,
+    how: object,
+  ) => Promise<unknown>;
+  return {
+    ...fakeApi,
+    setSessionBranch: async (id: string, how: object) => {
+      if (Object.keys(how).length > 0) return setSessionBranch(id, how);
+      await leftOver.commit();
+      return { branch: "fix/upload", head: "", joined: false, warning: null };
+    },
+  };
+});
 vi.mock("@/features/terminal/session-shells", () => ({}));
 vi.mock("@/features/repository/RenameBranchHost", async (original) => ({
   ...(await original<
@@ -125,6 +140,9 @@ vi.mock("sonner", () => ({
 const TIP = "c".repeat(40);
 const NAMED = "fix/upload";
 const WORDS = { title: "Retry uploads", description: "Three times." };
+/** Of the branch with a name of the user's, unless `change` says otherwise. */
+const commitsAre = (change: Parameters<typeof harnessCommitsAre>[0]) =>
+  harnessCommitsAre(change && { branch: NAMED, ...change });
 const done = (branch = NAMED) => ({
   branch,
   head: TIP,
@@ -241,6 +259,8 @@ beforeEach(() => {
   useGoneFolders.setState({ paths: new Set() });
   branchesAre(row(1));
   pushSpy.mockResolvedValue(undefined);
+  leftOver.commit.mockResolvedValue(undefined);
+  usePrCreateStore.setState({ byRepo: {} });
   vi.mocked(forgeStatus).mockResolvedValue(status());
   vi.mocked(gitRemotes).mockResolvedValue(["origin", "fork"]);
   vi.mocked(gitRemoteBranches).mockResolvedValue([]);
@@ -421,6 +441,58 @@ describe("the Push button", () => {
     noButton(/^Push/);
     expect(isLive("agent-push-branch")).toBe(false);
   });
+
+  it.each<["origin" | "upstream", number, boolean]>([
+    ["origin", 128, false],
+    ["upstream", 128, false],
+    // A row of the fork's parent never names its commit.
+    ["upstream", 127, true],
+  ])(
+    "waits for the link of a pull request that was just created: %s, %i",
+    async (lens, number, shows) => {
+      branchesAre(row(0, NOT_THERE));
+      audits.set(NAMED, pull("open", "#128", lens));
+      usePrCreateStore.setState({
+        byRepo: {
+          [REPO.toLowerCase()]: {
+            [NAMED]: { phase: "created", number, lens, head: NAMED } as never,
+          },
+        },
+      });
+      await draw();
+      screen.getByRole("button", { name: "#128 open" });
+      if (shows) button("Push");
+      else noButton(/^Push/);
+    },
+  );
+
+  it.each<[string, object, object]>([
+    ["the host has answered its commit", { headSha: TIP }, {}],
+    ["its create still runs", {}, { phase: "creating" }],
+    ["the created one is the fork parent's", {}, { lens: "upstream" }],
+  ])(
+    "says that it isn't linked though one was created for it: %s",
+    async (_, listed, created) => {
+      branchesAre(row(0, NOT_THERE));
+      const audit = pull();
+      audits.set(NAMED, { ...audit, pull: { ...audit.pull, ...listed } });
+      usePrCreateStore.setState({
+        byRepo: {
+          [REPO.toLowerCase()]: {
+            [NAMED]: {
+              phase: "created",
+              number: 128,
+              lens: "origin",
+              head: NAMED,
+              ...created,
+            } as never,
+          },
+        },
+      });
+      await draw();
+      expect(button("Push")).toHaveAccessibleDescription(UNLINKED);
+    },
+  );
 
   it("says that a branch kept local is, before that", async () => {
     branchesAre(row(0, { ...NOT_THERE, keepLocal: true }));
@@ -774,9 +846,264 @@ describe("a press on Push", () => {
     expect(await titleField()).toHaveValue("Retry uploads again");
   });
 
+  const MORE =
+    "This session's work changed since you opened this. Look at it, then push again.";
+  it("joins and sends nothing where its folder had more than it showed", async () => {
+    branchesAre(row(3));
+    commitsAre({ count: 3, all: 3, words: null, subject: "Retry" });
+    const user = await openPush();
+    await user.type(await titleField(), " uploads");
+    leftOver.commit.mockImplementation(async () => {
+      branchesAre(row(4));
+      commitsAre({ count: 4, all: 4, words: null, tip: "d".repeat(40) });
+    });
+    await send(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
+    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
+    await screen.findByRole("radio", { name: "All 4 commits" });
+    expect(await titleField()).toHaveValue("Retry uploads");
+    await user.type(await titleField(), "!");
+    expect(screen.queryByRole("alert")).toBeNull();
+    leftOver.commit.mockResolvedValue(undefined);
+    await ready();
+    await send(user);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await answer(0, "resolve", done());
+    await isOver();
+    expect(pushSpy).toHaveBeenCalledOnce();
+  });
+
+  const STAGED =
+    "Files that are staged in this session's folder go into this commit too.";
+  it("sends at one press where it told of the staged files", async () => {
+    commitsAre({ words: WORDS, only: WORDS, staged: true });
+    const user = await openPush();
+    await titleField();
+    expect(screen.queryByText(STAGED)).toBeNull();
+    await user.type(await titleField(), " again");
+    expect(await titleField()).toHaveAccessibleDescription(STAGED);
+    await send(user);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await answer(0, "resolve", done());
+    await isOver();
+    expect(pushSpy).toHaveBeenCalledOnce();
+  });
+
+  it("joins and sends nothing where a file was staged since, until it told of it", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    commitsAre({ words: WORDS, only: WORDS, staged: true });
+    expect(screen.queryByText(STAGED)).toBeNull();
+    await send(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
+    expect(screen.getByText(STAGED)).toBeVisible();
+    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
+    await ready();
+    await send(user);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await answer(0, "resolve", done());
+    await isOver();
+    expect(pushSpy).toHaveBeenCalledOnce();
+  });
+
+  it("says nothing of staged files once the commit is made", async () => {
+    pushSpy.mockRejectedValueOnce(new Error("remote rejected"));
+    commitsAre({ words: WORDS, only: WORDS, staged: true });
+    // Beside uncommitted work the same words would be written again.
+    const user = await openPush(session({ notCommitted: "It can't." }));
+    expect(await titleField()).toHaveAccessibleDescription(STAGED);
+    await send(user);
+    await answer(0, "resolve", done());
+    await screen.findByRole("alert");
+    expect(await titleField()).toHaveAttribute("readonly");
+    expect(screen.queryByText(STAGED)).toBeNull();
+  });
+
+  it("doesn't look for more where the commits go as they are", async () => {
+    branchesAre(row(2));
+    commitsAre({ count: 2, all: 2, words: null });
+    const user = await openPush();
+    await user.click(
+      await screen.findByRole("radio", { name: "All 2 commits" }),
+    );
+    await ready();
+    await send(user);
+    await isOver();
+    expect(leftOver.commit).not.toHaveBeenCalled();
+    expect(pushSpy).toHaveBeenCalledOnce();
+  });
+
+  it("joins nothing once its repository was left, and says so", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    let go = () => undefined as undefined;
+    leftOver.commit.mockReturnValue(
+      new Promise((resolve) => {
+        go = () => void resolve(undefined) as undefined;
+      }),
+    );
+    await send(user);
+    await act(async () => {
+      useUiStore.setState({ repoPath: OTHER_REPO });
+      await settle();
+      go();
+      await settle();
+    });
+    await wait();
+    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
+    expect(told()).toHaveLength(1);
+    expect(told()[0][0]).toMatch(/^Didn't push 1 commit in shop/);
+  });
+
+  const moved = (ahead: number) =>
+    row(ahead, {
+      name: "moved",
+      upstream: "origin/moved",
+      upstreamRemoteRef: "refs/heads/moved",
+      namedPushBranch: "moved",
+    });
+  const sent = () => pushSpy.mock.calls.map((args) => args[3]);
+  /** The dialog on two commits, all of which are to go. */
+  async function openAll() {
+    branchesAre(row(2));
+    commitsAre({ count: 2, all: 2, words: null });
+    const user = await openPush();
+    await user.click(
+      await screen.findByRole("radio", { name: "All 2 commits" }),
+    );
+    await ready();
+    return user;
+  }
+
+  it("sends its own branch, not a new one of its name", async () => {
+    const user = await openPush();
+    branchesAre(row(5, { session: null }), moved(1));
+    commitsAre({ branch: "moved", words: WORDS, only: WORDS });
+    await send(user);
+    await isOver();
+    expect(sent()).toEqual(["moved"]);
+  });
+
+  it("takes no branch list that was begun before the engine answered", async () => {
+    const user = await openPush();
+    let land = () => undefined as undefined;
+    vi.mocked(gitBranches).mockReturnValueOnce(
+      new Promise((resolve) => {
+        land = () => void resolve([row(1)]) as undefined;
+      }),
+    );
+    void queryClient.invalidateQueries(branchesOptions(REPO));
+    branchesAre(moved(1));
+    commitsAre({ branch: "moved", words: WORDS, only: WORDS });
+    await send(user);
+    await act(async () => void land());
+    await isOver();
+    expect(sent()).toEqual(["moved"]);
+  });
+
+  it("sends the branch its folder is on, not the one that was set aside with the mark", async () => {
+    branchesAre(row(1, { session: null }), moved(1));
+    const user = await openPush();
+    expect(dialog()).toHaveTextContent(NAMED);
+    await user.type(await titleField(), " again");
+    await send(user);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    await answer(0, "resolve", done());
+    await isOver();
+    expect(sent()).toEqual([NAMED]);
+  });
+
+  it.each([
+    ["the one its folder is on", NAMED],
+    ["the one the engine found", "moved"],
+  ])("sends all commits of %s, whatever has the mark", async (_, branch) => {
+    const user = await openAll();
+    branchesAre(row(2, { session: null }), moved(2));
+    commitsAre({ branch, count: 2, all: 2, words: null });
+    await send(user);
+    await isOver();
+    expect(sent()).toEqual([branch]);
+    expect(writes()).toEqual([]);
+  });
+
+  it("sends nothing where the joined branch is gone and another one has the mark", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    await send(user);
+    branchesAre(moved(1));
+    await answer(0, "resolve", done());
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNREAD);
+    expect(sent()).toEqual([]);
+  });
+
+  it.each(["one", "all"])(
+    "sends nothing while the engine can't tell the branch: %s",
+    async (pick) => {
+      const user = pick === "all" ? await openAll() : await openPush();
+      if (pick === "one") await user.type(await titleField(), " again");
+      commitsAre(null);
+      await send(user);
+      expect(await screen.findByRole("alert")).toHaveTextContent(UNREAD);
+      expect([writes(), sent()]).toEqual([[], []]);
+    },
+  );
+
+  it("counts the new commits again before the next press", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    const TWO = { count: 2, all: 2, words: null, tip: "d".repeat(40) };
+    let asked = 0;
+    leftOver.commit.mockImplementation(async () => {
+      fake.answers = {};
+      asked = callsOf("sessionCommits").length;
+    });
+    const answerAsked = () =>
+      act(async () => {
+        const calls = callsOf("sessionCommits").slice(asked);
+        asked += calls.length;
+        commitsAre(TWO);
+        const two = fake.answers.sessionCommits;
+        fake.answers = {};
+        for (const call of calls) void call.resolve(two);
+        await settle();
+      });
+    await send(user);
+    await wait();
+    await answerAsked();
+    await wait();
+    expect(callsOf("sessionCommits").length).toBeGreaterThan(asked);
+    expect(useAgentDialogs.getState().isSubmitting).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await answerAsked();
+    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
+    expect(useAgentDialogs.getState().isSubmitting).toBe(false);
+  });
+
+  it("says why it sent nothing when another window then keeps it", async () => {
+    const user = await openPush();
+    commitsAre(null);
+    await send(user);
+    await screen.findByRole("alert");
+    expect(toast.error).not.toHaveBeenCalled();
+    act(() => upsert(session({ kept: true })));
+    await isOver();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([[UNREAD]]);
+  });
+
+  it("sends nothing of another session's branch that has the name", async () => {
+    const user = await openPush();
+    branchesAre(row(5, { session: "b" }));
+    await send(user);
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNREAD);
+    expect(pushSpy).not.toHaveBeenCalled();
+  });
+
   const UNREAD = "GitDesktop couldn't read this branch, so nothing was pushed.";
   it.each<[string, () => void]>([
-    ["isn't in the list", () => branchesAre(row(1, { name: "other" }))],
+    [
+      "isn't in the list",
+      () => branchesAre(row(1, { name: "other", session: null })),
+    ],
     [
       "can't be read",
       () => vi.mocked(gitBranches).mockRejectedValue(new Error("no list")),
@@ -882,6 +1209,28 @@ describe("the open Push dialog when the world moves", () => {
     await isOver();
     expect([told(), pushSpy.mock.calls]).toEqual([[], []]);
     expect(useConfirm.getState().request).toBeNull();
+  });
+
+  it("tells of no commits to send once the remote branch is gone", async () => {
+    await openPush();
+    branchesAre(row(0, { upstreamGone: true }));
+    await act(() => queryClient.invalidateQueries());
+    await wait();
+    expect(dialog()).toHaveAccessibleName("Push");
+    expect(dialog()).not.toHaveTextContent("Sends");
+    expect(dialog()).not.toHaveAccessibleDescription();
+    expect(button("Push")).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("says why a press failed when another window then keeps it", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    await send(user);
+    await answer(0, "reject", { kind: "command", message: "No room." });
+    await screen.findByRole("alert");
+    act(() => upsert(session({ kept: true })));
+    await isOver();
+    expect(toast.error).toHaveBeenCalledOnce();
   });
 
   it("closes once there is nothing left to send", async () => {

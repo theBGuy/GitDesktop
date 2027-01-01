@@ -84,6 +84,7 @@ export function commitsAre(change: Partial<SessionCommits> | null) {
     count: 1,
     canJoin: true,
     whyNot: null,
+    staged: false,
     words,
     all: 1,
     only: words,

@@ -78,12 +78,14 @@ import {
   holdsTyping,
   joinOf,
   shownWords,
+  takesStaged,
 } from "./branch-form";
 import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
   useDialogSession,
+  usePressFailure,
   useSessionReturn,
 } from "./dialog-session";
 import { useDialogGenerate } from "./use-dialog-generate";
@@ -103,15 +105,16 @@ interface Look {
   isTicked: boolean;
 }
 
-/** A tick is for the sessions it was set for: another one takes it away, one less doesn't. */
+/** A tick is for the sessions it was set for, and for what they had done by then: another one
+ *  or another turn takes it away, one less doesn't. */
 const lookedAgain = (was: Look | null, at: string, ask: KeepAsk): Look => ({
   at,
   ask,
   isTicked:
     was !== null &&
     was.isTicked &&
-    ask.others.every(({ summary: { id } }) =>
-      was.ask.others.some((one) => one.summary.id === id),
+    ask.others.every(({ summary: { id }, did }) =>
+      was.ask.others.some((one) => one.summary.id === id && one.did === did),
     ),
 });
 
@@ -186,6 +189,14 @@ function KeepForm({
     for (const [key, value] of Object.entries(to))
       form.setFieldValue(key as keyof BranchForm, value as never);
   };
+  // Another window kept it.
+  const isOver = open && !isSubmitting && kept;
+  const failure = usePressFailure(dialog, isOver);
+  /** A change of the user's, or one they asked for. */
+  const edit = (to: Partial<BranchForm>) => {
+    failure.clear();
+    change(to);
+  };
   const hasWords = asksWords(values.pick, part);
   const name = useBranchName({
     repoPath,
@@ -200,8 +211,8 @@ function KeepForm({
     workspace,
     asksName,
     commits: hasWords ? commits : undefined,
-    onName: (to) => change({ name: to }),
-    onWords: change,
+    onName: (to) => edit({ name: to }),
+    onWords: edit,
   });
 
   const sessionHold = useAgentStore((s) => {
@@ -220,7 +231,6 @@ function KeepForm({
     fieldHold?.reason ??
     (isLooking ? LOOKING_FOR_IGNORED : null);
 
-  const [error, setError] = useState("");
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);
   // Once its message is there, so that both come into view.
@@ -267,7 +277,7 @@ function KeepForm({
       ...(asksName && { name: name.value }),
       ...(hasWords && shownWords(values, commits)),
     });
-    setError("");
+    failure.clear();
     isPressing.current = true;
     setDialogSubmitting(dialog, true);
     const answer = await ownBusy(id, "keep", () =>
@@ -287,22 +297,20 @@ function KeepForm({
           joined: join !== undefined,
         };
       if (discards && answer.ask.others.length < others.length)
-        setError(OTHERS_CHANGED);
+        failure.show(OTHERS_CHANGED);
       setLook((was) => lookedAgain(was, at, answer.ask));
     } else if (answer && answer.error !== null) {
-      if (!isHere) toastFailed(COMMIT_REFUSED, how.wish, answer.error);
-      else if (answer.underName && asksName) name.refuse(answer.error);
-      else setError(failedText(COMMIT_REFUSED, how.wish, answer.error));
+      const { error } = answer;
+      const say = () => toastFailed(COMMIT_REFUSED, how.wish, error);
+      if (!isHere) say();
+      else if (answer.underName && asksName) {
+        name.refuse(error);
+        failure.show("", say);
+      } else failure.show(failedText(COMMIT_REFUSED, how.wish, error), say);
     }
     if (isHere) setDialogSubmitting(dialog, false);
     else saySettled();
   };
-
-  // Another window kept it.
-  const isOver = open && !isSubmitting && kept;
-  useEffect(() => {
-    if (isOver) closeAgentDialog(dialog);
-  }, [isOver, dialog]);
 
   const guard = useDiscardGuard({
     open,
@@ -401,7 +409,7 @@ function KeepForm({
             {asksName && (
               <BranchNameField
                 name={name}
-                onType={(to) => change({ name: to })}
+                onType={(to) => edit({ name: to })}
                 {...fields}
               >
                 <GenerateName {...generates} />
@@ -411,7 +419,8 @@ function KeepForm({
               titleId={titleId}
               part={part}
               form={values}
-              onChange={change}
+              onChange={edit}
+              takesStaged={takesStaged(values, commits, summary)}
               {...fields}
             >
               <GenerateWords {...generates} />
@@ -473,7 +482,7 @@ function KeepForm({
             <DialogButtons
               label={KEEP_BUTTON[goes]}
               isDestructive={goes !== "nothing"}
-              error={error}
+              error={failure.text}
               hold={hold}
               onHeldPress={() => void press()}
               running={isSubmitting ? busyText("keep") : null}

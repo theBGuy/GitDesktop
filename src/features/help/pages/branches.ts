@@ -145,16 +145,16 @@ the branch has one more open request; the palette action opens the one shown.
   and how many branches it archives or deletes. The current branch, the default branch,
   and branches checked out in the main workspace are never included (when the default
   branch can't be read, the list stays empty and says why), and deleting skips protected
-  branches.{{ai}} An agent session's branch is left out while the session is
-  open or the branch has no name of yours. The branch of a session you kept never starts
-  checked, and deleting it says that the session can't be resumed without it.{{/ai}} A branch
-  that couldn't be archived or deleted stays in the list
-  with the reason under its name, ready to retry. Deleting removes each branch only at the
-  commit the list showed: a branch that changed since the list loaded is kept, stays
-  listed and is checked again. The result notice offers **Restore all** (**Restore** for a
-  single branch), which re-creates the deleted branches at their commits, and **Recover
-  lost work** lists each one it could record (the notice stays open for any it couldn't). A
-  worktree removed along the way isn't restored, only its branch.
+  branches.{{ai}} An agent session's branch is left out while the session is open or the
+  branch has no name of yours. The branch of a session you kept never starts checked, and
+  deleting it says that the session can't be resumed without it.{{/ai}} A branch that
+  couldn't be archived or deleted stays in the list with the reason under its name, ready
+  to retry. Deleting removes each branch only at the commit the list showed: a branch that
+  changed since the list loaded is kept, stays listed and is checked again. The result
+  notice offers **Restore all** (**Restore** for a single branch), which re-creates the
+  deleted branches at their commits, and **Recover lost work** lists each one it could
+  record (the notice stays open for any it couldn't). A worktree removed along the way
+  isn't restored, only its branch.
 
 {{ai}}## Name a branch with AI
 
@@ -253,9 +253,9 @@ the branch has one more open request; the palette action opens the one shown.
   branch clears it on the spot, and a background pass catches the rest.
 - **A branch checked out in another worktree updates too** — the update runs inside that
   worktree when it's clean and between operations; otherwise the message names the
-  checkout and, for your own worktrees, offers to open it.{{ai}} The branch of an open agent
-  session isn't updated from here.{{/ai}} Each branch updates on its
-  own, so several can run at once.
+  checkout and, for your own worktrees, offers to open it.{{ai}} The branch of an open
+  agent session isn't updated from here.{{/ai}} Each branch updates on its own, so several
+  can run at once.
 
 ## Push without switching branches
 
@@ -493,8 +493,8 @@ with the reason on the label, while updating that branch from its own upstream s
 available. In your **Personal** rules, **After merging** starts the merge dialog with
 **Delete _branch_ on the remote after merging** ticked in this repository. You can still
 untick it for any merge, and the setting doesn't tick it for a pull request from a fork,
-the default branch, a promotion branch, an agent session's hidden branch, or a branch a rule
-blocks from deletion. Shared rules don't carry it. (For server-side enforcement, use
+the default branch, a promotion branch, an agent session's hidden branch, or a branch a
+rule blocks from deletion. Shared rules don't carry it. (For server-side enforcement, use
 **Rules** in *Repository settings*.)
 
 ## Worktrees

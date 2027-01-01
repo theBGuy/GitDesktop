@@ -3,9 +3,11 @@
 
 use super::*;
 use crate::git::worktree::{change_hidden_refs, end_of_note, hidden_ref, is_staged};
+use crate::live::names::cant_be_a_branch;
 use crate::sessions::validate_id;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 /// Where a session's branch and its folder are.
 #[derive(Debug, Clone, Copy)]
@@ -85,8 +87,10 @@ pub(crate) fn names_of_ours(session: &str, path: &str) -> [Option<String>; 2] {
 pub(crate) enum Lookup<'a> {
     /// Nothing but look.
     Read,
-    /// Also finish a rename of ours that died half way, and say what came of it. Only for whoever
-    /// holds the session: between the log's word and git's rename there is nothing to finish yet.
+    /// Also finish a rename that died half way and that the log knows of, which is the one that gives
+    /// the branch its first name, and say what came of it. Only for whoever holds the session: between
+    /// the log's word and git's rename there is nothing to finish yet. Of a rename that the log doesn't
+    /// know, it ends a note that says nothing any more.
     Settle {
         state: &'a AppState,
         lock: FolderLock,
@@ -105,8 +109,15 @@ pub(crate) enum FolderLock {
 /// name before it writes the new one, and a git that is killed in between leaves no branch.
 const RENAMING: &str = "renaming";
 
-/// Notes `tip`, the last commit of the session's branch, right before that is renamed.
-pub(super) async fn note_renaming(repo_path: &str, session: &str, tip: &str) -> AppResult<()> {
+/// Notes `tip`, the last commit of the session's branch `old`, right before that is renamed. An
+/// older note ends first: it can be all that leads to its commit.
+pub(super) async fn note_renaming(
+    repo_path: &str,
+    session: &str,
+    old: &str,
+    tip: &str,
+) -> AppResult<()> {
+    forget_renaming(repo_path, session, old).await?;
     let noted = hidden_ref(session, RENAMING)?;
     change_hidden_refs(repo_path, &format!("update {noted} {tip}\n")).await
 }
@@ -119,8 +130,21 @@ pub(super) async fn forget_renaming(repo_path: &str, session: &str, branch: &str
         return Ok(());
     };
     let is_held = has_commit(repo_path, branch, &tip).await.unwrap_or(false);
-    let changes = end_of_note(session, &noted, &tip, is_held)?;
+    let changes = end_of_note(session, &noted, &tip, "renamed", is_held)?;
     change_hidden_refs(repo_path, &changes).await
+}
+
+/// Ends a note whose commit isn't on `branch`, the session's own: that one was made anew after a
+/// rename that was cut off, or rewritten after one that wasn't, and git can't always tell which. A note
+/// whose commit is on it stays, since a rename can be about to run.
+async fn end_stale_note(at: &SessionAt<'_>, branch: &str) -> AppResult<()> {
+    let noted = hidden_ref(at.session, RENAMING)?;
+    match commit_at(at.repo_path, &noted).await? {
+        Some(tip) if !has_commit(at.repo_path, branch, &tip).await? => {
+            forget_renaming(at.repo_path, at.session, branch).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether there is a branch of this name and `commit` is on it.
@@ -136,6 +160,32 @@ pub(crate) struct Found {
     pub(crate) branch: String,
     /// The rename that was under way is over, one way or the other.
     pub(crate) settled_renaming: bool,
+    /// The session whose mark that branch has, where it is another one. While that one is there the
+    /// branch is none of this session's.
+    pub(crate) marked_for: Option<String>,
+}
+
+/// Why no branch is known for the session's.
+#[derive(Debug)]
+pub(crate) enum Unfound {
+    /// Doubt: it is the one on record then.
+    Unsure(AppError),
+    /// A rename was cut off and left none.
+    CutOff(AppError),
+}
+
+impl From<AppError> for Unfound {
+    fn from(error: AppError) -> Self {
+        Self::Unsure(error)
+    }
+}
+
+impl From<Unfound> for AppError {
+    fn from(unfound: Unfound) -> Self {
+        match unfound {
+            Unfound::Unsure(error) | Unfound::CutOff(error) => error,
+        }
+    }
 }
 
 /// The branches there are, and the marks of sessions as git's settings have them.
@@ -146,7 +196,24 @@ struct Names<'a> {
     marks: HashMap<String, String>,
 }
 
-impl Names<'_> {
+impl<'a> Names<'a> {
+    async fn of(at: &SessionAt<'a>) -> AppResult<Self> {
+        Ok(Self {
+            session: at.session,
+            branches: stored_branch_names(at.repo_path).await?,
+            marks: read_branch_flags(at.repo_path).await?.session,
+        })
+    }
+
+    fn found(&self, branch: String, settled_renaming: bool) -> Found {
+        let of = self.session_of(&branch).filter(|of| *of != self.session);
+        Found {
+            marked_for: of.map(String::from),
+            branch,
+            settled_renaming,
+        }
+    }
+
     fn has(&self, name: &str) -> bool {
         self.branches.iter().any(|one| one == name)
     }
@@ -183,7 +250,12 @@ enum Renaming {
 /// name tells a rename that died from all that a user can do, who takes it along or deletes it.
 async fn came_of_renaming(at: &SessionAt<'_>, names: &Names<'_>, new: &str) -> AppResult<Renaming> {
     if names.has(at.branch) {
-        return Ok(Renaming::Over);
+        // The log has the new name alone where nobody could write the mark.
+        let lacks_mark = at.branch == new && names.session_of(new).is_none();
+        return Ok(match lacks_mark {
+            true => Renaming::HalfDone,
+            false => Renaming::Over,
+        });
     }
     let marked = names.marks.get(at.branch);
     let is_cut_off = marked.is_some_and(|of| of == at.session);
@@ -210,28 +282,24 @@ async fn came_of_renaming(at: &SessionAt<'_>, names: &Names<'_>, new: &str) -> A
 
 /// The branch of a session, which can have another name than the log knows: a user renames it
 /// where they like, and a rename of ours to `renaming_to` can have died before the log took it.
-/// An error is doubt: the branch is the one on record then.
 pub(crate) async fn find_session_branch(
     at: &SessionAt<'_>,
     renaming_to: Option<&str>,
     how: Lookup<'_>,
-) -> AppResult<Found> {
-    let names = Names {
-        session: at.session,
-        branches: stored_branch_names(at.repo_path).await?,
-        marks: read_branch_flags(at.repo_path).await?.session,
+) -> Result<Found, Unfound> {
+    let Some(new) = renaming_to else {
+        return find_named(at, how).await;
     };
-    let renamed = match renaming_to {
-        Some(new) => came_of_renaming(at, &names, new).await?,
-        None => Renaming::Over,
-    };
-    let branch = match (renamed, renaming_to, how) {
-        (Renaming::HalfDone, Some(new), Lookup::Settle { state, lock }) => {
-            finish_rename(state, at, new, lock).await?;
+    let names = Names::of(at).await?;
+    let mut is_over = matches!(how, Lookup::Settle { .. });
+    let branch = match (came_of_renaming(at, &names, new).await?, how) {
+        (Renaming::HalfDone, Lookup::Settle { state, lock }) => {
+            // Without the mark the next look tries again.
+            is_over = finish_rename(state, at, new, lock).await?;
             new.to_string()
         }
-        (Renaming::HalfDone | Renaming::Done, Some(new), _) => new.to_string(),
-        (Renaming::Lost(tip), _, Lookup::Settle { .. }) => {
+        (Renaming::HalfDone | Renaming::Done, _) => new.to_string(),
+        (Renaming::Lost(tip), Lookup::Settle { .. }) => {
             // The mark and the HEAD of a folder still have that name. A branch of it that somebody
             // made meanwhile fails this.
             let old = branch_full_ref(at.branch)?;
@@ -240,20 +308,161 @@ pub(crate) async fn find_session_branch(
             change_hidden_refs(at.repo_path, &back).await?;
             at.branch.to_string()
         }
-        (Renaming::Lost(_), _, Lookup::Read) => {
+        (Renaming::Lost(_), Lookup::Read) => {
             let why = format!("A rename of {} isn't finished.", at.branch);
-            return Err(AppError::Command(why));
+            return Err(Unfound::CutOff(AppError::Command(why)));
         }
-        _ => branch_by_mark(at, &names).await?,
+        (Renaming::Over, _) => branch_by_mark(at, &names).await?,
     };
-    let settled_renaming = renaming_to.is_some() && matches!(how, Lookup::Settle { .. });
-    if settled_renaming {
+    if is_over {
         let _ = forget_renaming(at.repo_path, at.session, &branch).await;
     }
-    Ok(Found {
-        branch,
-        settled_renaming,
-    })
+    Ok(names.found(branch, is_over))
+}
+
+/// The waits before further looks: a rename that runs this moment can look like one that was cut
+/// off. Together they outlast the wait of one of ours for a lock of git's settings
+/// (`CONFIG_LOCK_RETRY_DELAY`).
+const LOOKS_AGAIN_AFTER: [Duration; 4] = [Duration::from_millis(250); 4];
+
+/// [`find_session_branch`] where the log knows of no rename. One that the user began, and that was cut
+/// off, is theirs to go on with: the log doesn't have its new name.
+async fn find_named(at: &SessionAt<'_>, how: Lookup<'_>) -> Result<Found, Unfound> {
+    let mut waits = LOOKS_AGAIN_AFTER.into_iter();
+    loop {
+        let names = Names::of(at).await?;
+        let branch = branch_by_mark(at, &names).await?;
+        let Some((name, tip)) = left_by_a_rename(at, &names, &branch).await? else {
+            if matches!(how, Lookup::Settle { .. }) && names.is_own(&branch) {
+                // The next look tries again.
+                let _ = end_stale_note(at, &branch).await;
+            }
+            return Ok(names.found(branch, false));
+        };
+        let Some(wait) = waits.next() else {
+            let new = new_name_of(at, &names, &name, &tip).await;
+            let way = way_back(at.repo_path, &name, new.as_deref(), &tip);
+            return Err(Unfound::CutOff(AppError::Command(format!(
+                "A rename of this session's branch was cut off. Its commits are safe. To go on, {way}"
+            ))));
+        };
+        #[cfg(test)]
+        run_test_hook(&LOOK_AGAIN_HOOK).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The name that a rename of `old` had given the branch when it was cut off. `None` where there is no
+/// such branch, or nobody can tell: others can stand at `tip`, its last commit, too.
+async fn new_name_of(
+    at: &SessionAt<'_>,
+    names: &Names<'_>,
+    old: &str,
+    tip: &str,
+) -> Option<String> {
+    let is_new = async |name: &str| {
+        names.has(name)
+            && names.session_of(name).is_none()
+            && was_renamed(at.repo_path, old, name).await.unwrap_or(false)
+    };
+    let on = match at.folder {
+        Some(folder) => current_branch_name(folder).await.ok().flatten(),
+        None => None,
+    };
+    if let Some(on) = on {
+        // It can have commits since.
+        let has_it = has_commit(at.repo_path, &on, tip).await.unwrap_or(false);
+        if has_it && is_new(&on).await {
+            return Some(on);
+        }
+    }
+    let args = [
+        "for-each-ref",
+        "--format=%(refname)",
+        "--points-at",
+        tip,
+        "refs/heads/",
+    ];
+    let there = run_git(Some(at.repo_path), &args, DEFAULT_TIMEOUT).await;
+    let there = there.ok()?.stdout_lossy();
+    let mut found = None;
+    for name in there
+        .lines()
+        .filter_map(|name| name.strip_prefix("refs/heads/"))
+    {
+        if is_new(name).await && found.replace(name.to_string()).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// Whether git renamed the branch `old` to `new`, by what it writes into the new one's reflog. That is
+/// there before the HEAD of a folder and the settings follow (measured, git 2.51.1).
+async fn was_renamed(repo_path: &str, old: &str, new: &str) -> AppResult<bool> {
+    let (from, to) = (branch_full_ref(old)?, branch_full_ref(new)?);
+    let args = [
+        "log",
+        "-g",
+        "--no-show-signature",
+        "--encoding=UTF-8",
+        "--format=%gs",
+        &to,
+        "--",
+    ];
+    let said = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    let words = format!("Branch: renamed {from} to {to}");
+    Ok(said.stdout_lossy().lines().any(|line| line == words))
+}
+
+/// What gives the branch its name `old` again. From `new`, the one it has by now, git takes the HEAD of
+/// the folder along, and one name can lie under the other. A command only for names that every shell
+/// takes as they are: a pasted `$(…)` or `;` would run.
+fn way_back(repo_path: &str, old: &str, new: Option<&str>, tip: &str) -> String {
+    let is_plain = |name: &str| {
+        let mut chars = name.chars();
+        chars.all(|c| c.is_alphanumeric() || "/-_.+".contains(c))
+    };
+    let short: String = tip.chars().take(12).collect();
+    match new {
+        // Where the disk takes both for one name, git refuses `-m`, and `-M` too while the folder's HEAD
+        // still has the old one (measured, git 2.51.1).
+        Some(new) if is_case_only_rename(old, Some(new)) => {
+            format!("rename the branch {new} to any other name, and then that one to {old}.")
+        }
+        Some(new) if is_plain(new) && is_plain(old) => {
+            format!("run this in {repo_path}: git branch -m {new} {old}")
+        }
+        Some(new) => format!("rename the branch {new} back to {old}."),
+        None if is_plain(old) => format!("run this in {repo_path}: git branch {old} {short}"),
+        None => format!("make the branch {old} again at the commit {short}."),
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Awaited in [`find_named`] each time before it looks again.
+    static LOOK_AGAIN_HOOK: TestHook;
+}
+
+/// The name that the session's branch lost to a rename that was cut off, and its last commit:
+/// settings move last, so the mark is still on that name. `None` where `found` has the mark.
+async fn left_by_a_rename(
+    at: &SessionAt<'_>,
+    names: &Names<'_>,
+    found: &str,
+) -> AppResult<Option<(String, String)>> {
+    if names.is_own(found) {
+        return Ok(None);
+    }
+    let own = names.marks.iter().filter(|(_, of)| *of == at.session);
+    let left = own.map(|(name, _)| name).filter(|name| !names.has(name));
+    // The one on record, where that is one of several.
+    let Some(name) = left.min_by_key(|name| (*name != at.branch, *name)) else {
+        return Ok(None);
+    };
+    let noted = commit_at(at.repo_path, &hidden_ref(at.session, RENAMING)?).await?;
+    Ok(noted.map(|tip| (name.clone(), tip)))
 }
 
 /// The branch of a session, whatever a rename of ours was to make of it.
@@ -281,13 +490,13 @@ async fn branch_by_mark(at: &SessionAt<'_>, names: &Names<'_>) -> AppResult<Stri
 }
 
 /// Does what a `branch -m` that died once it had moved the ref left undone: the HEAD of the
-/// session's folder, and the branch's settings with the mark.
+/// session's folder, and the branch's settings with the mark. Whether that one is there now.
 async fn finish_rename(
     state: &AppState,
     at: &SessionAt<'_>,
     new: &str,
     lock: FolderLock,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if let Some(folder) = at.folder {
         let domain = state.working_tree_lock(folder).await;
         let _guard = match lock {
@@ -305,20 +514,23 @@ async fn finish_rename(
     let marks = read_branch_flags(at.repo_path).await?.session;
     let is_own = |name: &str| marks.get(name).is_some_and(|of| of == at.session);
     if is_own(new) {
-        return Ok(());
+        return Ok(true);
     }
     let [old_section, new_section] = [at.branch, new].map(|name| format!("branch.{name}"));
-    let moved = with_config_write_lock(at.repo_path, |held| async move {
-        let moving = ["config", "--rename-section", &old_section, &new_section];
-        repair_branch_section(&held, at.repo_path, &moving).await
-    })
-    .await;
-    if !(moved && is_own(at.branch)) {
-        // The log has the name either way.
-        let _ = set_branch_session(at.repo_path, new, at.session).await;
+    let moved = at.branch != new
+        && with_config_write_lock(at.repo_path, |held| async move {
+            let moving = ["config", "--rename-section", &old_section, &new_section];
+            repair_branch_section(&held, at.repo_path, &moving).await
+        })
+        .await;
+    if moved && is_own(at.branch) {
+        return Ok(true);
+    }
+    let marked = set_branch_session(at.repo_path, new, at.session).await;
+    if marked.is_ok() && at.branch != new {
         let _ = clear_branch_session(at.repo_path, at.branch, at.session).await;
     }
-    Ok(())
+    Ok(marked.is_ok())
 }
 
 /// Moves a session's branch that no folder has open from `from` to `to`.
@@ -367,8 +579,23 @@ pub(crate) struct JoinFacts {
     pub(crate) why_not: Option<NoJoin>,
 }
 
-/// Whether a session's commits may become one, which rewrites them: only while no other branch,
-/// tag or remote has any of them. A read that fails is a no.
+impl JoinFacts {
+    /// Of a session whose branch nobody can read, which begins at `base`.
+    pub(crate) fn unknown(base: &str) -> Self {
+        Self {
+            tip: String::new(),
+            from: base.to_string(),
+            count: 0,
+            all: 0,
+            can_join: false,
+            why_not: Some(NoJoin::Unknown),
+        }
+    }
+}
+
+/// Whether a session's commits may become one, which rewrites them: only those after what its
+/// upstream has, and only while no other branch, tag or remote has any of these. The hidden branches
+/// of sessions don't count. A read that fails is a no.
 pub(crate) async fn join_facts(at: &SessionAt<'_>) -> JoinFacts {
     join_facts_from(at, None).await
 }
@@ -378,11 +605,7 @@ pub(crate) async fn join_facts(at: &SessionAt<'_>) -> JoinFacts {
 pub(crate) async fn join_facts_from(at: &SessionAt<'_>, tip: Option<String>) -> JoinFacts {
     let mut facts = JoinFacts {
         tip: tip.unwrap_or_default(),
-        from: at.base.to_string(),
-        count: 0,
-        all: 0,
-        can_join: false,
-        why_not: None,
+        ..JoinFacts::unknown(at.base)
     };
     let read = why_not(at, &mut facts).await;
     facts.why_not = read.unwrap_or(Some(NoJoin::Unknown));
@@ -603,6 +826,8 @@ pub(crate) fn split_message(text: &str) -> (String, String) {
 pub(crate) enum InTheWay {
     /// Git has no branch of such a name.
     Invalid,
+    /// Git makes a file of this name for it, and Windows can't.
+    NoFile,
     Exists,
     /// The whole refusal: another branch has it, or a folder of it, in other letters, which this
     /// disk can't keep apart.
@@ -621,6 +846,9 @@ pub(crate) async fn name_in_the_way(
     let verdict = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
     if verdict.code != 0 {
         return Ok(Some(InTheWay::Invalid));
+    }
+    if cant_be_a_branch(new) && has_a_file_per_branch(repo_path).await {
+        return Ok(Some(InTheWay::NoFile));
     }
     let names = stored_branch_names(repo_path).await?;
     if names.iter().any(|name| name == new) {
@@ -778,6 +1006,7 @@ mod tests {
         Found {
             branch: branch.to_string(),
             settled_renaming,
+            marked_for: None,
         }
     }
 
@@ -955,6 +1184,177 @@ mod tests {
         }
     }
 
+    /// The session goes on under the new name all the while.
+    #[tokio::test]
+    async fn a_rename_whose_mark_cant_be_written_isnt_over() {
+        let state = AppState::default();
+        for has_folder in [true, false] {
+            let session = Session::new(OWN, 1).await;
+            session.marks(OWN, "s1").await;
+            let tip = id(&session.folder, "HEAD").await;
+            session.in_repo(&["update-ref", NOTED, &tip]).await;
+            dies_renaming(&session, HELD[1]).await;
+            if !has_folder {
+                session.let_go().await;
+            }
+            let lock = Path::new(&session.repo).join(".git/config.lock");
+            std::fs::write(&lock, "").unwrap();
+            // The log has the new name from the first look on.
+            for branch in [OWN, NEW] {
+                let settled = session.looks(branch, Some(NEW), settling(&state)).await;
+                assert_eq!(settled.unwrap(), found(NEW, false), "{branch}");
+                assert!(session.is_noted().await);
+            }
+            std::fs::remove_file(lock).unwrap();
+            let settled = session.looks(NEW, Some(NEW), settling(&state)).await;
+            assert_eq!(settled.unwrap(), found(NEW, true));
+            assert_eq!(session.mark_of(NEW).await.as_deref(), Some("s1"));
+            assert!(!session.is_noted().await);
+        }
+    }
+
+    /// Git is between its writes for an instant.
+    #[tokio::test]
+    async fn a_rename_that_runs_isnt_taken_for_one_that_was_cut_off() {
+        let (session, tip) = Session::renaming(true, false).await;
+        session.in_repo(&["branch", "-m", OWN, "mine"]).await;
+        session.in_repo(&["update-ref", NOTED, &tip]).await;
+        session
+            .in_repo(&["update-ref", "-d", "refs/heads/mine"])
+            .await;
+        let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: TestHook = {
+            let (repo, folder) = (session.repo.clone(), session.folder.clone());
+            let (tip, looks) = (tip.clone(), looks.clone());
+            std::sync::Arc::new(move || {
+                let (repo, folder, tip) = (repo.clone(), folder.clone(), tip.clone());
+                if looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    // Longer than a rename of ours waits for a lock.
+                    let waits = 2 * crate::git::runner::CONFIG_LOCK_RETRY_DELAY;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(waits).await;
+                        run(&repo, &["update-ref", "refs/heads/feat", &tip]).await;
+                        run(&folder, &["symbolic-ref", "HEAD", "refs/heads/feat"]).await;
+                        let moved = ["config", "--rename-section", "branch.mine", "branch.feat"];
+                        run(&repo, &moved).await;
+                    });
+                }
+                Box::pin(async {})
+            })
+        };
+        let look = session.looks("mine", None, Lookup::Read);
+        let now = LOOK_AGAIN_HOOK.scope(hook.clone(), look).await;
+        assert_eq!(now.unwrap(), found("feat", false));
+        let count = looks.load(std::sync::atomic::Ordering::Relaxed);
+        let look = session.looks("feat", None, Lookup::Read);
+        let now = LOOK_AGAIN_HOOK.scope(hook, look).await;
+        assert_eq!(now.unwrap(), found("feat", false));
+        let now = looks.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(now, count, "nobody waits for a branch that is there");
+    }
+
+    #[test]
+    fn only_a_plain_name_stands_in_a_command() {
+        let says = |old, new| way_back("/r", old, new, "0a1b2c3d4e5f6a7b");
+        for name in ["feat/x-1_2.3+é", "gd"] {
+            let again = format!("run this in /r: git branch {name} 0a1b2c3d4e5f");
+            assert_eq!(says(name, None), again);
+            let back = format!("run this in /r: git branch -m new {name}");
+            assert_eq!(says(name, Some("new")), back);
+        }
+        for [old, new] in [["topic", "Topic"], ["é", "É"], ["a;b", "A;b"]] {
+            let back =
+                format!("rename the branch {new} to any other name, and then that one to {old}.");
+            assert_eq!(says(old, Some(new)), back);
+        }
+        for name in ["a;b", "a&b", "$(a)", "a'b", "a`b`", "%a%", "a\"b"] {
+            let way = format!("make the branch {name} again at the commit 0a1b2c3d4e5f.");
+            assert_eq!(says(name, None), way);
+            for [old, new] in [[name, "new"], ["old", name], [name, name]] {
+                let back = format!("rename the branch {new} back to {old}.");
+                assert_eq!(says(old, Some(new)), back);
+            }
+        }
+    }
+
+    impl Session {
+        /// The name that a rename of `feat/old` had given the branch.
+        async fn new_name(&self, tip: &str) -> Option<String> {
+            let mut at = self.at();
+            at.folder = at.folder.filter(|folder| Path::new(folder).is_dir());
+            let names = Names::of(&at).await.unwrap();
+            new_name_of(&at, &names, "feat/old", tip).await
+        }
+    }
+
+    /// Any branch can stand at that commit, and the command would take its name away from it.
+    #[tokio::test]
+    async fn only_a_branch_that_git_renamed_has_the_new_name() {
+        for has_folder in [true, false] {
+            let (session, tip) = Session::renaming(true, false).await;
+            session.in_repo(&["branch", "-m", OWN, "feat/old"]).await;
+            session.in_repo(&["branch", "backup", &tip]).await;
+            let lock = Path::new(&session.repo).join(".git/config.lock");
+            std::fs::write(&lock, "").unwrap();
+            let rename = ["branch", "-m", "--", "feat/old", NEW];
+            let died = run_git_raw(Some(&session.repo), &rename, TEST_GIT_HANG_GUARD).await;
+            assert_ne!(died.unwrap().code, 0);
+            std::fs::remove_file(lock).unwrap();
+            if !has_folder {
+                session.let_go().await;
+            }
+            assert_eq!(session.new_name(&tip).await.as_deref(), Some(NEW));
+            if has_folder {
+                commit(&session.folder, "since").await;
+                assert_eq!(session.new_name(&tip).await.as_deref(), Some(NEW));
+                session.git(&["switch", "-q", "--detach"]).await;
+                assert_eq!(session.new_name(&tip).await, None, "it isn't at the commit");
+                session.in_repo(&["branch", "-f", NEW, &tip]).await;
+            }
+            // A branch that is another session's by now isn't it, nor is one of two.
+            session.marks(NEW, "s2").await;
+            assert_eq!(session.new_name(&tip).await, None);
+            session
+                .in_repo(&["config", "--unset", &session_key(NEW)])
+                .await;
+            assert_eq!(session.new_name(&tip).await.as_deref(), Some(NEW));
+            let said = "Branch: renamed refs/heads/feat/old to refs/heads/two";
+            let two = [
+                "update-ref",
+                "--create-reflog",
+                "-m",
+                said,
+                "refs/heads/two",
+            ];
+            session.in_repo(&[&two[..], &[&tip]].concat()).await;
+            assert_eq!(session.new_name(&tip).await, None);
+            session.in_repo(&["branch", "-D", "two"]).await;
+            session
+                .in_repo(&["update-ref", "-d", "refs/heads/feat/mine"])
+                .await;
+            assert_eq!(session.new_name(&tip).await, None, "{has_folder}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_ends_only_where_the_branch_lacks_its_commit() {
+        let state = AppState::default();
+        let (session, tip) = Session::renaming(true, false).await;
+        session.in_repo(&["update-ref", NOTED, &tip]).await;
+        let all = session.all().await;
+        // A rename can be about to run.
+        let held = session.finds(None, settling(&state)).await;
+        assert_eq!((held, session.all().await), (found(OWN, false), all));
+        session.git(&["reset", "-q", "--hard", "HEAD^"]).await;
+        let all = session.all().await;
+        let read = session.finds(None, Lookup::Read).await;
+        assert_eq!((read, session.all().await), (found(OWN, false), all));
+        let settled = session.finds(None, settling(&state)).await;
+        assert_eq!(settled, found(OWN, false));
+        assert!(!session.is_noted().await);
+        assert_eq!(session.stays_as().await, as_renamed(&tip));
+    }
+
     /// A rename of ours marks the old name before it begins.
     #[tokio::test]
     async fn without_a_mark_on_the_old_name_no_rename_of_ours_was_cut_off() {
@@ -1103,7 +1503,7 @@ mod tests {
             let mut at = self.at();
             at.folder = at.folder.filter(|folder| Path::new(folder).is_dir());
             at.branch = branch;
-            find_session_branch(&at, renaming_to, how).await
+            Ok(find_session_branch(&at, renaming_to, how).await?)
         }
 
         /// Everything that a look may leave as it is.
@@ -1125,9 +1525,9 @@ mod tests {
 
         /// The commits that stay under a hidden name of their own.
         async fn stays_as(&self) -> String {
-            let joined = "refs/gitdesktop/checkpoints/s1/joined-*";
+            let renamed = "refs/gitdesktop/checkpoints/s1/renamed-*";
             let args = ["for-each-ref", "--format=%(refname:lstrip=4) %(objectname)"];
-            self.in_repo(&[&args[..], &[joined]].concat()).await
+            self.in_repo(&[&args[..], &[renamed]].concat()).await
         }
 
         async fn is_noted(&self) -> bool {
@@ -1135,8 +1535,8 @@ mod tests {
         }
     }
 
-    fn as_joined(tip: &str) -> String {
-        format!("joined-{} {tip}", &tip[..12])
+    fn as_renamed(tip: &str) -> String {
+        format!("renamed-{} {tip}", &tip[..12])
     }
 
     fn by_the_marks(left: Left, has_folder: bool, has_copy: bool) -> &'static str {
@@ -1193,7 +1593,7 @@ mod tests {
                 // The commit that was noted is on the branch, or under a name of its own.
                 seen.push(!session.is_noted().await);
                 let stays = match is_noted && !has_it {
-                    true => as_joined(&tip),
+                    true => as_renamed(&tip),
                     false => String::new(),
                 };
                 seen.push(session.stays_as().await == stays);
@@ -1268,7 +1668,7 @@ mod tests {
         session.git(&["commit", "-qm", "mine"]).await;
         let settled = session.looks(OWN, Some(NEW), settling(&state)).await;
         assert_eq!(settled.unwrap(), found(OWN, true));
-        assert_eq!(session.stays_as().await, as_joined(&tip));
+        assert_eq!(session.stays_as().await, as_renamed(&tip));
         assert!(!session.is_noted().await);
         let count = ["rev-list", "--count", OWN];
         assert_eq!(session.in_repo(&count).await, "1");
@@ -1287,7 +1687,7 @@ mod tests {
                 let tip = exact_branch_tip(&session.repo, name).await;
                 assert_eq!(tip.unwrap(), None, "{has_folder} {name}");
             }
-            assert_eq!(session.stays_as().await, as_joined(&tip), "{has_folder}");
+            assert_eq!(session.stays_as().await, as_renamed(&tip), "{has_folder}");
         }
     }
 
@@ -1549,6 +1949,66 @@ mod tests {
             true => assert!(matches!(twin, Some(InTheWay::Twin(why))
                 if why.starts_with("Feat differs from the existing branch feat only"))),
             false => assert_eq!(twin, None),
+        }
+    }
+
+    /// What git says of each name once it makes the branch.
+    #[tokio::test]
+    async fn a_name_that_git_cant_make_a_file_of_is_refused() {
+        let taken = [
+            "feat/nul",
+            "AUX",
+            "con.x/y",
+            "com1",
+            "LPT9.log",
+            "lpt0",
+            "com\u{b9}",
+            "conin$",
+            "ConOut$.a.b",
+            "feat./x",
+            "a\"b",
+            "a<b",
+            "x/a>b/y",
+            "a|b",
+        ];
+        let free = [
+            "feat/null",
+            "x.nul",
+            "com0",
+            "com10",
+            "auxiliary",
+            "lpt00",
+            "clock$",
+            "a'b",
+            "a%b",
+            "a&b",
+            "a\u{a0}",
+            "com\u{2074}",
+        ];
+        for format in ["files", "reftable"] {
+            let (_guard, _, repo) = keep_local_repo("no-file").await;
+            if format == "reftable" {
+                let migrate = ["refs", "migrate", "--ref-format=reftable"];
+                let out = run_git_raw(Some(&repo), &migrate, TEST_GIT_HANG_GUARD).await;
+                if out.unwrap().code != 0 {
+                    eprintln!("note: this git can't keep refs in tables; skipping");
+                    continue;
+                }
+            }
+            run(&repo, &["branch", OWN]).await;
+            let all = taken.iter().map(|name| (name, true));
+            for (name, is_taken) in all.chain(free.iter().map(|name| (name, false))) {
+                let found = name_in_the_way(&repo, name, OWN).await.unwrap();
+                let refuses = cfg!(windows) && format == "files" && is_taken;
+                let expected = refuses.then_some(InTheWay::NoFile);
+                assert_eq!(found, expected, "{format} {name}");
+                let rename = ["branch", "-m", "--", OWN, name];
+                let out = run_git_raw(Some(&repo), &rename, TEST_GIT_HANG_GUARD).await;
+                assert_eq!(out.unwrap().code != 0, refuses, "{format} {name}");
+                if !refuses {
+                    run(&repo, &["branch", "-m", "--", name, OWN]).await;
+                }
+            }
         }
     }
 

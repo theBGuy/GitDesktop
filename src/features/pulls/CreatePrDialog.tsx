@@ -167,6 +167,12 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { AddUpstreamOfferCard, useAddUpstreamOffer } from "./AddUpstreamOffer";
 import {
+  type CreateMount,
+  isAskedNow,
+  useCreateMounts,
+  useLeaveWhenSpent,
+} from "./create-mounts";
+import {
   createPrBaseRef,
   createPrIdentity,
   createPrParentBranchesOptions,
@@ -314,6 +320,8 @@ export function CreatePrDialog({
   open,
   onOpenChange,
   host,
+  replaced = false,
+  mount,
 }: {
   repoPath: string;
   /** Seeds the base ("into") branch; defaults to the repo's default branch. */
@@ -323,15 +331,21 @@ export function CreatePrDialog({
    *  when no base is handed in either. */
   defaultHead?: string;
   preset?: CreatePrPreset;
-  /** What a fresh draft starts with. With it, a kept draft shows only for the
-   *  head it was seeded for, and then stays whole. `creates`: no branch named
-   *  `defaultHead` may be on the remote yet. */
+  /** What a fresh draft starts with. With it, a kept draft stays whole.
+   *  `creates`: refuse the push when the remote has a branch named
+   *  `defaultHead` at another commit. */
   seed?: { title?: string; body?: string; creates?: boolean };
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** A new mount ends the staged images an earlier instance of this same host
    *  left behind (its draft text went with it), never another host's. */
   host: CreatePrHost;
+  /** Another dialog of the same host took this one's place: a close that the user
+   *  didn't ask for, so the typed text waits for the next open. */
+  replaced?: boolean;
+  /** Given by a host that keeps one dialog per branch; the others keep one
+   *  dialog for good. */
+  mount?: CreateMount;
 }) {
   const status = useRepoStatus(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
@@ -482,23 +496,34 @@ export function CreatePrDialog({
   // Counts drafts, not opens: bumped only where the seed actually resets the
   // form, so a reopen that skips the seed keeps the number its submit captured.
   const seedGenRef = useRef(0);
-  // The head the form's draft was seeded for, whatever the user picked since.
-  const seededHeadRef = useRef<string | null>(null);
   // The live `open` for a submit's refusals, whose closure holds the submit-time one.
   const openRef = useRef(open);
   useLayoutEffect(() => {
     openRef.current = open;
   }, [open]);
-  // This mount's own submit, both mount-local: the draft generation whose PR
-  // the forge created (its follow-ups may still run), and a submit that ended
-  // without creating while the dialog was closed, which the next seed spends.
+  // The draft generation of this mount's own submit whose PR the forge created;
+  // its follow-ups may still run.
   const createdGenRef = useRef<number | null>(null);
-  const endedSendRef = useRef(false);
+  // The next seed keeps the draft, and spends this: a submit of this mount ended
+  // without creating while the dialog was closed, or typed text was taken off the
+  // screen by another dialog of the host or, in a branch's own dialog, by a switch
+  // of repository.
+  const keepNextRef = useRef(false);
+  // A generation was running as the dialog closed. It latches whenever it ends,
+  // so this stands for the latch, which only a seed may spend.
+  const ranAtCloseRef = useRef(false);
   // The text the open seeded; a user close asks only when it changed.
   const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft's notes.
   const notesOwnedRef = useRef(false);
+
+  // The repository of the latest opening, held through the fade: a switch closes the
+  // dialog only after one render over the new one, whose reviewer note would go into a
+  // draft that waits.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) setWasOpen(open);
+  const openedIn = useRetained(repoPath, open && !wasOpen);
 
   const currentName = status.data?.branch?.name ?? null;
   // The picker's own list read (one shared query): the create catch asks it
@@ -554,9 +579,9 @@ export function CreatePrDialog({
 
   // Whether a create of `h` may say that it makes the branch on the remote. Only
   // the seeded head carries the opener's word, and only until the branch has an
-  // upstream of its own name: a retry after its push would be refused by its own
-  // claim. A row or a list that isn't there counts as unpublished, which costs a
-  // refusal at most.
+  // upstream of its own name: a retry after its push and a newer commit would be
+  // refused by its own claim. A row or a list that isn't there counts as
+  // unpublished, which costs a refusal at most.
   const claimsNewBranch = (h: string) => {
     if (seed?.creates !== true || h !== defaultHead) return false;
     const row = queryClient
@@ -612,7 +637,7 @@ export function CreatePrDialog({
             seedGenRef.current === submitGen &&
             createdGenRef.current !== submitGen
           )
-            endedSendRef.current = true;
+            keepNextRef.current = true;
         };
         // Decided before the first await, so a read landing or evicted mid-create
         // can't change whether the create consumes the head's note.
@@ -1124,7 +1149,7 @@ export function CreatePrDialog({
   // the close passes `generating` and `hasLastFailed`, which spend nothing.
   //
   // A generation still streaming (or settled while closed), this repo's own
-  // send (`ownSendKeeps`), one that ended without creating while closed, a
+  // send (`ownSendKeeps`), the mark for the next open (`keepNextRef`), a
   // create on the retained head in the background, or a failed create's latch
   // (whichever mount set it) all keep. A `created` lane does not: the PR
   // shipped. The lane arms read the retained head, not this open's default,
@@ -1137,22 +1162,23 @@ export function CreatePrDialog({
   const keepsDraft = (
     generation: boolean,
     failed: (repo: string, head: string) => boolean,
-    endedSend: boolean,
+    keepNext: boolean,
+    repo: string | null = repoPath,
   ) => {
     if (generation) return true;
-    if (draftRepoRef.current !== repoPath) return false;
+    if (repo === null || draftRepoRef.current !== repo) return false;
     const retained = retainedHead();
     return (
       ownSendKeeps() ||
-      endedSend ||
-      prCreatePhase(repoPath, retained) === "creating" ||
-      failed(repoPath, retained)
+      keepNext ||
+      prCreatePhase(repo, retained) === "creating" ||
+      failed(repo, retained)
     );
   };
   const seedOnOpen = useEffectEvent(() => {
     // Spent by this seed whatever it decides.
-    const endedSend = endedSendRef.current;
-    endedSendRef.current = false;
+    const keepNext = keepNextRef.current;
+    keepNextRef.current = false;
     const discarded = discardedRef.current;
     discardedRef.current = false;
     const { parentTarget, seeded } = seedPair();
@@ -1160,20 +1186,12 @@ export function CreatePrDialog({
     // A latch armed after the discard (its run settling before this open) goes
     // with the draft the user threw away.
     if (discarded) surface.consumeSkipSeed();
-    else if (
-      seed !== undefined &&
-      seededHeadRef.current !== null &&
-      seededHeadRef.current !== defaultHead
-    )
-      // A seeded opener shows its own branch's draft or a fresh one. The head
-      // the draft was seeded for decides, never the one the form shows now.
-      surface.discard();
     else if (seededRef.current) {
       if (
         keepsDraft(
           surface.shouldSkipSeed(generating),
           consumeLastFailed,
-          endedSend,
+          keepNext,
         )
       ) {
         // A kept draft still takes the opener's target and base, which its
@@ -1204,7 +1222,6 @@ export function CreatePrDialog({
     // spends it, as they always have.
     consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
     seededRef.current = true;
-    seededHeadRef.current = h;
     draftRepoRef.current = repoPath;
     // The hold's draft moves in step: both count from zero and only this reset
     // bumps either, so a submit's `seedGenRef` capture names its run's draft.
@@ -1265,7 +1282,7 @@ export function CreatePrDialog({
   const notesTyped = (notes: string, notesHead: string) => {
     const deposit = notesHead
       ? queryClient.getQueryData(
-          reviewNoteOptions(repoPath, notesHead).queryKey,
+          reviewNoteOptions(openedIn, notesHead).queryKey,
         )
       : undefined;
     return notes.trim() !== (deposit?.body ?? "").trim();
@@ -1277,7 +1294,15 @@ export function CreatePrDialog({
   // `<Activity>` re-show's replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (!discardedRef.current && keepsDraft(generating, hasLastFailed, false))
+    if (
+      !discardedRef.current &&
+      keepsDraft(
+        generating,
+        hasLastFailed,
+        keepNextRef.current,
+        draftRepoRef.current,
+      )
+    )
       return;
     endDraftAttachments(attachDraftKey);
   });
@@ -1285,6 +1310,30 @@ export function CreatePrDialog({
     const closed = wasOpenRef.current && !open;
     wasOpenRef.current = open;
     if (closed) endDiscardedAttachments();
+  }, [open]);
+  // Whether the draft holds typed text that a close would lose.
+  const isDirty = () => {
+    if (createHold.isRunning()) return false;
+    const v = form.state.values;
+    return (
+      baseline.changed({ title: v.title, body: v.body }) ||
+      (notesOwnedRef.current && notesTyped(v.notes, v.head))
+    );
+  };
+  // Both marks of a close, on its edge only and ahead of the passive clean-up
+  // above, which reads them.
+  const wasShownRef = useRef(open);
+  const markClose = useEffectEvent(() => {
+    if (discardedRef.current) return;
+    const wasLeft = mount !== undefined && openedIn !== repoPath;
+    if ((replaced || wasLeft) && isDirty()) keepNextRef.current = true;
+    ranAtCloseRef.current = generating && draftRepoRef.current === repoPath;
+  });
+  useLayoutEffect(() => {
+    const closed = wasShownRef.current && !open;
+    wasShownRef.current = open;
+    if (open) ranAtCloseRef.current = false;
+    else if (closed) markClose();
   }, [open]);
 
   // Live head/base drive the "N commits" hint, AI generation, and submit gate.
@@ -1295,7 +1344,7 @@ export function CreatePrDialog({
   const notes = useSelector(form.store, (s) => s.values.notes);
   const isSubmitting = createHold.running;
   const shownSubmitting = useRetained(isSubmitting, open);
-  const attachOwner = useAttachmentOwner("pr-create", true, host);
+  const attachOwner = useAttachmentOwner("pr-create", true, host, mount);
   const createAccess = useRepoWriteAccess(repoPath, createLens, open);
   const descHostedImages = hostedImagesFor(repoPath, useForgeGhHost(repoPath));
   const attachGate = useAttachmentSupport({
@@ -1840,14 +1889,7 @@ export function CreatePrDialog({
   // the PR exists.
   const guard = useDiscardGuard({
     open,
-    isDirty: () => {
-      if (createHold.isRunning()) return false;
-      const v = form.state.values;
-      return (
-        baseline.changed({ title: v.title, body: v.body }) ||
-        (notesOwnedRef.current && notesTyped(v.notes, v.head))
-      );
-    },
+    isDirty,
     prompt: { kind: "draft" },
     onOpenChange,
     // The draft goes for good: the run, its latch, the failed-create latch on
@@ -1859,8 +1901,27 @@ export function CreatePrDialog({
       consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
     },
   });
+  // Asked of the draft's own repository, which needn't be the one on screen.
+  const onCloseComplete = useLeaveWhenSpent({
+    mount,
+    open,
+    popupRef,
+    isSending: isSubmitting,
+    isSpent: () =>
+      !createHold.isRunning() &&
+      !keepsDraft(
+        ranAtCloseRef.current,
+        hasLastFailed,
+        keepNextRef.current,
+        draftRepoRef.current,
+      ),
+  });
   return (
-    <Dialog open={open} onOpenChange={guard.onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={guard.onOpenChange}
+      onOpenChangeComplete={onCloseComplete}
+    >
       <DialogContent
         ref={popupRef}
         finalFocus={finalFocus}
@@ -2345,7 +2406,7 @@ export function CreatePrDialog({
               <form.AppField name="notes">
                 {(field) => (
                   <ReviewerNotesField
-                    repoPath={repoPath}
+                    repoPath={openedIn}
                     head={head || null}
                     field={field}
                     ownedRef={notesOwnedRef}
@@ -2422,34 +2483,35 @@ export function CreatePrDialog({
   );
 }
 
-/** The create dialog that `forgePrCreate` opens, mounted once in RepositoryView
- *  outside the tab panels, so it opens over whichever tab asked. Mounted from
- *  the first ask on, since the form keeps a draft across its closes. */
+/** The create dialogs that `forgePrCreate` opens, one per branch asked for.
+ *  Mounted once in RepositoryView outside the tab panels, so they open over
+ *  whichever tab asked. */
 export function ForgePrCreateHost({ repoPath }: { repoPath: string }) {
   const asked = useUiStore((s) => s.forgePrCreate);
   const openForgePrCreate = useUiStore((s) => s.openForgePrCreate);
   const closeForgePrCreate = useUiStore((s) => s.closeForgePrCreate);
-  // The latest ask outlives its close, for the fade and the ready toast's View,
-  // and only in its own repository: this mount outlives a switch.
-  const [last, setLast] = useState<{ repo: string; seed: ForgePrSeed } | null>(
-    null,
+  const mounts = useCreateMounts(
+    repoPath,
+    asked,
+    (seed: ForgePrSeed) => seed.head,
   );
-  if (asked !== null && (last?.seed !== asked || last.repo !== repoPath))
-    setLast({ repo: repoPath, seed: asked });
-  if (last === null) return null;
-  const seed = last.repo === repoPath ? last.seed : undefined;
-  return (
+  return mounts.map(({ key, isOpen, last, seed, replaced, mount }) => (
     <CreatePrDialog
+      key={key}
       repoPath={repoPath}
       defaultHead={seed?.head}
       defaultBase={seed?.base}
       seed={seed}
-      open={asked !== null}
+      open={isOpen}
       onOpenChange={(open) => {
-        if (open) openForgePrCreate(last.seed);
-        else closeForgePrCreate();
+        const now = useUiStore.getState();
+        if (open) openForgePrCreate(last);
+        else if (isAskedNow(key, now.forgePrCreate?.head, now.repoPath))
+          closeForgePrCreate();
       }}
       host="agent"
+      replaced={replaced}
+      mount={mount}
     />
-  );
+  ));
 }

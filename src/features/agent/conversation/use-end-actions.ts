@@ -75,12 +75,14 @@ import { isSessionBranchName } from "@/lib/git/ref-name";
 import { providerLabel, savedProvider, shownProvider } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
+  PR_RANK,
   type PrAudit,
   useOpenAuditedPr,
   usePrAuditByBranch,
 } from "@/lib/pulls/audit";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useSettings } from "@/lib/settings/queries";
+import { usePrCreates } from "@/lib/stores/pr-create";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   currentArtifact,
@@ -200,10 +202,14 @@ export function useEndActions(
   const own = usePrAuditByBranch(repoPath, kept || isNamed, {
     parentOf: workspace.branch || null,
   });
-  const other = otherName === null ? undefined : others.get(otherName);
-  const audit =
-    own.get(workspace.branch) ??
-    (other?.pull?.kind === "remote" ? other : undefined);
+  const ofOwn = own.get(workspace.branch);
+  const ofOther = otherName === null ? undefined : others.get(otherName);
+  // As one name's do, and its own name's on a tie.
+  const isOthers =
+    ofOther?.pull?.kind === "remote" &&
+    (!ofOwn || PR_RANK[ofOther.state] > PR_RANK[ofOwn.state]);
+  const audit = isOthers ? ofOther : ofOwn;
+  const creates = usePrCreates(repoPath);
   const openAudited = useOpenAuditedPr(repoPath);
   const pushes = usePushBranch(repoPath);
   const renames = useRenameBranchHold(repoPath);
@@ -254,12 +260,23 @@ export function useEndActions(
       : isWhole && (made > 0 || holdsWork(summary))) &&
     !coversBranch(audit, commits?.tip);
   const pushed = isWhole && isNamed ? row : undefined;
+  // The branch list shows the upstream of a create a read later than the host answers it.
+  const remotePull = audit?.pull?.kind === "remote" ? audit.pull : null;
+  const isJustCreated =
+    remotePull?.headSha === null &&
+    creates.some(
+      (one) =>
+        one.phase === "created" &&
+        one.lens === remotePull.lens &&
+        one.number === remotePull.number,
+    );
   // Its pull request is on the host, and nothing says what the branch has that isn't.
   const isUnlinked =
     pushed !== undefined &&
     upstreamRemoteOf(pushed) === null &&
-    audit?.pull?.kind === "remote" &&
-    (audit.state === "open" || audit.state === "draft");
+    remotePull !== null &&
+    !isJustCreated &&
+    (audit?.state === "open" || audit?.state === "draft");
   const isAhead =
     pushed !== undefined &&
     pushed.upstream !== null &&

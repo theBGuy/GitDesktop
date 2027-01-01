@@ -2,10 +2,10 @@
 //! on.
 #![allow(clippy::await_holding_lock)]
 
-use super::again::{hook, last_commit, slow_commits, tip};
+use super::again::{hook, last_commit, reopened, slow_commits, tip};
 use super::branch::{
     a_turn, branch_at, ends, intends, is_on, joining, joins_half_way, kept_half_way, lock_of,
-    mark_of, moved, note_join, renamed, Gone, BOTH, NEW,
+    mark_of, moved, note_join, renamed, unsaved, Gone, BOTH, NEW,
 };
 use super::end::folder_of;
 use super::*;
@@ -789,6 +789,7 @@ async fn the_page_hears_which_commits_there_are() {
         count: 2,
         can_join: true,
         why_not: None,
+        staged: false,
         words: None,
         all: 2,
         only: None,
@@ -822,6 +823,7 @@ async fn the_page_hears_the_words_of_a_single_commit() {
         count: 1,
         can_join: true,
         why_not: None,
+        staged: false,
         words: Some(words("T", "D")),
         all: 1,
         only: Some(words("T", "D")),
@@ -846,6 +848,39 @@ async fn the_page_hears_the_words_of_a_single_commit() {
     assert_eq!((none.words, none.only), (None, None));
     let (id, _) = rig.finished(plan(), "").await;
     assert!(rig.manager.commits(&id).await.is_err());
+}
+
+/// What the join takes along is told, and nothing else of the folder.
+#[tokio::test]
+async fn the_page_hears_what_is_staged_beside_the_commits() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let is_told = async || {
+        let seen = rig.manager.commits(&id).await.unwrap();
+        (seen.can_join, seen.staged)
+    };
+    assert_eq!(is_told().await, (true, false), "after finished turns");
+    for name in ["b.txt", "mine.txt"] {
+        std::fs::write(Path::new(&folder.path).join(name), "mine\n").unwrap();
+    }
+    assert_eq!(is_told().await, (true, false), "only edited");
+    git(&folder.path, &["add", "mine.txt"]).await;
+    assert_eq!(is_told().await, (true, true));
+    let done = By::Branch.asks(&rig, &id, joined("Mine too")).await;
+    assert!(done.unwrap().joined);
+    let taken = ["show", "--format=%s", "--name-only", &folder.branch];
+    let taken = git(&rig.repo, &taken).await;
+    assert_eq!(taken, "Mine too\n\nb.txt\nc.txt\nmine.txt");
+    let edited = format!("{}:b.txt", folder.branch);
+    assert_eq!(git(&rig.repo, &["show", &edited]).await, "new");
+    assert_eq!(is_told().await, (true, false), "it is in the commit");
+
+    git(&folder.path, &["add", "b.txt"]).await;
+    assert_eq!(is_told().await, (true, true));
+    let shared = ["update-ref", "refs/remotes/o/x", &folder.branch];
+    git(&rig.repo, &shared).await;
+    assert_eq!(is_told().await, (false, false), "no join takes it along");
 }
 
 /// Wherever it was renamed: the log takes the name as somebody looks.
@@ -1149,8 +1184,10 @@ async fn cleans_up(rig: &Rig) {
 async fn stays_as(rig: &Rig, id: &str) -> String {
     let format = "--format=%(refname:lstrip=4) %(objectname)";
     let refs = git(&rig.repo, &["for-each-ref", format, &hidden(id, "")]).await;
-    let joined = refs.lines().filter(|line| line.starts_with("joined-"));
-    joined.collect::<Vec<_>>().join("\n")
+    let kept = ["joined-", "renamed-"];
+    let stays = refs.lines();
+    let stays = stays.filter(|line| kept.iter().any(|kind| line.starts_with(kind)));
+    stays.collect::<Vec<_>>().join("\n")
 }
 
 fn as_joined(tip: &str) -> String {
@@ -1346,6 +1383,370 @@ async fn a_resume_takes_no_branch_of_somebody_elses_for_the_sessions() {
     assert!(Path::new(&folder.path).join("b.txt").exists());
     assert_eq!(mark_of(&rig, NEW).await, "");
     assert_eq!(rig.logged(&id).record.renaming_to, None);
+}
+
+/// The name can't be made again, and a turn says why, not that git has no HEAD.
+#[tokio::test]
+async fn a_turn_says_what_keeps_its_branch_from_coming_back() {
+    let rig = Rig::new().await.watched().await;
+    let (id, script) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    dies_between(&rig, &id, &folder, NEW).await;
+    std::fs::write(lock_of(&rig, &folder), "").unwrap();
+    rig.send(&id, "And d.txt").await.unwrap();
+    script.called("startTurn", 2).await;
+    std::fs::write(Path::new(&folder.path).join("d.txt"), "new\n").unwrap();
+    ends(&rig, &id, &script).await;
+    let said = unsaved(&rig, &id);
+    assert!(said.contains(".lock"), "{said}");
+    assert_eq!(branch_at(&rig, &folder.branch).await, "");
+}
+
+// ------------------------------------------------------------- a later rename that was cut off
+
+/// Where git was when it died in a rename of a branch that has a name of the user's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DiedWith {
+    NoName,
+    /// The new name is there, and the folder's HEAD has the old one.
+    OldHead,
+    /// Only the settings have the old one.
+    OldMark,
+}
+
+const DIED_WITH: [DiedWith; 3] = [DiedWith::NoName, DiedWith::OldHead, DiedWith::OldMark];
+
+/// A name of a session's branch, and the one that a rename was to give it.
+type Names = [&'static str; 2];
+
+const APART: Names = ["mine/ID", "theirs/ID"];
+/// Git can't have both at once.
+const UNDER_EACH_OTHER: [Names; 2] = [["topic/ID", "topic/ID/v2"], ["topic/ID/v2", "topic/ID"]];
+
+fn with_id(name: &str, id: &str) -> String {
+    name.replace("ID", id)
+}
+
+async fn on_a_users_name(rig: &Rig) -> (String, Workspace) {
+    on_the_name(rig, APART[0]).await
+}
+
+/// A session on a branch of this name, which its log knows.
+async fn on_the_name(rig: &Rig, name: &str) -> (String, Workspace) {
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(rig, &id).await;
+    let branch = with_id(name, &id);
+    renamed(rig, &folder, &branch).await;
+    let found = By::Branch.asks(rig, &id, BranchWish::default()).await;
+    assert_eq!(found.unwrap().branch, branch);
+    (id, Workspace { branch, ..folder })
+}
+
+/// A rename of it to `new` that died, and the commit that was on it.
+async fn dies_later(rig: &Rig, id: &str, folder: &Workspace, new: &str, with: DiedWith) -> String {
+    let (old, new) = (&folder.branch, with_id(new, id));
+    let before = branch_at(rig, old).await;
+    git(&rig.repo, &["update-ref", &hidden(id, "renaming"), &before]).await;
+    let lock = match with {
+        DiedWith::NoName => {
+            let heads = Path::new(&rig.repo).join(".git/refs/heads");
+            std::fs::remove_file(heads.join(old)).unwrap();
+            return before;
+        }
+        DiedWith::OldHead => "HEAD.lock",
+        DiedWith::OldMark => "config.lock",
+    };
+    let lock = git_lock(rig, id, lock);
+    std::fs::write(&lock, "").unwrap();
+    let rename = ["branch", "-m", "--", old, &new];
+    let died = run_git(Some(&rig.repo), &rename, TEST_GIT_HANG_GUARD).await;
+    assert!(died.is_err(), "{with:?}");
+    std::fs::remove_file(lock).unwrap();
+    assert_eq!(branch_at(rig, old).await, "");
+    assert_eq!(branch_at(rig, &new).await, before);
+    before
+}
+
+/// What is said of it, and the command that it names.
+fn cut_off_says(
+    rig: &Rig,
+    (id, folder): (&str, &Workspace),
+    new: &str,
+    with: DiedWith,
+    tip: &str,
+) -> (String, Vec<String>) {
+    let old = folder.branch.clone();
+    let command = match with {
+        DiedWith::NoName => vec!["branch".into(), old, tip[..12].into()],
+        _ => vec!["branch".into(), "-m".into(), with_id(new, id), old],
+    };
+    let says = format!(
+        "A rename of this session's branch was cut off. Its commits are safe. To go on, run this in {}: git {}",
+        rig.repo,
+        command.join(" ")
+    );
+    (says, command)
+}
+
+async fn types(rig: &Rig, command: &[String]) {
+    let command: Vec<_> = command.iter().map(String::as_str).collect();
+    git(&rig.repo, &command).await;
+}
+
+async fn renames(rig: &Rig, from: &str, to: &str) -> AppResult<()> {
+    let rename = crate::git::branches::git_rename_branch_core;
+    let state = rig.host.state();
+    let renamed = rename(state, rig.repo.clone(), from.into(), to.into());
+    renamed.await.map(|_| ())
+}
+
+#[tokio::test]
+async fn a_later_rename_that_was_cut_off_says_how_to_go_on() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    for with in DIED_WITH {
+        let (id, folder) = on_a_users_name(&rig).await;
+        let before = dies_later(&rig, &id, &folder, APART[1], with).await;
+        let (says, command) = cut_off_says(&rig, (&id, &folder), APART[1], with, &before);
+        for by in BOTH_WAYS {
+            let refused = by.asks(&rig, &id, BranchWish::default()).await;
+            assert_eq!(why(refused), says, "{with:?} {by:?}");
+        }
+        // No commit, and none that begins a history of its own.
+        let all = ["for-each-ref", "refs/heads"];
+        let heads = git(&rig.repo, &all).await;
+        rig.send(&id, "And d.txt").await.unwrap();
+        // The Keep closed the first one.
+        let script = reopened(&rig, &id).await;
+        script.called("startTurn", 1).await;
+        std::fs::write(Path::new(&folder.path).join("d.txt"), "new\n").unwrap();
+        ends(&rig, &id, &script).await;
+        assert_eq!(unsaved(&rig, &id), says, "{with:?}");
+        assert_eq!(git(&rig.repo, &all).await, heads, "{with:?}");
+        assert_eq!(renaming(&rig, &id).await, before);
+
+        types(&rig, &command).await;
+        rig.send(&id, "And e.txt").await.unwrap();
+        script.called("startTurn", 2).await;
+        std::fs::write(Path::new(&folder.path).join("e.txt"), "new\n").unwrap();
+        ends(&rig, &id, &script).await;
+        let since = format!("{before}..{}", folder.branch);
+        let made = ["log", "--reverse", "--format=", "--name-only", &since];
+        let made = git(&rig.repo, &made).await;
+        assert_eq!(made, "d.txt\ne.txt", "{with:?}");
+        let has_all = ["merge-base", "--is-ancestor", &before, &folder.branch];
+        git(&rig.repo, &has_all).await;
+        let again = format!("again/{id}");
+        renames(&rig, &folder.branch, &again).await.unwrap();
+        assert_eq!(renaming(&rig, &id).await, "");
+        let done = By::Keep.asks(&rig, &id, BranchWish::default()).await;
+        assert_eq!(done.unwrap().branch, again, "{with:?}");
+    }
+}
+
+/// Making the branch again beside the other one fails there.
+#[tokio::test]
+async fn a_session_goes_on_from_a_name_that_lies_under_the_other_one() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    for [name, new] in UNDER_EACH_OTHER {
+        for with in DIED_WITH {
+            let case = format!("{name} {with:?}");
+            let (id, folder) = on_the_name(&rig, name).await;
+            let before = dies_later(&rig, &id, &folder, new, with).await;
+            let (says, command) = cut_off_says(&rig, (&id, &folder), new, with, &before);
+            let refused = By::Branch.asks(&rig, &id, BranchWish::default()).await;
+            assert_eq!(why(refused), says, "{case}");
+            types(&rig, &command).await;
+            let old = &folder.branch;
+            let done = By::Branch.asks(&rig, &id, BranchWish::default()).await;
+            assert_eq!(done.unwrap(), plain_done(old, &before), "{case}");
+            assert_eq!(
+                (is_on(&folder).await, mark_of(&rig, old).await),
+                (old.clone(), id.clone())
+            );
+            rig.send(&id, "And e.txt").await.unwrap();
+            let script = rig.host.script(&id).await;
+            script.called("startTurn", 2).await;
+            std::fs::write(Path::new(&folder.path).join("e.txt"), "new\n").unwrap();
+            ends(&rig, &id, &script).await;
+            let made = git(&rig.repo, &["rev-parse", &format!("{old}^")]).await;
+            assert_eq!(made, before, "{case}");
+            let again = format!("again/{id}");
+            renames(&rig, old, &again).await.unwrap();
+            let done = By::Keep.asks(&rig, &id, BranchWish::default()).await;
+            assert_eq!(done.unwrap().branch, again, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_kept_session_whose_later_rename_was_cut_off_goes_on_too() {
+    let rig = Rig::new().await.watched().await;
+    for [name, new] in [&[APART][..], &UNDER_EACH_OTHER].concat() {
+        // No folder has an old HEAD.
+        for with in [DiedWith::NoName, DiedWith::OldMark] {
+            let (id, folder) = on_the_name(&rig, name).await;
+            rig.manager.keep(&id, false, None).await.unwrap();
+            let before = dies_later(&rig, &id, &folder, new, with).await;
+            let (says, command) = cut_off_says(&rig, (&id, &folder), new, with, &before);
+            assert_eq!(why(rig.manager.resume(&id).await), says, "{name} {with:?}");
+            types(&rig, &command).await;
+            rig.manager.resume(&id).await.unwrap();
+            assert_eq!(is_on(&folder).await, folder.branch);
+            assert!(Path::new(&folder.path).join("b.txt").exists());
+        }
+    }
+}
+
+/// Whatever the log says of a rename: nothing else leads to the commits.
+#[tokio::test]
+async fn a_session_that_goes_leaves_the_commit_of_a_later_rename() {
+    let rig = Rig::new().await.watched().await;
+    for is_kept in [false, true] {
+        let (id, folder) = on_a_users_name(&rig).await;
+        if is_kept {
+            rig.manager.keep(&id, false, None).await.unwrap();
+        }
+        let before = dies_later(&rig, &id, &folder, APART[1], DiedWith::NoName).await;
+        match is_kept {
+            true => rig.manager.remove(&id).await.unwrap(),
+            false => _ = rig.manager.discard(&id, None, None).await.unwrap(),
+        }
+        assert!(!rig.dir(&id).exists());
+        assert_eq!(renaming(&rig, &id).await, before, "{is_kept}");
+    }
+}
+
+/// The branch has the commit, and nobody needs a hidden ref to it.
+#[tokio::test]
+async fn a_session_that_goes_takes_along_what_its_branch_has() {
+    let rig = Rig::new().await.watched().await;
+    for name in ["renaming", "renamed-0a1b2c3d4e5f"] {
+        let (id, folder) = on_a_users_name(&rig).await;
+        let before = branch_at(&rig, &folder.branch).await;
+        git(&rig.repo, &["update-ref", &hidden(&id, name), &before]).await;
+        rig.manager.discard(&id, None, None).await.unwrap();
+        assert_eq!(branch_at(&rig, &folder.branch).await, before);
+        let all = ["for-each-ref", &hidden(&id, "")];
+        assert_eq!(git(&rig.repo, &all).await, "", "{name}");
+    }
+}
+
+/// The refs that lead to `commit`.
+async fn leading_to(rig: &Rig, commit: &str) -> String {
+    let args = ["for-each-ref", "--format=%(refname)", "--contains", commit];
+    git(&rig.repo, &args).await
+}
+
+/// A commit in the folder gives the name that a rename lost a history of its own, and the mark counts
+/// again. The session goes on with it, and nothing takes the last ref off what was there before.
+#[tokio::test]
+async fn a_branch_made_anew_takes_nothing_from_what_a_rename_lost() {
+    let _store = own_store();
+    for (is_renamed, is_kept) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("renamed {is_renamed}, kept {is_kept}");
+        // Two sessions can make the same commit in one second.
+        let rig = Rig::new().await.watched().await;
+        let (id, folder) = on_a_users_name(&rig).await;
+        let before = dies_later(&rig, &id, &folder, APART[1], DiedWith::NoName).await;
+        git(&folder.path, &["commit", "-qm", "anew"]).await;
+        let anew = branch_at(&rig, &folder.branch).await;
+        let none = ["rev-list", "--count", &anew];
+        assert_eq!(git(&rig.repo, &none).await, "1", "it has no parent");
+        let mut branch = folder.branch.clone();
+        if is_renamed {
+            let again = format!("again/{id}");
+            renames(&rig, &branch, &again).await.unwrap();
+            assert_ne!(leading_to(&rig, &before).await, "", "{case}");
+            branch = again;
+        }
+        if is_kept {
+            rig.manager.keep(&id, false, None).await.unwrap();
+            assert_ne!(leading_to(&rig, &before).await, "", "{case}");
+            rig.manager.remove(&id).await.unwrap();
+        } else {
+            rig.manager.discard(&id, None, None).await.unwrap();
+        }
+        assert!(!rig.dir(&id).exists());
+        assert_eq!(branch_at(&rig, &branch).await, anew, "{case}");
+        let leads = hidden(&id, &format!("renamed-{}", &before[..12]));
+        assert_eq!(leading_to(&rig, &before).await, leads, "{case}");
+        cleans_up(&rig).await;
+        git(&rig.repo, &["cat-file", "-e", &before]).await;
+    }
+}
+
+/// Its note stayed, and the user rewrote the commit since.
+#[tokio::test]
+async fn a_rename_that_went_well_holds_nobody_up() {
+    let rig = Rig::new().await.watched().await;
+    let (id, folder) = on_a_users_name(&rig).await;
+    let before = branch_at(&rig, &folder.branch).await;
+    git(
+        &rig.repo,
+        &["update-ref", &hidden(&id, "renaming"), &before],
+    )
+    .await;
+    git(&folder.path, &["commit", "-q", "--amend", "-m", "mine"]).await;
+    let theirs = branch_at(&rig, &folder.branch).await;
+    for _ in 0..2 {
+        let done = By::Branch.asks(&rig, &id, BranchWish::default()).await;
+        assert_eq!(done.unwrap(), plain_done(&folder.branch, &theirs));
+        assert_eq!(renaming(&rig, &id).await, "");
+        let stays = format!("renamed-{} {before}", &before[..12]);
+        assert_eq!(stays_as(&rig, &id).await, stays);
+    }
+}
+
+/// Git has the new name by then, and a hook keeps it from moving the folder along.
+#[tokio::test]
+async fn a_later_rename_that_git_stops_in_the_middle_keeps_its_commit() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    let (id, folder) = on_a_users_name(&rig).await;
+    let before = branch_at(&rig, &folder.branch).await;
+    let body = "[ \"$1\" = prepared ] && grep -q ' HEAD$' && exit 1\nexit 0";
+    let stops = hook(&rig, "reference-transaction", body);
+    let to = format!("theirs/{id}");
+    assert!(renames(&rig, &folder.branch, &to).await.is_err());
+    std::fs::remove_file(stops).unwrap();
+    assert_eq!(branch_at(&rig, &folder.branch).await, "");
+    assert_eq!(branch_at(&rig, &to).await, before);
+    assert_eq!(renaming(&rig, &id).await, before);
+    let (says, command) = cut_off_says(&rig, (&id, &folder), APART[1], DiedWith::OldHead, &before);
+    let refused = By::Branch.asks(&rig, &id, BranchWish::default()).await;
+    assert_eq!(why(refused), says);
+    types(&rig, &command).await;
+    let done = By::Branch.asks(&rig, &id, BranchWish::default()).await;
+    assert_eq!(done.unwrap(), plain_done(&folder.branch, &before));
+}
+
+/// The note is over with the rename, however that ended.
+#[tokio::test]
+async fn a_later_rename_that_ends_leaves_no_note() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    let (id, folder) = on_a_users_name(&rig).await;
+    git(&rig.repo, &["branch", "taken"]).await;
+    let refused = renames(&rig, &folder.branch, "taken").await;
+    assert!(refused.is_err());
+    let noted = hidden(&id, "");
+    assert_eq!(git(&rig.repo, &["for-each-ref", &noted]).await, "");
+    renames(&rig, &folder.branch, NEW).await.unwrap();
+    assert_eq!(git(&rig.repo, &["for-each-ref", &noted]).await, "");
+    assert_eq!(mark_of(&rig, NEW).await, id);
+
+    // One that can't be noted isn't begun.
+    let lock = Path::new(&rig.repo)
+        .join(".git")
+        .join(hidden(&id, "renaming"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(lock.with_extension("lock"), "").unwrap();
+    let refused = why(renames(&rig, NEW, "other").await);
+    assert!(refused.contains("renaming.lock"), "{refused}");
+    assert_ne!(branch_at(&rig, NEW).await, "");
+    assert_eq!(branch_at(&rig, "other").await, "");
 }
 
 /// Everything was done by then, and nobody else would say so.

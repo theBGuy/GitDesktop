@@ -1,5 +1,5 @@
 import { useSelector } from "@tanstack/react-store";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import {
   Dialog,
@@ -65,12 +65,14 @@ import {
   holdsTyping,
   joinOf,
   shownWords,
+  takesStaged,
 } from "./branch-form";
 import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
   useDialogSession,
+  usePressFailure,
   useSessionReturn,
 } from "./dialog-session";
 import { useDialogGenerate } from "./use-dialog-generate";
@@ -122,6 +124,15 @@ function NameForm({
     for (const [key, value] of Object.entries(to))
       form.setFieldValue(key as keyof BranchForm, value as never);
   };
+  // It got its name elsewhere.
+  const isOver =
+    open && !isSubmitting && !isSessionBranchName(workspace.branch);
+  const failure = usePressFailure(dialog, isOver);
+  /** A change of the user's, or one they asked for. */
+  const edit = (to: Partial<BranchForm>) => {
+    failure.clear();
+    change(to);
+  };
   const hasWords = asksWords(values.pick, part);
   const name = useBranchName({
     repoPath,
@@ -136,8 +147,8 @@ function NameForm({
     workspace,
     asksName: true,
     commits: hasWords ? commits : undefined,
-    onName: (to) => change({ name: to }),
-    onWords: change,
+    onName: (to) => edit({ name: to }),
+    onWords: edit,
   });
 
   const sessionHold = useAgentStore((s) => {
@@ -153,7 +164,6 @@ function NameForm({
   });
   const hold = sessionHold ?? fieldHold?.reason ?? null;
 
-  const [error, setError] = useState("");
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);
   // Once its message is there, so that both come into view.
@@ -180,7 +190,7 @@ function NameForm({
       name: name.value,
       ...(hasWords && shownWords(values, commits)),
     });
-    setError("");
+    failure.clear();
     isPressing.current = true;
     setDialogSubmitting(dialog, true);
     const isHere = () => useAgentDialogs.getState().dialog === dialog;
@@ -193,21 +203,17 @@ function NameForm({
         await openPullCreate(id, repoPath, place, done.branch);
       }
     } catch (why) {
-      if (!isHere()) toastFailed(NAME_REFUSED, wish, why);
-      else if (isRefusedAs(why, "branchName")) name.refuse(why);
-      else setError(failedText(NAME_REFUSED, wish, why));
+      const say = () => toastFailed(NAME_REFUSED, wish, why);
+      if (!isHere()) say();
+      else if (isRefusedAs(why, "branchName")) {
+        name.refuse(why);
+        failure.show("", say);
+      } else failure.show(failedText(NAME_REFUSED, wish, why), say);
     } finally {
       isPressing.current = false;
       setDialogSubmitting(dialog, false);
     }
   };
-
-  // It got its name elsewhere.
-  const isOver =
-    open && !isSubmitting && !isSessionBranchName(workspace.branch);
-  useEffect(() => {
-    if (isOver) closeAgentDialog(dialog);
-  }, [isOver, dialog]);
 
   const guard = useDiscardGuard({
     open,
@@ -290,7 +296,7 @@ function NameForm({
           >
             <BranchNameField
               name={name}
-              onType={(to) => change({ name: to })}
+              onType={(to) => edit({ name: to })}
               {...fields}
             >
               <GenerateName {...generates} />
@@ -299,7 +305,8 @@ function NameForm({
               titleId={titleId}
               part={part}
               form={values}
-              onChange={change}
+              onChange={edit}
+              takesStaged={takesStaged(values, commits, summary)}
               {...fields}
             >
               <GenerateWords {...generates} />
@@ -308,7 +315,7 @@ function NameForm({
           <form.AppForm>
             <DialogButtons
               label={CONTINUE}
-              error={error}
+              error={failure.text}
               hold={hold}
               onHeldPress={() => void press()}
               running={isSubmitting ? busyText("name") : null}

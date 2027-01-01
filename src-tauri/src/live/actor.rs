@@ -178,6 +178,7 @@ impl Place {
                 session: &self.session,
             },
             renaming_to: self.renaming_to.as_deref(),
+            sessions: self.session_dir.parent().unwrap_or(&self.session_dir),
             head: &self.last_head,
             settles: self.settles,
             joined: Some(&self.joined),

@@ -31,6 +31,7 @@ import { useCloseSettled } from "@/features/repository/publish-confirm";
 import { formatUsd } from "@/lib/ai/cost";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
 import type { PrAudit } from "@/lib/pulls/audit";
+import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { PrAuditChip } from "./PrAuditChip";
 import { SessionOpenMenu } from "./SessionOpenMenu";
@@ -50,7 +51,8 @@ function Chip({
     <span
       className={cn(
         "flex items-center gap-1 whitespace-nowrap",
-        shrinks ? "min-w-0 shrink-4" : "shrink-0",
+        // Never below its icon: what stands close to it would cover that.
+        shrinks ? "min-w-3 shrink-4" : "shrink-0",
       )}
     >
       {ChipIcon && <ChipIcon aria-hidden className="size-3 shrink-0" />}
@@ -76,7 +78,7 @@ function Status({ summary }: { summary: SessionSummary }) {
   const works =
     phase !== "idle" && approvals + questions === 0 && !asked && !busy;
   return (
-    <span className={cn("flex min-w-0 items-center gap-1", tone)}>
+    <span className={cn("flex min-w-3 items-center gap-1", tone)}>
       <StatusIcon
         aria-hidden
         weight={weight}
@@ -194,8 +196,9 @@ function Chips({
 const takeFocus = (item: HTMLElement | null) =>
   queueMicrotask(() => item?.focus({ preventScroll: true }));
 
-/** A menu whose items run once it has closed, so a prompt they open keeps its focus.
- *  `landOn` = the item a shortcut opened it on. */
+/** A menu whose items run once it has closed, so a prompt they open keeps its focus, and only
+ *  in the repository they were picked in: what they run reads the open one. `landOn` = the item a
+ *  shortcut opened it on. */
 function ActionMenu({
   trigger,
   items,
@@ -217,6 +220,11 @@ function ActionMenu({
     if (!next) onLanded?.();
   };
   const { onOpenChangeComplete, waitClosed } = useCloseSettled(open);
+  const runOnceClosed = async (run: () => void) => {
+    const { repoPath } = useUiStore.getState();
+    await waitClosed();
+    if (useUiStore.getState().repoPath === repoPath) run();
+  };
   return (
     <DropdownMenu
       open={open}
@@ -232,7 +240,7 @@ function ActionMenu({
             variant={destructive ? "destructive" : "default"}
             disabled={hold !== null}
             className={MENU_HELD_ROW_CLASS}
-            onClick={() => void waitClosed().then(run)}
+            onClick={() => void runOnceClosed(run)}
           >
             {hold ? `${label} (${hold.short})` : label}
           </DropdownMenuItem>

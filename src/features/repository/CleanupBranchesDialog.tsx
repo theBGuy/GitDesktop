@@ -924,13 +924,13 @@ function ConfirmBody({ batch }: { batch: ConfirmBatch }) {
  * **closed** without merging, or **idle** past the selected window — and lets
  * the user Archive (reversible hide via the `gitdesktopArchived` flag) or Delete
  * (`git branch -D`) the selected set in one pass. The current branch, the
- * default branch, `gd/session/*` branches and the branch of an open agent session
- * are never candidates. A branch
- * checked out in a linked worktree is listed only under the worktree opt-in,
- * which removes that worktree first (never forced), except one whose worktree
- * is already being removed: Archive lists it as a plain row whatever the opt-in
- * says. Archive also skips already-archived branches, and Delete skips
- * rule-protected ones.
+ * default branch, `gd/session/*` branches and the branch of an agent session
+ * known to be open are never candidates; where the sessions aren't listed, such
+ * a row only starts unchecked. A branch checked out in a linked worktree is listed
+ * only under the worktree opt-in, which removes that worktree first (never
+ * forced), except one whose worktree is already being removed: Archive lists it
+ * as a plain row whatever the opt-in says. Archive also skips already-archived
+ * branches, and Delete skips rule-protected ones.
  *
  * Pre-checks stay safety-first: ancestry-merged rows seed checked; idle and
  * pull-request rows wait for their content verdict; worktree rows and branches that
@@ -1168,8 +1168,9 @@ export function CleanupBranchesDialog({
 
   // Branches matching an enabled criterion, before the per-mode exclusions.
   // Never the current or default branch, never the app-internal session
-  // branches, never one an open session has in its folder, which no worktree
-  // read here names.
+  // branches, never one that a session known to be open has in its folder, which
+  // no worktree read here names; where the sessions aren't listed, such a row only
+  // starts unchecked.
   const sessionOf = useBranchSessions();
   const stale = useMemo(() => {
     const out: Candidate[] = [];

@@ -2262,18 +2262,17 @@ describe("discard, resume and remove", () => {
   it("asks again when only the engine knows of a turn more, once, then says so", async () => {
     const page = await loadList([summary("a", { turns: 1, lastTurnId: "t1" })]);
     fake.answers = { sessionHasWork: true };
-    const asked = answerPrompts(page, true, () =>
-      emit({
-        kind: "upserted",
-        summary: summary("a", { turns: 2, lastTurnId: "t2" }),
-      }),
-    );
+    const asked = answerPrompts(page, true);
     const gone = page.actions.discard("a");
     await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
     const [{ args, reject }] = callsOf("discardSession");
-    // As it was when the user was asked, not as it is by now.
     const told = { nothing: false, ignored: NONE };
     expect(args).toEqual(["a", { turns: 1, lastTurnId: "t1" }, told]);
+    // The page hears of the turn with the refusal.
+    emit({
+      kind: "upserted",
+      summary: summary("a", { turns: 2, lastTurnId: "t2" }),
+    });
     await reject(CHANGED);
     await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(2));
     expect(asked).toHaveLength(2);
@@ -2289,6 +2288,24 @@ describe("discard, resume and remove", () => {
     expect(toasts.info.mock.calls).toEqual([[STAYS]]);
     expect(toasts.error).not.toHaveBeenCalled();
     expect(page.get().busy).toEqual({});
+  });
+
+  it("asks again about a turn that the user went back before, and sends nothing until then", async () => {
+    const page = await loadList([summary("a", { turns: 1, lastTurnId: "t1" })]);
+    fake.answers = { sessionHasWork: true };
+    const asked = answerPrompts(page, true, () =>
+      emit({
+        kind: "upserted",
+        summary: summary("a", { turns: 2, lastTurnId: "t2" }),
+      }),
+    );
+    void page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    expect(asked).toHaveLength(2);
+    expect(callsOf("discardSession")[0].args[1]).toEqual({
+      turns: 2,
+      lastTurnId: "t2",
+    });
   });
 
   const toldOf = (at: number) => callsOf("discardSession")[at].args[2];

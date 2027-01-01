@@ -478,13 +478,16 @@ describe("sessions that can't take a message now", () => {
       return told();
     };
     const GONE =
-      "Its branch gd/session/a is gone from this repository. Bring it back with Recover lost work, then resume.";
+      "Its branch gd/session/a is gone from this repository. If you deleted it in GitDesktop, bring it back with Recover lost work, then resume.";
     const KEPT = "Kept on branch gd/session/a. Resume it to keep working here.";
     expect(box()).toHaveAccessibleDescription(KEPT);
     const others = rows.filter(({ name }) => name !== "gd/session/a");
     await list(others);
     expect(box()).toHaveAccessibleDescription(GONE);
     expect(button("Resume")).not.toHaveAttribute("aria-disabled", "true");
+    // The name was used again, for another session's.
+    await list([...others, { name: "gd/session/a", session: "b" }]);
+    expect(box()).toHaveAccessibleDescription(GONE);
     // A rename that the session hasn't heard of yet.
     await list([...others, { name: "fix/new", session: "a" }]);
     expect(box()).toHaveAccessibleDescription(KEPT);

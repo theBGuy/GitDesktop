@@ -155,6 +155,13 @@ pub(super) fn refs_can_alias_at(common: &std::path::Path) -> std::io::Result<boo
     refs_dir_folds_case(common)
 }
 
+/// Whether this repository has a file for each branch. Where nobody can tell it has.
+pub(super) async fn has_a_file_per_branch(repo_path: &str) -> bool {
+    let common = crate::git::worktree::git_common_dir(repo_path).await;
+    let is_reftable = move || Ok(common.is_ok_and(|at| is_reftable_store(at.as_ref())));
+    !crate::fsops::off_thread(is_reftable).await.unwrap_or(false)
+}
+
 /// Whether `common` holds a reftable ref store: `reftable/tables.list` beside a
 /// `refs/heads` that is a FILE, the stub `git init --ref-format=reftable` leaves (git
 /// 2.51.1). A files repository keeps its branches in a `refs/heads` directory, so a stray

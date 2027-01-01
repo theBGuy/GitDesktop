@@ -39,6 +39,7 @@ import {
   formHold,
   holdsTyping,
   joinOf,
+  takesStaged,
 } from "@/features/agent/dialogs/branch-form";
 import {
   CommitWordsFields,
@@ -142,6 +143,7 @@ const commits = (change: Partial<SessionCommits> = {}): SessionCommits => ({
   count: 1,
   canJoin: true,
   whyNot: null,
+  staged: false,
   words: { title: "Retry uploads", description: "Three times." },
   all: 1,
   only: { title: "Retry uploads", description: "Three times." },
@@ -320,6 +322,7 @@ function TestDialog({
             part={part}
             form={values}
             onChange={change}
+            takesStaged={takesStaged(values, commitsRead.commits, session)}
             wasPressed={wasPressed}
             readOnly={isSubmitting}
           >
@@ -406,6 +409,30 @@ describe("the join rule", () => {
     ["nothing said of commits", { title: "T" }, undefined, DIRTY, undefined],
   ])("%s", (_, typed, given, session, join) => {
     expect(joinOf(form(typed), given, session)).toEqual(join);
+  });
+});
+
+describe("whether the press takes staged files along", () => {
+  const ONE = commits({ staged: true });
+  const SEVERAL = { ...THREE, staged: true };
+  it.each<
+    [
+      string,
+      Partial<BranchForm>,
+      SessionCommits | undefined,
+      SessionSummary,
+      boolean,
+    ]
+  >([
+    ["one of several", {}, SEVERAL, CLEAN, true],
+    ["one of several with nothing staged", {}, THREE, CLEAN, false],
+    ["all of several", { pick: "all" }, SEVERAL, CLEAN, false],
+    ["one commit, untouched", {}, ONE, CLEAN, false],
+    ["one commit, other words", { title: "Other" }, ONE, CLEAN, true],
+    ["one commit beside uncommitted work", {}, ONE, DIRTY, true],
+    ["nothing said of commits", { title: "T" }, undefined, DIRTY, false],
+  ])("%s", (_, typed, given, session, takes) => {
+    expect(takesStaged(form(typed), given, session)).toBe(takes);
   });
 });
 
@@ -612,6 +639,33 @@ describe("the commit words", () => {
     await go();
     expect(sent).not.toHaveBeenCalled();
     expect(await titleField()).toHaveFocus();
+  });
+
+  const STAGED =
+    "Files that are staged in this session's folder go into this commit too.";
+  it("says under the one commit's words that staged files go along", async () => {
+    vi.mocked(sessionCommits).mockResolvedValue({ ...THREE, staged: true });
+    show();
+    expect(await titleField()).toHaveAccessibleDescription(STAGED);
+    expect(screen.getByText(STAGED)).toBeVisible();
+    await userEvent.clear(await titleField());
+    expect(await titleField()).toHaveAccessibleDescription(
+      `Required ${STAGED}`,
+    );
+    await userEvent.click(radio("All 3 commits"));
+    expect(screen.queryByText(STAGED)).toBeNull();
+    await userEvent.click(radio("One commit"));
+    expect(screen.getByText(STAGED)).toBeVisible();
+  });
+
+  it("says it of one commit only while that gets other words", async () => {
+    vi.mocked(sessionCommits).mockResolvedValue(commits({ staged: true }));
+    show();
+    await userEvent.type(await titleField(), "!");
+    expect(await titleField()).toHaveAccessibleDescription(STAGED);
+    await userEvent.type(await titleField(), "{Backspace}");
+    expect(await titleField()).not.toHaveAccessibleDescription();
+    expect(screen.queryByText(STAGED)).toBeNull();
   });
 
   it("keeps the fields as they were sent", async () => {

@@ -4,6 +4,7 @@ import {
   type KeyboardEvent,
   type RefObject,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -43,6 +44,35 @@ export function useDialogSession(
     closeAgentDialog(dialog);
   }, [hasGone, dialog]);
   return isLive && now ? now : last;
+}
+
+/** Why the last press of a dialog failed, for the line over its buttons. `isOver` = it has nothing
+ *  left to do: it closes then, and what it still showed of a press is said without it. */
+export function usePressFailure(dialog: AgentDialog, isOver: boolean) {
+  const [text, setText] = useState("");
+  // Not state: the close can come ahead of the render that shows the text.
+  const unsaid = useRef<(() => void) | null>(null);
+  const close = useEffectEvent(() => {
+    closeAgentDialog(dialog);
+    unsaid.current?.();
+    unsaid.current = null;
+  });
+  useEffect(() => {
+    if (isOver) close();
+  }, [isOver]);
+  return {
+    text,
+    /** `say` = how it is said where no dialog is left; without it, it goes with the dialog. */
+    show: (why: string, say: (() => void) | null = null) => {
+      unsaid.current = say;
+      setText(why);
+    },
+    /** At the next press, and once the user changes what was refused. */
+    clear: () => {
+      unsaid.current = null;
+      setText("");
+    },
+  };
 }
 
 /** The dialog's own answer to a user's close: none while its press runs. */

@@ -21,7 +21,7 @@ pub(super) fn hook(rig: &Rig, name: &str, body: &str) -> PathBuf {
 }
 
 /// The agent of a session whose first connection was closed.
-async fn reopened(rig: &Rig, id: &str) -> Script {
+pub(super) async fn reopened(rig: &Rig, id: &str) -> Script {
     guarded("the new connection", async {
         loop {
             let script = rig.host.script(id).await;

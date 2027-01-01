@@ -31,8 +31,9 @@ either in the tree.
   `src-tauri/vendor/portable-pty` package alone.
 - **`gd/session/*` branches are filtered from every branch surface** and never
   deleted — the user dogfoods agent sessions on them; deleting one breaks
-  Resume. A session's branch may have a name of the user's instead, which
-  makes it an ordinary branch.
+  Resume. A session's branch may have a name of the user's instead. It is then
+  listed like any other branch, but Resume still needs it, and while the
+  session is open it can't be switched to or deleted.
 - **`pnpm lint` is a rewrite, not a check.** It is `biome check --write` over
   `src/` AND `site/`, so it is never run tree-wide; the check form is
   `pnpm exec biome check ./src/`, and per file `pnpm exec biome ci <files>`

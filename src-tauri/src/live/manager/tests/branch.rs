@@ -7,7 +7,7 @@ use super::*;
 use crate::git::branches::exact_branch_tip;
 use crate::git::worktree::{list_worktree_records, BranchCleanup};
 use crate::live::checkpoint::BranchNote;
-use crate::live::contract::RemovingBy;
+use crate::live::contract::{RemovingBy, WhyNot};
 use crate::live::manager::DiscardOutcome;
 
 pub(super) const NEW: &str = "feat/mine";
@@ -360,6 +360,27 @@ async fn a_remove_puts_the_commits_back() {
     }
 }
 
+/// What the join noted is all that leads to them then.
+#[tokio::test]
+async fn a_remove_keeps_the_commits_of_a_branch_that_is_gone() {
+    let rig = Rig::new().await.watched().await;
+    let (id, folder, logged) = kept_half_way(&rig).await;
+    git(&rig.repo, &["branch", "-D", &folder.branch]).await;
+    rig.manager.remove(&id).await.unwrap();
+    assert!(!rig.dir(&id).exists());
+    assert_eq!(joining(&rig, &id).await, BOTH);
+    let hidden = format!("refs/gitdesktop/checkpoints/{id}/joining");
+    assert_eq!(git(&rig.repo, &["rev-parse", &hidden]).await, logged);
+
+    // Whoever discards a session wants them gone with its branch.
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    joins_half_way(&rig, &id, &folder).await;
+    let outcome = rig.manager.discard(&id, None, None).await.unwrap().unwrap();
+    assert_eq!(outcome.branch_cleanup, BranchCleanup::Deleted);
+    assert_eq!(joining(&rig, &id).await, "");
+}
+
 // ------------------------------------------------------------- turns
 
 #[tokio::test]
@@ -511,6 +532,146 @@ async fn a_branch_of_another_session_is_never_taken() {
     let says = format!("branch {NEW} is gone");
     assert!(refused.contains(&says), "{refused}");
     assert_eq!(rig.logged(&id).record.workspace.branch, NEW);
+}
+
+/// A session that is kept on the branch `name`.
+async fn kept_on(rig: &Rig, name: &str) -> (String, Workspace) {
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(rig, &id).await;
+    renamed(rig, &folder, name).await;
+    rig.manager.keep(&id, false, None).await.unwrap();
+    let branch = name.to_string();
+    (id, Workspace { branch, ..folder })
+}
+
+/// The first session has lost its branch then.
+#[tokio::test]
+async fn a_name_that_another_session_has_by_now_is_that_ones() {
+    let rig = Rig::new().await.watched().await;
+    for is_open in [false, true] {
+        let name = format!("feat/{is_open}");
+        let (first, lost) = kept_on(&rig, &name).await;
+        git(&rig.repo, &["branch", "-D", &name]).await;
+        let (second, _) = kept_on(&rig, &name).await;
+        let before = branch_at(&rig, &name).await;
+        if is_open {
+            rig.manager.resume(&second).await.unwrap();
+        }
+        let gone = format!("This session's branch {name} is gone from this repository. If you deleted it in GitDesktop, bring it back with Recover lost work. Otherwise make it again, or delete the session.");
+        assert_eq!(why(rig.manager.resume(&first).await), gone);
+        // What Create pull request asks.
+        let pressed = rig.manager.branch(&first, BranchWish::default()).await;
+        assert_eq!(why(pressed), gone);
+        let seen = rig.manager.commits(&first).await.unwrap();
+        assert_eq!((seen.why_not, seen.all), (Some(WhyNot::Unknown), 0));
+        assert_eq!((seen.tip.as_str(), seen.only), ("", None));
+        assert!(rig.logged(&first).record.kept && !Path::new(&lost.path).exists());
+
+        // A join that the first one didn't finish is none of the other one's.
+        let from = Workspace {
+            base: before.clone(),
+            ..lost
+        };
+        note_join(&rig, &first, &from, "main").await;
+        rig.manager.remove(&first).await.unwrap();
+        assert!(!rig.dir(&first).exists());
+        assert_eq!(joining(&rig, &first).await, BOTH);
+        assert_eq!(mark_of(&rig, &name).await, second);
+        assert_eq!(branch_at(&rig, &name).await, before);
+
+        if !is_open {
+            rig.manager.resume(&second).await.unwrap();
+        }
+        let done = rig.manager.branch(&second, BranchWish::default()).await;
+        assert_eq!(done.unwrap().head, before);
+    }
+}
+
+/// Nobody else has the branch then, whoever worked on it.
+#[tokio::test]
+async fn the_mark_of_a_session_that_was_deleted_keeps_nobody_from_a_branch() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = kept_on(&rig, NEW).await;
+    let mark = set_branch_session(&rig.repo, NEW, "deleted").await;
+    mark.unwrap();
+    rig.manager.resume(&id).await.unwrap();
+    assert_eq!(mark_of(&rig, NEW).await, id);
+}
+
+/// Somebody put the folder of the first session on the branch that the other one has by now.
+#[tokio::test]
+async fn a_folder_on_another_sessions_branch_changes_nothing_of_it() {
+    let rig = Rig::new().await.watched().await;
+    let (id, script) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    renamed(&rig, &folder, NEW).await;
+    rig.manager
+        .branch(&id, BranchWish::default())
+        .await
+        .unwrap();
+    git(&folder.path, &["switch", "--detach"]).await;
+    git(&rig.repo, &["branch", "-D", NEW]).await;
+    let (second, _) = kept_on(&rig, NEW).await;
+    git(&folder.path, &["switch", NEW]).await;
+    let before = branch_at(&rig, NEW).await;
+
+    rig.send(&id, "And d.txt").await.unwrap();
+    script.called("startTurn", 3).await;
+    std::fs::write(Path::new(&folder.path).join("d.txt"), "new\n").unwrap();
+    ends(&rig, &id, &script).await;
+    let says = |undone: &str| {
+        format!("{NEW} belongs to another agent session now, so nothing was {undone}. Copy what you need from this session's folder.")
+    };
+    assert_eq!(unsaved(&rig, &id), says("committed"));
+    let first = rig.logged(&id).turns.remove(0);
+    let back = rig.manager.rewind(&id, Some(first.id), true).await;
+    assert_eq!(why(back), says("put back"));
+    let kept = rig.manager.keep(&id, false, None).await;
+    assert_eq!(why(kept), says("changed"));
+    let pressed = rig.manager.branch(&id, BranchWish::default()).await;
+    assert_eq!(why(pressed), says("changed"));
+    let seen = rig.manager.commits(&id).await.unwrap();
+    assert!(!seen.can_join && seen.all == 0, "{seen:?}");
+    let outcome = rig.manager.discard(&id, None, None).await.unwrap().unwrap();
+    assert_eq!(outcome.branch_stayed, None, "it has none");
+    assert_eq!(branch_at(&rig, NEW).await, before);
+    assert_eq!(mark_of(&rig, NEW).await, second);
+}
+
+/// One with a name of ours too, with the folder and beside one that isn't the session's.
+#[tokio::test]
+async fn a_discard_deletes_no_branch_that_another_session_has() {
+    let rig = Rig::new().await.watched().await;
+    let (second, _) = kept_on(&rig, NEW).await;
+    for is_lost in [false, true] {
+        let (id, _) = rig.finished(json!({}), "b.txt").await;
+        let folder = folder_of(&rig, &id).await;
+        let before = tip(&rig, &folder).await;
+        let mark = set_branch_session(&rig.repo, &folder.branch, &second).await;
+        mark.unwrap();
+        if is_lost {
+            Gone::Moved.goes(&rig, &id, &folder).await;
+            let remove = ["worktree", "remove", "--force", &moved(&folder)];
+            git(&rig.repo, &remove).await;
+            takes_the_place(&folder);
+        }
+        rig.manager.discard(&id, None, None).await.unwrap();
+        assert!(!rig.dir(&id).exists());
+        assert_eq!(branch_at(&rig, &folder.branch).await, before, "{is_lost}");
+        assert_eq!(mark_of(&rig, &folder.branch).await, second);
+    }
+}
+
+/// Why the last turn has no commit.
+pub(super) fn unsaved(rig: &Rig, id: &str) -> String {
+    let last = rig.logged(id).turns.pop().unwrap().checkpoint;
+    let Some(Checkpoint::None {
+        detail: Some(why), ..
+    }) = last
+    else {
+        panic!("{last:?}");
+    };
+    why
 }
 
 /// In both places that delete one: with the folder, and beside one that isn't the session's.

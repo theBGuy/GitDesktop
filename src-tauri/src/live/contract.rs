@@ -1991,6 +1991,8 @@ pub struct SessionCommits {
     pub can_join: bool,
     /// `None` exactly when they can become one.
     pub why_not: Option<WhyNot>,
+    /// The one commit would also take along something staged that no commit has.
+    pub staged: bool,
     /// Of the one commit, when `count` is 1 and it can be written anew.
     pub words: Option<CommitWords>,
     /// From the session's base to `tip`.
@@ -2783,6 +2785,7 @@ mod tests {
             count: 1,
             can_join: true,
             why_not: None,
+            staged: true,
             words: Some(one()),
             all: 2,
             only: None,
@@ -2790,7 +2793,8 @@ mod tests {
         };
         let mut expected = json!({
             "branch": "feat/x", "tip": "t", "from": "f", "count": 1, "canJoin": true,
-            "whyNot": null, "words": words, "all": 2, "only": null, "subject": "S",
+            "whyNot": null, "staged": true, "words": words, "all": 2, "only": null,
+            "subject": "S",
         });
         assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
         (commits.can_join, commits.why_not) = (false, Some(WhyNot::Shared));

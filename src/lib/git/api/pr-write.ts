@@ -22,7 +22,8 @@ export const forgePrCreate = (
   assignees: string[] | undefined,
   lens: RemoteLens,
   attachments?: AttachmentRefs,
-  /** Refuse the push when a branch named `head` is already on the remote. */
+  /** Refuse the push when the remote has a branch named `head` at another
+   *  commit. */
   creates?: boolean,
 ) =>
   invoke<CreatedRef>("forge_pr_create", {

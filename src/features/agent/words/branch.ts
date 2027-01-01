@@ -168,8 +168,14 @@ export const pushedText = (count: number, branch: string) =>
 export const PUSH_REFUSED = "Nothing was pushed: Git refused the commit.";
 export const PUSH_FAILED_AFTER_JOIN =
   "The commit has its new words, but the push didn't work.";
+/** Said under the fields when the one commit would take along what they don't tell of. */
+export const PUSH_CHANGED =
+  "This session's work changed since you opened this. Look at it, then push again.";
 export const PUSH_UNREAD =
   "GitDesktop couldn't read this branch, so nothing was pushed.";
+/** Said in place of the create dialog. */
+export const PULL_UNSURE =
+  "GitDesktop couldn't tell which branch is this session's, so no pull request was started.";
 /** Why Push waits on a branch whose open pull request is on the host, but which has no upstream
  *  there any more. */
 export const PUSH_NOT_LINKED =
@@ -224,6 +230,9 @@ export const allCommits = (count: number) => `All ${count} commits`;
 export const COMMIT_TITLE = "Commit title";
 export const COMMIT_DESCRIPTION = "Description (optional)";
 export const TITLE_REQUIRED = REQUIRED;
+/** Said under the words of the one commit. */
+export const STAGED_TOO =
+  "Files that are staged in this session's folder go into this commit too.";
 
 /** Why a dialog offers no words for the commits. The engine refuses a join with the
  *  sentence of `shared`, however many there are. */

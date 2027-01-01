@@ -35,6 +35,12 @@ pub(crate) fn cant_be_saved(name: &str) -> bool {
     cfg!(windows) && is_odd(name)
 }
 
+/// Whether git can't keep a branch of this name in files, of those `git check-ref-format` takes: it has
+/// one per branch, and a part before a `/` is a folder (measured, git 2.51.1).
+pub(crate) fn cant_be_a_branch(name: &str) -> bool {
+    cfg!(windows) && (is_odd(name) || name.contains(['"', '<', '>', '|']))
+}
+
 /// Whoever wrote to a file called `nul` meant to keep nothing of it.
 pub(crate) fn is_thrown_away(name: &str) -> bool {
     let own = name.rsplit('/').next().unwrap_or_default();
@@ -149,6 +155,18 @@ mod tests {
             ("nul/a.txt", false),
         ] {
             assert_eq!(is_thrown_away(name), is_thrown && cfg!(windows), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_branch_needs_a_name_that_a_file_can_have() {
+        for odd in [
+            "feat/nul", "con.x/a", "feat./x", "a\"b", "a<b", "a>b/c", "a|b",
+        ] {
+            assert_eq!(cant_be_a_branch(odd), cfg!(windows), "{odd}");
+        }
+        for fine in ["feat/null", "x.nul", "com0", "a'b", "a&b"] {
+            assert!(!cant_be_a_branch(fine), "{fine}");
         }
     }
 

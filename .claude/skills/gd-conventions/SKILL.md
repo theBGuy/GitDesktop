@@ -25,8 +25,9 @@ Where this file and generic best practice disagree, this file wins.
    `src-tauri/vendor/portable-pty` package alone.
 3. **`gd/session/*` branches are filtered from every branch surface** and
    never deleted — the user dogfoods agent sessions on them; deleting one
-   breaks Resume. A session's branch may have a name of the user's instead,
-   which makes it an ordinary branch.
+   breaks Resume. A session's branch may have a name of the user's instead. It
+   is then listed like any other branch, but Resume still needs it, and while
+   the session is open it can't be switched to or deleted.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over
    `src/` AND `site/`), never run tree-wide. Check form:
    `pnpm exec biome check ./src/`; per file, `pnpm exec biome ci <files>`
@@ -1205,12 +1206,15 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
 - A tab that isn't Pull requests or Compare opens the forge create dialog with
   `openForgePrCreate(seed)` (ui store), which `ForgePrCreateHost`
   (`src/features/pulls/CreatePrDialog.tsx`, mounted once in `RepositoryView`)
-  shows over it; the local one's twin is `openLocalPrCreate({ …, stays: true })`,
-  which leaves the user where they are. Those two openings return focus to the
-  element that had it, or, once that one is gone, to the first rendered
-  `data-create-pr-return` (`use-create-pr-return.ts`), so a page whose opener
-  goes away marks its landing and lands nothing itself. From a menu item, await
-  `waitClosed()` before the open.
+  shows over it; the local one's twin, which leaves the user where they are, is
+  `openLocalPrCreate({ …, stays: true })`. Those two openings keep one dialog
+  per repository and branch (`src/features/pulls/create-mounts.ts`), since a
+  dialog's form is the only place its draft lives; a closed one goes once an
+  opening would keep nothing of it. Every other local opener shares one dialog.
+  Both return focus to the element that had it, or, once that one is gone, to
+  the first rendered `data-create-pr-return` (`use-create-pr-return.ts`), so a
+  page whose opener goes away marks its landing and lands nothing itself. From a
+  menu item, await `waitClosed()` before the open.
 - A create dialog whose form a reopen can reseed while its create runs holds
   through `useDraftCreateHold` (`src/lib/use-draft-create-hold.ts`): form-core
   keeps ONE `isSubmitting` per form, which a reseed clears and an older draft's
@@ -3247,14 +3251,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   or it finds this one and does nothing.
 - **The Agent header's controls** — a rename makes the branch's row and the
   count of its commits start over. Find the row with `branchRowOf`
-  (`src/features/agent/store/branch-row.ts`: by name, else by the mark) and keep
-  the last count until the new one is read, or the button that opened a dialog is
-  gone when the dialog gives the focus back. A rename made elsewhere reaches the
-  session through `useBranchFollow` (`store/use-branch-follow.ts`), once per name.
-  A control in the chips row, which cuts off what doesn't fit, carries
-  `data-whole`, and `useCutControls` (`conversation/whole.ts`) says when it has to
-  be `inert`. When Git refuses the one commit, `failedText` (`store/actions.ts`)
-  says what didn't happen ahead of Git's words.
+  (`src/features/agent/store/branch-row.ts`: by name while the session is
+  open, a kept one by its mark first; a press asks the engine,
+  `sessionCommits`) and keep the last count until the new one is read, or the
+  button that opened a dialog is gone when the dialog gives the focus back. A
+  rename made elsewhere reaches the session through `useBranchFollow`
+  (`store/use-branch-follow.ts`), once per name. A control in the chips row,
+  which cuts off what doesn't fit, carries `data-whole`, and `useCutControls`
+  (`conversation/whole.ts`) says when it has to be `inert`. When Git refuses
+  the one commit, `failedText` (`store/actions.ts`) says what didn't happen
+  ahead of Git's words.
 - **A branch that belongs to an agent session** — outside the Agent page, ask
   `useBranchSessions()` with the branch row, or `branchSessionNow(row)` at the
   press (`src/features/repository/session-branch.ts`), never the name: a
@@ -3983,16 +3989,26 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their cores, or call a core that anchors itself as the discard cores do, so
   paths resolve from the root `repo_status` reports.
 - **An agent session finds its branch by a mark:** git's config holds
-  `branch.<name>.gitdesktopSession = <session id>` (`git/branches/session.rs`),
-  which every rename takes along, a terminal's too, so the log's name can be old.
-  Code that acts on a session's branch asks `find_session_branch` first:
-  `Lookup::Settle` only for a caller that holds the session, or a turn's own
-  job, since it also finishes a rename that died half way, `Lookup::Read` for
-  everybody else. An error is doubt, and the recorded name then stands. Beside a
-  logged rename that can't be finished no branch may have that name, so Keep,
-  Resume and `agent_session_branch` return the error there, while Discard and
-  Remove go on. Discard deletes the branch only under the exact name the app gave
-  it (`own_branch`, `live/manager/life.rs`).
+  `branch.<name>.gitdesktopSession = <session id>`
+  (`git/branches/session.rs`), which every rename takes along, a terminal's
+  too, so the log's name can be old. Code that acts on a session's branch asks
+  `find_session_branch` first: `Lookup::Settle` only for a caller that holds
+  the session, or a turn's own job, since it also finishes the first naming
+  when that died half way, `Lookup::Read` for everybody else. An
+  `Unfound::Unsure` is doubt, and the recorded name then stands. Beside a
+  logged rename that can't be finished, or a later one that was cut off
+  (`Unfound::CutOff`: nothing finishes that, its sentence says the way out),
+  no branch may have that name, so a turn, Keep, Resume and
+  `agent_session_branch` return the error there, while Discard and Remove go
+  on. A rename that runs can look like one that was cut off, so that answer
+  comes after a second of further looks. Every rename of a marked branch notes
+  its last commit in the session's `renaming` ref before git runs. That commit
+  stays under `renamed-<commit>` where the branch doesn't have it, and both
+  refs outlive a deleted session then. A branch with the recorded name but the
+  mark of another session that is still there (`marked_for`, `is_anothers`)
+  isn't this one's; what is said about that advises no Discard, since both
+  sessions can have the same folder. Discard deletes the branch only under the
+  exact name the app gave it (`own_branch`, `live/manager/life.rs`).
 - **Patch-producing `git diff` argv carry `--no-ext-diff`; never add
   `--no-textconv`:** external drivers replace the app's patches;
   exemptions require `--numstat`/`--name-only`/`--name-status` and no literal

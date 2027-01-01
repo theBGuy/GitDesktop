@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useDiscardGuard } from "@/components/use-discard-guard";
+import * as api from "@/features/agent/api";
 import type { CommitWords, SessionSummary } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
@@ -20,7 +21,10 @@ import {
   setBusy,
   toastFailed,
 } from "@/features/agent/store/actions";
-import { branchHold } from "@/features/agent/store/branch-press";
+import {
+  branchHold,
+  readBranchesAnew,
+} from "@/features/agent/store/branch-press";
 import { branchRowOf } from "@/features/agent/store/branch-row";
 import {
   closeAgentDialog,
@@ -35,6 +39,7 @@ import {
   COUNTING_COMMITS,
   GENERATE_HELD,
   PUSH,
+  PUSH_CHANGED,
   PUSH_FAILED_AFTER_JOIN,
   PUSH_REFUSED,
   PUSH_UNREAD,
@@ -56,7 +61,8 @@ import type { Branch } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
-import { queryClient as appQueryClient } from "@/lib/query-client";
+import { cancelledConfirmNotice } from "@/lib/stores/confirm-scope";
+import { landedIn } from "@/lib/stores/notifications";
 import { cn } from "@/lib/utils";
 import type { AgentDialogProps } from "./AgentDialogs";
 import { landOnField } from "./BranchNameField";
@@ -71,23 +77,26 @@ import {
   holdsTyping,
   joinOf,
   shownWords,
+  takesStaged,
 } from "./branch-form";
 import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
   useDialogSession,
+  usePressFailure,
   useSessionReturn,
 } from "./dialog-session";
 import { useDialogGenerate } from "./use-dialog-generate";
 
 /** Writes the commits' words, if there are any, and then sends the branch as it is after that.
- *  Null = it was sent. Else why not, "" where that was said already. Throws only what the words
- *  met, when nothing was sent. */
+ *  Null = it was sent. Else why not, "" where that was said already or its repository was left.
+ *  Throws only what the words met, when nothing was sent. */
 async function send({
   id,
   repoPath,
-  branch,
+  tip,
+  toldStaged,
   join,
   push,
   isHere,
@@ -95,32 +104,41 @@ async function send({
 }: {
   id: string;
   repoPath: string;
-  branch: string;
+  /** The newest commit that the dialog tells of. */
+  tip: string | undefined;
+  /** It tells of staged files. */
+  toldStaged: boolean;
   join: CommitWords | undefined;
   push: ReturnType<typeof usePushBranch>["push"];
   isHere: () => boolean;
   onJoined: (join: CommitWords) => void;
 }): Promise<string | null> {
-  let name = branch;
+  // What was changed in the folder since would go along in the one commit, and be sent at once.
+  if (join) await nameBranch(id, {});
+  // Only the engine can tell a rename from a branch that was begun anew under the old name.
+  const now = await api.sessionCommits(id).catch(() => undefined);
+  if (join && !isHere()) return "";
+  if (!now) return PUSH_UNREAD;
+  let name = now.branch;
   if (join) {
+    if (now.tip !== tip || (now.staged && !toldStaged)) return PUSH_CHANGED;
     name = (await nameBranch(id, { join })).branch;
     onJoined(join);
     setBusy(id, "push");
   }
-  const rows = await appQueryClient
-    .fetchQuery({ ...branchesOptions(repoPath), staleTime: 0, retry: false })
-    .catch(() => undefined);
+  const rows = await readBranchesAnew(repoPath);
   // The press asked for both, and its repository isn't on screen any more for the second.
   if (join && !isHere()) return "";
   const row = rows?.find((one) => one.name === name);
-  if (!row) return PUSH_UNREAD;
+  if (!row || (row.session && row.session !== id)) return PUSH_UNREAD;
   // Somebody else sent them.
   if (row.upstream && !row.upstreamGone && row.upstreamAhead === 0) return null;
   const done = () => pushedText(row.upstreamAhead, row.name);
   return (await push(row, { done })) ? null : "";
 }
 
-/** Sends what a session added since the last push, as the one commit the user describes. */
+/** Sends what a session added since the last push, as it is or as the one commit the user
+ *  describes. */
 export function PushDialog(props: AgentDialogProps<"push">) {
   const summary = useDialogSession(props.dialog, props.open);
   return summary ? <PushForm {...props} summary={summary} /> : null;
@@ -154,6 +172,17 @@ function PushForm({
   // As it was at the press while that runs, like the session.
   const [row, setRow] = useState<Branch | undefined>(listed);
   if (open && !isSubmitting && listed && listed !== row) setRow(listed);
+  // Another window kept it, or what there was to send was sent.
+  const isOver =
+    open &&
+    !isSubmitting &&
+    (kept ||
+      (list.isFetchedAfterMount &&
+        row !== undefined &&
+        row.upstream !== null &&
+        !row.upstreamGone &&
+        row.upstreamAhead === 0));
+  const failure = usePressFailure(dialog, isOver);
 
   /** What became of the commits in a press that then sent nothing: theirs for good. */
   const [settled, setSettled] = useState<CommitsPart | null>(null);
@@ -178,6 +207,11 @@ function PushForm({
     for (const [key, value] of Object.entries(to))
       form.setFieldValue(key as keyof BranchForm, value as never);
   };
+  /** A change of the user's, or one they asked for. */
+  const edit = (to: Partial<BranchForm>) => {
+    failure.clear();
+    change(to);
+  };
   const hasWords = asksWords(values.pick, part);
   const generate = useDialogGenerate({
     opening: dialog,
@@ -186,7 +220,7 @@ function PushForm({
     asksName: false,
     commits: hasWords && settled === null ? commits : undefined,
     onName: () => undefined,
-    onWords: change,
+    onWords: edit,
   });
 
   const busy = useAgentStore((s) => s.busy[id]);
@@ -206,7 +240,6 @@ function PushForm({
     (list.isFetchedAfterMount ? null : COUNTING_COMMITS) ??
     (row ? holdOf(row) : null);
 
-  const [error, setError] = useState("");
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);
   // Once its message is there, so that both come into view.
@@ -244,13 +277,13 @@ function PushForm({
     );
     const held = now ? holdOf(now) : PUSH_UNREAD;
     if (held !== null) {
-      setError(held);
+      failure.show(held);
       return;
     }
     const join = settled ? undefined : joinOf(values, commits, summary);
     let hasJoined = settled !== null;
     if (hasWords) change(shownWords(values, commits));
-    setError("");
+    failure.clear();
     isPressing.current = true;
     setDialogSubmitting(dialog, true);
     const isHere = () => useAgentDialogs.getState().dialog === dialog;
@@ -258,7 +291,8 @@ function PushForm({
       send({
         id,
         repoPath,
-        branch: workspace.branch,
+        tip: commits?.tip,
+        toldStaged: commits?.staged ?? false,
         join,
         push,
         isHere,
@@ -273,7 +307,7 @@ function PushForm({
       }),
     ).catch((failure: unknown) => ({ failure }));
     isPressing.current = false;
-    void rereadCommits(queryClient);
+    const reread = rereadCommits(queryClient);
     if (outcome === null) {
       // The button goes once the branch list is read again, after this has closed.
       leaveOpener();
@@ -281,30 +315,25 @@ function PushForm({
       return;
     }
     if (typeof outcome === "string") {
+      // They come before the next press, which compares with them.
+      if (outcome === PUSH_CHANGED) await reread;
       const said = inWords(hasJoined ? PUSH_FAILED_AFTER_JOIN : "", outcome);
-      if (isHere()) setError(said);
+      if (isHere())
+        failure.show(said, said === "" ? null : () => void toast.error(said));
       else if (said) toast.error(said);
+      else if (join && !hasJoined) {
+        const { away, closed } = landedIn(repoPath);
+        toast.info(cancelledConfirmNotice(title, away, closed));
+      }
     } else if (outcome) {
       const wish = { join };
-      if (isHere()) setError(failedText(PUSH_REFUSED, wish, outcome.failure));
-      else toastFailed(PUSH_REFUSED, wish, outcome.failure);
+      const say = () => toastFailed(PUSH_REFUSED, wish, outcome.failure);
+      if (isHere())
+        failure.show(failedText(PUSH_REFUSED, wish, outcome.failure), say);
+      else say();
     }
     setDialogSubmitting(dialog, false);
   };
-
-  // Another window kept it, or what there was to send was sent.
-  const isOver =
-    open &&
-    !isSubmitting &&
-    (kept ||
-      (list.isFetchedAfterMount &&
-        row !== undefined &&
-        row.upstream !== null &&
-        !row.upstreamGone &&
-        row.upstreamAhead === 0));
-  useEffect(() => {
-    if (isOver) closeAgentDialog(dialog);
-  }, [isOver, dialog]);
 
   const guard = useDiscardGuard({
     open,
@@ -327,7 +356,10 @@ function PushForm({
     run: generate.run,
   });
 
-  const title = row ? pushCommits(row.upstreamAhead) : PUSH;
+  // Its branch on the remote is gone, which holds the press: nothing would be sent there.
+  const hasNoPlace =
+    row !== undefined && (row.upstream === null || row.upstreamGone);
+  const title = row && !hasNoPlace ? pushCommits(row.upstreamAhead) : PUSH;
   useEffect(() => setDialogLead(dialog, title), [dialog, title]);
   const remote = (row && upstreamRemoteOf(row)) ?? "origin";
   const isOpenThere =
@@ -376,13 +408,15 @@ function PushForm({
         >
           <DialogHeader>
             <DialogTitle className="pr-8">{title}</DialogTitle>
-            <DialogDescription className="text-pretty">
-              {before}
-              <span className="font-mono wrap-break-word text-foreground">
-                {workspace.branch}
-              </span>
-              {after}
-            </DialogDescription>
+            {!hasNoPlace && (
+              <DialogDescription className="text-pretty">
+                {before}
+                <span className="font-mono wrap-break-word text-foreground">
+                  {row?.name ?? workspace.branch}
+                </span>
+                {after}
+              </DialogDescription>
+            )}
           </DialogHeader>
           <div
             className={cn(
@@ -394,7 +428,10 @@ function PushForm({
               titleId={titleId}
               part={part}
               form={values}
-              onChange={change}
+              onChange={edit}
+              takesStaged={
+                settled === null && takesStaged(values, commits, summary)
+              }
               wasPressed={missed !== null}
               // What fades out shows what was sent, and so do words that are the commit's by now.
               readOnly={isSubmitting || !open || settled !== null}
@@ -412,7 +449,7 @@ function PushForm({
           <form.AppForm>
             <DialogButtons
               label={PUSH}
-              error={error}
+              error={failure.text}
               hold={hold}
               onHeldPress={() => void press()}
               running={isSubmitting ? busyText(busy ?? "push") : null}

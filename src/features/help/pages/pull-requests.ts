@@ -686,9 +686,9 @@ Merges an agent sends through GitDesktop's MCP server get the same check.
 
 The **Delete _branch_ on the remote after merging** checkbox starts ticked when **After
 merging** is on in *Branch rules*, except for a pull request from a fork, the default
-branch, a promotion branch, an agent session's hidden branch, or a branch a rule blocks from
-deletion; if the merge dialog opens while GitDesktop is still loading the branch rules,
-or when it can't tell which branch is the default, the setting doesn't tick it.
+branch, a promotion branch, an agent session's hidden branch, or a branch a rule blocks
+from deletion; if the merge dialog opens while GitDesktop is still loading the branch
+rules, or when it can't tell which branch is the default, the setting doesn't tick it.
 Otherwise a **GitLab** merge request or **Bitbucket** pull request starts the checkbox
 from its own delete choice made on the forge, forks included, and a **GitHub** pull
 request starts unticked. An agent session's hidden branch and a branch a rule blocks from

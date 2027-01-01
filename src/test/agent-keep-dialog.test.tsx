@@ -420,6 +420,16 @@ describe("what it shows", () => {
     expect(keeps()).toEqual([["a", { branch: "retry-failed-uploads" }, NONE]]);
   });
 
+  it("says that staged files go into the one commit", async () => {
+    commitsAre({ count: 3, all: 3, words: null, staged: true });
+    const user = await open(session());
+    const staged =
+      "Files that are staged in this session's folder go into this commit too.";
+    expect(await title()).toHaveAccessibleDescription(staged);
+    await user.click(screen.getByRole("radio", { name: "All 3 commits" }));
+    expect(dialog()).not.toHaveTextContent(staged);
+  });
+
   it("calls an untouched empty name missing once it was pressed", async () => {
     const user = await open(session({ title: "🚀" }));
     await title();
@@ -527,6 +537,45 @@ describe("the others on the task", () => {
       nothing: false,
       ignored: NONE,
     });
+    await act(async () => {
+      await callsOf("discardSession")[0].resolve();
+      await settle();
+    });
+    await waitFor(() =>
+      expect(callsOf("discardSession").map(({ args }) => args[0])).toEqual([
+        "b",
+        "c",
+      ]),
+    );
+  });
+
+  const turn = (endedAt: number) => ({
+    last: { outcome: "done", endedAt, access: "edit" } as const,
+  });
+  const first = { turns: 1, lastTurnId: "t1" };
+  it.each<[string, () => void, boolean]>([
+    [
+      "goes when the other one did a turn in between",
+      () => upsert(summary("b", { ...arm, ...first, ...turn(5) })),
+      false,
+    ],
+    [
+      "goes when the other one did a turn and went back before it",
+      () =>
+        upsert(summary("b", { ...arm, ...first, turns: 2, lastTurnId: "t2" })),
+      false,
+    ],
+    ["stays when it did nothing", () => undefined, true],
+  ])("the tick %s, before this one's next turn", async (_, moves, stays) => {
+    const user = await open(session(arm), summary("b", { ...arm, ...first }));
+    await ready();
+    await user.click(box());
+    act(moves);
+    act(() => upsert(session({ ...arm, ...turn(9) })));
+    await ready(stays ? "Keep and discard" : "Keep");
+    expect((box() as HTMLInputElement).getAttribute("aria-checked")).toBe(
+      String(stays),
+    );
   });
 
   it("asks again without one that went back to work, and keeps what was typed", async () => {
@@ -874,6 +923,45 @@ describe("its end", () => {
     expect(vi.mocked(toast.info).mock.calls).toEqual([
       [expect.stringContaining("Didn't keep this session in")],
     ]);
+  });
+
+  it("says why a press failed when another window then keeps it", async () => {
+    const user = await open(session());
+    await press(user);
+    await answer(0, "reject", { kind: "command", message: "No room." });
+    await screen.findByRole("alert");
+    expect(toast.error).not.toHaveBeenCalled();
+    act(() => upsert(named({ kept: true })));
+    await isOver();
+    expect(toast.error).toHaveBeenCalledOnce();
+  });
+
+  it("says why a name was refused when another window then keeps it", async () => {
+    const user = await open(session());
+    await press(user);
+    const message = "A branch named retry-failed-uploads already exists.";
+    await answer(0, "reject", {
+      kind: "agentSession",
+      code: "branchName",
+      message,
+    });
+    expect(nameField()).toHaveAccessibleDescription(message);
+    expect(toast.error).not.toHaveBeenCalled();
+    act(() => upsert(named({ kept: true })));
+    await isOver();
+    expect(toast.error).toHaveBeenCalledOnce();
+    expect(JSON.stringify(vi.mocked(toast.error).mock.calls[0])).toContain(
+      message,
+    );
+  });
+
+  it("takes back what it said of a failed press once the user types", async () => {
+    const user = await open(session());
+    await press(user);
+    await answer(0, "reject", { kind: "command", message: "No room." });
+    expect(await screen.findByRole("alert")).toHaveTextContent("No room.");
+    await user.type(await title(), "x");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("closes without a word when another window kept it", async () => {

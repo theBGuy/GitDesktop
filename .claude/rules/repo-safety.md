@@ -18,7 +18,9 @@
    package alone.
 3. **`gd/session/*` branches are filtered from every branch surface** and never deleted —
    the user dogfoods agent sessions on them; deleting one breaks Resume. A session's
-   branch may have a name of the user's instead, which makes it an ordinary branch.
+   branch may have a name of the user's instead. It is then listed like any other
+   branch, but Resume still needs it, and while the session is open it can't be switched
+   to or deleted.
 4. **`pnpm lint` is a rewrite, not a check** (`biome check --write` over `src/` AND
    `site/`), never run tree-wide. Check form: `pnpm exec biome check ./src/`; per file,
    `pnpm exec biome ci <files>` (CI runs `biome ci` over `./src/` on every PR and over
