@@ -3,6 +3,7 @@
 use super::requests::allow_once;
 use super::*;
 use crate::live::artifacts;
+use crate::live::contract::EDIT_MESSAGE;
 use crate::live::driver::opened_without;
 
 impl<H: Host> Actor<H> {
@@ -11,6 +12,15 @@ impl<H: Host> Actor<H> {
             self.kept.push_back(event);
             return Ok(());
         }
+        // Heard in the order they came in, those in `kept` first, so the count goes with them. One
+        // from during the call counts as new: until that is over, nobody can ask the driver.
+        let since = match &mut self.call {
+            Some(call) if call.waiting > 0 => {
+                call.waiting -= 1;
+                call.model.clone()
+            }
+            _ => None,
+        };
         self.silence = None;
         self.idle = None;
         if let Some(turn) = &mut self.turn {
@@ -71,6 +81,7 @@ impl<H: Host> Actor<H> {
                 held: held_steers,
                 unread,
                 withheld: None,
+                taken_back: false,
             }),
             DriverEvent::Meter {
                 context,
@@ -102,7 +113,7 @@ impl<H: Host> Actor<H> {
                 let id = turn.id.clone();
                 self.note(&id, &code, &text)
             }
-            DriverEvent::ModelSwitched { model } => self.model_switched(model),
+            DriverEvent::ModelSwitched { model } => self.model_switched(model, since),
             DriverEvent::Capabilities { capabilities } => {
                 self.set_capabilities(capabilities);
                 Ok(())
@@ -499,7 +510,11 @@ impl<H: Host> Actor<H> {
         let is_current = self.is_current(&owner);
         self.gone.remove(id.as_str());
         turn_id.clone_from(&owner);
+        self.offer_the_users_own(&mut request, &owner);
         self.explain(&mut request, &owner);
+        if flagged_in(&request).is_some() {
+            self.withdraw_steers()?;
+        }
         if is_current {
             self.hear()?;
         }
@@ -511,6 +526,31 @@ impl<H: Host> Actor<H> {
         match allow_once(&request).filter(|_| allowed) {
             Some(reply) => self.pass_on(request, reply, None),
             None => Ok(()),
+        }
+    }
+
+    /// The driver names what Claude hasn't answered yet, or else the last message it read. Only
+    /// what the user wrote goes back to them, and only the running turn can still give it back.
+    fn offer_the_users_own(&self, request: &mut Request, owner: &str) {
+        let Request::Question(question) = request else {
+            return;
+        };
+        let Some(flagged) = &mut question.flagged else {
+            return;
+        };
+        let runs = self.is_current(owner);
+        let is_the_users = |turn: &Turn| {
+            let trigger = turn.trigger;
+            matches!(trigger, Trigger::User | Trigger::Queue | Trigger::Schedule)
+        };
+        flagged.own &= runs && self.turn_record(owner).is_some_and(is_the_users);
+        let known = |id: String| Some(self.steer_item(&id)?.1.id()?.to_string());
+        let steers = std::mem::take(&mut flagged.steers).into_iter();
+        flagged.steers = steers.filter(|_| runs).filter_map(known).collect();
+        if *flagged == Flagged::default() {
+            for asked in &mut question.questions {
+                asked.options.retain(|option| option.label != EDIT_MESSAGE);
+            }
         }
     }
 
@@ -529,7 +569,11 @@ impl<H: Host> Actor<H> {
             Some(turn) if turn.stopping => return Ok(()),
             Some(turn) => {
                 goes_behind = turn.sent;
+                let id = turn.id.clone();
                 self.withdraw()?;
+                if !goes_behind {
+                    self.put_off.insert(id);
+                }
             }
             None => {}
         }
@@ -547,6 +591,7 @@ impl<H: Host> Actor<H> {
         self.record(SessionEvent::TurnStarted { turn })?;
         let mut running = Running::new(id.clone(), prompt, has);
         (running.asked, running.sent, running.heard) = (true, true, true);
+        running.named = !steer_ids.is_empty();
         self.goes_on_with(running);
         self.told(&id)?;
         if goes_behind {

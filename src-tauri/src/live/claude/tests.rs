@@ -16,7 +16,7 @@ use super::super::contract::{
 };
 use super::super::driver::{
     Applied, Connection, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest, ResolvedMcp,
-    TurnInput, TurnSettings,
+    TurnInput, TurnSettings, WhenFlagged,
 };
 use super::super::proposed::OnDisk;
 use super::super::redact::Secrets;
@@ -4039,6 +4039,7 @@ fn a_question_shows_every_option() {
         &mut started(),
         ask("AskUserQuestion", questions(), json!({})),
     );
+    assert_eq!(request.get("flagged"), None);
     assert_eq!(
         request,
         json!({ "type": "question", "id": "r", "turnId": "", "itemId": "t", "at": NOW, "blocking": true,
@@ -5076,6 +5077,12 @@ fn fake_cli() {
     let mut open = None;
     let mut queued: Option<Value> = None;
     let mut last_words = None;
+    let mut asks: Option<(Value, bool)> = None;
+    let mut asks_late = false;
+    let gives_up = |uuid: &Value| {
+        say(refused_by("<synthetic>", ERROR));
+        say(ends_declined(json!({ "user_message_uuids": [uuid] })));
+    };
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let uuid = message["uuid"].clone();
@@ -5088,7 +5095,29 @@ fn fake_cli() {
             continue;
         }
         if message["type"] == "control_response" {
-            heard.push(message["response"].clone());
+            let response = &message["response"];
+            heard.push(response.clone());
+            // An error leaves the question open.
+            let answers_it = response["request_id"] == "d" && response["subtype"] != "error";
+            let Some((uuid, is_first)) = asks.take_if(|_| answers_it) else {
+                continue;
+            };
+            let field = |name: &str| response["response"][name].as_str();
+            assert_eq!(response["subtype"], "success", "{response}");
+            match (field("behavior"), field("result")) {
+                (Some("completed"), Some("retry_fallback")) => {
+                    let more =
+                        json!({ "scope": "session", "retracted_message_uuids": ["half-uuid"] });
+                    say(goes_to(UNLISTED, more));
+                    say(asking(&[uuid.as_str().unwrap()]));
+                    say(words("whole", "Pineapple"));
+                    say(answers(&[uuid.as_str().unwrap()]));
+                }
+                (Some("completed"), Some("edit_prompt")) => say(ends_edited(is_first)),
+                (Some("cancelled"), _) => gives_up(&uuid),
+                // Claude Code would take it as cancelled.
+                _ => panic!("not an answer of ours: {response}"),
+            }
             continue;
         }
         if message["type"] == "user" {
@@ -5096,6 +5125,14 @@ fn fake_cli() {
             if content.as_array().unwrap().last().unwrap()["text"] == "queued" {
                 queued = Some(uuid);
                 continue;
+            }
+            // Anything new takes the question back.
+            if let Some((asked, _)) = asks.take() {
+                if std::mem::take(&mut asks_late) {
+                    say(dialog(json!(["half-uuid"])));
+                }
+                say(takes_back("d"));
+                gives_up(&asked);
             }
             say(init());
             let text = content.as_array().unwrap().last().unwrap()["text"].clone();
@@ -5150,6 +5187,26 @@ fn fake_cli() {
                     _ => {}
                 }
                 say(ends_declined(json!({ "user_message_uuids": [uuid] })));
+                continue;
+            }
+            if text.as_str().unwrap().starts_with("asks ") {
+                let is_first = text != "asks first behind a tool";
+                if !is_first {
+                    say(assistant("m", bash("t", "ls")));
+                    say(tool_result("t", json!("a"), Value::Null));
+                }
+                say(words("half", "Half a pine"));
+                // The next message is written by the time this question comes.
+                asks_late = text == "asks late";
+                if !asks_late {
+                    say(dialog(json!(["half-uuid"])));
+                }
+                if text == "asks and gives up" {
+                    say(takes_back("d"));
+                    gives_up(&uuid);
+                } else {
+                    asks = Some((uuid, is_first));
+                }
                 continue;
             }
             if let Some(model) = text.as_str().unwrap().strip_prefix("goes to ") {
@@ -5229,7 +5286,8 @@ fn fake_cli() {
         let model = picked.map(|h| h["model"].clone());
         let has_no_auto = model.unwrap_or(json!(value("--model"))) == NO_AUTO;
         if let Some(look) = &look {
-            let told = json!({ "args": args, "cwd": std::env::current_dir().unwrap() });
+            let told = json!({ "args": args, "cwd": std::env::current_dir().unwrap(),
+                "request": request });
             let asked = look.join(format!("asked-{}", std::process::id()));
             std::fs::write(asked, told.to_string()).unwrap();
             while kind == "slow" && !look.join("go").exists() {
@@ -5343,6 +5401,15 @@ fn fake_cli() {
                 refuse("Auto mode is unavailable for this model")
             }
             "apply_flag_settings"
+                if kind == "mute-flagged-ask" && request["settings"][FLAG] == false => {}
+            "apply_flag_settings"
+                if kind == "mute-flagged-switch" && request["settings"][FLAG] == true => {}
+            "apply_flag_settings"
+                if kind == "refuses-flagged" && request["settings"].get(FLAG).is_some() =>
+            {
+                refuse("Unknown setting")
+            }
+            "apply_flag_settings"
                 if kind == "mute-effort" && request["settings"]["effortLevel"].is_string() => {}
             "apply_flag_settings"
                 if kind == "refuses-effort" && request["settings"]["effortLevel"].is_string() =>
@@ -5448,6 +5515,24 @@ fn changes_heard(given: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Claude's own name for what it does with a flagged message.
+const FLAG: &str = "switchModelsOnFlag";
+
+/// Every request about flagged messages the stand-in was given before this message, whole.
+fn flags_heard(given: &Value) -> Vec<Value> {
+    let heard = given["heard"].as_array().unwrap().iter();
+    heard
+        .filter(|heard| heard["settings"].get(FLAG).is_some())
+        .cloned()
+        .collect()
+}
+
+fn flags(told: &[Value]) -> Vec<Value> {
+    let request =
+        |to: &Value| json!({ "subtype": "apply_flag_settings", "settings": { FLAG: to } });
+    told.iter().map(request).collect()
+}
+
 /// Starts the stand-in as a look at the models would, with `folder` as its `LOOK`.
 pub(in crate::live) fn look_launch(kind: &str, folder: &Path) -> Launch {
     let request = fake_request(kind, &fake_settings(Permission::AskAll), None);
@@ -5462,6 +5547,7 @@ struct Fake {
     capabilities: super::Capabilities,
     events: tokio::sync::mpsc::Receiver<DriverEvent>,
     settings: TurnSettings,
+    when_flagged: WhenFlagged,
 }
 
 fn fake_request(kind: &str, settings: &TurnSettings, native_id: Option<&str>) -> OpenRequest {
@@ -5520,6 +5606,7 @@ impl Fake {
             capabilities,
             events,
             settings,
+            when_flagged: WhenFlagged::default(),
         }
     }
 
@@ -5534,8 +5621,10 @@ impl Fake {
             turn_id: "t".into(),
             text: text.into(),
             attachments: Vec::new(),
+            held_files: Vec::new(),
             settings: self.settings.clone(),
             instructions: instructions.map(String::from),
+            when_flagged: self.when_flagged,
         };
         self.claude.start_turn(input).await
     }
@@ -5701,7 +5790,10 @@ async fn settings_reach_the_running_process() {
     let mut next = fake.settings.clone();
     next.model = "small".into();
     next.effort = "high".into();
-    assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+    assert_eq!(
+        fake.claude.configure(&next, true).await.unwrap(),
+        Applied::Now
+    );
     // What it can do is said once, for all its models.
     assert!(fake.events.try_recv().is_err());
     let models = fake.capabilities.auto_models.as_deref().unwrap();
@@ -5711,12 +5803,12 @@ async fn settings_reach_the_running_process() {
         permission: Permission::Auto,
         ..next.clone()
     };
-    assert!(fake.claude.configure(&auto).await.is_err());
+    assert!(fake.claude.configure(&auto, true).await.is_err());
     let missing = TurnSettings {
         model: "none".into(),
         ..next.clone()
     };
-    let error = fake.claude.configure(&missing).await.unwrap_err();
+    let error = fake.claude.configure(&missing, true).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't switch the model: Model 'none' not found"
@@ -5727,7 +5819,7 @@ async fn settings_reach_the_running_process() {
         ..next.clone()
     };
     assert_eq!(
-        fake.claude.configure(&moved).await.unwrap(),
+        fake.claude.configure(&moved, true).await.unwrap(),
         Applied::Reopen
     );
 
@@ -5769,11 +5861,14 @@ async fn a_refused_permission_takes_its_rules_back() {
     };
     let mut fake = Fake::open("no-edits", Permission::Full, None).await;
     let freely = with(&fake.settings, Permission::EditFreely);
-    let refused = fake.claude.configure(&freely).await.unwrap_err();
+    let refused = fake.claude.configure(&freely, true).await.unwrap_err();
     let words = "Claude Code can't run this session at “Accept edits”.";
     assert_eq!(refused.to_string(), words);
     let full = fake.settings.clone();
-    assert_eq!(fake.claude.configure(&full).await.unwrap(), Applied::Now);
+    assert_eq!(
+        fake.claude.configure(&full, true).await.unwrap(),
+        Applied::Now
+    );
     let given = fake.ask("Hello").await;
     assert_eq!(changes_heard(&given), ["rules", "acceptEdits", "no rules"]);
 
@@ -5784,10 +5879,10 @@ async fn a_refused_permission_takes_its_rules_back() {
     ] {
         let mut stuck = Fake::open("stuck", Permission::Full, None).await;
         let freely = with(&stuck.settings, Permission::EditFreely);
-        let refused = stuck.claude.configure(&freely).await.unwrap_err();
+        let refused = stuck.claude.configure(&freely, true).await.unwrap_err();
         assert_eq!(refused.to_string(), words);
         let next = with(&stuck.settings, next);
-        assert_eq!(stuck.claude.configure(&next).await.unwrap(), answer);
+        assert_eq!(stuck.claude.configure(&next, true).await.unwrap(), answer);
         stuck.is_given_up().await;
     }
 }
@@ -5805,7 +5900,7 @@ impl Fake {
 
     /// Gives the stand-in less time to answer than a session does.
     async fn change(&mut self, next: &TurnSettings) -> Result<Applied, AppError> {
-        self.live().configure(next, NO_ANSWER).await
+        self.live().configure(next, true, NO_ANSWER).await
     }
 
     /// A turn on this process, also when the driver starts none with it any more.
@@ -5946,12 +6041,12 @@ async fn a_permission_without_an_answer_is_not_forgotten() {
     };
     let live = claude.live().unwrap();
     let limit = Duration::from_millis(300);
-    let error = live.configure(&freely, limit).await.unwrap_err();
+    let error = live.configure(&freely, true, limit).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't change the permission: Claude Code didn't answer."
     );
-    let back = live.configure(&manual, HANG_GUARD).await.unwrap();
+    let back = live.configure(&manual, true, HANG_GUARD).await.unwrap();
     assert_eq!(back, Applied::InPart);
     fake.is_given_up().await;
     let heard = fake.overheard().await;
@@ -6250,13 +6345,16 @@ async fn auto_is_reached_without_our_rules() {
     };
     let mut fake = Fake::open("cli", Permission::EditFreely, None).await;
     let auto = at(&fake, Permission::Auto);
-    let configured = fake.claude.configure(&auto).await.unwrap();
+    let configured = fake.claude.configure(&auto, true).await.unwrap();
     assert_eq!(configured, Applied::Reopen, "it was started with them");
 
     let mut fake = Fake::open("cli", Permission::Auto, None).await;
     for next in [Permission::EditFreely, Permission::Auto] {
         let next = at(&fake, next);
-        assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+        assert_eq!(
+            fake.claude.configure(&next, true).await.unwrap(),
+            Applied::Now
+        );
     }
     let given = fake.ask("Hello").await;
     let args = given["args"].as_array().unwrap();
@@ -6273,10 +6371,10 @@ async fn auto_is_reached_without_our_rules() {
     // A copy starts at the level in force, so it is bound as a new process is.
     let mut fake = Fake::open("cli", Permission::Auto, Some("s1")).await;
     let freely = at(&fake, Permission::EditFreely);
-    fake.claude.configure(&freely).await.unwrap();
+    fake.claude.configure(&freely, true).await.unwrap();
     assert!(fake.claude.rewind(Some("m3")).await.unwrap());
     let auto = at(&fake, Permission::Auto);
-    let configured = fake.claude.configure(&auto).await.unwrap();
+    let configured = fake.claude.configure(&auto, true).await.unwrap();
     assert_eq!(configured, Applied::Reopen);
 }
 
@@ -7527,6 +7625,30 @@ fn a_flagged_message_that_names_a_limit_is_no_limit() {
     }
 }
 
+/// Claude Code's own words come first.
+#[test]
+fn a_flagged_turn_without_words_says_what_happened() {
+    let ours = "Claude's safety check flagged this message.";
+    let nobody_knows = "Claude Code ended the turn without saying why.";
+    for (words, if_flagged, if_not) in [
+        (Value::Null, ours, nobody_knows),
+        (json!("No pineapple"), "No pineapple", "No pineapple"),
+    ] {
+        for (is_flagged, expected) in [(true, if_flagged), (false, if_not)] {
+            let mut played = started();
+            if is_flagged {
+                played.json(refused_by("<synthetic>", ERROR));
+            }
+            let events = played.json(ends_declined(json!({ "result": words })));
+            let is_marked = events.iter().any(|event| event["kind"] == "withheld");
+            assert_eq!(is_marked, is_flagged, "{events:?}");
+            let (outcome, error, _) = played.ends().remove(0);
+            let found = (outcome, error.as_deref());
+            assert_eq!(found, (Outcome::Failed, Some(expected)), "{is_flagged}");
+        }
+    }
+}
+
 /// A steer that waits behind our turn, which brought `file`. That turn is over, or a Stop took our
 /// message back while Claude worked on another one.
 fn with_a_steer_left(file: &Path, is_stopped: bool) -> (Played, Readable) {
@@ -7845,6 +7967,616 @@ fn a_text_that_is_taken_back_ends_empty() {
     assert_eq!(played.json(switch).len(), 2);
 }
 
+// ----------------------------------------------------------------- the question about it
+
+/// Claude Code's question. `retracted` = the frames of the refused reply.
+fn dialog(retracted: Value) -> Value {
+    json!({ "type": "control_request", "request_id": "d", "request": {
+        "subtype": "request_user_dialog", "dialog_kind": "refusal_fallback_prompt",
+        "payload": { "originalModel": "claude-fable-5-2", "fallbackModel": UNLISTED,
+            "apiRefusalCategory": null, "retractedMessageUuids": retracted } } })
+}
+
+fn takes_back(id: &str) -> Value {
+    json!({ "type": "control_cancel_request", "request_id": id })
+}
+
+fn words(id: &str, text: &str) -> Value {
+    assistant(id, json!({ "type": "text", "text": text }))
+}
+
+const SWITCH: &str = "Switch to Opus 4.8";
+const EDIT: &str = "Edit the message";
+
+fn picks(labels: &[&str]) -> Reply {
+    let answer = Answer {
+        question_id: "0".into(),
+        labels: labels.iter().map(|label| label.to_string()).collect(),
+        text: None,
+    };
+    let answers = vec![answer];
+    Reply::Answer { answers }
+}
+
+fn completed(result: &str) -> Value {
+    protocol::control_answer("d", json!({ "behavior": "completed", "result": result }))
+}
+
+/// An abort as Claude Code reports it after `EDIT`, on the turn's first request and after tool steps.
+fn ends_edited(is_first: bool) -> Value {
+    match is_first {
+        true => json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+            "stop_reason": null, "num_turns": 1, "terminal_reason": "aborted_streaming",
+            "errors": ["[ede_diagnostic] result_type=user"] }),
+        false => json!({ "type": "result", "subtype": "success", "is_error": false,
+            "num_turns": 2, "terminal_reason": "aborted_streaming", "result": "" }),
+    }
+}
+
+impl Played {
+    fn plays(frames: &[Value]) -> Self {
+        let mut played = started();
+        played.more(frames);
+        played
+    }
+
+    fn more(&mut self, frames: &[Value]) {
+        for frame in frames {
+            match frame.get("do") {
+                Some(_) => self.act(frame),
+                None => _ = self.json(frame.clone()),
+            }
+        }
+    }
+
+    /// What goes out for this answer, and the events ahead of it.
+    fn replies(&mut self, reply: Reply) -> (Value, Vec<Value>) {
+        let answer = self.mapper.reply("d", &reply).unwrap();
+        let events = self.mapper.take_replied();
+        self.log.extend(events.iter().cloned().map(Some));
+        (answer.expect("the question is open"), wire(&events))
+    }
+}
+
+#[tokio::test]
+async fn the_start_says_which_question_can_be_shown() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    let given = fake.ask("Hello").await;
+    let says =
+        json!({ "subtype": "initialize", "supportedDialogKinds": ["refusal_fallback_prompt"] });
+    assert_eq!(given["heard"][0], says);
+
+    // A look at the models runs no turn.
+    let folder = tempfile::tempdir().unwrap();
+    super::learn_auto(look_launch("cli", folder.path()), "2.9.80", HANG_GUARD, ()).await;
+    let mut asked = std::fs::read_dir(folder.path()).unwrap();
+    let asked = asked.find_map(|entry| {
+        let entry = entry.unwrap();
+        let is_told = entry.file_name().to_string_lossy().starts_with("asked-");
+        is_told.then(|| std::fs::read_to_string(entry.path()).unwrap())
+    });
+    let asked: Value = serde_json::from_str(&asked.expect("it was asked")).unwrap();
+    assert_eq!(asked["request"], json!({ "subtype": "initialize" }));
+}
+
+#[test]
+fn a_flagged_message_brings_one_question() {
+    let mut played = Played::plays(&[asking(&["u1"])]);
+    let events = played.json(dialog(json!([])));
+    let options = json!([
+        { "label": "Switch to Opus 4.8", "recommended": false,
+            "detail": "Claude answers with it and stays on it until you pick another model." },
+        { "label": "Edit the message", "recommended": false,
+            "detail": "You get your words back to change them." }]);
+    let request = json!({ "type": "question", "id": "d", "turnId": "", "at": NOW, "blocking": true,
+        "questions": [{ "id": "0", "text": "Claude's safety check flagged this message.",
+            "multi": false, "allowText": false, "options": options }],
+        "flagged": { "own": true, "steers": [] } });
+    assert_eq!(
+        json!(events),
+        json!([{ "kind": "withheld", "why": "flagged" }, { "kind": "request", "request": request }])
+    );
+    assert_eq!(played.written, [Value::Null; 0]);
+}
+
+/// Claude Code would wait minutes for an answer that nobody can give.
+#[test]
+fn a_question_nobody_can_answer_is_cancelled() {
+    let dismissed = protocol::control_answer("d", json!({ "behavior": "cancelled" }));
+    let mut unnamed = dialog(json!([]));
+    unnamed["request"]["payload"]["fallbackModel"] = Value::Null;
+    let mut played = Played::plays(&[asking(&["u1"])]);
+    let events = played.json(unnamed);
+    assert_eq!(events, [json!({ "kind": "withheld", "why": "flagged" })]);
+    assert_eq!(played.written, std::slice::from_ref(&dismissed));
+
+    // The Stop took our message out, so its turn is over.
+    let mut played = Played::plays(&[requesting()]);
+    interrupts(&mut played);
+    played.json(cancelled(&["u1"]));
+    assert!(played.mapper.is_idle());
+    assert_eq!(played.json(dialog(json!([]))), [Value::Null; 0]);
+    assert_eq!(played.written, [dismissed]);
+}
+
+#[test]
+fn another_dialog_gets_no_answer() {
+    let mut another = dialog(json!([]));
+    another["request"]["dialog_kind"] = json!("something_else");
+    let mut played = Played::plays(&[asking(&["u1"])]);
+    let events = played.json(another);
+    assert_eq!(played.written, [Value::Null; 0]);
+    assert_eq!(events, [Value::Null; 0]);
+}
+
+#[test]
+fn each_answer_says_its_own_result() {
+    let asked = || Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+    let cancelled = || protocol::control_answer("d", json!({ "behavior": "cancelled" }));
+    let feedback = Some("No".into());
+    for (reply, says) in [
+        (picks(&[SWITCH]), completed("retry_fallback")),
+        (picks(&[EDIT]), completed("edit_prompt")),
+        (Reply::Skip, cancelled()),
+        (Reply::Decline { feedback }, cancelled()),
+    ] {
+        assert_eq!(asked().replies(reply.clone()).0, says, "{reply:?}");
+    }
+    let with = |change: fn(&mut Answer)| {
+        let Reply::Answer { mut answers } = picks(&[SWITCH]) else {
+            unreachable!()
+        };
+        change(&mut answers[0]);
+        Reply::Answer { answers }
+    };
+    let twice = || {
+        let answer = Answer {
+            question_id: "0".into(),
+            labels: vec![SWITCH.into()],
+            text: None,
+        };
+        let answers = vec![answer.clone(), answer];
+        Reply::Answer { answers }
+    };
+    for (name, reply) in [
+        ("unknown", picks(&["Pineapple"])),
+        ("both", picks(&[SWITCH, EDIT])),
+        ("none", picks(&[])),
+        ("typed", with(|answer| answer.text = Some("Hello".into()))),
+        (
+            "another question",
+            with(|answer| answer.question_id = "1".into()),
+        ),
+        ("two answers", twice()),
+        ("an approval", approve(tools::ALLOW_ONCE)),
+    ] {
+        let mut played = asked();
+        assert!(played.mapper.reply("d", &reply).is_err(), "{name}");
+        assert_eq!(
+            played.replies(picks(&[EDIT])).0,
+            completed("edit_prompt"),
+            "{name}"
+        );
+    }
+    // Not offered, so it isn't taken either.
+    let mut played = Played::plays(&[requesting(), dialog(json!([]))]);
+    assert!(played.mapper.reply("d", &picks(&[EDIT])).is_err());
+}
+
+#[test]
+fn a_dialog_gives_back_what_claude_hasnt_answered() {
+    let ours = || asking(&["u1"]);
+    let steered = || vec![ours(), sends("s"), asking(&["u1", "s"])];
+    let runs = || assistant("m1", bash("t", "ls"));
+    let mut nameless = words("m1", "Hello");
+    nameless.as_object_mut().unwrap().remove("uuid");
+    let [_, thought] = no_answers();
+    let picks_switch = json!({ "do": "reply", "id": "d",
+        "reply": { "type": "answer", "answers": [{ "questionId": "0", "labels": [SWITCH] }] } });
+    let m1 = || json!(["m1-uuid"]);
+    let none = || json!([]);
+    let and = |mut first: Vec<Value>, more: Vec<Value>| {
+        first.extend(more);
+        first
+    };
+    // Claude's own turn begins once ours is over, with what was sent meanwhile.
+    let held = || vec![ours(), sends("s"), sends("s2"), answers(&["u1"])];
+    let read_later = |answer: Value| vec![ours(), answer, sends("s"), asking(&["u1", "s"])];
+    /// Its name, the frames, which of them are the refused reply, and what comes back.
+    type Row<'a> = (&'a str, Vec<Value>, Value, bool, &'a [&'a str]);
+    let rows: Vec<Row> = vec![
+        ("nothing answered", vec![ours()], none(), true, &[]),
+        (
+            "own answered by words",
+            read_later(words("m1", "Hello")),
+            none(),
+            false,
+            &["s"],
+        ),
+        (
+            "own answered by a call",
+            read_later(runs()),
+            none(),
+            false,
+            &["s"],
+        ),
+        (
+            "own answered by a frame without an id",
+            read_later(nameless),
+            none(),
+            false,
+            &["s"],
+        ),
+        ("both unanswered", steered(), none(), true, &["s"]),
+        ("no list", steered(), Value::Null, true, &["s"]),
+        (
+            "all answered",
+            vec![ours(), words("m1", "Hello")],
+            none(),
+            true,
+            &[],
+        ),
+        (
+            "all answered, the steer last",
+            and(steered(), vec![words("m1", "Hello")]),
+            none(),
+            false,
+            &["s"],
+        ),
+        (
+            "words of the refused reply",
+            and(steered(), vec![words("m1", "Half a pine")]),
+            m1(),
+            true,
+            &["s"],
+        ),
+        (
+            "thoughts alone",
+            and(steered(), vec![thought]),
+            none(),
+            true,
+            &["s"],
+        ),
+        (
+            "a second dialog",
+            and(
+                steered(),
+                vec![
+                    words("m1", "Half a pine"),
+                    dialog(m1()),
+                    picks_switch,
+                    goes_to(UNLISTED, json!({ "retracted_message_uuids": ["m1-uuid"] })),
+                    ours(),
+                    words("m2", "Half an apple"),
+                ],
+            ),
+            json!(["m2-uuid"]),
+            true,
+            &["s"],
+        ),
+        (
+            "a turn in front of ours",
+            vec![sends("s"), asking(&["s"])],
+            none(),
+            false,
+            &[],
+        ),
+        (
+            "one in front that goes on into ours",
+            vec![
+                requesting(),
+                words("m1", "Hello"),
+                sends("s"),
+                asking(&["u1", "s"]),
+            ],
+            none(),
+            true,
+            &["s"],
+        ),
+        (
+            "behind one in front that is over",
+            vec![
+                sends("s"),
+                asking(&["s"]),
+                words("m1", "Hello"),
+                answers(&["s"]),
+                ours(),
+            ],
+            none(),
+            true,
+            &[],
+        ),
+        (
+            "Claude's own with two names",
+            and(held(), vec![asking(&["s", "s2"])]),
+            none(),
+            false,
+            &["s", "s2"],
+        ),
+        (
+            "Claude's own, the first answered",
+            and(
+                held(),
+                vec![asking(&["s"]), words("m1", "Hello"), asking(&["s", "s2"])],
+            ),
+            none(),
+            false,
+            &["s2"],
+        ),
+        (
+            "Claude's own without names",
+            and(held(), vec![requesting()]),
+            none(),
+            false,
+            &[],
+        ),
+        (
+            "the same, which read one later",
+            and(held(), vec![requesting(), asking(&["s"])]),
+            none(),
+            false,
+            &["s"],
+        ),
+    ];
+    for (name, frames, retracted, own, steers) in rows {
+        let events = Played::plays(&frames).json(dialog(retracted));
+        let request = &events.last().unwrap()["request"];
+        let gives_back = json!({ "own": own, "steers": steers });
+        assert_eq!(request["flagged"], gives_back, "{name}");
+        let options = request["questions"][0]["options"].as_array().unwrap();
+        let expected = if own || !steers.is_empty() { 2 } else { 1 };
+        assert_eq!(options.len(), expected, "{name}");
+    }
+}
+
+#[test]
+fn after_edit_the_turn_fails_whatever_the_result_says() {
+    let empty = |id: &str| json!({ "kind": "item", "item": { "type": "text", "id": id, "text": "", "final": true } });
+    let block = |uuid: &str, block: Value| {
+        let mut frame = assistant("m", block);
+        frame["uuid"] = json!(uuid);
+        frame
+    };
+    let text = |uuid: &str| block(uuid, json!({ "type": "text", "text": "Half a pine" }));
+    let thought = || block("b", json!({ "type": "thinking", "thinking": "Hm" }));
+    let finished = || vec![text("a"), thought(), text("c")];
+    let named = json!(["a", "b", "c", "a tool's result"]);
+    let streamed = || streams().to_vec();
+    let both = [streamed(), vec![text("a")]].concat();
+    for (name, reply, retracted, goes) in [
+        ("finished", finished(), named, vec!["m:0", "m:2"]),
+        ("only streamed", streamed(), json!([]), vec!["m:0"]),
+        (
+            "finished and still open",
+            both.clone(),
+            json!(["a"]),
+            vec!["m:0"],
+        ),
+        ("open and not named", both, Value::Null, vec!["m:0"]),
+        ("nothing yet", vec![], Value::Null, vec![]),
+    ] {
+        for is_first in [true, false] {
+            for named in [None, Some(json!([])), Some(json!(["u1"]))] {
+                let name = format!("{name}, first: {is_first}, named: {named:?}");
+                let mut played = Played::plays(&[asking(&["u1"])]);
+                played.more(&reply);
+                played.more(&[dialog(retracted.clone())]);
+                let (_, events) = played.replies(picks(&[EDIT]));
+                let emptied: Vec<Value> = goes.iter().map(|id| empty(id)).collect();
+                assert_eq!(events, emptied, "{name}");
+                let mut end = ends_edited(is_first);
+                if let Some(uuids) = named {
+                    end["user_message_uuids"] = uuids;
+                }
+                let events = played.json(end);
+                // An open block that no frame names was finished, and its message stands.
+                let kinds = match retracted.is_null() && !goes.is_empty() {
+                    true => vec!["nativeTurn", "withheld", "turnDone"],
+                    false => vec!["withheld", "turnDone"],
+                };
+                assert_eq!(kinds_of(&events), kinds, "{name}");
+                assert_eq!(events.len(), kinds.len(), "a note: {name}");
+                let end = &events[kinds.len() - 1];
+                assert_eq!(end["outcome"], "failed", "{name}");
+                let why = "Claude's safety check flagged this message.";
+                assert_eq!(end["error"], why, "{name}");
+            }
+        }
+    }
+    // The next turn ends by its own result.
+    let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+    played.replies(picks(&[EDIT]));
+    played.more(&[
+        ends_edited(true),
+        json!({ "do": "turn", "uuid": "u2" }),
+        answers(&["u2"]),
+    ]);
+    assert_eq!(played.ends()[1].0, Outcome::Done);
+}
+
+#[test]
+fn a_stop_while_it_asks_sends_the_interrupt_alone() {
+    let interrupt = json!({ "subtype": "interrupt", "cancel_queued": true });
+    let interrupt = protocol::control_request("i1", interrupt);
+    for is_edited in [false, true] {
+        let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+        if is_edited {
+            played.replies(picks(&[EDIT]));
+        }
+        assert_eq!(interrupts(&mut played), std::slice::from_ref(&interrupt));
+        assert_eq!(played.written, [Value::Null; 0]);
+        let gone = played.json(takes_back("d"));
+        let closed = vec![json!({ "kind": "requestGone", "requestId": "d" })];
+        assert_eq!(gone, if is_edited { vec![] } else { closed });
+        let events = played.json(ends_edited(true));
+        assert_eq!(kinds_of(&events), ["withheld", "turnDone"], "{is_edited}");
+        assert_eq!(
+            (&events[1]["outcome"], &events[1]["error"]),
+            (&json!("stopped"), &Value::Null),
+            "edited: {is_edited}"
+        );
+    }
+}
+
+/// Its own time is up, or a message that was written before it came takes the question back.
+#[test]
+fn a_question_that_runs_out_ends_as_a_refusal() {
+    for steers in [vec![], vec!["s"]] {
+        let mut played = Played::plays(&[asking(&["u1"])]);
+        steers.iter().for_each(|steer| played.act(&sends(steer)));
+        played.json(dialog(json!([])));
+        let gone = played.json(takes_back("d"));
+        assert_eq!(gone, [json!({ "kind": "requestGone", "requestId": "d" })]);
+        // An answer that crosses it changes nothing.
+        let late = played.mapper.reply("d", &picks(&[EDIT]));
+        assert_eq!(late.unwrap(), None);
+        assert_eq!(
+            played.json(refused_by("<synthetic>", ERROR)),
+            [Value::Null; 0]
+        );
+        let events = played.json(ends_declined(json!({})));
+        assert_eq!(kinds_of(&events), ["nativeTurn", "withheld", "turnDone"]);
+        let end = &events[2];
+        assert_eq!(
+            (&end["outcome"], &end["error"]),
+            (&json!("failed"), &json!(ERROR))
+        );
+        assert_eq!(end["heldSteers"], json!(steers));
+    }
+}
+
+/// It would end the question, or go into a turn whose message the user took back.
+#[test]
+fn nothing_new_goes_into_a_turn_that_asks_about_its_message() {
+    let words = "Claude's safety check flagged the last message, so this wasn't sent.";
+    let is_refused = |played: &mut Played| {
+        let refused = played.mapper.add_steer("s", "s").unwrap_err();
+        assert_eq!(refused.to_string(), words);
+    };
+    for (label, result) in [(SWITCH, "retry_fallback"), (EDIT, "edit_prompt")] {
+        let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+        is_refused(&mut played);
+        assert_eq!(played.written, [Value::Null; 0]);
+        assert_eq!(played.replies(picks(&[label])).0, completed(result));
+        if label == SWITCH {
+            // Claude goes on, and reads what comes.
+            played.act(&sends("s"));
+            continue;
+        }
+        is_refused(&mut played);
+        let events = played.json(ends_edited(true));
+        assert_eq!(events.last().unwrap()["heldSteers"], json!([]));
+        played.more(&[json!({ "do": "turn", "uuid": "u2" }), asking(&["u2"])]);
+        played.act(&sends("s"));
+    }
+}
+
+#[test]
+fn a_switch_takes_the_mark_away() {
+    let mut played = started_with_models();
+    played.more(&[asking(&["u1"]), dialog(json!([]))]);
+    let (says, events) = played.replies(picks(&[SWITCH]));
+    assert_eq!((says, events), (completed("retry_fallback"), vec![]));
+    let session = json!({ "scope": "session", "retracted_message_uuids": [] });
+    let told = [switched_to(UNLISTED), note_of_switch("Opus 4.8")];
+    assert_eq!(played.json(goes_to(UNLISTED, session)), told);
+    let frames = [asking(&["u1"]), words("m1", "Pineapple"), answers(&["u1"])];
+    let events: Vec<Value> = frames.into_iter().flat_map(|f| played.json(f)).collect();
+    assert_eq!(
+        kinds_of(&events),
+        ["notWithheld", "item", "nativeTurn", "turnDone"]
+    );
+    assert_eq!(events[3]["outcome"], "done");
+}
+
+#[test]
+fn a_switch_that_fails_leaves_the_message_flagged() {
+    let mut played = Played::plays(&[asking(&["u1"]), dialog(json!([]))]);
+    played.replies(picks(&[SWITCH]));
+    played.more(&[refused_by("<synthetic>", ERROR), ends_declined(json!({}))]);
+    // Behind the new conversation's id.
+    let events = wire(&played.events()[1..]);
+    assert_eq!(
+        kinds_of(&events),
+        ["withheld", "request", "nativeTurn", "withheld", "turnDone"]
+    );
+    assert_eq!(events[4]["outcome"], "failed");
+}
+
+#[tokio::test]
+async fn the_stand_in_asks_and_each_answer_is_carried_out() {
+    let flagged = "Failed Some(\"Claude's safety check flagged this message.\")";
+    let refused = "Failed Some(\"No pineapple for you\")";
+    let half = r#"text "Half a pine""#;
+    let empty = r#"text """#;
+    let edited = vec![half, "withheld", "request", empty, "withheld", flagged];
+    let said_no = vec![half, "withheld", "request", "withheld", refused];
+    let switched = vec![
+        half,
+        "withheld",
+        "request",
+        "switched",
+        empty,
+        "not withheld",
+        r#"text "Pineapple""#,
+        "Done None",
+    ];
+    let taken_back = vec![half, "withheld", "request", "gone", "withheld", refused];
+    let mut then_next = taken_back.clone();
+    then_next.extend(["claude's own", "its answer", "Done None"]);
+    let refused_words = "Claude's safety check flagged the last message, so this wasn't sent.";
+    for (text, reply, expected) in [
+        ("asks first", Some(picks(&[SWITCH])), &switched),
+        ("asks first", Some(picks(&[EDIT])), &edited),
+        ("asks first behind a tool", Some(picks(&[EDIT])), &edited),
+        ("asks first", Some(Reply::Skip), &said_no),
+        ("asks and gives up", None, &taken_back),
+        ("asks late", None, &then_next),
+    ] {
+        let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+        fake.turn(text, None).await.unwrap();
+        let is_steered = text == "asks late";
+        if is_steered {
+            fake.claude.steer("s", "Hello", &[]).await.unwrap();
+        }
+        let mut told: Vec<String> = Vec::new();
+        let mut ends = 0;
+        while ends < if is_steered { 2 } else { 1 } {
+            let event = fake.next().await;
+            let line = match &event {
+                DriverEvent::Item {
+                    item: Item::Text { text, .. },
+                } => match text.starts_with('{') {
+                    true => "its answer".to_string(),
+                    false => format!("text {text:?}"),
+                },
+                DriverEvent::Withheld { .. } => "withheld".into(),
+                DriverEvent::NotWithheld => "not withheld".into(),
+                DriverEvent::ModelSwitched { .. } => "switched".into(),
+                DriverEvent::Request { .. } => "request".into(),
+                DriverEvent::RequestGone { .. } => "gone".into(),
+                DriverEvent::TurnStarted { .. } => "claude's own".into(),
+                DriverEvent::TurnDone { outcome, error, .. } => {
+                    ends += 1;
+                    format!("{outcome:?} {error:?}")
+                }
+                DriverEvent::Exited { stderr_tail, .. } => panic!("{text}: {stderr_tail}"),
+                _ => continue,
+            };
+            told.push(line);
+            if let DriverEvent::Request { request } = &event {
+                if let Some(reply) = &reply {
+                    let steered = fake.claude.steer("s", "Hello", &[]).await;
+                    assert_eq!(steered.unwrap_err().to_string(), refused_words);
+                    fake.claude.reply(request, reply).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(&told, expected, "{text}: {reply:?}");
+        fake.claude.close().await;
+    }
+}
+
 impl Fake {
     /// Its process runs on `model` and names a version that no other test has where that counts.
     async fn with_model(kind: &str, model: &str, permission: Permission, version: &str) -> Self {
@@ -7871,6 +8603,7 @@ impl Fake {
             capabilities,
             events,
             settings,
+            when_flagged: WhenFlagged::default(),
         })
     }
 
@@ -7969,6 +8702,40 @@ async fn a_switch_during_a_change_counts_only_behind_its_model() {
         // Picked again, it goes out.
         assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
         fake.settings = next;
+        assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
+    }
+}
+
+/// Between the two a question could be read that the message then ends.
+#[tokio::test]
+async fn a_message_is_queued_under_the_lock_of_its_check() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.turn("wait", None).await.unwrap();
+    super::process::QUEUED_UNDER_LOCK.set(None);
+    // Every task runs on this thread, and none while the sender does: only it can hold the lock.
+    fake.claude.steer("s", "Hello", &[]).await.unwrap();
+    assert_eq!(super::process::QUEUED_UNDER_LOCK.get(), Some(true));
+    fake.claude.close().await;
+}
+
+/// The switch came after the change was made ready, so that one names the model from before it.
+#[tokio::test]
+async fn a_change_that_may_set_no_model_leaves_the_one_claude_went_to() {
+    for (may_set_model, model, heard) in [
+        (false, UNLISTED, &["low"][..]),
+        (true, "fable", &["fable", "low"]),
+    ] {
+        let freely = Permission::EditFreely;
+        let mut fake = Fake::with_model("switches", "fable", freely, "2.1.354").await;
+        fake.goes_to(UNLISTED, UNLISTED).await;
+        let next = fake.at_low("fable");
+        let live = fake.live();
+        let applied = live.configure(&next, may_set_model, NO_ANSWER).await;
+        assert_eq!(applied.unwrap(), Applied::Now);
+        assert_eq!(fake.claude.model().as_deref(), Some(model));
+        let has = fake.at_low(model);
+        assert!(fake.live().settings == has);
+        fake.settings = has;
         assert_eq!(changes_heard(&fake.ask("Hello").await), heard);
     }
 }
@@ -8128,6 +8895,147 @@ async fn a_doubt_keeps_that_auto_may_be_left() {
     let _ = live.failed(Unanswered::TimedOut, "It didn't");
     assert_eq!(live.doubt, Some(vec![Permission::AskAll]));
     assert!(fake.claude.is_unsure_of_permission());
+}
+
+// ------------------------------------------------------------- what a flagged message leads to
+
+impl Fake {
+    /// What the stand-in had been told of the choice when it got a message sent with it.
+    async fn flags_told(&mut self, choice: WhenFlagged) -> Vec<Value> {
+        self.when_flagged = choice;
+        flags_heard(&self.ask("Hello").await)
+    }
+}
+
+#[tokio::test]
+async fn a_session_without_a_choice_tells_claude_nothing_of_it() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    for _ in 0..2 {
+        let given = fake.ask("Hello").await;
+        let heard = given["heard"].as_array().unwrap();
+        assert_eq!(heard.len(), 1, "only its start: {heard:?}");
+        assert!(!given["args"].to_string().contains(FLAG));
+    }
+}
+
+#[tokio::test]
+async fn a_choice_goes_ahead_of_the_message_and_once() {
+    use WhenFlagged::*;
+    let (no, yes, back) = (json!(false), json!(true), Value::Null);
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    let mut told: Vec<Value> = Vec::new();
+    for (choice, new) in [
+        (Ask, Some(&no)),
+        (Ask, None),
+        (Switch, Some(&yes)),
+        (Switch, None),
+        (AsInClaude, Some(&back)),
+        (AsInClaude, None),
+        (Switch, Some(&yes)),
+    ] {
+        told.extend(new.cloned());
+        let heard = fake.flags_told(choice).await;
+        assert_eq!(heard, flags(&told), "{choice:?}");
+    }
+}
+
+/// The settings that go out the same way are as they were, and ahead of it.
+#[tokio::test]
+async fn a_choice_changes_no_other_setting() {
+    let mut fake = Fake::open("cli", Permission::Full, None).await;
+    fake.settings = TurnSettings {
+        effort: "high".into(),
+        ..fake.at(Permission::AskAll)
+    };
+    let without = fake.ask("Hello").await["heard"].clone();
+    let mut other = Fake::open("cli", Permission::Full, None).await;
+    other.settings = fake.settings.clone();
+    other.when_flagged = WhenFlagged::Ask;
+    let given = other.ask("Hello").await;
+    let mut expected = without.as_array().unwrap().clone();
+    assert_eq!(expected.len(), 4, "its start, effort, rules and mode");
+    expected.extend(flags(&[json!(false)]));
+    assert_eq!(given["heard"], json!(expected));
+
+    let guarded = |given: &Value| {
+        let args = given["args"].as_array().unwrap().clone();
+        let at = args.iter().position(|arg| arg == "--settings").unwrap();
+        args[at + 1].clone()
+    };
+    let mut plain = Fake::open("cli", Permission::AskAll, None).await;
+    let mut chosen = Fake::open("cli", Permission::AskAll, None).await;
+    chosen.when_flagged = WhenFlagged::Switch;
+    let (plain, chosen) = (plain.ask("Hello").await, chosen.ask("Hello").await);
+    assert_eq!(guarded(&plain), guarded(&chosen));
+}
+
+#[tokio::test]
+async fn a_new_process_is_told_the_choice_again_and_a_fork_leaves_it() {
+    let no = flags(&[json!(false)]);
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, no);
+    // More than a new process is told, so that neither can pass for the other.
+    fake.flags_told(WhenFlagged::Switch).await;
+    let all = flags(&[json!(false), json!(true), json!(false)]);
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, all);
+    assert!(fake.claude.fork(Some("last")).await.unwrap().is_some());
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, all, "a fork");
+    assert!(fake.claude.rewind(Some("last")).await.unwrap());
+    // The new process has heard nothing of the old one's.
+    assert_eq!(fake.flags_told(WhenFlagged::Ask).await, no, "a new process");
+}
+
+#[tokio::test]
+async fn a_refused_choice_holds_nothing_up_and_is_told_again() {
+    let mut fake = Fake::open("refuses-flagged", Permission::AskAll, None).await;
+    let no = json!(false);
+    let first = fake.flags_told(WhenFlagged::Ask).await;
+    assert_eq!(first, flags(std::slice::from_ref(&no)));
+    let second = fake.flags_told(WhenFlagged::Ask).await;
+    assert_eq!(second, flags(&[no.clone(), no.clone()]));
+    // It never had another one, so there is nothing to take back.
+    let third = fake.flags_told(WhenFlagged::AsInClaude).await;
+    assert_eq!(third, flags(&[no.clone(), no]));
+    assert_eq!(fake.live().doubt, None);
+    assert!(!fake.claude.is_unsure_of_permission());
+}
+
+/// The unanswered one may have landed, so the one from before it is told again as well. Every
+/// message is answered by the process that heard all of them.
+#[tokio::test]
+async fn a_choice_without_an_answer_is_told_again_whatever_comes_next() {
+    use WhenFlagged::*;
+    let (no, yes) = (json!(false), json!(true));
+    let run = async |kind: &str, choices: [WhenFlagged; 3], told: [&[Value]; 3]| {
+        let mut fake = Fake::open(kind, Permission::AskAll, None).await;
+        for (choice, told) in choices.into_iter().zip(told) {
+            assert_eq!(fake.flags_told(choice).await, flags(told), "{kind}");
+        }
+        assert_eq!(fake.live().doubt, None, "{kind}: it stays fit");
+        assert!(!fake.claude.is_unsure_of_permission());
+    };
+    let (once, twice) = ([no.clone()], [no.clone(), yes.clone()]);
+    let again = [no.clone(), yes, no.clone()];
+    let asked = [no.clone(), no.clone()];
+    let back = [no.clone(), Value::Null];
+    // Each waits as long as a session does, so all at once.
+    tokio::join!(
+        run(
+            "mute-flagged-switch",
+            [Ask, Switch, Ask],
+            [&once, &twice, &again]
+        ),
+        run(
+            "mute-flagged-ask",
+            [AsInClaude, Ask, AsInClaude],
+            [&[], &once, &back]
+        ),
+        run(
+            "mute-flagged-ask",
+            [AsInClaude, Ask, Ask],
+            [&[], &once, &asked]
+        ),
+    );
 }
 
 #[tokio::test]
@@ -8331,8 +9239,10 @@ impl Fake {
             turn_id: "t".into(),
             text: text.into(),
             attachments: vec![file.into()],
+            held_files: Vec::new(),
             settings: self.settings.clone(),
             instructions: None,
+            when_flagged: self.when_flagged,
         };
         self.claude.start_turn(input).await
     }
@@ -8742,7 +9652,7 @@ async fn an_exit_is_told_once_after_everything_else() {
     );
     let mut next = fake.settings.clone();
     next.model = "small".into();
-    let error = fake.claude.configure(&next).await.unwrap_err();
+    let error = fake.claude.configure(&next, true).await.unwrap_err();
     assert_eq!(
         error.to_string(),
         "Claude Code didn't switch the model: Claude Code didn't answer."
@@ -8794,8 +9704,10 @@ async fn live_smoke() {
         turn_id: "t".into(),
         text: text.into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings: settings.clone(),
         instructions: None,
+        when_flagged: Default::default(),
     };
 
     let (sink, mut events) = DriverSink::channel();
@@ -8860,9 +9772,12 @@ async fn live_smoke() {
 
     let mut next = settings.clone();
     next.permission = Permission::EditFreely;
-    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Now);
+    assert_eq!(claude.configure(&next, true).await.unwrap(), Applied::Now);
     next.permission = Permission::Full;
-    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Reopen);
+    assert_eq!(
+        claude.configure(&next, true).await.unwrap(),
+        Applied::Reopen
+    );
 
     let fork = claude.fork(Some(&first)).await.unwrap().expect("a fork");
     assert_ne!(fork, native_id);

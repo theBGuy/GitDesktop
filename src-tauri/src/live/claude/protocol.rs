@@ -7,7 +7,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use super::super::contract::{Access, Permission};
-use super::super::driver::{Launch, TurnSettings};
+use super::super::driver::{Launch, TurnSettings, WhenFlagged};
 use super::super::places::{self, Hooks};
 use crate::error::{AppError, AppResult};
 
@@ -18,6 +18,10 @@ const MIN_LIVE_VERSION: (u32, u32, u32) = (2, 1, 296);
 /// Longer instructions travel in the first message: Windows takes 32,767 characters for a
 /// whole command line.
 const APPENDED_MAX_CHARS: usize = 16_000;
+
+/// The kind of dialog that asks what to do about a message Claude's safety check flagged. Claude Code
+/// sends only the kinds an app names at the start.
+pub const FLAGGED_DIALOG: &str = "refusal_fallback_prompt";
 
 /// The API takes 5 MB for an image once it is base64.
 const IMAGE_MAX_BYTES: usize = 3_932_160;
@@ -341,6 +345,18 @@ impl Step {
             }
         }
     }
+}
+
+/// What the process does with a flagged message. No `Step`: a process that doesn't take it stays
+/// fit for its settings. `null` takes our earlier word back, so the user's own setting counts
+/// again, and leaves the other keys alone (measured on 2.1.354).
+pub fn when_flagged(choice: WhenFlagged) -> Value {
+    let switches = match choice {
+        WhenFlagged::AsInClaude => None,
+        WhenFlagged::Ask => Some(false),
+        WhenFlagged::Switch => Some(true),
+    };
+    json!({ "subtype": "apply_flag_settings", "settings": { "switchModelsOnFlag": switches } })
 }
 
 /// What a process has from its start until its end.

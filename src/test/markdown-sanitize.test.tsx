@@ -133,7 +133,10 @@ describe("what a body keeps", () => {
     expect(spans.filter((s) => !s.className.startsWith("hljs-"))).toEqual([]);
     expect(html.textContent).toBe('<b class="x">hi</b>');
     expect(unknown.className).toBe("language-zz-none");
-    expect(attrsIn(root, /^data-/)).toEqual([]);
+    expect(attrsIn(root, /^data-/)).toEqual([
+      "pre[data-code-block=]",
+      "pre[data-code-block=]",
+    ]);
   });
 
   it("a mermaid fence as a diagram candidate", () => {
@@ -442,7 +445,7 @@ describe("telling our tags from the body's", () => {
     expect(
       Array.from(inFence, (el) => el.className).filter((c) => c !== ""),
     ).toEqual(["hljs language-js"]);
-    expect(attrsIn(root, /^data-/)).toEqual([]);
+    expect(attrsIn(root, /^data-/)).toEqual(["pre[data-code-block=]"]);
   });
 
   it("a language name can't smuggle a second class", () => {

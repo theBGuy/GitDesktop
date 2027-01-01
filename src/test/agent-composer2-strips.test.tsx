@@ -1,7 +1,25 @@
 import "./fixtures/agent/composer-mocks";
-import { act, screen, within } from "@testing-library/react";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import type { RemovingBy, Snapshot } from "@/features/agent/contract";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import type {
+  ContextBlock,
+  RemovingBy,
+  Snapshot,
+} from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
   answer,
@@ -30,9 +48,10 @@ import {
   session,
   turn,
 } from "./fixtures/agent/composer-sessions";
-import { attachment } from "./fixtures/agent/sessions";
+import { attachment, comment } from "./fixtures/agent/sessions";
 import { fake } from "./fixtures/agent/store-harness";
 import { REPO, worktree } from "./fixtures/agent/summaries";
+import { holdExitAnimations } from "./hold-exit-animations";
 import { unmockedCommands } from "./setup";
 
 beforeEach(resetComposer);
@@ -50,6 +69,17 @@ const rows = () =>
   within(screen.getByRole("list", { name: "Waiting to be sent" })).getAllByRole(
     "listitem",
   );
+/** What each sign of a row shows, and what the pointer finds on it. */
+const signs = (index: number) =>
+  [
+    ...rows()[index].querySelectorAll<HTMLElement>(
+      '[data-row-control="along"] > span',
+    ),
+  ].map((one) => {
+    expect(one.querySelector("svg")).not.toBeNull();
+    return [one.textContent, one.title];
+  });
+const focused = () => document.activeElement as HTMLElement;
 const ops = () => sent("changeQueue").map(([, op]) => op);
 const queueIs = (...ids: string[]) =>
   happens("a", {
@@ -100,6 +130,19 @@ describe("the queue", () => {
     expect(ops()).toHaveLength(length);
   });
 
+  it("scrolls to a row that moves with focus, and to no other", async () => {
+    const { user } = await drawComposer([busy()]);
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    onTestFinished(() => scrolled.mockRestore());
+    await queueIs("two", "one", "three");
+    expect(scrolled).not.toHaveBeenCalled();
+    act(() => button("Edit: Message one").focus());
+    await user.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    await queueIs("two", "three", "one");
+    expect(scrolled.mock.contexts).toEqual([rows()[2]]);
+    expect(button("Edit: Message one")).toHaveFocus();
+  });
+
   it("walks the rows with the arrows alone", async () => {
     const { user } = await drawComposer([busy()]);
     act(() => rows()[0].focus());
@@ -135,12 +178,131 @@ describe("the queue", () => {
     expect(button("Attach files")).toHaveFocus();
   });
 
-  it("names a message without text by what goes along", async () => {
-    const bare = queued("one", "");
-    bare.prompt.attachments = [attachment("shot")];
-    await drawComposer([busy({ queue: [bare] })]);
-    expect(rows()[0]).toHaveTextContent("shot.png");
+  it.each(["", " \n"])(
+    "names a message without text by what goes along: %j",
+    async (text) => {
+      const bare = queued("one", text);
+      bare.prompt.attachments = [attachment("shot")];
+      await drawComposer([busy({ queue: [bare] })]);
+      expect(rows()[0]).toHaveTextContent("shot.png");
+      expect(rows()[0]).toHaveAccessibleName("1: shot.png");
+      expect(signs(0)).toEqual([]);
+    },
+  );
+
+  const ISSUE: ContextBlock = {
+    type: "issue",
+    title: "Totals are off by a cent",
+    body: "",
+    ref: "#41",
+  };
+
+  it("counts what goes along with a message that has text", async () => {
+    const [one, two, three] = ["one", "two", "three"].map((id) => queued(id));
+    one.prompt.attachments = [attachment("shot")];
+    two.prompt.attachments = [attachment("shot"), attachment("plan")];
+    await drawComposer([busy({ queue: [one, two, three] })]);
+    expect([0, 1, 2].map(signs)).toEqual([
+      [["1", "shot.png"]],
+      [["2", "shot.png\nplan.png"]],
+      [],
+    ]);
+    expect(button("1 file: Message one")).toBeVisible();
+    expect(button("2 files: Message two")).toBeVisible();
+    expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
+      "1: Message one. 1 file",
+      "2: Message two. 2 files",
+      "3: Message three",
+    ]);
+    expect(button("Edit: Message two")).toBeVisible();
   });
+
+  it("counts each kind by itself", async () => {
+    const full = queued("one");
+    full.prompt.attachments = [{ ...attachment("a"), name: "a \nb  c.png" }];
+    full.prompt.comments = [
+      { ...comment(12), text: "Rename this\n\nand add a test" },
+      comment(40),
+    ];
+    full.prompt.context = [
+      ISSUE,
+      { type: "quote", title: "Claude", body: "It rounds down." },
+    ];
+    await drawComposer([busy({ queue: [full] })]);
+    expect(signs(0)).toEqual([
+      ["1", "a  b  c.png"],
+      [
+        "2",
+        "src/cart.ts:12 Rename this and add a test\nsrc/cart.ts:40 Look at line 40",
+      ],
+      ["2", "#41 Totals are off by a cent\nClaude"],
+    ]);
+    expect(rows()[0]).toHaveAccessibleName(
+      "1: Message one. 1 file, 2 comments, 2 references",
+    );
+  });
+
+  const along = () => screen.queryByRole("dialog", { name: /^\d+ file/ });
+  const withFile = (id: string) => {
+    const one = queued(id);
+    one.prompt.attachments = [attachment("shot"), attachment("plan")];
+    one.prompt.comments = [comment(12)];
+    return one;
+  };
+
+  it("lists what goes along, by the keys alone", async () => {
+    const { user } = await drawComposer([
+      busy({ queue: [withFile("one"), QUEUE[1]] }),
+    ]);
+    act(() => rows()[0].focus());
+    await user.keyboard("{ArrowRight}");
+    const signsOfOne = button("2 files, 1 comment: Message one");
+    expect(signsOfOne).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const list = along();
+    expect(list).toHaveAccessibleName("2 files, 1 comment");
+    expect(
+      within(list as HTMLElement)
+        .getAllByRole("listitem")
+        .map((one) => one.textContent),
+    ).toEqual(["shot.png", "plan.png", "src/cart.ts:12 Look at line 12"]);
+    await waitFor(() => expect(list).toContainElement(focused()));
+    // The arrows scroll it: nothing takes them, and the message stays where it is.
+    for (const altKey of [false, true])
+      expect(fireEvent.keyDown(focused(), { key: "ArrowDown", altKey })).toBe(
+        true,
+      );
+    expect(list).toContainElement(focused());
+    expect(ops()).toEqual([]);
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    // While it fades out, the next key is the list's already.
+    expect(list).toBeInTheDocument();
+    expect(signsOfOne).toHaveFocus();
+    await user.keyboard("{ArrowRight}");
+    await act(async () => exit.release());
+    await waitFor(() => expect(list).not.toBeInTheDocument());
+    expect(button("Send now: Message one")).toHaveFocus();
+  });
+
+  it.each([
+    ["the signs of the next message", withFile("two"), "2 files, 1 comment"],
+    ["the next message, which has none", QUEUE[1], null],
+  ])(
+    "goes to %s when the one it lists is sent",
+    async (_, next, signsOfNext) => {
+      const { user } = await drawComposer([
+        busy({ queue: [withFile("one"), next] }),
+      ]);
+      await press(user, "2 files, 1 comment: Message one");
+      await waitFor(() => expect(along()).toContainElement(focused()));
+      await happens("a", { kind: "queueChanged", queue: [next] });
+      await waitFor(() => expect(along()).toBeNull());
+      expect(
+        signsOfNext ? button(`${signsOfNext}: Message two`) : rows()[0],
+      ).toHaveFocus();
+    },
+  );
 
   it("says why it waits, and goes on", async () => {
     const { user } = await drawComposer([
@@ -228,6 +390,80 @@ describe("editing a queued message", () => {
       expect(notice()).toMatch(/sent before you saved this change/);
       expect(sent("sendToSession")).toEqual([]);
       expect(ops()).toEqual([]);
+    },
+  );
+
+  const withShot = (id: string) => {
+    const one = queued(id);
+    one.prompt.attachments = [attachment("shot")];
+    return one;
+  };
+  /** Message two in the box, its only file taken off and not saved yet. */
+  async function takeFileOff() {
+    const drawn = await edit({
+      queue: [withShot("one"), withShot("two"), withShot("three")],
+    });
+    await press(drawn.user, "Remove shot.png");
+    return drawn;
+  }
+
+  it("shows what goes along with one that is edited until that is saved", async () => {
+    const { user } = await takeFileOff();
+    expect(rows()[1]).toHaveTextContent("In the box");
+    expect(signs(1)).toEqual([["1", "shot.png"]]);
+    await press(user, "Edit: Message three");
+    // Sent now, it would still go with the file.
+    expect(signs(1)).toEqual([["1", "shot.png"]]);
+    expect(
+      within(rows()[1]).getByRole("img", { name: "Edit not saved" }),
+    ).toBeVisible();
+    await press(user, "Edit: Message two");
+    await user.type(box(), "{Enter}");
+    expect(ops()).toMatchObject([
+      { op: "edit", id: "two", prompt: { attachments: [] } },
+    ]);
+    await answer("changeQueue");
+    expect(button("Edit: Message two")).toBeVisible();
+    expect(rows()[1]).not.toHaveTextContent("Edit not saved");
+    await queueIs("one", "two", "three");
+    expect(signs(1)).toEqual([]);
+  });
+
+  it.each([
+    ["its signs", false, ["one", "two", "three"]],
+    ["their list", true, ["one", "two", "three"]],
+    ["their list while it moves", true, ["three", "two", "one"]],
+  ])(
+    "gives a message the focus from %s when its last file goes",
+    async (_, isOpen, order) => {
+      const { user } = await takeFileOff();
+      const list = () => screen.queryByRole("dialog", { name: "1 file" });
+      const openList = async (of: string) => {
+        act(() => button(`1 file: Message ${of}`).focus());
+        await user.keyboard("{Enter}");
+        await waitFor(() => expect(list()).toContainElement(focused()));
+      };
+      // Base UI remembers what opened this one.
+      await openList("one");
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(list()).toBeNull());
+      await user.type(box(), "{Enter}");
+      if (isOpen) await openList("two");
+      else act(() => button("1 file: Message two").focus());
+      await answer("changeQueue");
+      const queue = order.map((id) =>
+        id === "two" ? queued(id) : withShot(id),
+      );
+      await happens("a", { kind: "queueChanged", queue });
+      await waitFor(() => expect(list()).toBeNull());
+      expect(rows()[1]).toHaveFocus();
+      // When it leaves too, the next message gets the focus itself, not its signs.
+      const next = rows()[2];
+      await happens("a", {
+        kind: "queueChanged",
+        queue: queue.filter(({ id }) => id !== "two"),
+      });
+      expect(next).toHaveFocus();
     },
   );
 

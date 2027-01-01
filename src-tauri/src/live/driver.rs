@@ -108,9 +108,25 @@ pub struct TurnSettings {
 pub struct TurnInput {
     pub turn_id: String,
     pub text: String,
+    /// In the order in which `text` names them, since an agent can get a picture without its name.
     pub attachments: Vec<PathBuf>,
+    /// The ids of the files that this conversation holds: only these may be in the folder that an
+    /// agent gets which runs one turn at a time.
+    pub held_files: Vec<String>,
     pub settings: TurnSettings,
     pub instructions: Option<String>,
+    /// Only Claude's driver reads it.
+    pub when_flagged: WhenFlagged,
+}
+
+/// What Claude does when its safety check flags a message, as the user chose it for GitDesktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenFlagged {
+    /// The user's own Claude setting counts.
+    #[default]
+    AsInClaude,
+    Ask,
+    Switch,
 }
 
 /// When a settings change takes effect.
@@ -166,9 +182,8 @@ pub enum DriverEvent {
     NativeTurn {
         native_id: String,
     },
-    /// The running turn's message is held back. `Hook` comes right before its `TurnDone`.
-    /// `Flagged` comes as soon as it is known, however the turn goes on from there, and once more
-    /// before that end.
+    /// The running turn's message is held back. Comes as soon as that is known, however the turn
+    /// goes on from there, and can come once more before its `TurnDone`.
     Withheld {
         why: Withheld,
     },
@@ -185,9 +200,11 @@ pub enum DriverEvent {
         cost_usd: Option<f64>,
         /// Steers the CLI still holds unread.
         held_steers: Vec<String>,
-        /// The turn's own message never reached the agent: the run failed before the CLI
-        /// started, or it was cancelled or blocked before it was read. Its instructions go out
-        /// again with the next one, and so do its words unless `Withheld` came first.
+        /// The turn's own message never reached the agent, as far as the driver can tell: the run
+        /// failed before the CLI started, it was stopped before the CLI said anything, or it was
+        /// cancelled or blocked before it was read. Its instructions go out again with the next
+        /// one, and so do its words unless `Withheld` came first. A run that an attached file
+        /// kept from starting doesn't count, or that file would come with every later message.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unread: bool,
     },
@@ -314,8 +331,22 @@ impl Connection {
         each_driver!(self, driver => driver.reply(request, reply).await)
     }
 
-    pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
-        each_driver!(self, driver => driver.configure(next).await)
+    /// Without `may_set_model` a driver whose agent can go to another model by itself keeps that
+    /// one, whatever `next` names.
+    pub async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+    ) -> AppResult<Applied> {
+        match self {
+            Self::OneShot(driver) => driver.configure(next).await,
+            Self::Codex(driver) => driver.configure(next).await,
+            Self::Claude(driver) => driver.configure(next, may_set_model).await,
+            Self::Opencode(driver) => driver.configure(next).await,
+            Self::Acp(driver) => driver.configure(next).await,
+            #[cfg(test)]
+            Self::Fake(driver) => driver.configure(next).await,
+        }
     }
 
     /// Whether its process may run at another permission than the one it was last known to have.
@@ -403,7 +434,7 @@ mod tests {
             sendable(connection.interrupt());
             sendable(connection.stop_item(""));
             sendable(connection.reply(request, reply));
-            sendable(connection.configure(&settings()));
+            sendable(connection.configure(&settings(), true));
             sendable(connection.fork(None));
             sendable(connection.rewind(None));
         }

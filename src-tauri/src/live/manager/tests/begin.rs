@@ -209,6 +209,7 @@ async fn sessions_of_a_group_each_get_the_files_of_their_draft() {
         .await
         .unwrap();
     assert_eq!((file.mime.as_str(), file.bytes), ("image/png", 4));
+    assert!(file.id.ends_with("-png"), "{}", file.id);
     let mut with_file = prompt("Look");
     with_file["attachments"] = json!([file]);
     let mut change = plan();
@@ -859,6 +860,66 @@ async fn which_settings_file_shows_ai() {
         why(host::ai_is_shown(read)),
         "GitDesktop couldn't read its settings file, so agent sessions stay closed. Try again in a moment."
     );
+}
+
+/// No file, a damaged one and one nobody can open are no choice.
+#[tokio::test]
+async fn which_settings_file_holds_a_choice_about_flagged_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("settings.json");
+    for (text, expected) in [
+        (None, WhenFlagged::AsInClaude),
+        (Some(r#"{"settings":{}}"#), WhenFlagged::AsInClaude),
+        (
+            Some(r#"{"settings":{"agentFlaggedMessage":null}}"#),
+            WhenFlagged::AsInClaude,
+        ),
+        (
+            Some(r#"{"settings":{"agentFlaggedMessage":"as"#),
+            WhenFlagged::AsInClaude,
+        ),
+        (
+            Some(r#"{"settings":{"agentFlaggedMessage":"ask"}}"#),
+            WhenFlagged::Ask,
+        ),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => assert!(!file.exists()),
+        }
+        let read = mcp_resolve::settings_at(&file).await;
+        assert_eq!(host::when_flagged(read), expected, "{text:?}");
+    }
+    let read = mcp_resolve::settings_at(root.path()).await;
+    assert!(matches!(read, Err(mcp_resolve::Unreadable::Closed(_))));
+    assert_eq!(host::when_flagged(read), WhenFlagged::AsInClaude);
+}
+
+/// Also in a session without tool servers, whose settings nothing else of its turn needs.
+#[tokio::test]
+async fn another_choice_in_the_settings_file_counts_from_the_next_message() {
+    let rig = Rig::plain().watched().await;
+    let file = rig.root.path().join("settings.json");
+    let store = |choice: &str| {
+        let settings = json!({ "settings": { "agentFlaggedMessage": choice } });
+        std::fs::write(&file, settings.to_string()).unwrap();
+    };
+    rig.host
+        .world(|world| world.settings_file = Some(file.clone()));
+    let chosen = async |script: &Script, times: usize| match script.called("startTurn", times).await
+    {
+        Call::StartTurn { when_flagged, .. } => when_flagged,
+        other => panic!("{other:?}"),
+    };
+    store("ask");
+    let mut change = plan();
+    change["mcpServers"] = json!([]);
+    let (id, script) = rig.finished(change, "").await;
+    assert_eq!(rig.logged(&id).record.mcp_servers, [] as [String; 0]);
+    assert_eq!(chosen(&script, 1).await, WhenFlagged::Ask);
+    store("switch");
+    rig.send(&id, "And now this").await.unwrap();
+    assert_eq!(chosen(&script, 2).await, WhenFlagged::Switch);
 }
 
 #[tokio::test]

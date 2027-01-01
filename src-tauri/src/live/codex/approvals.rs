@@ -466,6 +466,7 @@ fn questions(params: &Value, around: Around<'_>) -> Verdict {
         turn_id: String::new(),
         blocking,
         questions,
+        flagged: None,
     };
     Verdict::Ask(
         Box::new(Request::Question(question)),
@@ -520,6 +521,7 @@ pub(super) fn message_question(id: String, item: &Value, now: i64) -> Option<Req
             at: item["completedAtMs"].as_i64().unwrap_or(now),
             blocking: false,
             questions,
+            flagged: None,
         })
     })
 }

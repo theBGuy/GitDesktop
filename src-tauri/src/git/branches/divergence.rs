@@ -12,13 +12,80 @@ pub struct MergePair {
 pub struct BranchMergeState {
     /// `head` is fully contained in `base` — nothing left to merge.
     pub merged: bool,
-    /// The `head` branch still exists locally.
+    /// The `head` branch still exists locally. One that git can't read counts as there:
+    /// only a deleted one may close its PR.
     pub head_exists: bool,
+}
+
+/// How a branch's own ref reads.
+enum BranchRead {
+    /// The id it is at.
+    At(String),
+    Gone,
+    Unread,
+}
+
+/// Reads the branch at `full_ref`. Never through `rev-parse`, which takes a tag named
+/// `refs/heads/<name>` for a branch that is gone. `show-ref --verify` has one exit for every
+/// failure, so a second call tells a missing branch from one that git can't read.
+async fn read_branch(repo_path: &str, full_ref: &str) -> AppResult<BranchRead> {
+    let args = ["show-ref", "--verify", "--hash", full_ref];
+    let tip = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    if tip.code == 0 {
+        return Ok(BranchRead::At(tip.stdout_lossy().trim().to_string()));
+    }
+    let args = ["show-ref", "--exists", full_ref];
+    let exists = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    let is_gone = match says_gone(exists.code) {
+        Some(is_gone) => is_gone,
+        None => is_unlisted(repo_path, full_ref).await?,
+    };
+    Ok(if is_gone {
+        BranchRead::Gone
+    } else {
+        BranchRead::Unread
+    })
+}
+
+/// What the exit of `show-ref --exists` says of a branch. None is no clear answer: 129 is a git
+/// before 2.43, and 1 a failed lookup, also for a deleted `feat/child` beside a branch `feat`
+/// (measured, git 2.43.0 and 2.51.1). A symbolic branch that leads nowhere counts as there, so its
+/// pull request stays open.
+fn says_gone(exit: i32) -> Option<bool> {
+    match exit {
+        0 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the branch at `full_ref` is gone, where `show-ref --exists` has no clear answer (an
+/// older git, or a failed lookup): git lists no ref of exactly that name, prints no warning (as it
+/// does over a file it can't read, with exit 0), and no file is at the ref's own place. Only the
+/// place tells of a folder that git can't open, since git says nothing then (measured, git 2.39.5).
+async fn is_unlisted(repo_path: &str, full_ref: &str) -> AppResult<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let args = ["for-each-ref", "--format=%(refname)", full_ref];
+    let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    let is_listed = out.stdout_lossy().lines().any(|name| name == full_ref);
+    if out.code != 0 || is_listed || !out.stderr.trim().is_empty() {
+        return Ok(false);
+    }
+    let common = crate::git::junctions::common_dir(repo_path).await?;
+    let place = common.join(full_ref);
+    let there = crate::fsops::off_thread(move || place.symlink_metadata()).await;
+    Ok(match there.map_err(|e| e.kind()) {
+        // A folder of other branches.
+        Ok(there) => there.is_dir(),
+        // The second when a branch is where the folder was.
+        Err(kind) => matches!(kind, NotFound | NotADirectory),
+    })
 }
 
 /// For each (base, head) pair, whether `head` is merged into `base` and whether
 /// the `head` branch still exists. Reconciles local PRs whose branch was merged
-/// (→ merged) or deleted (→ closed) outside the app.
+/// (→ merged) or deleted (→ closed) outside the app. Either discards the PR's unfinished
+/// update, so a head that can't be read gets neither.
 #[tauri::command]
 pub async fn git_branch_merge_states(
     repo_path: String,
@@ -29,39 +96,26 @@ pub async fn git_branch_merge_states(
         // The branch-name gate, not the ref gate: this reconciles LOCAL PR records,
         // and a record persisted with a rev expression (`feature~1`) would pass the
         // probe below and auto-transition the PR against a commit no branch is at.
-        let valid_head = validate_branch_name(&pair.head).is_ok();
-        let head_exists = if valid_head {
-            run_git_raw(
-                Some(&repo_path),
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{}", pair.head),
-                ],
-                DEFAULT_TIMEOUT,
-            )
-            .await?
-            .code
-                == 0
-        } else {
-            false
+        let head = match validate_branch_name(&pair.head) {
+            Ok(()) => read_branch(&repo_path, &format!("refs/heads/{}", pair.head)).await?,
+            Err(_) => BranchRead::Gone,
         };
-        let merged = if valid_head && validate_branch_name(&pair.base).is_ok() {
-            // Both are branch names: read as the branches, never same-named tags.
-            let head = branch_first_rev(&repo_path, &pair.head).await;
-            let base = branch_first_rev(&repo_path, &pair.base).await;
-            run_git_raw(
-                Some(&repo_path),
-                &["merge-base", "--is-ancestor", &head, &base],
-                DEFAULT_TIMEOUT,
-            )
-            .await?
-            .code
-                == 0
-        } else {
-            false
+        let base = match &head {
+            BranchRead::At(_) if validate_branch_name(&pair.base).is_ok() => {
+                read_branch(&repo_path, &format!("refs/heads/{}", pair.base)).await?
+            }
+            _ => BranchRead::Unread,
         };
+        let merged = match (&head, &base) {
+            // By id: `merge-base` takes a tag for a missing branch, even by its full ref.
+            (BranchRead::At(head_tip), BranchRead::At(base_tip)) => {
+                let args = ["merge-base", "--is-ancestor", head_tip, base_tip];
+                let asked = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
+                asked.code == 0
+            }
+            _ => false,
+        };
+        let head_exists = !matches!(head, BranchRead::Gone);
         result.push(BranchMergeState {
             merged,
             head_exists,
@@ -558,5 +612,220 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((states[0].merged, states[0].head_exists), (false, true));
+    }
+
+    /// A repository whose `feature` is one commit past its base, with the base's name and a
+    /// ref file's place.
+    struct Pair {
+        _dir: tempfile::TempDir,
+        repo: String,
+        git_dir: std::path::PathBuf,
+        base: String,
+    }
+
+    impl Pair {
+        async fn new(tag: &str) -> Self {
+            let (dir, path) = temp_base(tag);
+            let repo = path.to_string_lossy().into_owned();
+            init_repo(&repo, "a.txt").await;
+            let base = run(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+            let base = base.trim().to_string();
+            run(&repo, &["switch", "-qc", "feature"]).await;
+            run(&repo, &["commit", "--allow-empty", "-qm", "feature work"]).await;
+            run(&repo, &["switch", "-q", &base]).await;
+            Self {
+                _dir: dir,
+                repo,
+                git_dir: path.join(".git"),
+                base,
+            }
+        }
+
+        fn ref_file(&self, name: &str) -> std::path::PathBuf {
+            self.git_dir.join("refs/heads").join(name)
+        }
+
+        /// `(merged, head_exists)`.
+        async fn state(&self, base: &str, head: &str) -> (bool, bool) {
+            let pair = MergePair {
+                base: base.to_string(),
+                head: head.to_string(),
+            };
+            let states = git_branch_merge_states(self.repo.clone(), vec![pair]).await;
+            let state = &states.unwrap()[0];
+            (state.merged, state.head_exists)
+        }
+    }
+
+    /// A branch git can't read right now still exists: its pull request must not close.
+    #[tokio::test]
+    async fn branch_merge_states_tell_a_deleted_head_from_one_git_cant_read() {
+        const GONE: (bool, bool) = (false, false);
+        const NO_VERDICT: (bool, bool) = (false, true);
+        let mut wrong = Vec::new();
+        let mut check = |case: &str, got, want| {
+            if got != want {
+                wrong.push(format!("{case}: {got:?}"));
+            }
+        };
+        let p = Pair::new("states-gone").await;
+        let feature = p.ref_file("feature");
+        let tip = std::fs::read(&feature).unwrap();
+        check("alive", p.state(&p.base, "feature").await, NO_VERDICT);
+        check("never there", p.state(&p.base, "other").await, GONE);
+        run(&p.repo, &["branch", "feat/child"]).await;
+        check("a folder now", p.state(&p.base, "feat").await, GONE);
+
+        std::fs::write(&feature, "").unwrap();
+        check("empty", p.state(&p.base, "feature").await, NO_VERDICT);
+        std::fs::write(&feature, "no commit id\n").unwrap();
+        check("garbage", p.state(&p.base, "feature").await, NO_VERDICT);
+        std::fs::write(&feature, &tip).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::OpenOptions::new();
+            let held = alone.read(true).share_mode(0).open(&feature).unwrap();
+            check("held", p.state(&p.base, "feature").await, NO_VERDICT);
+            drop(held);
+        }
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            run(&p.repo, &["branch", "team/x", "feature"]).await;
+            let folder = p.ref_file("team");
+            let allow = |mode| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o000);
+            let got = p.state(&p.base, "team/x").await;
+            allow(0o755);
+            check("a closed folder", got, NO_VERDICT);
+        }
+
+        let packed = p.git_dir.join("packed-refs");
+        std::fs::write(&packed, "no packed refs\n").unwrap();
+        check("packed-refs", p.state(&p.base, "other").await, NO_VERDICT);
+        std::fs::remove_file(&packed).unwrap();
+        run(&p.repo, &["branch", "-D", "feature"]).await;
+        check("deleted", p.state(&p.base, "feature").await, GONE);
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Only a branch's own commit can read as merged, and only into a branch: a tag that
+    /// shares a name with either side says nothing of the pull request.
+    #[tokio::test]
+    async fn branch_merge_states_never_take_a_tag_for_a_branch() {
+        let mut wrong = Vec::new();
+        let mut check = |case: &str, got: (bool, bool), want| {
+            if got != want {
+                wrong.push(format!("{case}: {got:?}"));
+            }
+        };
+        let p = Pair::new("states-tags").await;
+        run(&p.repo, &["tag", "feature", &p.base]).await;
+        let feature = p.ref_file("feature");
+        let tip = std::fs::read(&feature).unwrap();
+        std::fs::write(&feature, "no commit id\n").unwrap();
+        let got = p.state(&p.base, "feature").await;
+        check("a garbage head beside its tag", got, (false, true));
+        std::fs::write(&feature, &tip).unwrap();
+
+        run(&p.repo, &["branch", "target", "refs/heads/feature"]).await;
+        run(&p.repo, &["tag", "target", "refs/heads/feature"]).await;
+        let landed = p.state("target", "feature").await;
+        check("the premise: merged into target", landed, (true, true));
+        std::fs::write(p.ref_file("target"), "no commit id\n").unwrap();
+        let got = p.state("target", "feature").await;
+        check("a garbage base beside its tag", got, (false, true));
+        std::fs::remove_file(p.ref_file("target")).unwrap();
+        let got = p.state("target", "feature").await;
+        check("a deleted base beside its tag", got, (false, true));
+
+        // A branch can bear the whole name of a tag's ref.
+        run(&p.repo, &["tag", "x", &p.base]).await;
+        run(&p.repo, &["branch", "refs/tags/x", "refs/heads/feature"]).await;
+        let got = p.state(&p.base, "refs/tags/x").await;
+        check("a head named like a tag's ref", got, (false, true));
+
+        // And a tag named like a branch's ref, which git reads for a missing branch.
+        run(&p.repo, &["tag", "refs/heads/target", "refs/heads/feature"]).await;
+        let read = ["rev-parse", "--verify", "refs/heads/target"];
+        let read = run(&p.repo, &read).await;
+        assert_eq!(read.as_bytes(), tip, "the premise: git reads the tag");
+        let got = p.state("target", "feature").await;
+        check("a deleted base beside a tag of its ref", got, (false, true));
+
+        run(&p.repo, &["branch", "-D", "feature"]).await;
+        let got = p.state(&p.base, "feature").await;
+        check("a deleted head beside its tag", got, (false, false));
+        run(&p.repo, &["tag", "refs/heads/feature", &p.base]).await;
+        let got = p.state(&p.base, "feature").await;
+        check(
+            "a deleted head beside a tag of its ref",
+            got,
+            (false, false),
+        );
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// git's lookup fails for a deleted branch where another branch now stands at its folder.
+    #[tokio::test]
+    async fn branch_merge_states_call_a_deleted_branch_below_another_gone() {
+        let p = Pair::new("states-below").await;
+        run(&p.repo, &["branch", "feat/child"]).await;
+        assert_eq!(p.state(&p.base, "feat/child").await, (true, true));
+        run(&p.repo, &["branch", "-D", "feat/child"]).await;
+        run(&p.repo, &["branch", "feat"]).await;
+        assert_eq!(p.state(&p.base, "feat/child").await, (false, false));
+    }
+
+    #[test]
+    fn only_two_exits_of_show_ref_exists_are_a_clear_answer() {
+        let answers = [0, 2, 1, 128, 129].map(says_gone);
+        assert_eq!(answers, [Some(false), Some(true), None, None, None]);
+    }
+
+    /// What stands in where `show-ref --exists` has no clear answer.
+    #[tokio::test]
+    async fn an_old_git_calls_only_a_deleted_branch_unlisted() {
+        let p = Pair::new("states-old-git").await;
+        run(&p.repo, &["branch", "feat/child"]).await;
+        let ask = async |full_ref: &str| is_unlisted(&p.repo, full_ref).await.unwrap();
+        assert!(ask("refs/heads/other").await);
+        assert!(ask("refs/heads/feat").await, "a folder of others");
+        assert!(!ask("refs/heads/feature").await);
+        run(&p.repo, &["branch", "-D", "feat/child"]).await;
+        run(&p.repo, &["branch", "feat"]).await;
+        assert!(ask("refs/heads/feat/child").await, "a branch at its folder");
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            run(&p.repo, &["branch", "team/x", "feature"]).await;
+            let folder = p.ref_file("team");
+            let allow = |mode| {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o000);
+            let is_unlisted = ask("refs/heads/team/x").await;
+            allow(0o755);
+            assert!(!is_unlisted, "a closed folder");
+        }
+        let feature = p.ref_file("feature");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::OpenOptions::new();
+            let held = alone.read(true).share_mode(0).open(&feature).unwrap();
+            assert!(!ask("refs/heads/feature").await, "held");
+            drop(held);
+        }
+        std::fs::write(&feature, "no commit id\n").unwrap();
+        assert!(!ask("refs/heads/feature").await, "garbage");
+        std::fs::remove_file(&feature).unwrap();
+        assert!(ask("refs/heads/feature").await, "deleted");
     }
 }

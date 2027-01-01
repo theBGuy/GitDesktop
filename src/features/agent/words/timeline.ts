@@ -167,8 +167,12 @@ export const STEER_STATE_WORD: Record<SteerState, string> = {
   sent: "Sent, not read yet",
   read: "Read",
   returned: "Not read, so it came back to you",
+  takenBack: "Flagged, so it came back to you",
   unknown: "Sent",
 };
+/** Above the box, and under it when the message is in it. */
+export const FLAGGED_CAME_BACK =
+  "Claude's safety check flagged this, so it came back to you.";
 
 export const TRIGGER_LABEL: Record<Trigger, string> = {
   user: "You",
@@ -255,6 +259,8 @@ const WARNINGS: ReadonlyMap<string, string> = new Map([
     "guardedUnchecked",
     "GitDesktop couldn't check the files that can start programs.",
   ],
+  ["fileGone", "An attached file didn't go along."],
+  ["filesStay", "Attach the files again if the next message needs them."],
   ["hookFailed", "The repository's post-checkout hook failed."],
   ["reviewRefused", "Codex's reviewer refused a step."],
   ["reviewUndecided", "Codex's reviewer didn't decide about a step."],

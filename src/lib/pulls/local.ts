@@ -409,7 +409,13 @@ const withLabels = (p: LocalPr): LocalPr => ({ ...p, labels: p.labels ?? [] });
 export async function listLocalPrs(repo: string): Promise<LocalPr[]> {
   const identity = await repoIdentity(repo);
   return nextInQueue(async () =>
-    listUnder(await getStore(), repo, peekRepoIdentity(repo) ?? identity),
+    endingMarks(
+      await listUnder(
+        await getStore(),
+        repo,
+        peekRepoIdentity(repo) ?? identity,
+      ),
+    ),
   );
 }
 
@@ -420,10 +426,12 @@ export async function listLocalPrs(repo: string): Promise<LocalPr[]> {
 export async function listEveryLocalPr(): Promise<LocalPr[]> {
   return nextInQueue(async () => {
     const lists = await (await getStore()).entries<unknown>();
-    return lists
-      .flatMap(([, list]): unknown[] => (Array.isArray(list) ? list : []))
-      .filter((pr): pr is LocalPr => typeof pr === "object" && pr !== null)
-      .map(withLabels);
+    return endingMarks(
+      lists
+        .flatMap(([, list]): unknown[] => (Array.isArray(list) ? list : []))
+        .filter((pr): pr is LocalPr => typeof pr === "object" && pr !== null)
+        .map(withLabels),
+    );
   });
 }
 
@@ -541,10 +549,31 @@ export async function updateLocalPr(
   });
 }
 
+/** The worktree ids of the unfinished updates whose record this window deleted. */
+const updatesDeletedHere = new Set<string>();
+
+/** Ends the mark of every open update in `prs`, a list just read. Call in the queue, where only
+ *  a list read after the delete finds the mark, so one that shows the update proves it is back. */
+function endingMarks(prs: LocalPr[]): LocalPr[] {
+  for (const pr of prs) {
+    const update = openPendingUpdate(pr);
+    if (update) updatesDeletedHere.delete(update.worktreeId);
+  }
+  return prs;
+}
+
+/** Whether this window deleted the record that named the update in `worktreeId`. One delete
+ *  allows one discard, and none once a list read after it shows the update again: a backup can
+ *  bring that back, with work in it that no delete was for. By the update, not the pull request,
+ *  since such a record can get a new one too. A list that lacks a record proves no delete, since
+ *  the file can be lost or older. */
+export const takeUpdateDeletedHere = (worktreeId: string): boolean =>
+  updatesDeletedHere.delete(worktreeId);
+
 export async function deleteLocalPr(repo: string, id: string): Promise<void> {
   return serialize(async (reach) => {
     const identity = await repoIdentity(repo);
-    await withAppStoreLock(STORE_FILE, async () => {
+    const update = await withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
       const found = await reloadRaw(reach);
       const store = await getStore();
@@ -556,7 +585,10 @@ export async function deleteLocalPr(repo: string, id: string): Promise<void> {
           key,
           all.filter((p) => p.id !== id),
         );
+        return openPendingUpdate(all.find((p) => p.id === id));
       });
     });
+    // In the queue still, and never for a save that was refused.
+    if (update) updatesDeletedHere.add(update.worktreeId);
   });
 }

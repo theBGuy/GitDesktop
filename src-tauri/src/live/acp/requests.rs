@@ -968,6 +968,7 @@ pub(super) fn question(params: &Value, request_id: String, now: i64) -> Option<(
         at: now,
         blocking: true,
         questions,
+        flagged: None,
     };
     Some((Request::Question(question), Asked::Form(fields)))
 }

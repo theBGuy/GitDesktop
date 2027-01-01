@@ -28,6 +28,7 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { Markdown } from "@/components/markdown/markdown";
 import { Thread } from "@/features/conversations/Thread";
 import { DIFF_LINE_CAP, DIFF_MEGA_LINE_CHARS } from "@/features/diff/cap-diff";
 import {
@@ -1907,6 +1908,89 @@ describe("round zero: keep records", () => {
     rerender(<div />);
     rerender(<Row ids={["edit:new", "edit:a", "edit:b"]} />);
     expect(document.activeElement).toBe(screen.getByText("edit:b"));
+    // Its comment gone: no other comment's.
+    rerender(<div />);
+    rerender(<Row ids={["edit:new", "edit:a"]} />);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("A9: outside a marked comment, on none once its place is gone", () => {
+    const keep = createEditorKeep();
+    const file = build(TEXT);
+    const row = (names: string[]) => (
+      <KeptRow
+        keep={keep}
+        kind="anchor"
+        side="new"
+        line={3}
+        file={file}
+        record="r"
+      >
+        {names.map((name) => (
+          <button key={name} type="button" aria-label="Comment actions">
+            {name}
+          </button>
+        ))}
+      </KeptRow>
+    );
+    const { rerender } = render(row(["a", "b"]));
+    act(() => screen.getByText("b").focus());
+    rerender(<div />);
+    rerender(row(["a"]));
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("A9: and among a comment's own code blocks, on the same one's Copy code", () => {
+    const keep = createEditorKeep();
+    const file = build(TEXT);
+    const row = (ids: string[], codes: string[]) => (
+      <QueryClientProvider client={client}>
+        <KeptRow
+          keep={keep}
+          kind="anchor"
+          side="new"
+          line={3}
+          file={file}
+          record="r"
+        >
+          {ids.map((id) => (
+            <div key={id} data-keep-id={id}>
+              <Markdown>
+                {codes.map((code) => `~~~\n${code}\n~~~`).join("\n\n")}
+              </Markdown>
+            </div>
+          ))}
+        </KeptRow>
+      </QueryClientProvider>
+    );
+    const copyOf = (id: string, nth: number) =>
+      document.querySelectorAll<HTMLElement>(
+        `[data-keep-id="${id}"] [aria-label="Copy code"]`,
+      )[nth];
+    const { rerender } = render(row(["edit:a", "edit:b"], ["one", "two"]));
+    act(() => copyOf("edit:b", 1).focus());
+    const rebuild = (...codes: string[]) => {
+      rerender(<div />);
+      rerender(row(["edit:new", "edit:a", "edit:b"], codes));
+    };
+    rebuild("one", "two");
+    expect(document.activeElement).toBe(copyOf("edit:b", 1));
+    // One button fewer above it, as where a diagram's source was open and the
+    // rebuild draws the diagram.
+    rebuild("two", "three");
+    expect(document.activeElement).toBe(copyOf("edit:b", 0));
+    // Its own block gone: no other block's button.
+    rebuild("one", "three");
+    expect(copyOf("edit:b", 1)).toBeDefined();
+    expect(document.activeElement).toBe(document.body);
+    // Two blocks of one text: by their place.
+    rebuild("same", "same");
+    act(() => copyOf("edit:b", 1).focus());
+    rebuild("same", "same");
+    expect(document.activeElement).toBe(copyOf("edit:b", 1));
+    // One of them gone: the other copies what was focused.
+    rebuild("same", "three");
+    expect(document.activeElement).toBe(copyOf("edit:b", 0));
   });
 
   it("A8: a restored edit closed with Cancel takes focus when opened again", async () => {

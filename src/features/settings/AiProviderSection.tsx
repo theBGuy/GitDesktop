@@ -71,7 +71,11 @@ import { presentError } from "@/lib/error-summary";
 import { required, useAppForm, withForm } from "@/lib/form";
 import { deleteSecret, setSecret } from "@/lib/git/api";
 import { openExternalUrl } from "@/lib/open-external-url";
-import { AGENT_TIDY_DAYS, type DEFAULT_AGENT_IDS } from "@/lib/settings/api";
+import {
+  AGENT_TIDY_DAYS,
+  type DEFAULT_AGENT_IDS,
+  FLAGGED_CHOICES,
+} from "@/lib/settings/api";
 import { settingsKeys, useSecretPreview } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -392,6 +396,13 @@ const REVIEW_CONTEXT_ITEMS: Record<ReviewContextSize, string> = {
 const READS_OUTSIDE: Partial<Record<AiProviderId, string>> = {
   "codex-cli": " Codex can read files outside this repository.",
   "antigravity-cli": " Antigravity can read files outside this repository.",
+};
+
+/** The option words for `agentFlaggedMessage`; same `items` contract as above. */
+const FLAGGED_ITEMS: Record<(typeof FLAGGED_CHOICES)[number], string> = {
+  claude: "Same as in Claude Code",
+  ask: "Ask each time",
+  switch: "Switch automatically",
 };
 
 /** The option words for `agentTidyAfterDays`; same `items` contract as above. */
@@ -770,6 +781,11 @@ export const AiProviderSection = withForm({
       (s) => s.values.letAgentsAskAgents,
     );
     const askHelpId = useId();
+    const agentFlaggedMessage = useSelector(
+      form.store,
+      (s) => s.values.agentFlaggedMessage,
+    );
+    const flaggedHelpId = useId();
     const agentTidyAfterDays = useSelector(
       form.store,
       (s) => s.values.agentTidyAfterDays,
@@ -1282,8 +1298,9 @@ export const AiProviderSection = withForm({
             <h3 className="text-sm font-medium">Agent sessions</h3>
             <p className="text-xs text-muted-foreground">
               The agent and isolation new sessions start with, whether sessions
-              continue after a restart, whether agents may ask each other, and
-              when finished sessions move to Earlier.
+              continue after a restart, whether agents may ask each other, what
+              happens when Claude flags a message, and when finished sessions
+              move to Earlier.
             </p>
           </div>
           <div className="space-y-2">
@@ -1353,6 +1370,37 @@ export const AiProviderSection = withForm({
               opinion. The other one reads files, and its provider sees what it
               reads. You allow each start; at Edit with Auto or Never asks an
               agent can start one by itself.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="agent-flagged">When Claude flags a message</Label>
+            <Select
+              items={FLAGGED_ITEMS}
+              value={agentFlaggedMessage}
+              onValueChange={(choice) => {
+                if (choice !== null)
+                  form.setFieldValue("agentFlaggedMessage", choice);
+              }}
+            >
+              <SelectTrigger
+                id="agent-flagged"
+                aria-describedby={flaggedHelpId}
+                className="w-full"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {FLAGGED_CHOICES.map((choice) => (
+                  <SelectItem key={choice} value={choice}>
+                    {FLAGGED_ITEMS[choice]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p id={flaggedHelpId} className="text-xs text-muted-foreground">
+              Claude's safety check can stop a message. Claude then switches to
+              another model, or asks you first. Your choice here counts in
+              GitDesktop only and doesn't change Claude Code's own setting.
             </p>
           </div>
           <div className="space-y-2">

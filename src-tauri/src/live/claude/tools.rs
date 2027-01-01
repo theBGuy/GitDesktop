@@ -6,8 +6,9 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::super::contract::{
-    Answer, Approval, ApprovalAction, ApprovalEffect, ApprovalOption, FileChange, ProposedChange,
-    Question, QuestionOption, SubQuestion, TaskEntry, TaskStatus, ToolFile, ToolKind, ToolOutput,
+    Answer, Approval, ApprovalAction, ApprovalEffect, ApprovalOption, FileChange, Flagged,
+    ProposedChange, Question, QuestionOption, SubQuestion, TaskEntry, TaskStatus, ToolFile,
+    ToolKind, ToolOutput, EDIT_MESSAGE, FLAGGED,
 };
 use super::super::log::cap_output;
 use super::super::places::{self, in_folder, Place, Places, Seen};
@@ -44,7 +45,7 @@ pub fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-fn filled<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+pub fn filled<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     str_of(value, key).filter(|text| !text.trim().is_empty())
 }
 
@@ -1024,8 +1025,41 @@ pub fn question(id: &str, ask: &Value, at: i64) -> Option<(Question, Asked)> {
         at,
         blocking: true,
         questions: shown,
+        flagged: None,
     };
     Some((question, Asked { questions: asked }))
+}
+
+/// The question about a flagged message. `switch` = the label that lets another model answer.
+pub fn about_flagged(id: &str, switch: &str, gives_back: Flagged, at: i64) -> Question {
+    let option = |label: &str, detail: &str| QuestionOption {
+        label: label.to_string(),
+        detail: Some(detail.to_string()),
+        recommended: false,
+    };
+    let detail = "Claude answers with it and stays on it until you pick another model.";
+    let mut options = vec![option(switch, detail)];
+    if gives_back != Flagged::default() {
+        options.push(option(
+            EDIT_MESSAGE,
+            "You get your words back to change them.",
+        ));
+    }
+    Question {
+        id: id.to_string(),
+        turn_id: String::new(),
+        item_id: None,
+        at,
+        blocking: true,
+        questions: vec![SubQuestion {
+            id: "0".into(),
+            text: FLAGGED.into(),
+            multi: false,
+            allow_text: false,
+            options,
+        }],
+        flagged: Some(gives_back),
+    }
 }
 
 impl Asked {

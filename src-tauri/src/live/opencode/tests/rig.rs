@@ -597,8 +597,10 @@ impl Rig {
             turn_id: "t".into(),
             text: text.into(),
             attachments: Vec::new(),
+            held_files: Vec::new(),
             settings: self.request.settings.clone(),
             instructions: None,
+            when_flagged: Default::default(),
         }
     }
 

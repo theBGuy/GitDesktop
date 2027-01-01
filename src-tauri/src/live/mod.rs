@@ -24,6 +24,7 @@ mod log;
 pub(crate) mod manager;
 mod mcp_resolve;
 pub(crate) mod names;
+mod old_links;
 mod one_shot;
 mod opencode;
 pub(crate) mod places;

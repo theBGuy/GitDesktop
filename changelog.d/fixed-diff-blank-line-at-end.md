@@ -1,0 +1,1 @@
+- A blank line added or removed at the end of a long file now shows in its diff.

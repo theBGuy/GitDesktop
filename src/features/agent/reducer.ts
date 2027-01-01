@@ -1,15 +1,18 @@
 // Folds live events into an open session: the twin of `LoadedSession::apply` in
 // src-tauri/src/live/log.rs. Rows are memoized on object identity, so whatever an event
 // doesn't touch keeps the object it had.
-import type {
-  DeltaField,
-  Item,
-  Meter,
-  PageEvent,
-  SessionPatch,
-  SessionRecord,
-  Snapshot,
-  Turn,
+import {
+  type DeltaField,
+  EDIT_MESSAGE,
+  type Item,
+  type Meter,
+  type PageEvent,
+  type Question,
+  type Reply,
+  type SessionPatch,
+  type SessionRecord,
+  type Snapshot,
+  type Turn,
 } from "./contract";
 
 /** The last upsert of an id wins, and an event about a turn or an item that isn't here
@@ -57,8 +60,11 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
         return next ? { ...turn, items: upserted(turn.items, next) } : turn;
       });
     case "turnEnded": {
-      const { outcome, error, usage, costUsd, endedAt, withheld } = event;
-      return withTurn(state, event.turnId, (turn) => ({
+      const { outcome, error, usage, costUsd, endedAt } = event;
+      const { withheld, takenBack } = event;
+      const isIt = state.takingBack === event.turnId;
+      const next = isIt ? { ...state, takingBack: undefined } : state;
+      return withTurn(next, event.turnId, (turn) => ({
         ...turn,
         outcome,
         error,
@@ -66,6 +72,7 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
         costUsd,
         endedAt,
         withheld,
+        takenBack,
       }));
     }
     case "checkpointed":
@@ -77,11 +84,18 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
     case "requestOpened":
       if (isUnknown(event.request)) return state;
       return { ...state, requests: upserted(state.requests, event.request) };
-    case "requestClosed":
-      return {
-        ...state,
-        requests: state.requests.filter((one) => one.id !== event.requestId),
-      };
+    case "requestClosed": {
+      const { requestId, by, reply } = event;
+      const closed = state.requests.find((one) => one.id === requestId);
+      const requests = state.requests.filter((one) => one !== closed);
+      const next = { ...state, requests };
+      if (closed?.type !== "question" || !closed.flagged) return next;
+      const turn = state.turns.find((one) => one.id === closed.turnId);
+      // Any other close leaves it: the engine keeps the user's choice then.
+      if (by !== "user" || !reply || !turn || turn.outcome) return next;
+      const isBack = takesBack(closed, reply);
+      return { ...next, takingBack: isBack ? turn.id : undefined };
+    }
     case "queueChanged":
       return { ...state, queue: event.queue, paused: event.paused };
     case "meterChanged":
@@ -104,6 +118,23 @@ function fold(state: Snapshot, event: PageEvent): Snapshot {
     default:
       return state;
   }
+}
+
+/** Edit alone, and only where it was offered: the driver refuses anything else. KEEP IN SYNC with
+ *  the engine's `takes_back`. */
+function takesBack({ questions }: Question, reply: Reply): boolean {
+  if (reply.type !== "answer" || reply.answers.length !== 1) return false;
+  const [{ questionId, labels, text }] = reply.answers;
+  return (
+    labels.length === 1 &&
+    labels[0] === EDIT_MESSAGE &&
+    !text?.trim() &&
+    questions.some(
+      ({ id, options }) =>
+        id === questionId &&
+        options.some(({ label }) => label === EDIT_MESSAGE),
+    )
+  );
 }
 
 /** What a newer build wrote and this one can't read. */

@@ -555,6 +555,164 @@ describe("DeleteWorktreeDialog over another worktree inside the folder", () => {
   );
 });
 
+describe("DeleteWorktreeDialog over another worktree at the path by now", () => {
+  const shown = { ...worktree(WT), branch: "my/feat", head: "c".repeat(40) };
+  const message = `invalid argument: Nothing was removed: the worktree at ${WT} is on locked/force now, and you chose the one on my/feat.`;
+  beforeEach(() => {
+    h.refusal.mockReset();
+    // The other one comes after the page's own look, unless a case says so.
+    vi.mocked(listUserWorktrees).mockResolvedValue([shown]);
+  });
+
+  const other = { ...shown, branch: "locked/force", head: "d".repeat(40) };
+  const detached = { branch: "", isDetached: true };
+  it.each<[string, UserWorktree, UserWorktree, string, string]>([
+    ["another branch", shown, other, "locked/force", "my/feat"],
+    [
+      "another commit without a branch",
+      { ...shown, ...detached },
+      { ...other, ...detached },
+      "commit ddddddd",
+      "commit ccccccc",
+    ],
+    [
+      "a branch in a detached one's place",
+      { ...shown, ...detached },
+      shown,
+      "my/feat",
+      "commit ccccccc",
+    ],
+  ])(
+    "names %s before its files, stops nothing and offers no force",
+    async (_name, chosen, there, now, was) => {
+      vi.mocked(listUserWorktrees).mockResolvedValue([there]);
+      h.refusal.mockResolvedValue({
+        locked: false,
+        lockReason: null,
+        dirty: true,
+        submodules: false,
+      });
+      for (const isLocked of [false, true]) {
+        const user = userEvent.setup();
+        renderWithClient(
+          <DeleteWorktreeDialog
+            repoPath={MAIN}
+            worktree={{ ...chosen, isLocked }}
+            onClose={vi.fn()}
+          />,
+        );
+        const name = isLocked ? "Force remove" : "Remove";
+        await user.click(await screen.findByRole("button", { name }));
+        await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+        expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(
+          `Nothing was removed: the worktree at ${WT} is on ${now} now, and you chose the one on ${was}.`,
+        );
+        expect(screen.getByRole("button", { name })).toBeEnabled();
+        cleanup();
+        vi.mocked(toast.error).mockClear();
+      }
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+    },
+  );
+
+  // Git names the config file it can't read, and that path can hold any word.
+  it.each([
+    [false, "Remove"],
+    [true, "Force remove"],
+  ])(
+    "toasts a list that can't be read once, and offers no force (forced: %s)",
+    async (isLocked, name) => {
+      const failed =
+        "fatal: bad config line 1 in file C:/locked/untracked/force/.gitconfig";
+      vi.mocked(listUserWorktrees).mockRejectedValue({
+        kind: "git",
+        message: failed,
+        stderr: failed,
+        code: 128,
+      });
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      renderWithClient(
+        <DeleteWorktreeDialog
+          repoPath={MAIN}
+          worktree={{ ...shown, isLocked }}
+          onClose={onClose}
+        />,
+      );
+      await user.click(await screen.findByRole("button", { name }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(
+        "bad config line 1",
+      );
+      expect(await screen.findByRole("button", { name })).toBeEnabled();
+      const force = screen.queryAllByRole("button", { name: "Force remove" });
+      expect(force).toHaveLength(isLocked ? 1 : 0);
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it("toasts the refusal of an unforced removal, and offers no force", async () => {
+    const user = userEvent.setup();
+    vi.mocked(removeWorktree).mockRejectedValueOnce({
+      kind: "invalidArgument",
+      message,
+    });
+    renderWithClient(
+      <DeleteWorktreeDialog
+        repoPath={MAIN}
+        worktree={shown}
+        onClose={vi.fn()}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    const { branch, head } = shown;
+    expect(vi.mocked(removeWorktree).mock.calls).toStrictEqual([
+      [MAIN, WT, null, false, undefined, undefined, { branch, head }],
+    ]);
+    expect(screen.getByRole("button", { name: "Remove" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Force remove" })).toBeNull();
+  });
+
+  it("names the worktree it showed to force too, and toasts the refusal", async () => {
+    const user = userEvent.setup();
+    vi.mocked(removeWorktree)
+      .mockRejectedValueOnce(
+        new Error(
+          `fatal: '${WT}' contains modified or untracked files, use --force to delete it`,
+        ),
+      )
+      .mockRejectedValueOnce({ kind: "invalidArgument", message });
+    const onClose = vi.fn();
+    renderWithClient(
+      <DeleteWorktreeDialog
+        repoPath={MAIN}
+        worktree={shown}
+        onClose={onClose}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Remove" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Force remove" }),
+    );
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(
+      `Nothing was removed: the worktree at ${WT} is on locked/force now, and you chose the one on my/feat.`,
+    );
+    const { branch, head } = shown;
+    expect(vi.mocked(removeWorktree).mock.calls).toStrictEqual([
+      [MAIN, WT, null, false, undefined, undefined, { branch, head }],
+      [MAIN, WT, null, true, undefined, undefined, { branch, head }],
+    ]);
+    expect(screen.queryByText(/is locked/)).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
 describe("PromoteWorktreeDialog names each task the promote stops", () => {
   it("shows its own sentence for a running task in the worktree", async () => {
     seed(run("build", WT), run("lint", `${WT}-2`));

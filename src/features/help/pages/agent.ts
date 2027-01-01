@@ -42,8 +42,9 @@ While you write:
   \`/goal\` keeps the agent going until something is true (see *Goals*).
 - **Files and pictures** come in by pasting, by dropping them on the window or with the
   **Attach files** button, up to 50 MB each. opencode takes text files up to 256 KB and
-  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. An agent that runs one turn at a time,
-  as every agent does in a container, takes none.
+  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. When a message is cut off before the
+  agent starts to answer, its files go along with your next one, and the conversation
+  says so.
 
 The agent opens on your **Default agent** from **Settings → AI**. The model box lists
 what the agent's CLI reports. You can type another id, though Copilot and Antigravity
@@ -81,8 +82,9 @@ words and choices. Your schedules are listed under the box, where you can **Run 
 - A schedule takes words only, works with one agent, starts from a branch rather than a
   pull request, and never edits your current checkout. A goal can't be scheduled.
 - Nobody may be there to answer. When the agent asks, its session waits under **Needs
-  you**, and that schedule starts nothing new until you answer. **Never asks** has to be
-  picked again for each schedule.
+  you**, and that schedule starts nothing new until you answer. A question about a flagged
+  message runs out after a few minutes, and that run then counts as failed. **Never asks**
+  has to be picked again for each schedule.
 - At most three scheduled sessions work at the same time. A schedule stops starting new
   ones while five of its sessions wait for you to read them or to keep or discard their
   worktree. **Run now** starts one all the same, unless the schedule's last session still
@@ -114,11 +116,12 @@ The level is in a menu under the message box of a session, so you can go from re
 to a plan to edits, or back, at any time. When a change has to wait, the page says **from
 the next turn** beside it.
 
-Research and Plan are held to reading by the agent's own rules. Codex and Antigravity
-can also read files outside the repository at these levels, and settings, rules, hooks
-or plugins of the agent, yours or the repository's, can let some actions run without
-asking. The page says so for the agent you picked. Look at what a repository brings
-along before you start an agent in one you don't trust.
+Research and Plan are held to reading by the agent's own rules. In a container, Codex is
+held by a folder it can't write to. Codex and Antigravity can also read files outside the
+repository at these levels, and settings, rules, hooks or plugins of the agent, yours or
+the repository's, can let some actions run without asking. The page says so for the agent
+you picked. Look at what a repository brings along before you start an agent in one you
+don't trust.
 
 ## Where it works
 
@@ -142,17 +145,22 @@ outside the session's folder once they are allowed to run.
 
 **In a container.** With Docker or Podman, a session on any agent but Antigravity can
 edit inside a container that confines it and its commands. It needs a new worktree, not
-your current checkout. **Settings → AI** builds the image and sets the default. Research
-and Plan only read, so they run on this computer whatever the default is. The page says
-what is missing when a container can't start, with a way to **Set up in Settings…** where
-that helps. An agent there runs one turn at a time:
+your current checkout. **Settings → AI** builds the image and sets the default. A new
+session at Research or Plan only reads, so it runs on this computer whatever the default
+is. The page says what is missing when a container can't start, with a way to
+**Set up in Settings…** where that helps. An agent there runs one turn at a time:
 
 - It can't ask, so at Edit the one permission on offer is **Never asks**, and you have
   to pick it yourself.
 - It can't read a message while it works, so what you send waits for the next turn.
-- After going back or forking it starts from a summary of the conversation.
+- It can read the files you attached in its conversation, but it can't change them, and
+  it sees nothing else of the folders they came from.
+- After going back or forking it starts from a summary of the conversation, without the
+  files of messages it has answered. Attach one again if it's needed.
 - Settings, skills and commands it leaves for itself outside the session's folder are
   gone at the next turn. The conversation stays, and so do the tools \`npx\` downloaded.
+- When you switch it to Research or Plan it can only read, but Codex's commands can use
+  the network there.
 
 GitDesktop keeps your repository's Git hooks from running on what an agent in a
 container wrote, because the agent can edit hook files:
@@ -240,8 +248,8 @@ else. Click it to open the session.
   several cards are open, they answer the one that has the focus.
 - **Say why.** Type into the message box to decline with a reason. Copilot and
   Antigravity end their turn when you say no, so send the reason as your next message.
-- **A question** takes one of its answers or your own words. Copilot asks in its reply
-  instead of on a card.
+- **A question** takes one of its answers, and most take your own words too. Copilot asks
+  in its reply instead of on a card.
 
 ## While it works
 
@@ -253,8 +261,9 @@ edit and what the agent says about them. Steps of the same kind fold into one li
   {{key:mod+enter}} queues it for the next turn. Copilot can't be interrupted this way,
   nor can an agent that runs one turn at a time, so your message waits in the queue.
 - **The queue** stands above the box. Reorder it with {{key:alt+up}} and
-  {{key:alt+down}}, or use **Send now**, **Edit** and **Remove** on a message. After a
-  stop or a failure the queue waits until you press **Resume queue**.
+  {{key:alt+down}}, or use **Send now**, **Edit** and **Remove** on a message. Press
+  the icons with numbers on a message to see the files, comments and references that go
+  with it. After a stop or a failure the queue waits until you press **Resume queue**.
 - **Stop** ends the turn and keeps the edits it made. On Claude and opencode, **Stop
   this command** ends one command and lets the turn go on.
 - **The small meter** by the button shows how much of the agent's memory for this
@@ -365,9 +374,20 @@ it has worked here before. Requests that are still open stay with the agent that
 
 When Claude's safety check flags a message, Claude can switch to another model. The
 session then goes on with that one, and the agent's button shows which model Claude is
-on. To go back, pick your model again. If the safety check leaves the message
-unanswered, GitDesktop doesn't repeat its words to Claude, so say again what matters in
-your next message. An agent you change to gets it in its summary like any other message.
+on. To go back, pick your model again.
+
+Claude can also ask you first, on a card. **Switch to …** lets the other model answer.
+**Edit the message**, offered when the message was yours, ends the turn and gives you back
+your words with their files and comments, so you can change them. A message you send
+meanwhile waits in the queue. **When Claude flags a message** under **Settings → AI**
+decides for GitDesktop alone whether Claude asks or switches. It starts as **Same as in
+Claude Code**, and a change counts from Claude's next turn. Neither the card nor this
+choice works in a container or with an older Claude Code.
+
+A message stays unanswered if you skip the question, if nobody answers it within a few
+minutes, or if Claude can't switch to another model. GitDesktop doesn't repeat its words
+to Claude, so say again what matters in your next one. An agent you change to gets it in
+its summary like any other message, unless you took it back to edit it.
 
 If the new agent doesn't offer the session's permission, the session goes on at a
 stricter one. Where only looser ones are left, nothing changes until you pick one. MCP

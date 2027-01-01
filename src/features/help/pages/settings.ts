@@ -77,8 +77,8 @@ Sections:
 
 - **AI** — providers, models, keys, instructions, and agent-session defaults: the
   default agent, whether sessions continue after a restart, whether agents may ask each
-  other, when finished ones move to **Earlier**, isolation (this computer or a
-  container), and the container image.
+  other, what happens when Claude flags a message, when finished ones move to
+  **Earlier**, isolation (this computer or a container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.
 - **MCP servers** — register Model Context Protocol servers (secrets in your OS keychain)
   that agent sessions can opt into.

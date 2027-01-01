@@ -1,7 +1,17 @@
-// The Changes pane's no-selection message, shared by DiffViewer and the eager
-// Suspense fallback that stands in for it, so the two can never disagree.
-// Import-free so scripts/diff-resting-message.test.mjs loads it under Node's
-// type stripping.
+// What a diff pane says in place of rows. The Changes pane's no-selection message
+// is shared by DiffViewer and the eager Suspense fallback that stands in for it,
+// so the two can never disagree. Import-free so
+// scripts/diff-resting-message.test.mjs loads it under Node's type stripping.
+
+/** A diff that has changes but no rows: its build failed, or its view crashed. */
+export const DIFF_FAILED_MESSAGE = "This file's diff couldn't be displayed.";
+
+/** What a pane says when `createDiffFile` gave it no build of `text`. Only a
+ *  blank text has no changes; any other null is a build that failed, and calling
+ *  that unchanged would hide a change from a reviewer. */
+export function noBuildMessage(text: string): string {
+  return text.trim() === "" ? "No changes to show" : DIFF_FAILED_MESSAGE;
+}
 
 /** Mirrors `STATUS_READ_FAILED_REASON` (sync-controls-state.ts), which the
  *  Changes tab's error block shows; the test pins the two equal. */

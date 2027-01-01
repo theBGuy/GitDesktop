@@ -120,6 +120,7 @@ const ROOT = "C:/repos";
 const REPO = "C:/repos/demo";
 const WT = "C:/repos/wt-feat";
 const BRANCH = "feat";
+const HEAD = "e".repeat(40);
 
 const OUTCOME: WorktreeRemoveOutcome = {
   branchCleanup: "deleted",
@@ -212,6 +213,7 @@ const startRemove = (force = false) =>
     path: WT,
     name: "wt-feat",
     branch: BRANCH,
+    head: HEAD,
     archiveWhenDone: false,
     force,
   });
@@ -486,6 +488,7 @@ describe("the dialog removal reads git's refusal at the IPC", () => {
       path: WT,
       name: "wt-feat",
       branch: BRANCH,
+      head: HEAD,
       archiveWhenDone: false,
       force: true,
     });
@@ -547,12 +550,12 @@ describe("a promote reads git's refusal at fire time", () => {
     });
   });
 
-  const promote = () =>
+  const promote = (willStash = false) =>
     useWorktreeRemovalStore.getState().startPromote({
       mainPath: MAIN,
       worktreePath: WT,
       branch: BRANCH,
-      willStash: false,
+      willStash,
     });
 
   it.each(READS)("%s (certain: %s)", async (_name, certain, arrange) => {
@@ -617,6 +620,73 @@ describe("a promote reads git's refusal at fire time", () => {
     await expectStillRunningWithStop(run);
   });
 
+  const LIST_FAILED: AppError = {
+    kind: "command",
+    message: "couldn't read the worktree list",
+  };
+  it.each<[string, () => void, string]>([
+    [
+      "a worktree on another branch at the path",
+      () =>
+        vi
+          .mocked(listUserWorktrees)
+          .mockResolvedValue([{ ...worktree, branch: "other" }]),
+      `Nothing was removed: the worktree at ${WT} is on other now, and you chose the one on ${BRANCH}.`,
+    ],
+    [
+      "a detached worktree at the path",
+      () =>
+        vi
+          .mocked(listUserWorktrees)
+          .mockResolvedValue([
+            { ...worktree, branch: "", head: HEAD, isDetached: true },
+          ]),
+      `Nothing was removed: the worktree at ${WT} is on commit eeeeeee now, and you chose the one on ${BRANCH}.`,
+    ],
+    [
+      "a worktree list that can't be read",
+      () => vi.mocked(listUserWorktrees).mockRejectedValue(LIST_FAILED),
+      LIST_FAILED.message,
+    ],
+  ])(
+    "%s stops it before anything is released, stashed or removed",
+    async (_name, arrange, said) => {
+      arrange();
+      const run = await startTask("build", WT);
+      expect(promote(true)).toBeNull();
+      await vi.waitFor(() => expect(isWorktreePromoting(WT)).toBe(false));
+      expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual([
+        said,
+      ]);
+      expect(listUserWorktrees).toHaveBeenCalledWith(MAIN, { prune: false });
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(gitStashAll).not.toHaveBeenCalled();
+      expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      expect(useWorktreeRemovalStore.getState().byRepo).toEqual({});
+      expect(closesOf(run)).toBe(0);
+      await expectStillRunningWithStop(run);
+    },
+  );
+
+  it("a folder that the list doesn't hold goes on to the removal, which decides", async () => {
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      { ...worktree, path: "C:/repos/wt-other", branch: "other" },
+    ]);
+    expect(promote()).toBeNull();
+    await vi.waitFor(() => expect(isWorktreePromoting(WT)).toBe(false));
+    expect(removeWorktree).toHaveBeenCalledExactlyOnceWith(
+      MAIN,
+      WT,
+      null,
+      false,
+      undefined,
+      "first",
+      { branch: BRANCH, head: "" },
+    );
+    expect(gitCheckoutBranch).toHaveBeenCalledWith(MAIN, BRANCH);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
   it("a task's close that fails removes, stashes and checks out nothing, keeps the run's Stop, and lifts the promote's hold", async () => {
     const run = await startTask("build", WT);
     pty.failingCloses.add(taskPtyId(run));
@@ -658,6 +728,7 @@ async function unlatched() {
       path: WT,
       name: "wt-feat",
       branch: BRANCH,
+      head: HEAD,
       archiveWhenDone: false,
       force: false,
     });

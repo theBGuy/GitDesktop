@@ -15,6 +15,7 @@ mod order;
 mod saved;
 mod steers;
 
+use super::super::digest;
 use super::super::fake::{self, Call, Script, HANG_GUARD};
 use super::super::prompts::{self, instructions_for};
 use super::*;
@@ -92,6 +93,9 @@ struct World {
     /// What the agent was last told it switched to.
     switched_to: Option<(Access, Option<ResearchStyle>)>,
     settings_gate: Option<Arc<Semaphore>>,
+    /// The user's choice about a message Claude flags, and how often it was read.
+    when_flagged: WhenFlagged,
+    choice_read: usize,
     /// Whoever takes a folder away.
     lends: Option<watch::Sender<LentFolders>>,
     now: i64,
@@ -149,6 +153,10 @@ impl Host for TestHost {
 
     fn app(&self) -> Option<tauri::AppHandle> {
         None
+    }
+
+    fn is_windows(&self) -> bool {
+        true
     }
 
     async fn shows_ai(&self) -> AppResult<()> {
@@ -217,13 +225,13 @@ impl Host for TestHost {
     fn digest(
         &self,
         record: &SessionRecord,
-        reader: Agent,
+        reader: Reader,
         turns: &[Turn],
         after: Option<&str>,
         asks: &[Request],
     ) -> Option<ContextBlock> {
         if self.world.lock().unwrap().real_history {
-            return crate::live::digest::build(record, reader, turns, after, asks);
+            return digest::build(record, reader, turns, after, asks);
         }
         let from = after.map_or(0, |id| turns.iter().position(|t| t.id == id).unwrap() + 1);
         let unseen = turns[from..].iter().filter(|t| !t.hidden);
@@ -242,6 +250,13 @@ impl Host for TestHost {
             Some(error) => Err(AppError::Command(error.clone())),
             None => Ok(world.mcp.clone()),
         }
+    }
+
+    async fn when_flagged(&self) -> WhenFlagged {
+        self.world(|world| {
+            world.choice_read += 1;
+            world.when_flagged
+        })
     }
 
     async fn artifact(&self, answer: Answer) -> Option<Item> {
@@ -677,6 +692,12 @@ impl Rig {
         };
         until(&self.host.changed, "the checkpoint", begun).await;
     }
+}
+
+/// A live `agent` whose message brings no file along.
+fn reads(agent: Agent) -> Reader<'static> {
+    let (limit, gets) = (Limit::of(agent, true, true), &[]);
+    Reader { agent, limit, gets }
 }
 
 fn none(reason: NoCheckpoint, detail: Option<&str>) -> Checkpoint {

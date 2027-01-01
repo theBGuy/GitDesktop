@@ -399,9 +399,10 @@ impl<H: Host> Actor<H> {
 
     /// The agent went to another model by itself. That becomes the session's, unless the user has
     /// picked one meanwhile, or another agent. The turn's record keeps the one it began with.
-    pub(super) fn model_switched(&mut self, model: String) -> AppResult<()> {
+    /// `since` = the driver's model as the running call began, for a switch from before that.
+    pub(super) fn model_switched(&mut self, model: String, since: Option<String>) -> AppResult<()> {
         let has = self.connection.as_ref().and_then(Connection::model);
-        if has.is_some_and(|has| has != model) {
+        if has.or(since).is_some_and(|has| has != model) {
             // The driver's word is the newest: it has taken a pick since, or another switch, which
             // comes as an event of its own.
             return Ok(());

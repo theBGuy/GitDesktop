@@ -50,7 +50,7 @@ pub enum AppError {
         message: String,
         holder: String,
         branch: String,
-        /// "session" | "mid-op" | "dirty" | "conflict" | "moved" | "failed"
+        /// "session" | "mid-op" | "dirty" | "conflict" | "moved" | "replaced" | "failed"
         reason: String,
     },
     /// A push refused because the branch tracks a differently named branch: git's

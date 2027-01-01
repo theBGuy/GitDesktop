@@ -959,6 +959,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Copy button on code blocks in rendered Markdown — take a command or a snippet from a description, comment or README in one press",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Mermaid flowcharts drawn in rendered Markdown — descriptions, comments, READMEs and Markdown previews show the diagram in your theme's colors; it opens in the image viewer, and its source stays one click away",
   },
   {
@@ -1238,7 +1243,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Change the agent or model in the middle of a session, and see which model Claude is on after it switches by itself",
+      "Change the agent or model in the middle of a session, see which model Claude is on after it switches by itself, or have it ask you first",
   },
   {
     group: "AI · agents & sessions",

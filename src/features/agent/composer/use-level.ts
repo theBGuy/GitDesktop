@@ -23,7 +23,7 @@ import {
   moveLossOf,
   notesFor,
 } from "./start-choices";
-import { hasReadyPlan } from "./state";
+import { hasReadyPlan, takesSteer } from "./state";
 
 const failureOf = (error: unknown) =>
   `The agent couldn't be checked. ${presentError(error).summary}`;
@@ -118,7 +118,8 @@ export function useLevel(
   );
   const editing = withModel(atEdit.data);
   const steered =
-    session?.capabilities.steer &&
+    session &&
+    takesSteer(session) &&
     ["starting", "running", "waiting"].includes(session.phase)
       ? session.capabilities
       : undefined;

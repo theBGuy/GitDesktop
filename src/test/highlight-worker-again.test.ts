@@ -1,4 +1,8 @@
 import { expect, it } from "vitest";
+import {
+  DIFF_MAX_LINE_CHARS,
+  shortenLongLines,
+} from "@/features/diff/cap-diff";
 import { handle } from "@/features/diff/highlight-worker";
 import {
   djb2,
@@ -36,6 +40,7 @@ it.each([
       filePath: `row.${lang}`,
       lang,
       hunkText: `--- a/row\n+++ b/row\n@@ -1,1 +1,1 @@\n-${line}\n+${line} // now\n`,
+      cutLines: [],
       content: { old, new: now },
       tmGrammar: null,
     };
@@ -56,6 +61,7 @@ const change = (old: string, now: string): HighlightWorkRequest => ({
   filePath: "row.tsx",
   lang: "tsx",
   hunkText: `--- a/row\n+++ b/row\n@@ -1,1 +1,1 @@\n-${old}+${now}`,
+  cutLines: [],
   content: { old, new: now },
   tmGrammar: null,
 });
@@ -70,4 +76,40 @@ it("gives each side its own tree when their texts share a hash", async () => {
 it("sends one tree for two identical sides", async () => {
   const text = "export const same = 1;\n";
   expect(await texts(change(text, text))).toEqual([text]);
+});
+
+it("colors two sides drawn alike by rests that agree, else as drawn", async () => {
+  const open = `/* ${"lorem, ".repeat(700)}`;
+  const ask = async (oldEnd: string, newEnd: string, withRests = true) => {
+    const text = [
+      "--- a/x.rs",
+      "+++ b/x.rs",
+      "@@ -1,3 +1,3 @@",
+      `-${open}${oldEnd}`,
+      // Between the two, so that they are no pair: each side has two such lines.
+      ` ${open}${oldEnd}`,
+      `+${open}${newEnd}`,
+      "-let after = 1;",
+      "\\ No newline at end of file",
+      "+let after = 1;",
+      "",
+    ].join("\n");
+    const short = shortenLongLines(text, DIFF_MAX_LINE_CHARS);
+    const answer = await handle({
+      id: 1,
+      filePath: "x.rs",
+      lang: "rust",
+      hunkText: short.text,
+      cutLines: withRests ? short.cutLines : [],
+      content: null,
+      tmGrammar: null,
+    });
+    expect(answer?.sides).toHaveLength(1);
+    return JSON.stringify(answer?.sides[0].ast);
+  };
+  const asDrawn = await ask("*/", "", false);
+  expect(asDrawn).not.toContain("--gd-syn-keyword");
+  expect(await ask("*/", "")).toBe(asDrawn);
+  expect(await ask("", "*/")).toBe(asDrawn);
+  expect(await ask("*/", "*/")).toContain("--gd-syn-keyword");
 });

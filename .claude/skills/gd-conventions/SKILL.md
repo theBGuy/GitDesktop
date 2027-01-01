@@ -481,7 +481,12 @@ chords).
 - Icon-only copy buttons are `CopyIconButton`
   (`src/components/CopyIconButton.tsx`), never a raw button around `CopyIcon`;
   it always stops click propagation, and the `raw-copy-icon-button` guard in
-  `pnpm run checks` fails on a new one.
+  `pnpm run checks` fails on a new one. A code block in a rendered Markdown
+  body is injected HTML, so its button is a DOM twin
+  (`src/components/markdown/markdown-code-copy.ts`), which
+  `src/test/markdown-code-copy.test.tsx` compares with the component. In such a
+  block the `code` scrolls and takes focus, never the `pre`, which holds the
+  button as well.
 - Disabled actions explain why via `DisabledReasonButton`
   (`src/components/disabled-reason-button.tsx`) — reason as tooltip + AT
   announcement; menu/popover trigger sites take the render arm with `disabled`
@@ -1971,13 +1976,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   registered worktree (an unreadable list counts as one); for a path git doesn't
   list, or lists only as prunable, `remove_worktree`'s fallback deletes the
   folder itself once git refuses, unless the folder holds a checkout of its own
-  (`holds_checkout`): then it refuses too. So does a plain unforced call while
-  the unlisted folder holds files. Not the second try (`secondTry`) after a
-  delete that a file in use stopped, nor a session's own removal (`Answered`),
-  which looks at the files itself. A forced removal always releases
-  first, except over another worktree, forced or not: for a worktree
-  `nestedWorktreeRefusal` (one in the folder, one in git's data for it, or one
-  elsewhere whose record is there), for a submodule `worktreeInsideRefusal` (one
+  or is a bare repository (`holds_checkout`): then it refuses too. So does an
+  unforced call while the unlisted folder holds files. The second try
+  (`turn: "second"`) after a delete that a file in use stopped goes on unasked
+  only while all in the folder is what that delete left (`keep_left_entries`),
+  or while it holds no file. A session's own removal (`Answered`) looks at the
+  files itself. The dialog's Remove and Force, Promote and Clean up branches
+  send the worktree that the user saw (`shown`) with every try, and another one
+  listed there by then stays. Git's `worktree` commands match a path by
+  `core.ignoreCase`, so a command that names a worktree needs
+  `-c core.ignoreCase=false` while the list holds another one whose path differs
+  in letter case alone. A forced removal always releases first, except over
+  another worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one
+  in the folder, one in git's data for it, or one elsewhere whose record is
+  there), for a submodule `worktreeInsideRefusal` (one
   inside the folder). The worktree dialog offers Force only for the refusals its
   classifier reads (dirty, locked), and git's submodule refusal is not among
   them. Every release first awaits the close of the terminals a previous page
@@ -2997,11 +3009,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
   merge of any record and the unfinished update of an open one, under whatever
   key (`listEveryLocalPr`), since a refused move leaves the open repository's
-  records under its old key. Before the hook discards the update of a record that
-  left the open list, it looks there too. The automatic fast-forward and the
-  rename dialog ask first whether a move to the repository is still open
-  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
-  local pull request does the same.
+  records under its old key. A missing name is no permission, since the file can
+  be damaged, lost or an older copy, and each half of the hook asks something
+  else. For the sweep, the command takes an unnamed checkout only once
+  `is_done_with` (git/ops.rs) finds nothing in progress in it, no changed or new
+  file that git shows, and no commit its HEAD is at, or was at by its log, that
+  no branch, tag or remote has, and a read that fails keeps it. A new way for
+  such a checkout to hold unfinished work joins that function. On every list,
+  the hook discards the open update of a record that left it only when this
+  window deleted the record that named the update (`takeUpdateDeletedHere` in
+  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved; one
+  delete allows one discard, and none once a list read after it shows the update
+  again) and no record under any key names it now. It goes by a status only when
+  that says `closed` or `merged`, so a record with a missing or unknown one is
+  left alone. The automatic fast-forward and the rename dialog ask first whether
+  a move to the repository is still open (`isMoveOpenTo` in
+  `src/lib/open-moves.ts`); a new act that goes by a missing local pull request
+  does the same.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.
@@ -3401,8 +3425,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
   editor's keep id, so a restore refocuses that comment's field or the control
   that had focus (its Comment actions menu, a pending draft's Edit), never a
-  same-labelled one of another comment in the row. A control is recorded only
-  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  same-labelled one of another comment in the row. Among several of its own it is
+  the one at the same place, and for Copy code first the one that copies the same
+  text, since a diagram drawn again takes its button away. Only a control with an
+  `aria-label` is recorded, so each of these carries one. Focus a guard's discard
   prompt holds counts as on the element the prompt hands it back to
   (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
   way. A tab hide follows the same rule whether or not an editor is open: on the
@@ -4058,6 +4084,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
   scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
   link as one.
+- **The kept review folder is written to or deleted only once it is proven
+  ours:** a user can put a checkout, or a link to one, where the app keeps that
+  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts
+  in git's record of it before it fills the folder; no mark, or an error, is no
+  yes. `is_own_review_checkout` asks before git writes in it,
+  `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
+  the review a temporary checkout. A folder with files and no `.git` is never
+  proven ours, so `delete_review_checkout` deletes the `.git` last. The sweep at
+  the app's start asks for no proof. Name and age decide alone at the
+  released name, `gd-review-persistent`, which never had a mark. At today's name
+  they decide over what is no working checkout, and one without the mark stays
+  (`may_sweep_kept_review`), unless it is an add that was stopped before it was
+  used: a `.git` file alone, and no index in its record.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,
@@ -4093,6 +4132,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A link that stays in the repository and out of its Git folder is fine, a link
   that lies outside the working tree or in `.git` is the user's own, and what
   can't be told in the working tree is refused or an error.
+- **On Windows the app's own reads stop at a link above a repository path:** the
+  author of a commit picks where a committed link leads, and looking behind it
+  (`std::fs::metadata` on the link, or `symlink_metadata` on a path below it)
+  makes Windows sign in to a network place as the user. Look at what stands
+  above the path first, and answer "unknown" at a symbolic link. A junction is a
+  folder to Git (`is_folder_to_git` in `git/abort_losses.rs`). A guard ahead of
+  one git call protects nothing: Git looks at such a link itself when it creates
+  it, and every `status` looks behind one whose name differs from a tracked
+  folder's in letter case only.
 - **A file in `.git` that we replace by rename keeps the permissions Git gave
   it:** Git gives its files the rights that `core.sharedRepository` asks for, and
   a new file has only what the umask leaves, so the others in the group can lose
@@ -4169,10 +4217,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   unclaimed. The update discard, the abandoned-entry sweep and a merge finish
   or abort that holds no claim close through the conditional close
   (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
-  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
-  bound, not mutual exclusion. While holders keep running, two windows or
-  processes never both move a branch for one entry, and a crashed holder
-  blocks for at most the limit.
+  live claim. The sweep's (`close_unfinished_as`) also refuses once the entry's
+  status isn't the listed one, since another window can have paused it. The
+  claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual
+  exclusion. While holders keep running, two windows or processes never both
+  move a branch for one entry, and a crashed holder blocks for at most the
+  limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds

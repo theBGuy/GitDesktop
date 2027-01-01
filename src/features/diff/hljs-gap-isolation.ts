@@ -10,6 +10,7 @@ import {
   HUNK_SCOPED_MAX_LINES,
   hunkScopedProcessAST,
   isHoley,
+  limitNesting,
   mergeSegments,
 } from "./gap-isolation.ts";
 
@@ -54,13 +55,15 @@ export function installHljsGapIsolation(): void {
     // that one language: detecting per segment could resolve a different
     // language for each, coloring one buffer inconsistently.
     const isolatedAuto: typeof engine.highlightAuto = (value, options) => {
-      const whole = originalAuto.call(engine, value, options);
+      const whole = limitNesting(originalAuto.call(engine, value, options));
       const detected = whole.data?.language;
       if (!detected) return whole;
       const lines = value.split("\n");
       if (!isHoley(lines)) return whole;
       const merged = mergeSegments(value, lines, (segment) =>
-        originalHighlight.call(engine, detected, segment, options),
+        limitNesting(
+          originalHighlight.call(engine, detected, segment, options),
+        ),
       );
       return merged ? { ...merged, data: whole.data } : whole;
     };

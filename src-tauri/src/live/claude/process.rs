@@ -12,7 +12,9 @@ use tokio::sync::oneshot;
 
 use super::super::driver::{DriverEvent, DriverSink, Launch};
 use super::super::places::look;
-use super::super::process::{ExitInfo, LineProcess, Lines, ProcessHandle, SpawnError};
+use super::super::process::{
+    ExitInfo, Line, LineProcess, Lines, ProcessHandle, Queued, SpawnError,
+};
 use super::super::proposed::on_disk_in_time;
 use super::super::redact::Part;
 use super::mapper::Mapper;
@@ -81,6 +83,13 @@ enum EndNews {
     Muted,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the mapper was locked when `Wire::queue` ran last on this thread.
+    pub static QUEUED_UNDER_LOCK: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -116,6 +125,14 @@ impl Wire {
 
     pub async fn write(&self, message: &Value) -> AppResult<()> {
         self.shared.handle.write_line(&message.to_string()).await
+    }
+
+    /// Hands `line` over without waiting, so that it can go with a change of the mapper under one
+    /// lock. The mapper's comes first: nothing that holds the input's asks for it.
+    pub fn queue(&self, line: Line) -> AppResult<Queued> {
+        #[cfg(test)]
+        QUEUED_UNDER_LOCK.set(Some(self.shared.mapper.try_lock().is_err()));
+        self.shared.handle.queue(line)
     }
 
     /// Sends a control request and waits for its answer.

@@ -14,6 +14,8 @@ allowBuilds:
 patchedDependencies:
   # As published, a destroyed selection manager still runs its delayed redraw,
   # which takes a dragged range's highlight off the layout drawn since.
+  # Given the hunks alone, it also draws nothing when both sides read and end the
+  # same, such as for a blank line added at the end of a file.
   "@git-diff-view/core@0.1.7": patches/@git-diff-view__core@0.1.7.patch
   # As published, its effect cleanup empties the on-screen diff outside
   # development, and hiding an <Activity> tab runs it without an unmount.

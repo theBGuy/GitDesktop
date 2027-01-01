@@ -12,6 +12,8 @@ use crate::live::claude::tests::{
 };
 use crate::live::contract::{GoalState, GoalWhy};
 
+pub(super) mod question;
+
 const NONE: &[&str] = &[];
 const LEVEL: &[&str] = &["permission"];
 const LACKS_AUTO: &str = "it can't run at Auto";
@@ -864,6 +866,560 @@ async fn a_switch_from_before_a_pick_the_driver_took_is_over() {
 }
 
 #[tokio::test]
+async fn a_switch_heard_during_a_later_call_is_over_too() {
+    let rig = Rig::new(PLAN).await;
+    rig.started("one").await;
+    let gate = rig.reads_a_plan().await;
+    rig.emit(cli_turn(None)).await;
+    rig.switches("x").await;
+    rig.script.set_model("x");
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m2" }));
+    assert_eq!(rig.configured(1).await.model, "m2");
+    rig.script.set_model("m2");
+    rig.script.release("configure");
+    assert_eq!(pick.await.unwrap().now, ["model"]);
+
+    let effort = rig.change(json!({ "effort": "low" }));
+    let told = rig.configured(2).await;
+    assert_eq!((&*told.model, &*told.effort), ("m2", "low"));
+    gate.add_permits(9);
+    rig.page.ended(1).await;
+    rig.look().await;
+    rig.script.release("configure");
+    assert_eq!(effort.await.unwrap().now, ["effort"]);
+    let found = rig.look().await;
+    rig.finish(2).await;
+    let told = rig.next_message().await;
+    let models = [found.record.model, told, rig.models().await.0];
+    let expected = (["m2"; 3].map(String::from), Vec::new());
+    assert_eq!((models, found.next_turn), expected);
+}
+
+/// The switch waits behind the message whose driver has only just taken it, and which is over by now.
+#[tokio::test]
+async fn a_switch_kept_for_a_later_call_is_over_too() {
+    let rig = Rig::new(PLAN).await;
+    rig.started("one").await;
+    rig.finish(1).await;
+    let gate = rig.gate_artifacts();
+    let sending = rig.on_its_way().await;
+    rig.emit(cli_turn(None)).await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(2).await;
+    rig.has_a_plan().await;
+    rig.emit(cli_turn(None)).await;
+    rig.switches("x").await;
+    rig.script.set_model("x");
+    rig.script.release("startTurn");
+    sending.await.unwrap().unwrap();
+    rig.reads_it().await;
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m2" }));
+    assert_eq!(rig.configured(1).await.model, "m2");
+    rig.script.set_model("m2");
+    rig.script.release("configure");
+    pick.await.unwrap();
+
+    let effort = rig.change(json!({ "effort": "low" }));
+    rig.configured(2).await;
+    gate.add_permits(9);
+    rig.page.ended(3).await;
+    rig.look().await;
+    rig.script.release("configure");
+    effort.await.unwrap();
+    rig.marks(NONE).await;
+    assert_eq!(rig.models().await, pair("m2", "m2"));
+}
+
+/// The message was sent to plan, and the user lets the agent edit at Auto while its plan is read.
+#[tokio::test]
+async fn auto_isnt_asked_for_after_a_switch_that_is_over() {
+    use Permission::Auto;
+    for goes_on in [false, true] {
+        let rig = Rig::new(Shape {
+            access: Access::Plan,
+            ..EDIT
+        })
+        .await;
+        let mut can = fake::capabilities();
+        can.permissions.push(Auto);
+        rig.host
+            .world(|world| world.previews.insert(Agent::Claude, Ok(can)));
+        rig.started("one").await;
+        let gate = rig.reads_a_plan().await;
+        let level = json!({ "access": "edit", "permission": "auto" });
+        rig.configure(level).await.unwrap();
+        rig.emit(cli_turn(None)).await;
+        rig.switches("x").await;
+        rig.script.set_model("x");
+        rig.script.hold("configure");
+        let pick = rig.change(json!({ "model": "m2" }));
+        assert_eq!(rig.configured(2).await.model, "m2");
+        rig.script.set_model("m2");
+        rig.script.release("configure");
+        pick.await.unwrap();
+
+        let effort = rig.change(json!({ "effort": "low" }));
+        rig.configured(3).await;
+        let mut expected = vec![("m", Auto), ("m2", Auto), ("m2", Auto)];
+        if goes_on {
+            rig.switches("y").await;
+            rig.script.set_model("y");
+            expected.push(("y", Auto));
+        }
+        gate.add_permits(9);
+        rig.page.ended(1).await;
+        rig.marks(NONE).await;
+        rig.release_all();
+        effort.await.unwrap();
+        rig.look().await;
+        // Nobody knows whether that was taken with "y", but Auto was.
+        rig.marks(if goes_on { &["effort"] } else { NONE }).await;
+        let told = rig.settings_told();
+        let told: Vec<_> = told.iter().map(|t| (&*t.model, t.permission)).collect();
+        assert_eq!(told, expected);
+    }
+}
+
+/// What happens around a switch of the agent's own. All but `Switch` and `Read` have one order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// The agent begins a turn of its own and goes to "x".
+    Switch,
+    /// The driver is told that the user picked "m2".
+    Pick,
+    /// The driver has it, and hasn't answered yet.
+    Taken,
+    Answer,
+    Second,
+    SecondAnswer,
+    /// The plan has been read, for which every event waits. When it comes first, none ever does.
+    Read,
+    /// The agent goes on to "y".
+    GoesOn,
+    /// The agent's process ends.
+    Exit,
+    /// The user stops everything.
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SecondCall {
+    None,
+    Effort,
+    Permission,
+    /// Of a tool, which tells the driver no settings.
+    Stop,
+    /// To a request of the agent's. It tells none either.
+    Reply,
+}
+
+impl SecondCall {
+    /// The driver's call for it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stopItem",
+            Self::Reply => "reply",
+            _ => "configure",
+        }
+    }
+
+    /// A page's change. Where nobody knows which permission the agent has, only one that names it
+    /// goes out before the next message.
+    fn naming(self, mut patch: Value) -> Value {
+        if self == Self::Permission {
+            patch["permission"] = json!("askAll");
+        }
+        patch
+    }
+}
+
+/// Every place of a switch and of the end of the reading.
+fn orders(second: SecondCall) -> Vec<Vec<Step>> {
+    use Step::{Answer, Pick, Read, Second, SecondAnswer, Switch, Taken};
+    let mut calls = vec![Pick, Taken, Answer];
+    if second != SecondCall::None {
+        calls.extend([Second, SecondAnswer]);
+    }
+    let put = |step: Step, into: &[Step]| -> Vec<Vec<Step>> {
+        let places = (0..=into.len()).map(|at| [&into[..at], &[step], &into[at..]].concat());
+        places.collect()
+    };
+    let switched = put(Switch, &calls);
+    switched.iter().flat_map(|one| put(Read, one)).collect()
+}
+
+/// What can be seen from outside once everything is answered and heard.
+#[derive(Debug, PartialEq)]
+struct Named {
+    driver: String,
+    record: String,
+    /// The page shows that the session's model waits for the next message.
+    waits: bool,
+    /// The model of the turn that the CLI begins next, which is written from `cli_has`.
+    cli_has: String,
+    /// See `applied_model`.
+    applied: String,
+    next_change: String,
+    next_message: String,
+    /// Once that message is with its agent.
+    record_then: String,
+}
+
+const UNSURE: &str = "unsure";
+
+impl Rig {
+    /// The turn that runs ends, and its plan is read until the gate opens.
+    async fn reads_a_plan(&self) -> Arc<Semaphore> {
+        let gate = self.gate_artifacts();
+        self.has_a_plan().await;
+        self.reads_it().await;
+        gate
+    }
+
+    fn gate_artifacts(&self) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        self.host
+            .world(|world| world.artifact_gate = Some(Arc::clone(&gate)));
+        gate
+    }
+
+    async fn has_a_plan(&self) {
+        self.emit(text("p", "The plan.", true)).await;
+        self.emit(turn_done(Outcome::Done)).await;
+    }
+
+    async fn reads_it(&self) {
+        super::until(&self.host.changed, "the answer", || {
+            (!self.host.world.lock().unwrap().answers.is_empty()).then_some(())
+        })
+        .await;
+    }
+
+    /// The model that comes with a new message. The driver takes what it is told ahead of it.
+    async fn next_message(&self) -> String {
+        let names = self.script.names();
+        let next = |name| names.iter().filter(|one| **one == name).count() + 1;
+        let (told, sent) = (next("configure"), next("startTurn"));
+        self.script.set_applied(Applied::Now);
+        self.script.hold("configure");
+        self.send_and_forget("next");
+        tokio::select! {
+            told = self.configured(told) => {
+                self.script.set_model(&told.model);
+                self.script.release("configure");
+            }
+            _ = self.asked(sent) => {}
+        }
+        self.asked(sent).await;
+        self.told_model()
+    }
+
+    /// The model in `applied`. A change of the effort can't show it, since it goes out with the
+    /// driver's model. A pick of the one that both surely have tells the driver nothing.
+    async fn applied_model(&self, second: SecondCall) -> String {
+        self.script.set_applied(Applied::Reopen);
+        self.release_all();
+        for model in ["m", "m2", "x", "y"] {
+            self.script.set_model(model);
+            let told = self.settings_told().len();
+            let pick = second.naming(json!({ "model": model }));
+            self.configure(pick).await.unwrap();
+            if self.settings_told().len() == told {
+                return model.to_string();
+            }
+        }
+        UNSURE.to_string()
+    }
+
+    /// Goes through `order`. Says which model the driver has then, and whether it couldn't say
+    /// what became of the last settings it was told.
+    async fn after(order: &[Step], second: SecondCall) -> (Self, &'static str, bool) {
+        let rig = Self::new(PLAN).await;
+        let turn = rig.started("one").await;
+        if second == SecondCall::Stop {
+            rig.emit(tool("t", "running")).await;
+        }
+        let mut holds = None;
+        if order[0] == Step::Read {
+            rig.finish(1).await;
+        }
+        if second == SecondCall::Reply {
+            rig.emit(approval("r", None)).await;
+        }
+        if order[0] != Step::Read {
+            holds = Some(rig.reads_a_plan().await);
+        }
+        for call in ["configure", "stopItem", "reply"] {
+            rig.script.hold(call);
+        }
+        let mut is_closed = false;
+        let mut driver = "m";
+        let mut answer = None;
+        // As Claude's driver: one that comes behind what a call told it leaves that in doubt.
+        let (mut has_gone, mut in_part) = (false, false);
+        for step in order {
+            match step {
+                Step::Switch => {
+                    (driver, has_gone) = ("x", true);
+                    rig.script.set_model(driver);
+                    rig.emit(cli_turn(None)).await;
+                    rig.switches(driver).await;
+                }
+                Step::GoesOn => {
+                    (driver, has_gone) = ("y", true);
+                    rig.script.set_model(driver);
+                    rig.switches(driver).await;
+                }
+                Step::Exit => {
+                    rig.emit(exited("")).await;
+                    is_closed = true;
+                }
+                Step::Stop => {
+                    rig.handle.stop().await.unwrap();
+                    is_closed = true;
+                }
+                Step::Pick => {
+                    let pick = rig.change(json!({ "model": "m2" }));
+                    answer = Some(tokio::spawn(async move { pick.await.map(drop).unwrap() }));
+                    assert_eq!(rig.configured(1).await.model, "m2");
+                }
+                Step::Taken => {
+                    (driver, has_gone) = ("m2", false);
+                    rig.script.set_model(driver);
+                }
+                Step::Second if second.name() == "configure" => {
+                    let change = match second {
+                        SecondCall::Effort => json!({ "effort": "low" }),
+                        _ => second.naming(json!({})),
+                    };
+                    let change = rig.change(change);
+                    answer = Some(tokio::spawn(async move { change.await.map(drop).unwrap() }));
+                    let told = rig.configured(2).await.model;
+                    let models = ["m", "m2", "x", "y"].into_iter();
+                    driver = models.into_iter().find(|one| *one == told).unwrap();
+                    rig.script.set_model(driver);
+                    has_gone = false;
+                }
+                Step::Second => {
+                    let (handle, turn) = (rig.handle.clone(), turn.clone());
+                    answer = Some(tokio::spawn(async move {
+                        if second == SecondCall::Stop {
+                            return handle.stop_item(format!("{turn}/t")).await.unwrap();
+                        }
+                        let option_id = "yes".into();
+                        let yes = Reply::Approve { option_id };
+                        handle.reply(format!("{turn}/r"), yes).await.unwrap();
+                    }));
+                    rig.script.called(second.name(), 1).await;
+                }
+                Step::Answer | Step::SecondAnswer => {
+                    if *step == Step::SecondAnswer && second.name() != "configure" {
+                        rig.script.release(second.name());
+                    } else {
+                        in_part = has_gone;
+                        rig.script.set_applied(match in_part {
+                            true => Applied::InPart,
+                            false => Applied::Now,
+                        });
+                        rig.script.release("configure");
+                    }
+                    answer.take().unwrap().await.unwrap();
+                }
+                Step::Read => {
+                    if let Some(gate) = holds.take() {
+                        gate.add_permits(9);
+                        rig.page.ended(1).await;
+                    }
+                }
+            }
+            if holds.is_none() && !is_closed {
+                rig.look().await;
+            }
+        }
+        (rig, driver, in_part)
+    }
+}
+
+/// What the session names after `order`, and what it should.
+async fn named_after(order: &[Step], second: SecondCall) -> (Named, Named) {
+    let (rig, driver, in_part) = Rig::after(order, second).await;
+    let now = rig.look().await;
+    rig.finish(2).await;
+    rig.emit(cli_turn(None)).await;
+    let cli_has = rig.models().await.1;
+    rig.finish(3).await;
+    let next_message = rig.next_message().await;
+    let record_then = rig.look().await.record.model;
+
+    // Again, since a message changes what the next change is built on.
+    let (rig, ..) = Rig::after(order, second).await;
+    let applied = rig.applied_model(second).await;
+    rig.script.set_applied(Applied::Now);
+    rig.script.set_model(driver);
+    let effort = second.naming(json!({ "effort": "medium" }));
+    rig.configure(effort).await.unwrap();
+    let next_change = rig.settings_told().pop().unwrap().model;
+    let found = Named {
+        driver: driver.into(),
+        record: now.record.model,
+        waits: now.next_turn.iter().any(|field| field == "model"),
+        cli_has,
+        applied,
+        next_change,
+        next_message,
+        record_then,
+    };
+
+    let at = |step| order.iter().position(|one| *one == step).unwrap();
+    // Nobody can say whether the pick was meant with the switch, so it stays the user's.
+    let waits = (at(Step::Taken)..at(Step::Answer)).contains(&at(Step::Switch));
+    let last = match at(Step::Taken) < at(Step::Switch) {
+        _ if order.contains(&Step::GoesOn) => "y",
+        true => "x",
+        false => "m2",
+    };
+    let sessions = if waits { "m2" } else { last };
+    let expected = Named {
+        driver: last.into(),
+        record: sessions.into(),
+        waits,
+        cli_has: last.into(),
+        applied: if in_part { UNSURE } else { last }.into(),
+        next_change: last.into(),
+        next_message: sessions.into(),
+        record_then: sessions.into(),
+    };
+    (found, expected)
+}
+
+/// The orders of `second` after which something names another model than it should.
+async fn wrong_after(second: SecondCall, counts: impl Fn(&[Step]) -> bool) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for order in orders(second).iter().filter(|order| counts(order)) {
+        let (found, expected) = named_after(order, second).await;
+        if found != expected {
+            wrong.push(format!(
+                "{second:?} {order:?}\n   found {found:?}\nexpected {expected:?}"
+            ));
+        }
+    }
+    wrong
+}
+
+/// Whenever the switch is heard, everything names the model that the driver has in the end. Only
+/// when the agent switches after its driver took the pick and before that one answers does the pick
+/// stay the session's, and waits for the next message.
+#[tokio::test]
+async fn a_switch_and_a_pick_end_as_they_should_in_every_order() {
+    let mut wrong = Vec::new();
+    for second in [
+        SecondCall::None,
+        SecondCall::Effort,
+        SecondCall::Permission,
+        SecondCall::Stop,
+        SecondCall::Reply,
+    ] {
+        wrong.extend(wrong_after(second, |_| true).await);
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Both are heard during the second call. Only the first is from before the pick.
+#[tokio::test]
+async fn a_switch_behind_one_that_is_over_counts() {
+    use Step::{Answer, GoesOn, Pick, Read, Second, SecondAnswer, Switch, Taken};
+    let before = [Switch, Pick, Taken, Answer];
+    for second in [SecondCall::Effort, SecondCall::Stop, SecondCall::Reply] {
+        for then in [[Second, GoesOn], [GoesOn, Second]] {
+            let order = [&before[..], &then, &[Read, SecondAnswer]].concat();
+            let (found, expected) = named_after(&order, second).await;
+            assert_eq!(found, expected, "{second:?} {then:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pick_outlives_a_connection_that_ends_in_a_later_call() {
+    use Step::{Answer, Exit, Pick, Read, Second, Stop, Switch, Taken};
+    for second in [SecondCall::Effort, SecondCall::Stop] {
+        for end in [Exit, Stop] {
+            for is_heard in [true, false] {
+                if !is_heard && end == Stop && second != SecondCall::Stop {
+                    // While a plan is read, only a tool in the background lets a Stop end it.
+                    continue;
+                }
+                let then = if is_heard { [Read, end] } else { [end, Read] };
+                let order = [&[Switch, Pick, Taken, Answer, Second][..], &then].concat();
+                let (rig, ..) = Rig::after(&order, second).await;
+                let case = format!("{second:?} {then:?}");
+                rig.script.called("close", 1).await;
+                rig.page.phase(Phase::Idle).await;
+                assert_eq!(rig.logged().record.model, "m2", "{case}");
+                rig.started("two").await;
+                assert_eq!(rig.told_model(), "m2", "{case}");
+                assert_eq!(rig.models().await, pair("m2", "m2"), "{case}");
+            }
+        }
+    }
+}
+
+/// The driver says no to the pick or hears nothing of it, and nobody here knows yet of the switch
+/// from before. After no answer it can want a new connection for the next message.
+#[tokio::test]
+async fn a_pick_that_fails_ahead_of_a_switch_goes_with_the_next_message() {
+    for (how, then) in [("refused", Applied::Now), ("no answer", Applied::Reopen)] {
+        let rig = Rig::new(PLAN).await;
+        rig.started("one").await;
+        let gate = rig.reads_a_plan().await;
+        rig.emit(cli_turn(None)).await;
+        rig.switches("x").await;
+        rig.script.set_model("x");
+        rig.script.hold("configure");
+        rig.script.fail("configure", how);
+        let pick = rig.change(json!({ "model": "m2" }));
+        assert_eq!(rig.configured(1).await.model, "m2", "{how}");
+        rig.script.release("configure");
+        assert_eq!(pick.await.unwrap().next_turn, ["model"], "{how}");
+        assert_eq!(rig.logged().record.model, "m2", "{how}");
+
+        gate.add_permits(9);
+        rig.page.ended(1).await;
+        let found = rig.look().await;
+        assert_eq!(found.record.model, "m2", "{how}");
+        assert_eq!(found.next_turn, ["model"], "{how}");
+        // The next turn of the agent's own has the model that its driver has.
+        rig.finish(2).await;
+        rig.emit(cli_turn(None)).await;
+        assert_eq!(rig.models().await, pair("m2", "x"), "{how}");
+        rig.finish(3).await;
+
+        rig.script.mend("configure");
+        rig.script.set_applied(then);
+        rig.send_and_forget("two");
+        assert_eq!(rig.configured(2).await.model, "m2", "{how}");
+        rig.script.set_model("m2");
+        rig.script.release("configure");
+        rig.asked(2).await;
+        assert_eq!(rig.told_model(), "m2", "{how}");
+        let names = rig.script.names();
+        let opened = names.iter().filter(|name| **name == "open").count();
+        assert_eq!(opened, if then == Applied::Now { 1 } else { 2 });
+        rig.heard().await;
+        assert_eq!(rig.models().await, pair("m2", "m2"), "{how}");
+    }
+}
+
+/// The same where every event is heard at once, and no other call follows.
+#[tokio::test]
+async fn a_switch_heard_at_once_and_a_pick_end_as_they_should() {
+    let is_heard_at_once = |order: &[Step]| order[0] == Step::Read;
+    let wrong = wrong_after(SecondCall::None, is_heard_at_once).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
 async fn of_two_switches_in_a_row_the_last_one_counts() {
     // While a message is prepared.
     let rig = Rig::working().await;
@@ -936,6 +1492,26 @@ async fn auto_is_asked_for_once_more_after_a_switch_during_that() {
         let may = rig.call(Agent::Codex, "X").await;
         assert_eq!(may.is_err(), never_sure);
     }
+}
+
+/// Nobody knows what became of the pick when that is asked, and the driver has a third model by then.
+#[tokio::test]
+async fn auto_is_asked_for_with_the_drivers_own_model_behind_an_unsure_pick() {
+    let rig = Rig::at_auto(Agent::Claude).await;
+    rig.script.hold("configure");
+    let pick = rig.change(json!({ "model": "m2" }));
+    rig.configured(2).await;
+    rig.switches("x").await;
+    rig.look().await;
+    rig.script.set_model("y");
+    rig.script.release("configure");
+    assert_eq!(pick.await.unwrap().next_turn, ["model"]);
+    let told = rig.configured(3).await;
+    assert_eq!((&*told.model, told.permission), ("y", Permission::Auto));
+    rig.release_all();
+    rig.switches("y").await;
+    rig.marks(&["model"]).await;
+    assert_eq!(rig.models().await.0, "m2");
 }
 
 /// As after a restart: no list names the model that Claude went to, and nothing is remembered. The
@@ -1043,7 +1619,9 @@ impl Rig {
 
 /// What another agent is told of "two" of `after_a_flagged_one`.
 fn told_in_full() -> String {
-    format!("### Turn 2\n{WORDS}\n{FLAGGED}\nUser: a pineapple too\nAgent: (wrote a plan) T")
+    let files = "(This message came with files that you don't have: pineapple.png)";
+    let words = WORDS.replacen('\n', &format!("\n{files}\n"), 1);
+    format!("### Turn 2\n{words}\n{FLAGGED}\nUser: a pineapple too\nAgent: (wrote a plan) T")
 }
 
 /// `with_a_word_everywhere`, as it is told.
@@ -1055,7 +1633,7 @@ impl Rig {
     fn hears(&self, reader: Agent, turn_id: &str) -> String {
         let (turns, asks, _) = fork::turns_until(&self.root.path().join("s1"), turn_id);
         let record = self.logged().record;
-        match crate::live::digest::build(&record, reader, &turns, None, &asks).unwrap() {
+        match digest::build(&record, reads(reader), &turns, None, &asks).unwrap() {
             ContextBlock::Digest { body, .. } => body.split_once("\n\n").unwrap().1.to_string(),
             other => panic!("{other:?}"),
         }

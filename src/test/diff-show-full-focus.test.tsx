@@ -1,3 +1,4 @@
+import { DiffFile } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -19,14 +20,21 @@ import {
   vi,
 } from "vitest";
 import { DiffContent, GitDiffView } from "@/features/diff/DiffSurface";
+import { DiffViewer } from "@/features/diff/DiffViewer";
 import { DiffPaneHold } from "@/features/diff/diff-pane-hold";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { gitFileBase64 } from "@/lib/git/api";
+import {
+  gitBlobSizes,
+  gitDiffFile,
+  gitFileBase64,
+  gitStatus,
+} from "@/lib/git/api";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
-import type { FileDiff } from "@/lib/git/types";
+import type { FileDiff, RepoStatus } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useUiStore } from "@/lib/stores/ui";
 import { stubCanvas } from "./canvas-stub";
 import {
   COLLAPSED,
@@ -45,6 +53,9 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitFileBase64: vi.fn(),
+  gitBlobSizes: vi.fn(),
+  gitDiffFile: vi.fn(),
+  gitStatus: vi.fn(),
 }));
 
 const PATH = "docs/notes/deep/readme.txt";
@@ -523,4 +534,59 @@ describe("the diff pane's language picker at a narrowing", () => {
     narrow();
     expect(document.activeElement).toBe(elsewhere);
   });
+});
+
+describe("a diff that gets no build", () => {
+  const EMPTY = "No changes to show";
+  const FAILED = "This file's diff couldn't be displayed.";
+
+  /** The Changes pane over a file whose diff read answers `text`. */
+  function changes(text: string) {
+    vi.mocked(gitDiffFile).mockResolvedValue(fileDiff(PATH, text));
+    vi.mocked(gitBlobSizes).mockResolvedValue({ oldSize: 7, newSize: 7 });
+    // The whole-file reads answer at once, so the build waits for no retry.
+    vi.mocked(gitFileBase64).mockResolvedValue(null);
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "main", detached: false, oid: null, upstream: null },
+      entries: [{ path: PATH, staged: null, unstaged: "modified" }],
+    } as unknown as RepoStatus);
+    useUiStore.setState({
+      selectedFile: { path: PATH, staged: false, untracked: false },
+    });
+    return wrap(<DiffViewer repoPath="/repo" />);
+  }
+  const panes: [string, (text: string) => ReactNode][] = [
+    [
+      "the diff pane",
+      (text) => wrap(<GitDiffView filePath={PATH} text={text} />),
+    ],
+    ["the Changes pane", changes],
+  ];
+
+  it.each(panes)(
+    "says in %s that a failed build couldn't be shown",
+    async (_, pane) => {
+      const build = vi.spyOn(DiffFile, "createInstance");
+      build.mockImplementation(() => {
+        throw new RangeError("Maximum call stack size exceeded");
+      });
+      try {
+        render(pane(SHORT));
+        expect(await screen.findByText(FAILED)).toBeTruthy();
+        expect(screen.queryByText(EMPTY)).toBeNull();
+        expect(build).toHaveBeenCalled();
+      } finally {
+        build.mockRestore();
+      }
+    },
+  );
+
+  it.each(panes)(
+    "says in %s that a blank diff has no changes",
+    async (_, pane) => {
+      render(pane(""));
+      expect(await screen.findByText(EMPTY)).toBeTruthy();
+      expect(screen.queryByText(FAILED)).toBeNull();
+    },
+  );
 });

@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use super::*;
 use crate::live::actor::{new_id, refusal};
 use crate::live::contract::{Attachment, Item};
+use crate::live::launch::attached;
 
 const ATTACHMENT_LIMIT: u64 = 50 * 1024 * 1024;
 
@@ -54,7 +55,7 @@ fn keep(folder: &Path, name: String, source: Source) -> AppResult<Attachment> {
     if length > ATTACHMENT_LIMIT {
         return Err(too_large());
     }
-    let id = new_id();
+    let id = attached::id_for(new_id(), &name);
     let to = folder.join(&id);
     std::fs::create_dir_all(folder)?;
     let kept = (|| {

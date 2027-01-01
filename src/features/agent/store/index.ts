@@ -7,10 +7,19 @@ import {
   reopenSessions,
   watchSessions,
 } from "@/features/agent/api";
-import { forgetBox, forgetReferences } from "@/features/agent/composer/pending";
+import {
+  boxAt,
+  forgetBox,
+  forgetReferences,
+  patchBox,
+  say,
+} from "@/features/agent/composer/pending";
 import type {
   Item,
+  PageEvent,
+  Prompt,
   SessionSummary,
+  Snapshot,
   SummaryEvent,
   Turn,
 } from "@/features/agent/contract";
@@ -19,6 +28,9 @@ import {
   picksAfter,
   prunePicks,
 } from "@/features/agent/requests/answers";
+import { isRecent } from "@/features/agent/requests/use-card-sight";
+import { typedText } from "@/features/agent/words/goal";
+import { FLAGGED_CAME_BACK } from "@/features/agent/words/timeline";
 import { useUiStore } from "@/lib/stores/ui";
 import { knownAiShown, readAiShown } from "./ai-shown";
 import { createChannels } from "./channels";
@@ -56,6 +68,7 @@ import type {
   AgentState,
   ConfigurePatch,
   Draft,
+  DraftContent,
   DraftKey,
   DraftSeed,
   Unsent,
@@ -177,13 +190,18 @@ const channels = createChannels({
   },
   started: (id) => seen.shown(id),
   event: (id, next, event) => {
+    const before = get().open[id];
     set((s) => {
       const state = s.open[id];
       return state ? { open: { ...s.open, [id]: next(state) } } : s;
     });
     picksAfter(id, event, get().open[id]?.requests ?? []);
+    // Ahead of its summary: what comes back next would be written over the other one's draft.
+    if (before?.heldElsewhere && get().open[id]?.heldElsewhere === false)
+      takeOverDrafts(id);
     if (event.kind === "itemUpserted" && event.item.type === "steer")
       steerMoved(id, event.turnId, event.item);
+    if (event.kind === "turnEnded") turnEnded(id, event, before);
     seen.event(id, event);
   },
   failed: (id, error) =>
@@ -304,6 +322,7 @@ function forget(id: string) {
   }
   forgetSide(id);
   forgetPicks(id);
+  filledAt.delete(id);
   channels.close(id);
   // The stored copies go even when another window wrote them.
   const queued = queuedDraftsOf(id);
@@ -665,70 +684,195 @@ export const isDraftGone = (key: DraftKey) =>
 
 type RowOf = Pick<Unsent, "why" | "written" | "goal" | "lost" | "steer">;
 
-/** Gives back what was taken out of a box. It never goes into the box again by itself:
- *  a press that is on its way there would send it. */
+/** Gives back what was taken out of a box, above it: a press that is on its way there would
+ *  send it. `turnEnded` alone puts one into the box unasked, after the user chose to edit a
+ *  flagged message. */
 export function returnDraft(key: DraftKey, taken: TakenDraft, row: RowOf) {
   if (isDraftGone(key)) return;
   putDraft(key, withUnsent(draftAt(key), taken, { ...row, draftId: taken.id }));
 }
 
-/** The messages that already came back: one that the user removed since stays away. */
-const cameBack = new Set<string>();
+type Steer = Extract<Item, { type: "steer" }>;
 
-/** A message that its agent never read comes back above the box, unless it waits in the queue
- *  or its own send gives it back. Read after all, it leaves again. */
-function steerMoved(
-  id: string,
-  turnId: string,
-  item: Extract<Item, { type: "steer" }>,
-) {
+/** The messages sent into a turn that already came back: one that the user removed since stays
+ *  away. */
+const cameBack = new Set<string>();
+/** When a box was last filled without a press on it, and with what. */
+const filledAt = new Map<DraftKey, { at: number; content: DraftContent }>();
+
+/** Whether a press on the box can still be meant for what was there before it filled by
+ *  itself. Once the user changed what was put there, it is meant for that. */
+export function isJustFilled(key: DraftKey): boolean {
+  const filled = filledAt.get(key);
+  const draft = get().drafts[key];
+  return (
+    filled !== undefined &&
+    draft !== undefined &&
+    isRecent(filled.at) &&
+    // Spaces count here.
+    draft.text === filled.content.text &&
+    isSamePrompt(draft, filled.content)
+  );
+}
+
+/** A message that went out, as the box takes it: without what the engine added to it. */
+export const asTyped = (prompt: Prompt): DraftContent => ({
+  text: typedText(prompt),
+  attachments: prompt.attachments,
+  comments: prompt.comments,
+  context: prompt.context.filter(
+    ({ type }) => type !== "digest" && type !== "goal",
+  ),
+});
+
+const isInBox = (id: string, prompt: Prompt): boolean =>
+  isSamePrompt(draftAt(id), asTyped(prompt));
+
+/** Whether the box shows the session's own draft, with nothing in it or on its way there. */
+function isBoxFree(id: string): boolean {
+  const { recalling, editing, aim, files, references } = boxAt(id);
+  return (
+    !hasContent(draftAt(id)) &&
+    !recalling &&
+    editing === null &&
+    aim === null &&
+    files.length === 0 &&
+    references.length === 0
+  );
+}
+
+/** A message that its agent never read comes back above the box, once; read after all, it leaves
+ *  again. One that the user took back waits for the end of the turn. A window that only watches
+ *  changes no draft here either. */
+function steerMoved(id: string, turnId: string, item: Steer) {
   const { open, drafts } = get();
-  const row = drafts[id]?.unsent?.find(({ steer }) => steer?.id === item.id);
   if (item.state === "read") {
     wasRead(item.id);
     cameBack.delete(item.id);
+  }
+  if (open[id]?.heldElsewhere) return;
+  if (item.state === "read") {
+    const row = drafts[id]?.unsent?.find(({ steer }) => steer?.id === item.id);
     if (row) takeUnsent(id, row.id);
   }
   const turn = open[id]?.turns.find((one) => one.id === turnId);
-  if (item.state !== "returned" || row || !turn || cameBack.has(item.id))
-    return;
-  if (open[id].queue.some((one) => `${turnId}/${one.id}` === item.id)) return;
-  const giveBack = () => returnSteer(id, turn, item);
-  if (!isAnsweredFor(id, item, giveBack)) giveBack();
+  if (item.state === "returned" && !cameBack.has(item.id) && turn)
+    returnSteer(id, turn, item);
 }
 
+/** Whether the queue holds what became of this steer. A message the user rewrote there keeps the
+ *  id. That one still stands for a steer nobody read, but not for the words an agent had read and
+ *  the user took back. */
+export const isInQueue = (
+  queue: Snapshot["queue"],
+  turnId: string,
+  { id, state, prompt }: Steer,
+): boolean =>
+  queue.some(
+    (one) =>
+      `${turnId}/${one.id}` === id &&
+      (state !== "takenBack" ||
+        isSamePrompt(asTyped(one.prompt), asTyped(prompt))),
+  );
+
+/** Puts a steer of `turn` above the box, unless it is there, waits in the queue, or its own
+ *  send gives it back. Put off for that send, it goes there whatever the box holds: the words in
+ *  the box can be that send's own, which leave it once it has worked. */
+function returnSteer(id: string, turn: Turn, item: Steer) {
+  const { open, drafts } = get();
+  if (drafts[id]?.unsent?.some(({ steer }) => steer?.id === item.id)) return;
+  if (isInQueue(open[id].queue, turn.id, item)) return;
+  const giveBack = () => returnMessage(id, turn, item);
+  if (isAnsweredFor(id, item, giveBack)) return;
+  if (item.state === "returned" || !isInBox(id, item.prompt)) giveBack();
+}
+
+/** The one place that fills a box without a press on it: the user chose to edit a flagged
+ *  message. Not before its turn has ended: until then a message that is sent waits in the
+ *  queue, which the failed turn then pauses. The turn's own message goes there, else the
+ *  newest steer; the rest stays above, and so does all when the box is taken. A window that
+ *  only watches leaves the draft, which both share, to the one that drives. */
+function turnEnded(
+  id: string,
+  event: Extract<PageEvent, { kind: "turnEnded" }>,
+  before: Snapshot | undefined,
+) {
+  // Nothing comes back from a turn without one of these, and a session can hold many items.
+  if (event.withheld !== "flagged" && !event.takenBack) return;
+  const isIt = (one: Turn) => one.id === event.turnId;
+  const session = get().open[id];
+  if (!session || session.heldElsewhere) return;
+  const { turns } = session;
+  const turn = turns.find(isIt);
+  const was = before?.turns.find(isIt);
+  if (!turn || !was || was.outcome !== undefined) return;
+  // A turn of Claude's own has the mark and no words: what it answered are steers.
+  const isOwn = event.takenBack === true && hasContent(asTyped(turn.prompt));
+  if (isOwn && !isInBox(id, turn.prompt)) returnMessage(id, turn);
+  const steers = takenBackIn(turns, turn.id);
+  for (const { of, item } of steers) returnSteer(id, of, item);
+  const ids = isOwn ? [turn.id] : steers.map(({ item }) => item.id);
+  const row = get().drafts[id]?.unsent?.findLast(
+    ({ steer }) => steer && ids.includes(steer.id),
+  );
+  if (!row || !isBoxFree(id)) return;
+  editUnsent(id, row.id);
+  patchBox(id, { warned: null });
+  say(id, FLAGGED_CAME_BACK);
+  filledAt.set(id, { at: Date.now(), content: draftAt(id) });
+}
+
+/** The steers taken back that this turn read, whichever turn they stand in. */
+const takenBackIn = (turns: Turn[], turnId: string) =>
+  turns.flatMap((of) =>
+    of.items.flatMap((item) =>
+      item.type === "steer" &&
+      item.state === "takenBack" &&
+      (item.readIn ?? of.id) === turnId
+        ? [{ of, item }]
+        : [],
+    ),
+  );
+
 /** The row above the box of a message that came back, made again when it isn't there: it came
- *  back while its session wasn't open, or the user removed it. Null = the box holds it. */
+ *  back while its session wasn't open, or the user removed it. One that was in the box since has
+ *  lost its id and is known by what it says. Without `item` it is the turn's own message.
+ *  Null = the box holds it. */
 export function rowOfReturned(
   id: string,
   turnId: string,
-  item: Extract<Item, { type: "steer" }>,
+  item?: Steer,
 ): string | null {
-  const find = () =>
-    get().drafts[id]?.unsent?.find(({ steer }) => steer?.id === item.id)?.id;
-  const there = find();
+  const find = (isIt: (row: Unsent) => boolean) =>
+    get().drafts[id]?.unsent?.find(isIt)?.id;
+  const hasId = ({ steer }: Unsent) => steer?.id === (item?.id ?? turnId);
+  const there = find(hasId);
   if (there !== undefined) return there;
   const turn = get().open[id]?.turns.find((one) => one.id === turnId);
-  if (!turn || isSamePrompt(draftAt(id), item.prompt)) return null;
-  returnSteer(id, turn, item);
-  return find() ?? null;
+  if (!turn) return null;
+  const { prompt } = item ?? turn;
+  if (isInBox(id, prompt)) return null;
+  const typed = asTyped(prompt);
+  const same = find((row) => isSamePrompt(row, typed));
+  if (same !== undefined) return same;
+  returnMessage(id, turn, item);
+  return find(hasId) ?? null;
 }
 
-/** Its files are the session's already, whatever draft it is sent from. */
-function returnSteer(
-  id: string,
-  turn: Turn,
-  item: Extract<Item, { type: "steer" }>,
-) {
-  cameBack.add(item.id);
+/** Puts a steer, or without one the turn's own message, above the box. Its files are the
+ *  session's already, whatever draft it is sent from. */
+function returnMessage(id: string, turn: Turn, item?: Steer) {
+  if (item) cameBack.add(item.id);
+  const isUnread = item?.state === "returned";
   const isStopped =
     get().open[id]?.phase === "stopping" || turn.outcome === "stopped";
+  const unread = isStopped ? "stopped" : "unread";
   returnDraft(
     id,
-    { id: draftIdOf(id), ...item.prompt },
+    { id: draftIdOf(id), ...asTyped((item ?? turn).prompt) },
     {
-      why: isStopped ? "stopped" : "unread",
-      steer: { id: item.id, agent: turn.agent },
+      why: isUnread ? unread : "flagged",
+      steer: { id: (item ?? turn).id, agent: turn.agent },
     },
   );
 }

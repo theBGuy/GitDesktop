@@ -250,7 +250,7 @@ fn config_answer(out: GitOutput) -> AppResult<Option<GitOutput>> {
 /// The index's gitlink paths in index order, a conflicted one once. A path that isn't
 /// UTF-8 has no exact spelling here, and a caller would walk its lossy one: the read
 /// fails instead.
-async fn gitlink_paths(repo_path: &str) -> AppResult<Vec<String>> {
+pub(crate) async fn gitlink_paths(repo_path: &str) -> AppResult<Vec<String>> {
     let gitlinks = gitlink_index(repo_path).await?;
     Ok(gitlinks.into_iter().map(|(path, _)| path).collect())
 }

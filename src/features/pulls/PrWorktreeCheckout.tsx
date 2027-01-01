@@ -395,7 +395,7 @@ export function PrWorktreeCheckout({
 
   const checkout = useCheckoutPrWorktree(repoPath);
   const queryClient = useQueryClient();
-  const openWorktree = useOpenWorktree();
+  const openWorktree = useOpenWorktree(repoPath);
 
   /** The selection is read from the store: the view's own `number` lags a
    *  switch through its deferred render, so it can still name the PR the user

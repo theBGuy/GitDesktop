@@ -3,6 +3,8 @@ import { landFocus } from "@/components/confirm-swap-focus";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
 import type { Trigger, Turn } from "@/features/agent/contract";
+import { hasContent } from "@/features/agent/store/drafts";
+import { asTyped } from "@/features/agent/store/index";
 import { AGENT_LABEL, RESEARCH_STYLE_LABEL } from "@/features/agent/words/copy";
 import { TRIGGER_LABEL } from "@/features/agent/words/timeline";
 import { focusIsLost } from "@/lib/focus-lost";
@@ -11,7 +13,7 @@ import { shownItems } from "./closing-line";
 import { countSteps, membersOf, type Row, rowsOf } from "./group";
 import { Bubble } from "./items/Bubble";
 import { EditsGroup, QuietGroup } from "./items/GroupRow";
-import { ItemRow } from "./items/ItemRow";
+import { ItemRow, PutInBox } from "./items/ItemRow";
 import { TurnFooter } from "./TurnFooter";
 import { useRowWindow } from "./use-row-window";
 
@@ -61,6 +63,9 @@ function PromptOf({ turn, namesAgent }: { turn: Turn; namesAgent: boolean }) {
               "Imported"
             )}
           </span>
+          {turn.takenBack && hasContent(asTyped(prompt)) && (
+            <PutInBox turnId={turn.id} prompt={prompt} />
+          )}
         </>
       }
     />

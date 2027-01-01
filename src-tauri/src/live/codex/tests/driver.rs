@@ -253,8 +253,10 @@ fn prompt(settings: TurnSettings) -> TurnInput {
         turn_id: "gd-turn".into(),
         text: "Do it".into(),
         attachments: Vec::new(),
+        held_files: Vec::new(),
         settings,
         instructions: None,
+        when_flagged: Default::default(),
     }
 }
 

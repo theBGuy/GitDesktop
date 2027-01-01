@@ -1417,8 +1417,10 @@ pub(crate) async fn copy_sign_in(home: &Path, agent: &str) -> std::io::Result<bo
     }
 }
 
-/// An older copy in `home` stays as it is unless the new one is whole. What is no regular file,
-/// or a link to one, counts as none: a read of a pipe would wait for its writer.
+/// An older copy in `home` stays as it is unless the new one is whole. A link to a regular file
+/// is followed and that file copied, and one whose target can't be reached is an error. Anything
+/// else that is there but no regular file counts as none: a read of a pipe would wait for its
+/// writer.
 async fn copy_sign_in_from(src: &Path, home: &Path) -> std::io::Result<bool> {
     let Some(name) = src.file_name() else {
         return Ok(false);
@@ -2271,7 +2273,14 @@ pub(crate) fn to_mount_source(path: &str, runtime: &str) -> String {
 /// only this, so no start can skip either.
 pub(crate) struct Workspace {
     path: String,
+    /// The folder on this computer that is mounted at [`ATTACHMENTS`].
+    attachments: Option<String>,
+    /// Whether an agent's own container can't write to the folder.
+    read_only: bool,
 }
+
+/// Where a container finds the files attached in its conversation.
+pub(crate) const ATTACHMENTS: &str = "/attachments";
 
 /// Why a container gets no other folder: what git reads in one is on record only for a
 /// session's own worktree.
@@ -2288,6 +2297,8 @@ pub(crate) fn prepare_workspace(worktree_path: &str) -> AppResult<Workspace> {
         Start::Ready => {
             return Ok(Workspace {
                 path: worktree_path.to_string(),
+                attachments: None,
+                read_only: false,
             })
         }
         Start::Unlinked => "The container didn't start: this session's folder isn't linked to its repository. Reconnect the drive or share the repository is on or, if the repository moved, use Repair links in Worktrees. If neither helps, copy the files you need out of the folder, then discard the session.".to_string(),
@@ -2313,10 +2324,46 @@ impl Workspace {
     pub(crate) fn at(path: &str) -> Self {
         Self {
             path: path.to_string(),
+            attachments: None,
+            read_only: false,
         }
     }
 
-    /// The folder at `/workspace`, then its `.git` file read-only over it. `--mount`
+    /// With `read_only`, an agent's own container gets the folder without the right to write to
+    /// it. That is all that holds a CLI which runs there without limits of its own.
+    pub(crate) fn mounted_read_only(self, read_only: bool) -> Self {
+        Self { read_only, ..self }
+    }
+
+    /// Mounts `folder` read-only at [`ATTACHMENTS`]; `None` = no mount. Docker makes a folder that
+    /// is missing, so pass only one that is there.
+    pub(crate) fn with_attachments(self, folder: Option<&Path>) -> Self {
+        Self {
+            attachments: folder.map(|folder| folder.to_string_lossy().into_owned()),
+            ..self
+        }
+    }
+
+    /// [`Self::mounts`] for an agent's own container. A test shell always gets the folder for
+    /// writing.
+    fn agent_mounts(&self, runtime: &str) -> [String; 4] {
+        let [flag, mut folder, git_flag, git_file] = self.mounts(runtime);
+        if self.read_only {
+            folder.push_str(":ro");
+        }
+        [flag, folder, git_flag, git_file]
+    }
+
+    /// The mount of the attached files, for an agent's own container: a test shell never gets it.
+    fn attached_mount(&self, runtime: &str) -> Vec<String> {
+        let mount = self.attachments.iter().flat_map(|folder| {
+            let source = to_mount_source(folder, runtime);
+            ["-v".to_string(), format!("{source}:{ATTACHMENTS}:ro")]
+        });
+        mount.collect()
+    }
+
+    /// The folder at `/workspace` for writing, then its `.git` file read-only over it. `--mount`
     /// fails the start when that file is gone, where `-v` would make a folder of it; but
     /// `--mount` needs quotes around a comma, which the external terminal's script can't
     /// carry, so such a path takes `-v`.
@@ -2830,7 +2877,8 @@ pub(crate) fn build_run_args_full(
         "-w".into(),
         "/workspace".into(),
     ]);
-    args.extend(workspace.mounts(runtime));
+    args.extend(workspace.agent_mounts(runtime));
+    args.extend(workspace.attached_mount(runtime));
     args.extend(["-v".into(), home_mount]);
     // Mount the user's GLOBAL skills read-only (the worktree carries only project
     // skills). Target is per-agent; for Claude it nests under the `~/.claude` home
@@ -3778,6 +3826,98 @@ mod tests {
         }
     }
 
+    /// A container's whole argv over `workspace`.
+    fn run_over(runtime: &str, workspace: Workspace) -> Vec<String> {
+        let home = Path::new("/data/agent-home/s1/claude");
+        let inner = ["-p".to_string()];
+        build_run_args(
+            runtime,
+            "claude",
+            &workspace,
+            home,
+            "n",
+            IMAGE,
+            None,
+            None,
+            &[],
+            &inner,
+        )
+    }
+
+    /// The whole argv with `folder` attached, `mount` right after the workspace's own mounts.
+    fn assert_attached(runtime: &str, folder: &str, mount: &str) {
+        let mut want: Vec<&str> = vec!["run", "--rm", "-i", "--name", "n"];
+        if cfg!(target_os = "linux") && runtime == "podman" {
+            want.push("--userns=keep-id");
+        }
+        want.extend([
+            "--user",
+            "node",
+            "-w",
+            "/workspace",
+            "-v",
+            "/repos/wt:/workspace",
+            "--mount",
+            "type=bind,source=/repos/wt/.git,target=/workspace/.git,readonly",
+            "-v",
+            mount,
+            "-v",
+            "/data/agent-home/s1/claude:/home/node/.claude",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--memory",
+            "4g",
+            "--pids-limit",
+            "1024",
+            IMAGE,
+            "claude",
+            "-p",
+        ]);
+        let workspace = Workspace::at("/repos/wt").with_attachments(Some(Path::new(folder)));
+        assert_eq!(run_over(runtime, workspace), want, "{runtime}");
+    }
+
+    #[test]
+    fn a_container_reads_its_attached_files_and_cant_change_them() {
+        for runtime in ["docker", "podman"] {
+            let folder = "/u/Doe, Jo/agent-attached/s1";
+            assert_attached(runtime, folder, &format!("{folder}:/attachments:ro"));
+            let plain = || Workspace::at("/repos/wt");
+            let none = run_over(runtime, plain().with_attachments(None));
+            assert_eq!(none, run_over(runtime, plain()), "{runtime}");
+            let attached = plain().with_attachments(Some(Path::new(folder)));
+            let shell = shell_run_args(runtime, &attached, "n".into(), Vec::new(), IMAGE.into());
+            assert!(!shell.iter().any(|arg| arg.contains(ATTACHMENTS)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn attached_files_on_a_windows_drive_are_mounted_as_each_engine_spells_it() {
+        for (runtime, mount) in [
+            ("docker", "//c/Users/Doe, Jo/s1:/attachments:ro"),
+            ("podman", "/mnt/c/Users/Doe, Jo/s1:/attachments:ro"),
+        ] {
+            assert_attached(runtime, r"C:\Users\Doe, Jo\s1", mount);
+        }
+    }
+
+    #[test]
+    fn a_test_shell_can_always_write_to_the_folder() {
+        for path in ["/repos/wt", "/u/Doe, Jo/wt"] {
+            for runtime in ["docker", "podman"] {
+                let shell = |workspace: Workspace| {
+                    shell_run_args(runtime, &workspace, "n".into(), Vec::new(), IMAGE.into())
+                };
+                let held = shell(Workspace::at(path).mounted_read_only(true));
+                assert!(held.contains(&format!("{path}:/workspace")), "{held:?}");
+                assert_eq!(held, shell(Workspace::at(path)));
+            }
+        }
+    }
+
     #[test]
     fn a_test_shell_mounts_the_git_file_read_only() {
         let wt = if cfg!(windows) { "C:\\d\\wt" } else { "/d/wt" };
@@ -4490,7 +4630,7 @@ mod tests {
             let elsewhere = {
                 std::fs::remove_file(seat.host()).unwrap();
                 std::os::unix::fs::symlink(&missing, seat.host()).unwrap();
-                seat.host()
+                Some(seat.host())
             };
             #[cfg(windows)]
             let elsewhere = {
@@ -4499,12 +4639,15 @@ mod tests {
                     let look = root.symlink_metadata().map_err(|e| e.kind());
                     matches!(look, Err(std::io::ErrorKind::NotFound))
                 };
-                let free = roots.rev().find(away).expect("a drive letter not in use");
-                free.join("host").join(&seat.name)
+                let free = roots.rev().find(away);
+                if free.is_none() {
+                    eprintln!("skipped a drive that is away: every letter is in use");
+                }
+                free.map(|root| root.join("host").join(&seat.name))
             };
             let in_link = linked.join(&seat.name);
             let deeper = linked.join("deeper").join(&seat.name);
-            for host in [in_link, deeper, elsewhere] {
+            for host in [in_link, deeper].into_iter().chain(elsewhere) {
                 let who = format!("{} at {}", seat.who(), host.display());
                 let copied = copy_sign_in_from(&host, &seat.home()).await;
                 assert!(copied.is_err(), "{who}: {copied:?}");

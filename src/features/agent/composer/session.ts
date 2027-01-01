@@ -8,6 +8,7 @@ const FIELDS = [
   "record",
   "capabilities",
   "requests",
+  "takingBack",
   "queue",
   "paused",
   "phase",

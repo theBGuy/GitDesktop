@@ -1,0 +1,34 @@
+/* A code block with its copy button (markdown-code-copy.ts). Unlayered, like
+   markdown-highlight.css, so these outrank the body's `[&_pre]:` utilities. The
+   `pre` is only the frame and the `code` scrolls inside it, so the button beside
+   it neither covers the code nor scrolls away with it. A tag that the body left
+   open can stand between the two: such a block stays an ordinary `pre`, unless
+   that tag is a `code` too, which then scrolls in this one's place. */
+.markdown-body pre[data-code-block]:has(> code) {
+  display: flex;
+  overflow-x: visible;
+  padding: 0;
+  /* In a right-to-left text as well, the button is at the code's right. */
+  direction: ltr;
+  /* The code's own least width and the button: beside a float the frame would
+     shrink away from under them, and the code be read on the float's color. */
+  min-width: calc(6rem + 2px);
+}
+/* A body's own HTML can draw past its box, over the text above it. The body's
+   clip keeps this order inside the body. */
+.markdown-body pre[data-code-block]:has(> button) {
+  position: relative;
+  z-index: 1;
+}
+/* However deep a block is nested, the start of its code is in view wherever the
+   button after it is. */
+.markdown-body pre[data-code-block] > code {
+  flex: 1;
+  min-width: 4rem;
+  overflow-x: auto;
+  padding: 0.75rem;
+}
+/* With these margins a one-line block is no taller than its line made it. */
+.markdown-body pre[data-code-block] > button {
+  margin: 0.5rem 0.5rem 0.5rem 0;
+}
