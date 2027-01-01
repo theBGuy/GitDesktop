@@ -1912,6 +1912,82 @@ async fn a_file_that_was_gone_once_stays_behind_although_it_is_back() {
     }
 }
 
+/// The CLI begins a turn of its own before anything comes of the message, so the message runs as
+/// another turn than the one that looked for the files.
+#[tokio::test]
+async fn the_word_that_a_file_was_gone_moves_with_a_message_behind_the_clis_turn() {
+    let starts =
+        |event: &SessionEvent| matches!(event, SessionEvent::TurnStarted { .. }).then_some(());
+    // The id of each such line, beside the turn that shows it.
+    let gone_in = |turns: Vec<Turn>| {
+        let shown = turns.into_iter().filter(|turn| !turn.hidden);
+        let gone = shown.flat_map(|turn| {
+            let of_turn = turn.id;
+            turn.items.into_iter().filter_map(move |item| match item {
+                Item::Note { id, code, .. } if code == "fileGone" => Some((of_turn.clone(), id)),
+                _ => None,
+            })
+        });
+        gone.collect::<Vec<_>>()
+    };
+    // The CLI's turn starts during the call, or right after it.
+    for during in [true, false] {
+        for (others, waits) in [(&["f1"][..], &[][..]), (&["f1", "f2"], &["f2"])] {
+            let case = format!("{others:?}, during the call: {during}");
+            let rig = Rig::new(EDIT).await;
+            rig.never_arrives("unread", "one", others).await;
+            let bytes = std::fs::read(rig.stored("f1")).unwrap();
+            std::fs::remove_file(rig.stored("f1")).unwrap();
+            let files = if during {
+                rig.script.hold("startTurn");
+                rig.send_with_and_forget("two", &[]);
+                given(&rig.script, 2).await.1
+            } else {
+                rig.arrives_with("two", &[]).await.1
+            };
+            assert_eq!(files, rig.all_stored(waits), "{case}");
+            let first = rig.asked(2).await;
+            rig.emit(cli_turn(Some("woke"))).await;
+            rig.emit(said("cli")).await;
+            rig.look().await;
+            if during {
+                rig.script.release("startTurn");
+            }
+            // The second message starts twice before that, once more with what its agent missed.
+            rig.page.see("its new turn", 5, starts).await;
+            let shown = rig.look().await.turns;
+            let second = shown.last().unwrap().id.clone();
+            assert_ne!(second, first, "{case}");
+            let line = [(second.clone(), format!("{second}/note-fileGone-f1"))];
+            assert_eq!(gone_in(shown), line, "{case}");
+            assert_eq!(gone_in(rig.logged().turns), line, "{case}");
+            let mut said = vec![notes(&[FILES_WAIT]), vec![], notes(&[F1_GONE])];
+            assert_eq!(rig.file_notes(), said, "{case}");
+
+            rig.emit(turn_done(Outcome::Done)).await;
+            // The one that never ran has an end too.
+            rig.page.ended(3).await;
+            rig.ends_by(ended_unread()).await;
+            assert_eq!(rig.starts(), 2, "{case}: sent once");
+            if !waits.is_empty() {
+                said[2].extend(notes(&[FILES_WAIT]));
+            }
+            assert_eq!(rig.file_notes(), said, "{case}");
+
+            std::fs::write(rig.stored("f1"), bytes).unwrap();
+            if during {
+                rig.script.release("startTurn");
+            }
+            let (text, files) = rig.arrives_with("three", &[]).await;
+            assert_eq!(files, rig.all_stored(waits), "{case}");
+            assert!(!text.contains("f1"), "{case}: {text}");
+            said.push(vec![]);
+            assert_eq!(rig.file_notes(), said, "{case}");
+            assert_eq!(rig.shown_notes().await, said, "{case}");
+        }
+    }
+}
+
 /// Nobody saw this end, so its next owner decides about the line, and writes none.
 #[tokio::test]
 async fn a_turn_the_app_was_killed_in_promises_no_file_when_all_are_gone() {
@@ -2374,22 +2450,27 @@ async fn a_file_that_is_gone_stays_behind_and_its_turn_says_so_once() {
 
 #[tokio::test]
 async fn a_file_that_cant_be_read_stays_behind_and_isnt_called_gone() {
-    let rig = Rig::new(EDIT).await;
-    rig.never_arrives("unread", "one", &["f1", "f2"]).await;
-    let path = rig.stored("f1");
-    std::fs::remove_file(&path).unwrap();
-    // What no one can open as a file, whatever their rights are.
-    #[cfg(windows)]
-    std::fs::create_dir(&path).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&path, &path).unwrap();
-    let (_, files) = rig.arrives_with("two", &[]).await;
-    assert_eq!(files, rig.all_stored(&["f2"]));
-    let said = notes(&[(
-        "fileGone",
-        "f1.png couldn't be read, so it didn't go along.",
-    )]);
-    assert_eq!(rig.notes(), [notes(&[FILES_WAIT]), said]);
+    // What no one can read as a file, whatever their rights are.
+    let in_its_place: &[fn(&Path)] = &[
+        // Unix opens it without an error.
+        |path| std::fs::create_dir(path).unwrap(),
+        #[cfg(unix)]
+        |path| std::os::unix::fs::symlink(path, path).unwrap(),
+    ];
+    for (at, puts) in in_its_place.iter().enumerate() {
+        let rig = Rig::new(EDIT).await;
+        rig.never_arrives("unread", "one", &["f1", "f2"]).await;
+        let path = rig.stored("f1");
+        std::fs::remove_file(&path).unwrap();
+        puts(&path);
+        let (_, files) = rig.arrives_with("two", &[]).await;
+        assert_eq!(files, rig.all_stored(&["f2"]), "{at}");
+        let said = notes(&[(
+            "fileGone",
+            "f1.png couldn't be read, so it didn't go along.",
+        )]);
+        assert_eq!(rig.notes(), [notes(&[FILES_WAIT]), said], "{at}");
+    }
 }
 
 /// An app that is gone in between leaves a turn without an end, and its files still have their

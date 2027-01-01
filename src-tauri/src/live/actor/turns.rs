@@ -860,8 +860,9 @@ impl<H: Host> Actor<H> {
         })
     }
 
-    /// Those of `files_due` that can be opened, with their paths, in its order. The turn says of
-    /// each other one that it stayed behind, and names it by its id: `files_due` goes by that.
+    /// Those of `files_due` that open as plain files, with their paths, in its order. The turn
+    /// says of each other one that it stayed behind, and names it by its id: `files_due` goes by
+    /// that.
     fn files_along(&mut self, turn_id: &str) -> AppResult<(Vec<Attachment>, Vec<PathBuf>)> {
         let due = Prompt {
             attachments: files_due(&self.session.turns, turn_id),
@@ -870,18 +871,18 @@ impl<H: Host> Actor<H> {
         let paths = self.files(&due);
         let (mut files, mut there) = (Vec::new(), Vec::new());
         for (file, path) in due.attachments.into_iter().zip(paths) {
-            let why = match std::fs::File::open(&path) {
-                Ok(_) => {
+            let why = match opens_as_a_file(&path) {
+                Ok(true) => {
                     files.push(file);
                     there.push(path);
                     continue;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => "is no longer there",
-                Err(_) => "couldn't be read",
+                Ok(false) | Err(_) => "couldn't be read",
             };
             let name = names::plain_unquoted(&file.name);
             let item = Item::Note {
-                id: format!("{turn_id}{}", gone_mark(&file.id)),
+                id: gone_id(turn_id, &file.id),
                 code: FILE_GONE.into(),
                 text: format!("{name} {why}, so it didn't go along."),
             };
@@ -1086,6 +1087,8 @@ impl<H: Host> Actor<H> {
         let turn = Turn {
             index: self.session.turns.last().map_or(0, |turn| turn.index + 1),
             started_at: Some(self.host.now_ms()),
+            // Nobody sees what a hidden turn says, and `is_gone` doesn't count it.
+            items: gone_notes(&sent, &new),
             access: sent.access,
             permission: sent.permission,
             research_style: sent.research_style,
@@ -1489,6 +1492,34 @@ fn has_note(turn: &Turn, wanted: &str) -> bool {
 /// How the id of the note ends which says that the file `file_id` didn't go along.
 fn gone_mark(file_id: &str) -> String {
     format!("/note-{FILE_GONE}-{file_id}")
+}
+
+fn gone_id(turn_id: &str, file_id: &str) -> String {
+    format!("{turn_id}{}", gone_mark(file_id))
+}
+
+/// What `from` says of files that didn't go along, as the turn `to` says it.
+fn gone_notes(from: &Turn, to: &str) -> Vec<Item> {
+    let of_from = gone_id(&from.id, "");
+    let notes = from.items.iter().filter_map(|item| match item {
+        Item::Note { id, code, text } => Some(Item::Note {
+            id: gone_id(to, id.strip_prefix(&of_from)?),
+            code: code.clone(),
+            text: text.clone(),
+        }),
+        _ => None,
+    });
+    notes.collect()
+}
+
+/// A folder opens without an error on Unix. The kind is asked first, since opening a pipe waits for
+/// its other end.
+fn opens_as_a_file(path: &Path) -> std::io::Result<bool> {
+    let is_file = std::fs::metadata(path)?.is_file();
+    if is_file {
+        std::fs::File::open(path)?;
+    }
+    Ok(is_file)
 }
 
 /// Whether a turn that is still in the conversation says so. One that the user went back past, or
