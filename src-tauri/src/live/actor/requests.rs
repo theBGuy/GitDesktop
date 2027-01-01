@@ -1,6 +1,7 @@
 //! Requests as the page and the driver know them, and what became of them in words.
 
 use super::*;
+use crate::live::contract::{picked, EDIT_MESSAGE};
 
 pub(super) fn closed(request_id: &str, by: ClosedBy, reply: Option<Reply>) -> SessionEvent {
     SessionEvent::RequestClosed {
@@ -61,6 +62,30 @@ pub(super) fn declines(request: &Request, reply: &Reply) -> bool {
         Reply::Approve { option_id } => effect(request, option_id) == Some(ApprovalEffect::Decline),
         _ => false,
     }
+}
+
+/// What the question gives back that asks about a flagged message. `None` = another request.
+pub(super) fn flagged_in(request: &Request) -> Option<&Flagged> {
+    match request {
+        Request::Question(question) => question.flagged.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether the user takes that back. An option of any other question can read the same, and an
+/// answer that the driver refuses must not count.
+pub(super) fn takes_back(request: &Request, reply: &Reply) -> bool {
+    let (Request::Question(question), Reply::Answer { answers }) = (request, reply) else {
+        return false;
+    };
+    let is_meant = |id: &str| answers.iter().all(|answer| answer.question_id == id);
+    let mut asked = question
+        .questions
+        .iter()
+        .filter(|asked| is_meant(&asked.id));
+    question.flagged.is_some()
+        && picked(answers) == Some(EDIT_MESSAGE)
+        && asked.any(|asked| asked.options.iter().any(|one| one.label == EDIT_MESSAGE))
 }
 
 /// The question on one line, then what the user chose: it has to make sense far from the

@@ -82,8 +82,9 @@ words and choices. Your schedules are listed under the box, where you can **Run 
 - A schedule takes words only, works with one agent, starts from a branch rather than a
   pull request, and never edits your current checkout. A goal can't be scheduled.
 - Nobody may be there to answer. When the agent asks, its session waits under **Needs
-  you**, and that schedule starts nothing new until you answer. **Never asks** has to be
-  picked again for each schedule.
+  you**, and that schedule starts nothing new until you answer. A question about a flagged
+  message runs out after a few minutes, and that run then counts as failed. **Never asks**
+  has to be picked again for each schedule.
 - At most three scheduled sessions work at the same time. A schedule stops starting new
   ones while five of its sessions wait for you to read them or to keep or discard their
   worktree. **Run now** starts one all the same, unless the schedule's last session still
@@ -247,8 +248,8 @@ else. Click it to open the session.
   several cards are open, they answer the one that has the focus.
 - **Say why.** Type into the message box to decline with a reason. Copilot and
   Antigravity end their turn when you say no, so send the reason as your next message.
-- **A question** takes one of its answers or your own words. Copilot asks in its reply
-  instead of on a card.
+- **A question** takes one of its answers, and most take your own words too. Copilot asks
+  in its reply instead of on a card.
 
 ## While it works
 
@@ -372,9 +373,20 @@ it has worked here before. Requests that are still open stay with the agent that
 
 When Claude's safety check flags a message, Claude can switch to another model. The
 session then goes on with that one, and the agent's button shows which model Claude is
-on. To go back, pick your model again. If the safety check leaves the message
-unanswered, GitDesktop doesn't repeat its words to Claude, so say again what matters in
-your next message. An agent you change to gets it in its summary like any other message.
+on. To go back, pick your model again.
+
+Claude can also ask you first, on a card. **Switch to …** lets the other model answer.
+**Edit the message**, offered when the message was yours, ends the turn and gives you back
+your words with their files and comments, so you can change them. A message you send
+meanwhile waits in the queue. **When Claude flags a message** under **Settings → AI**
+decides for GitDesktop alone whether Claude asks or switches. It starts as **Same as in
+Claude Code**, and a change counts from Claude's next turn. Neither the card nor this
+choice works in a container or with an older Claude Code.
+
+A message stays unanswered if you skip the question, if nobody answers it within a few
+minutes, or if Claude can't switch to another model. GitDesktop doesn't repeat its words
+to Claude, so say again what matters in your next one. An agent you change to gets it in
+its summary like any other message, unless you took it back to edit it.
 
 If the new agent doesn't offer the session's permission, the session goes on at a
 stricter one. Where only looser ones are left, nothing changes until you pick one. MCP

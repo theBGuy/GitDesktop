@@ -32,10 +32,11 @@ use super::contract::{
     QuestionSupport, Reply, Request,
 };
 use super::driver::{
-    Applied, DriverEvent, DriverSink, Launch, OpenRequest, TurnInput, TurnSettings,
+    Applied, DriverEvent, DriverSink, Launch, OpenRequest, TurnInput, TurnSettings, WhenFlagged,
 };
 use super::one_shot::{cant_take_over, NotReady};
 use super::places::{hooks_seen_from, Hooks};
+use super::process::Line;
 use super::redact::Secrets;
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
 
@@ -92,6 +93,9 @@ struct Live {
     last_instructions: Option<String>,
     /// The last message that carried instructions, and which.
     carrier: Option<(String, String)>,
+    /// What this process surely does with a flagged message. `None` when a request about it went
+    /// unanswered: it may have landed.
+    when_flagged: Option<WhenFlagged>,
 }
 
 /// Why a change of settings stopped on its way.
@@ -346,7 +350,10 @@ async fn begin(
 ) -> AppResult<Begun> {
     let args = protocol::launch_args(settings, start, appended, ask)?;
     let wire = Wire::start(launch, args, Mapper::new(setup), sink).await?;
-    let request = json!({ "subtype": "initialize" });
+    let request = json!({
+        "subtype": "initialize",
+        "supportedDialogKinds": [protocol::FLAGGED_DIALOG],
+    });
     let reply = match wire.control(request, INITIALIZE_LIMIT).await {
         Ok(reply) => reply,
         Err(why) => {
@@ -576,6 +583,7 @@ impl Claude {
             pending_instructions,
             last_instructions,
             carrier: None,
+            when_flagged: Some(WhenFlagged::AsInClaude),
         };
         let live = Some(Box::new(live));
         Ok((Self { live }, capabilities))
@@ -629,16 +637,28 @@ impl Claude {
         let Some(id) = request.id() else {
             return Ok(());
         };
-        let wire = &self.live()?.wire;
-        let answer = wire.mapper().reply(id, reply)?;
+        let Live { wire, sink, .. } = self.live()?;
+        let (answer, events) = {
+            let mut mapper = wire.mapper();
+            (mapper.reply(id, reply)?, mapper.take_replied())
+        };
+        // Ahead of the write: that can end the turn, and no text of a turn that is over counts.
+        for event in events {
+            sink.send(event).await;
+        }
         match answer {
             Some(answer) => wire.write(&answer).await,
             None => Ok(()),
         }
     }
 
-    pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
-        self.live()?.configure(next, CONTROL_LIMIT).await
+    pub async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+    ) -> AppResult<Applied> {
+        let live = self.live()?;
+        live.configure(next, may_set_model, CONTROL_LIMIT).await
     }
 
     /// An empty `doubt` names no other permission that the process may be at.
@@ -695,6 +715,7 @@ impl Claude {
         live.started = Started::with(&live.settings);
         live.asks = Some(protocol::is_guarded(&live.settings));
         live.doubt = None;
+        live.when_flagged = Some(WhenFlagged::AsInClaude);
         live.may_have_left_auto = false;
         live.doubts_model = false;
         old.close().await;
@@ -721,6 +742,7 @@ impl Live {
             attachments: attached,
             settings,
             instructions,
+            when_flagged,
             ..
         } = input;
         // Before anything is sent: a refused turn changes nothing.
@@ -747,6 +769,7 @@ impl Live {
             tries += 1;
             self.apply(again(), &settings, CONTROL_LIMIT).await?;
         }
+        self.tell_when_flagged(when_flagged).await;
 
         self.recall_instructions();
         let given = instructions
@@ -788,6 +811,21 @@ impl Live {
         Ok(())
     }
 
+    /// The message matters more than this choice, so a refusal or a missing answer never fails it.
+    /// The next message tells what didn't get through.
+    async fn tell_when_flagged(&mut self, choice: WhenFlagged) {
+        if self.when_flagged == Some(choice) {
+            return;
+        }
+        let had = self.when_flagged.take();
+        let request = protocol::when_flagged(choice);
+        self.when_flagged = match self.wire.control(request, CONTROL_LIMIT).await {
+            Ok(_) => Some(choice),
+            Err(Unanswered::Refused(_)) => had,
+            Err(Unanswered::Lost | Unanswered::TimedOut) => None,
+        };
+    }
+
     /// Takes back the instructions of a message that was cancelled before Claude read it.
     fn recall_instructions(&mut self) {
         let mapper = self.wire.mapper();
@@ -821,15 +859,18 @@ impl Live {
     async fn steer(&mut self, item_id: &str, text: &str, attached: &[PathBuf]) -> AppResult<()> {
         let mut content = Vec::new();
         let (uuid, by_path) = self.compose(&mut content, text, attached).await?;
-        {
+        let line = Line::new(&protocol::user_message(&uuid, content).to_string())?;
+        let queued = {
+            // One lock for both: this would end a question that is read between them.
             let mut mapper = self.wire.mapper();
             mapper.add_steer(&uuid, item_id)?;
             mapper.allow_read(&uuid, by_path);
-        }
-        let sent = self
-            .wire
-            .write(&protocol::user_message(&uuid, content))
-            .await;
+            self.wire.queue(line)
+        };
+        let sent = match queued {
+            Ok(queued) => queued.written().await,
+            Err(e) => Err(e),
+        };
         if sent.is_err() {
             self.wire.mapper().drop_steer(&uuid);
         }
@@ -874,9 +915,20 @@ impl Live {
         Ok(steps)
     }
 
-    /// `limit` = how long the CLI may take over each answer.
-    async fn configure(&mut self, next: &TurnSettings, limit: Duration) -> AppResult<Applied> {
+    /// `limit` = how long the CLI may take over each answer. Without `may_set_model` the one in
+    /// `next` can be from before a switch that nobody has heard of yet, so Claude's own stays.
+    async fn configure(
+        &mut self,
+        next: &TurnSettings,
+        may_set_model: bool,
+        limit: Duration,
+    ) -> AppResult<Applied> {
         self.follow_switch();
+        let mut next = next.clone();
+        if !may_set_model {
+            next.model.clone_from(&self.settings.model);
+        }
+        let next = &next;
         if lacks_auto(&self.models, next) {
             return Err(not_held(next.permission));
         }

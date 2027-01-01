@@ -1303,3 +1303,57 @@ async fn a_stop_after_a_restart_isnt_a_second_end() {
     rig.stop_goal().await;
     assert_eq!(rig.how(), stopped(GoalWhy::Restart));
 }
+
+impl Rig {
+    fn choose(&self, choice: WhenFlagged) {
+        self.host.world(|world| world.when_flagged = choice);
+    }
+
+    /// The choice that came with message `times`, and how often the settings were read for it by
+    /// then.
+    async fn chosen(&self, times: usize) -> (WhenFlagged, usize) {
+        let chosen = match self.script.called("startTurn", times).await {
+            Call::StartTurn { when_flagged, .. } => when_flagged,
+            other => panic!("{other:?}"),
+        };
+        (chosen, self.host.world(|world| world.choice_read))
+    }
+}
+
+/// What starts by itself goes by it as a message of the user's does, and each turn by the
+/// newest one.
+#[tokio::test]
+async fn a_goals_turns_and_a_side_chat_go_by_the_choice_about_flagged_messages() {
+    let rig = Rig::new(EDIT).await;
+    rig.each_turn_commits();
+    rig.choose(WhenFlagged::Ask);
+    rig.goal_is(GOAL, "active").await.unwrap();
+    assert_eq!(rig.chosen(1).await, (WhenFlagged::Ask, 1));
+    rig.has_a_memory().await;
+    rig.choose(WhenFlagged::Switch);
+    rig.answers(NOT_MET).await;
+    assert_eq!(rig.chosen(2).await, (WhenFlagged::Switch, 2));
+    rig.answers("GOAL MET").await;
+    rig.goal_ends().await;
+
+    let forked = rig.handle.side(None).await.unwrap();
+    let chat = super::moves::side_by_side(rig, &forked).await;
+    chat.choose(WhenFlagged::Ask);
+    chat.started("why?").await;
+    assert_eq!(chat.chosen(1).await, (WhenFlagged::Ask, 1));
+}
+
+#[tokio::test]
+async fn another_agent_isnt_told_the_choice_and_nobody_reads_it() {
+    let rig = Rig::after_a_turn().await;
+    rig.choose(WhenFlagged::Switch);
+    let codex = Script::register("codex-choice");
+    rig.switch_to("codex-choice").await;
+    assert_eq!(rig.send("two").await, Sent::Started);
+    let Call::StartTurn { when_flagged, .. } = codex.called("startTurn", 1).await else {
+        unreachable!()
+    };
+    assert_eq!(when_flagged, WhenFlagged::AsInClaude);
+    let read = rig.host.world(|world| world.choice_read);
+    assert_eq!(read, 1, "for Claude's own turn");
+}

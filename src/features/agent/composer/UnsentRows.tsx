@@ -12,7 +12,10 @@ import { useDraft } from "@/features/agent/store";
 import { useDraftStored } from "@/features/agent/store/drafts";
 import { takeUnsent } from "@/features/agent/store/index";
 import { AGENT_LABEL } from "@/features/agent/words/copy";
-import { attachAgain } from "@/features/agent/words/timeline";
+import {
+  attachAgain,
+  FLAGGED_CAME_BACK,
+} from "@/features/agent/words/timeline";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { extrasOf, lineOf, RowButton, RowIcon, Rows } from "./Rows";
 
@@ -26,6 +29,7 @@ const WHY: Record<UnsentWhy, ((agent: string) => string) | null> = {
   otherWindow: () => "You wrote this in another window.",
   unread: (agent) => `${agent} didn't read this, so it came back to you.`,
   stopped: (agent) => `${agent} was stopped, so this wasn't sent.`,
+  flagged: () => FLAGGED_CAME_BACK,
 };
 const nameOf = (agent: Agent = "unknown") =>
   agent === "unknown" ? "The agent" : AGENT_LABEL[agent];
@@ -45,8 +49,9 @@ const noteOf = ({ why, lost, steer }: Unsent, isStored: boolean): string =>
     .filter(Boolean)
     .join(" ");
 
-/** The texts the app gives back, the newest beside the box. None of them goes into the box
- *  or out by itself. */
+/** The texts the app gives back, the newest beside the box. None of them goes out by
+ *  itself. None goes into the box by itself either, except a flagged message that the user
+ *  chose to edit. */
 export function UnsentRows({
   draftKey,
   inputRef,

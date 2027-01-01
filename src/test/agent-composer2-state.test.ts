@@ -6,7 +6,7 @@ import {
   type ComposerView,
   composerState,
 } from "@/features/agent/composer/state";
-import type { PageEvent, Snapshot } from "@/features/agent/contract";
+import type { PageEvent, Question, Snapshot } from "@/features/agent/contract";
 import { applyEvent } from "@/features/agent/reducer";
 import {
   able,
@@ -314,6 +314,66 @@ describe("the composer's state", () => {
       expect(own(open, { aim: { request: later.id } })).toMatch(
         /to answer Claude…$/,
       );
+    });
+  });
+
+  describe("while the user is asked about a flagged message", () => {
+    const ask: Question = {
+      ...question(),
+      flagged: { own: true, steers: [] },
+      questions: [
+        {
+          id: "0",
+          text: "Claude's safety check flagged this message.",
+          multi: false,
+          allowText: false,
+          options: [{ label: "Edit the message", recommended: false }],
+        },
+      ],
+    };
+    const open = (request: Question): Snapshot => ({
+      ...busy,
+      phase: "waiting",
+      requests: [request],
+    });
+    const other = (one: Snapshot): Snapshot => ({
+      ...one,
+      record: { ...one.record, agent: "codex" },
+    });
+    const plain: Question = { ...ask, flagged: undefined };
+
+    it.each<[string, Partial<ComposerInput>]>([
+      ["asked", {}],
+      ["answered here, and not closed yet", { answered: [ask.id] }],
+    ])("queues a message: %s", (_, change) => {
+      const one = view(open(ask), change);
+      expect([one.name, inWords(one), one.second]).toEqual([
+        "runningQueue",
+        "queue / queue, Queue, recalls",
+        null,
+      ]);
+    });
+
+    it("queues a message until the turn ends, once the user takes theirs back", () => {
+      expect(view({ ...busy, takingBack: "t1" })).toMatchObject({
+        name: "runningQueue",
+        enter: "queue",
+        second: null,
+      });
+    });
+
+    it("steers beside another question, and once this one is closed", () => {
+      for (const one of [open(plain), busy])
+        expect(view(one)).toMatchObject({
+          name: "runningSteer",
+          enter: "steer",
+        });
+    });
+
+    it("offers no way around another agent that is picked", () => {
+      expect(view(other(open(ask))).second).toBeNull();
+      for (const one of [open(plain), busy])
+        expect(view(other(one)).second?.label).toBe("Steer Claude now");
     });
   });
 

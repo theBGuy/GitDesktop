@@ -476,6 +476,7 @@ impl LoadedSession {
                 cost_usd,
                 ended_at,
                 withheld,
+                taken_back,
             } => {
                 if let Some(turn) = self.turn(turn_id) {
                     turn.outcome = Some(*outcome);
@@ -484,6 +485,7 @@ impl LoadedSession {
                     turn.cost_usd = *cost_usd;
                     turn.ended_at = *ended_at;
                     turn.withheld = *withheld;
+                    turn.taken_back = *taken_back;
                 }
             }
             SessionEvent::Checkpointed {
@@ -808,6 +810,21 @@ mod tests {
             let dir = logged(&[turn_started("t1")]);
             append_raw(&dir, format!("{ended}\n").as_bytes());
             assert_eq!(loaded(&dir).turns[0].withheld, read, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_log_has_no_message_that_was_taken_back() {
+        let old = turn_ended("t1", "failed");
+        let mut new = serde_json::to_value(&old).unwrap();
+        assert_eq!(new.get("takenBack"), None, "written as before");
+        new["withheld"] = json!("flagged");
+        new["takenBack"] = json!(true);
+        for (ended, is_back) in [(old, false), (event(new), true)] {
+            let session = loaded(&logged(&[turn_started("t1"), ended]));
+            assert_eq!(session.turns[0].taken_back, is_back);
+            let turn = serde_json::to_value(&session.turns[0]).unwrap();
+            assert_eq!(turn.get("takenBack").is_some(), is_back);
         }
     }
 

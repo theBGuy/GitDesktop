@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 
 use super::super::artifacts::title_of;
 use super::super::contract::{
-    Access, Context, DeltaField, Item, Outcome, PlanState, RateLimit, Reply, Request,
-    SubagentStatus, ToolKind, ToolOutput, ToolStatus, Usage, Withheld,
+    picked, Access, Context, DeltaField, Flagged, Item, Outcome, PlanState, RateLimit, Reply,
+    Request, SubagentStatus, ToolKind, ToolOutput, ToolStatus, Usage, Withheld, EDIT_MESSAGE,
+    FLAGGED,
 };
 use super::super::driver::DriverEvent;
 use super::super::places::Places;
@@ -18,7 +19,7 @@ use super::super::proposed::{self, OnDisk};
 use super::super::redact::{redact, Part, Secrets};
 use super::protocol::{
     control_answer, control_error, control_request, deny, listed_name, model_name, same_mode,
-    without_suffix,
+    without_suffix, FLAGGED_DIALOG,
 };
 use super::tools::{self, str_of, Asked, Shape};
 use crate::error::{AppError, AppResult};
@@ -143,8 +144,19 @@ enum End {
 }
 
 enum Pending {
-    Approval { rules: Option<Vec<Value>> },
+    Approval {
+        rules: Option<Vec<Value>>,
+    },
     Question(Asked),
+    /// What to do about a flagged message.
+    Flagged {
+        /// The label that lets another model answer.
+        switch: String,
+        /// Whether `EDIT_MESSAGE` was offered.
+        edits: bool,
+        /// The frames of the refused reply, by uuid.
+        retracted: Vec<String>,
+    },
 }
 
 struct OpenRequest {
@@ -162,6 +174,20 @@ struct Block {
     index: u64,
     shown: bool,
     text: bool,
+}
+
+impl Block {
+    fn item_id(&self) -> String {
+        format!("{}:{}", self.message, self.index)
+    }
+}
+
+#[derive(PartialEq)]
+enum Said {
+    /// `None` = the turn's own message, else the steer with this item id.
+    Read(Option<String>),
+    /// By the uuid of its frame: Claude can take one back. One without a uuid it can't.
+    Answer(Option<String>),
 }
 
 struct Steer {
@@ -235,6 +261,12 @@ pub struct Mapper {
     answers_ours: Option<bool>,
     /// The messages that Claude read into the running turn.
     read: Vec<String>,
+    /// The messages Claude read in the running turn and its own answers, in order.
+    said: Vec<Said>,
+    /// The user took back what was flagged, so the turn ends as failed whatever its result says.
+    edited: bool,
+    /// What a reply of ours changed, until the driver sends it.
+    replied: Vec<DriverEvent>,
     interrupts: HashSet<String>,
     interrupted: bool,
     /// Our last message that Claude never read: an interrupt took it out of the CLI's queue, or
@@ -301,6 +333,9 @@ impl Mapper {
             told_flagged: false,
             answers_ours: None,
             read: Vec::new(),
+            said: Vec::new(),
+            edited: false,
+            replied: Vec::new(),
             interrupts: HashSet::new(),
             interrupted: false,
             cancelled: None,
@@ -390,9 +425,18 @@ impl Mapper {
         self.turn = Turn::Copying(uuid.to_string());
     }
 
+    /// Anything new would make Claude Code drop the question about a flagged message, and nothing is
+    /// read any more once the user took that back. A question still on its way here when a message is
+    /// queued ends all the same: nobody knows of it yet.
     pub fn add_steer(&mut self, uuid: &str, item_id: &str) -> AppResult<()> {
         if !matches!(self.turn, Turn::Ours(_) | Turn::Cli) {
             return Err(AppError::Command("Claude isn't working right now.".into()));
+        }
+        let mut open = self.requests.iter();
+        if self.edited || open.any(|one| matches!(one.pending, Pending::Flagged { .. })) {
+            return Err(AppError::Command(
+                "Claude's safety check flagged the last message, so this wasn't sent.".into(),
+            ));
         }
         self.steers.push(Steer {
             uuid: uuid.to_string(),
@@ -467,7 +511,8 @@ impl Mapper {
             .flatten()
     }
 
-    /// The answer to send, or `None` when the request is no longer open.
+    /// The answer to send, or `None` when the request is no longer open. The events it leads to wait
+    /// in `take_replied`.
     pub fn reply(&mut self, request_id: &str, reply: &Reply) -> AppResult<Option<Value>> {
         let id = native(request_id);
         let Some(at) = self.requests.iter().position(|open| open.id == id) else {
@@ -512,13 +557,34 @@ impl Mapper {
                 let input = asked.answered(&open.input, answers, mark);
                 (json!({ "behavior": "allow", "updatedInput": input }), false)
             }
+            (Pending::Flagged { .. }, Reply::Skip | Reply::Decline { .. }) => {
+                (json!({ "behavior": "cancelled" }), false)
+            }
+            (Pending::Flagged { switch, edits, .. }, Reply::Answer { answers }) => {
+                let is_its = answers.iter().all(|answer| answer.question_id == "0");
+                let result = match picked(answers).filter(|_| is_its) {
+                    Some(label) if label == switch => "retry_fallback",
+                    Some(EDIT_MESSAGE) if *edits => "edit_prompt",
+                    _ => return mismatch(),
+                };
+                self.edited = result == "edit_prompt";
+                (json!({ "behavior": "completed", "result": result }), false)
+            }
             _ => return mismatch(),
         };
         let open = self.requests.remove(at);
         if denied {
             self.refused(open.item_id.as_deref(), Refusal::GitDesktop);
         }
+        if let (Pending::Flagged { retracted, .. }, true) = (&open.pending, self.edited) {
+            self.replied = self.take_reply_back(retracted);
+        }
         Ok(Some(control_answer(&open.id, response)))
+    }
+
+    /// What the last reply changed. It goes out ahead of the answer itself.
+    pub fn take_replied(&mut self) -> Vec<DriverEvent> {
+        std::mem::take(&mut self.replied)
     }
 
     // ------------------------------------------------------------- one line
@@ -654,6 +720,12 @@ impl Mapper {
                         if was_ours != is_ours {
                             self.unmark_flagged(out);
                         }
+                        if is_ours && !was_ours {
+                            // Claude reads ours only now, behind what it did in front of it.
+                            let own = Said::Read(None);
+                            self.said.retain(|said| *said != own);
+                            self.said.push(own);
+                        }
                     }
                     self.read_steers(&named, out);
                 }
@@ -747,9 +819,8 @@ impl Mapper {
         (self.flagged, self.is_refused) = (true, true);
         // No record says so of a turn in front of ours, and none has to: ours isn't sent while an
         // earlier message is held, and the CLI lets none pass one that waits (read in 2.1.296).
-        let is_anothers = matches!(self.turn, Turn::Ours(_)) && self.answers_ours == Some(false);
         let is_running = matches!(self.turn, Turn::Ours(_) | Turn::Cli);
-        if is_running && !is_anothers && !std::mem::replace(&mut self.told_flagged, true) {
+        if is_running && !self.is_anothers() && !std::mem::replace(&mut self.told_flagged, true) {
             let why = Withheld::Flagged;
             out.events.push(DriverEvent::Withheld { why });
         }
@@ -762,11 +833,52 @@ impl Mapper {
         }
     }
 
-    /// The first words or the first tool call of a message. An attempt can still break off behind its
-    /// thoughts, and a refusal by a model itself settles nothing: the CLI can try again after both.
-    fn answers(&mut self, is_refusal: bool, out: &mut Mapped) {
-        if !is_refusal {
-            self.unmark_flagged(out);
+    /// The first words or the first tool call of a message, whose frame has this `uuid`. An attempt can
+    /// still break off behind its thoughts, and a refusal by a model itself settles nothing: the CLI can
+    /// try again after both.
+    fn answers(&mut self, uuid: Option<&str>, is_refusal: bool, out: &mut Mapped) {
+        if is_refusal {
+            return;
+        }
+        self.unmark_flagged(out);
+        let answer = Said::Answer(uuid.map(String::from));
+        // Once per frame, which can hold several blocks.
+        if self.said.last() != Some(&answer) {
+            self.said.push(answer);
+        }
+    }
+
+    /// Whether a turn of the CLI's own runs in front of ours.
+    fn is_anothers(&self) -> bool {
+        matches!(self.turn, Turn::Ours(_)) && self.answers_ours == Some(false)
+    }
+
+    /// The messages that were flagged, as far as can be told, since the CLI names none: those Claude
+    /// hasn't answered yet, or else the last one it read. `retracted` = the frames that count as no
+    /// answer.
+    fn unanswered(&self, retracted: &[String]) -> Flagged {
+        // Ours isn't what was flagged then, and the user wrote nothing of the other's.
+        if self.is_anothers() {
+            return Flagged::default();
+        }
+        let is_answer = |said: &Said| match said {
+            Said::Answer(Some(uuid)) => !retracted.contains(uuid),
+            Said::Answer(None) => true,
+            Said::Read(_) => false,
+        };
+        let read = |said: &Said| match said {
+            Said::Read(id) => Some(id.clone()),
+            Said::Answer(_) => None,
+        };
+        let from = self.said.iter().rposition(is_answer);
+        let behind = &self.said[from.map_or(0, |at| at + 1)..];
+        let mut held: Vec<Option<String>> = behind.iter().filter_map(read).collect();
+        if held.is_empty() {
+            held.extend(self.said.iter().rev().find_map(read));
+        }
+        Flagged {
+            own: held.contains(&None),
+            steers: held.into_iter().flatten().collect(),
         }
     }
 
@@ -802,19 +914,35 @@ impl Mapper {
             );
             out.note("modelRerouted", text);
         }
-        // A tool ran whatever became of the message that called it, so its item stays.
-        let uuids = frame.get("retracted_message_uuids");
-        let uuids = uuids.and_then(Value::as_array).into_iter().flatten();
-        for uuid in uuids.filter_map(Value::as_str) {
-            // The turn's end would be known by a message that no conversation has any more. An
-            // earlier one isn't its end.
-            self.last_message.take_if(|last| *last == uuid);
-            for id in self.texts.remove(uuid).unwrap_or_default() {
-                out.events.push(DriverEvent::Item {
-                    item: prose(true, id, String::new(), true),
-                });
+        let retracted = uuids_in(frame, "retracted_message_uuids");
+        out.events.extend(self.take_words_back(&retracted));
+    }
+
+    /// Takes these frames of Claude's back. A tool ran whatever became of the message that called it,
+    /// so its item stays.
+    fn take_words_back(&mut self, uuids: &[String]) -> Vec<DriverEvent> {
+        let is_gone = |uuid: &String| uuids.contains(uuid);
+        self.said
+            .retain(|said| !matches!(said, Said::Answer(Some(uuid)) if is_gone(uuid)));
+        // The turn's end would be known by a message that no conversation has any more. An earlier
+        // one isn't its end.
+        self.last_message.take_if(|last| is_gone(last));
+        let texts = uuids.iter().filter_map(|uuid| self.texts.remove(uuid));
+        texts.flatten().map(emptied).collect()
+    }
+
+    /// All the words of the refused reply, for a turn in which nothing more comes; its thoughts and
+    /// tool rows stay. What it had only streamed goes too; a block that was finished and is named has
+    /// gone already.
+    fn take_reply_back(&mut self, retracted: &[String]) -> Vec<DriverEvent> {
+        let mut events = self.take_words_back(retracted);
+        if let Some(open) = self.block.take_if(|block| block.text && block.shown) {
+            let open = emptied(open.item_id());
+            if !events.contains(&open) {
+                events.push(open);
             }
         }
+        events
     }
 
     /// Claude has the model with this id by itself. Returns the session's name for it.
@@ -896,6 +1024,11 @@ impl Mapper {
         self.told_flagged = false;
         self.answers_ours = None;
         self.read.clear();
+        self.said.clear();
+        if matches!(self.turn, Turn::Ours(_)) {
+            self.said.push(Said::Read(None));
+        }
+        self.edited = false;
         self.last_message = None;
         self.texts.clear();
         self.noted_switch = None;
@@ -924,10 +1057,11 @@ impl Mapper {
         self.enter(Turn::Cli);
         self.read
             .extend(taken.iter().map(|steer| steer.uuid.clone()));
-        out.events.push(DriverEvent::TurnStarted {
-            prompt,
-            steer_ids: taken.into_iter().map(|steer| steer.item_id).collect(),
-        });
+        let steer_ids: Vec<String> = taken.into_iter().map(|steer| steer.item_id).collect();
+        let read = steer_ids.iter().cloned().map(Some).map(Said::Read);
+        self.said.extend(read);
+        out.events
+            .push(DriverEvent::TurnStarted { prompt, steer_ids });
     }
 
     fn take_steers(&mut self, uuids: &[&str]) -> Vec<Steer> {
@@ -942,6 +1076,7 @@ impl Mapper {
     fn read_steers(&mut self, uuids: &[&str], out: &mut Mapped) {
         for steer in self.take_steers(uuids) {
             self.read.push(steer.uuid);
+            self.said.push(Said::Read(Some(steer.item_id.clone())));
             out.events.push(DriverEvent::SteerRead {
                 item_id: steer.item_id,
             });
@@ -1005,9 +1140,10 @@ impl Mapper {
             return;
         }
         // Taken ahead of the turn that can start here, which would forget it.
-        let is_refused = std::mem::take(&mut self.is_refused);
+        let edited = self.edited;
+        let is_refused = std::mem::take(&mut self.is_refused) || edited;
         let is_answered = !is_error && !is_refused && turns != Some(0);
-        let flagged = std::mem::take(&mut self.flagged) && !is_answered;
+        let flagged = std::mem::take(&mut self.flagged) && !is_answered || edited;
         // The messages it is about, when a hook held them back. Its reason doesn't count: a Stop
         // can come right behind the hook's answer.
         let by_hook = by_hook && !flagged;
@@ -1033,6 +1169,8 @@ impl Mapper {
         let (usage, cost) = self.usage(frame);
         if let Turn::Ours(uuid) = &self.turn {
             let ours = match &uuids {
+                // Never offered in a turn in front of ours, and the frame needn't name any message.
+                _ if edited => true,
                 Some(list) => list.contains(&uuid.as_str()),
                 None => origin.is_none(),
             };
@@ -1044,6 +1182,7 @@ impl Mapper {
                 self.unmark_flagged(out);
                 self.answers_ours = None;
                 self.read.clear();
+                self.said = vec![Said::Read(None)];
                 out.events.push(DriverEvent::EndedInFront);
                 // A turn of the CLI's own won the race and ended first. Ours comes next, and
                 // takes its usage along: nothing else will report it.
@@ -1082,6 +1221,9 @@ impl Mapper {
         };
         let (outcome, error) = if (aborted || is_refused) && self.interrupted {
             (Outcome::Stopped, None)
+        } else if edited {
+            // The frame can say that all went well.
+            (Outcome::Failed, Some(FLAGGED.to_string()))
         } else if aborted && why.is_none() {
             // One whose message was held back has failed: as `Interrupted` it could be continued.
             (Outcome::Interrupted, error())
@@ -1090,7 +1232,10 @@ impl Mapper {
             (Outcome::Failed, Some(text.to_string()))
         } else if is_error || blocked || flagged {
             let text = error().or_else(|| {
-                let text = "Claude Code ended the turn without saying why.";
+                let text = match flagged {
+                    true => FLAGGED,
+                    false => "Claude Code ended the turn without saying why.",
+                };
                 Some(text.to_string())
             });
             (Outcome::Failed, text)
@@ -1169,6 +1314,8 @@ impl Mapper {
         self.turn = Turn::Idle;
         self.told_flagged = false;
         self.read.clear();
+        self.said.clear();
+        self.edited = false;
         self.interrupted = false;
         self.block = None;
         self.items.retain(|tracked| {
@@ -1403,7 +1550,7 @@ impl Mapper {
         let Some(block) = self.block.as_mut().filter(|block| block.text == text) else {
             return;
         };
-        let id = format!("{}:{}", block.message, block.index);
+        let id = block.item_id();
         if !std::mem::replace(&mut block.shown, true) {
             out.events.push(DriverEvent::Item {
                 item: prose(text, id.clone(), String::new(), false),
@@ -1429,7 +1576,8 @@ impl Mapper {
         }
         self.ensure_started(frame, out);
         let is_refusal = str_of(message, "stop_reason") == Some("refusal");
-        if let Some(uuid) = str_of(frame, "uuid") {
+        let uuid = str_of(frame, "uuid");
+        if let Some(uuid) = uuid {
             self.last_message = Some(uuid.to_string());
         }
         let kind = str_of(frame, "error");
@@ -1461,7 +1609,7 @@ impl Mapper {
                 "text" => true,
                 "thinking" => false,
                 "tool_use" => {
-                    self.answers(is_refusal, out);
+                    self.answers(uuid, is_refusal, out);
                     self.tool_use(block, None, out);
                     continue;
                 }
@@ -1476,7 +1624,7 @@ impl Mapper {
                 continue;
             };
             if text {
-                self.answers(is_refusal, out);
+                self.answers(uuid, is_refusal, out);
             }
             // Without partial messages no block is open, and counting them gives the index.
             let open = self.block.as_ref();
@@ -1484,7 +1632,7 @@ impl Mapper {
             let index = open.map_or(counted, |open| open.index);
             let item_id = format!("{id}:{index}");
             // Not a thought: the page keeps the row of an empty one.
-            if let Some(uuid) = str_of(frame, "uuid").filter(|_| text) {
+            if let Some(uuid) = uuid.filter(|_| text) {
                 let of_message = self.texts.entry(uuid.to_string()).or_default();
                 of_message.push(item_id.clone());
             }
@@ -2018,6 +2166,7 @@ impl Mapper {
         let ask = &frame["request"];
         match str_of(ask, "subtype").unwrap_or_default() {
             "can_use_tool" => self.may_use(id, ask, out),
+            "request_user_dialog" => self.shows_dialog(id, ask, out),
             subtype => {
                 let answer = match subtype {
                     "elicitation" => control_answer(id, json!({ "action": "decline" })),
@@ -2027,6 +2176,43 @@ impl Mapper {
                 self.note_declined(subtype, out);
             }
         }
+    }
+
+    /// Another kind gets no answer, since GitDesktop never said that it can show it. Nor does an error
+    /// answer this one: Claude Code passes over it and goes on waiting.
+    fn shows_dialog(&mut self, id: &str, ask: &Value, out: &mut Mapped) {
+        if str_of(ask, "dialog_kind") != Some(FLAGGED_DIALOG) {
+            return;
+        }
+        let cancelled = || control_answer(id, json!({ "behavior": "cancelled" }));
+        // A Stop took our message out, and nobody can answer for a turn that is over.
+        if !matches!(self.turn, Turn::Ours(_) | Turn::Cli) {
+            return out.outgoing.push(cancelled());
+        }
+        self.mark_flagged(out);
+        let payload = &ask["payload"];
+        let Some(model) = tools::filled(payload, "fallbackModel") else {
+            return out.outgoing.push(cancelled());
+        };
+        let switch = format!("Switch to {}", model_name(model));
+        let retracted = uuids_in(payload, "retractedMessageUuids");
+        let gives_back = self.unanswered(&retracted);
+        let edits = gives_back != Flagged::default();
+        let at = (self.setup.clock)();
+        let question = tools::about_flagged(id, &switch, gives_back, at);
+        self.requests.push(OpenRequest {
+            id: id.to_string(),
+            input: Value::Null,
+            item_id: None,
+            agent: None,
+            pending: Pending::Flagged {
+                switch,
+                edits,
+                retracted,
+            },
+        });
+        let request = Request::Question(question);
+        out.events.push(DriverEvent::Request { request });
     }
 
     /// Once per kind and connection: a CLI that asks for one thing asks for it often.
@@ -2242,6 +2428,19 @@ fn prose(text: bool, id: String, words: String, whole: bool) -> Item {
     } else {
         Item::Reasoning { id, text: words }
     }
+}
+
+/// A text that was taken back.
+fn emptied(id: String) -> DriverEvent {
+    DriverEvent::Item {
+        item: prose(true, id, String::new(), true),
+    }
+}
+
+fn uuids_in(value: &Value, key: &str) -> Vec<String> {
+    let uuids = value.get(key).and_then(Value::as_array);
+    let uuids = uuids.into_iter().flatten().filter_map(Value::as_str);
+    uuids.map(String::from).collect()
 }
 
 /// The messages of ours a turn answers. Older versions name only the last one.

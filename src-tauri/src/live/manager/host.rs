@@ -14,7 +14,7 @@ use crate::live::contract::{
 };
 use crate::live::digest::{self, Reader};
 use crate::live::door::Door;
-use crate::live::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings};
+use crate::live::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings, WhenFlagged};
 use crate::live::mcp_resolve::{self, is_on};
 use crate::live::prompts::Role;
 use crate::live::{artifacts, import, launch, prompts};
@@ -96,6 +96,10 @@ impl Host for LiveHost {
     async fn resolve_mcp(&self, record: &SessionRecord) -> AppResult<Vec<ResolvedMcp>> {
         let can = self.known(record.agent, record.isolation, record.access);
         mcp_resolve::resolve(record, can.as_ref(), &self.door).await
+    }
+
+    async fn when_flagged(&self) -> WhenFlagged {
+        when_flagged(mcp_resolve::read_settings().await)
     }
 
     async fn artifact(&self, answer: Answer) -> Option<Item> {
@@ -279,6 +283,14 @@ pub(super) fn ai_is_shown(
         },
     };
     Err(AppError::Command(why.into()))
+}
+
+/// Settings nobody can read say nothing of it.
+pub(super) fn when_flagged(
+    settings: Result<serde_json::Map<String, serde_json::Value>, mcp_resolve::Unreadable>,
+) -> WhenFlagged {
+    let choice = settings.map(|settings| mcp_resolve::when_flagged(&settings));
+    choice.unwrap_or_default()
 }
 
 /// `None` = the settings are lost.

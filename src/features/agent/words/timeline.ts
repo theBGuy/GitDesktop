@@ -167,8 +167,12 @@ export const STEER_STATE_WORD: Record<SteerState, string> = {
   sent: "Sent, not read yet",
   read: "Read",
   returned: "Not read, so it came back to you",
+  takenBack: "Flagged, so it came back to you",
   unknown: "Sent",
 };
+/** Above the box, and under it when the message is in it. */
+export const FLAGGED_CAME_BACK =
+  "Claude's safety check flagged this, so it came back to you.";
 
 export const TRIGGER_LABEL: Record<Trigger, string> = {
   user: "You",

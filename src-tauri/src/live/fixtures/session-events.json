@@ -667,6 +667,73 @@
     }
   },
   {
+    "kind": "itemUpserted",
+    "turnId": "t2",
+    "item": {
+      "type": "steer",
+      "id": "t2/s1",
+      "prompt": {
+        "text": "And the discounts",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "state": "read"
+    }
+  },
+  {
+    "kind": "requestOpened",
+    "request": {
+      "type": "question",
+      "id": "r4",
+      "turnId": "t2",
+      "at": 3200,
+      "blocking": true,
+      "questions": [
+        {
+          "id": "0",
+          "text": "Claude's safety check flagged this message.",
+          "multi": false,
+          "allowText": false,
+          "options": [
+            {
+              "label": "Switch to Opus 4.8",
+              "detail": "Claude answers with it and stays on it until you pick another model.",
+              "recommended": false
+            },
+            {
+              "label": "Edit the message",
+              "detail": "You get your words back to change them.",
+              "recommended": false
+            }
+          ]
+        }
+      ],
+      "flagged": {
+        "own": true,
+        "steers": [
+          "t2/s1"
+        ]
+      }
+    }
+  },
+  {
+    "kind": "requestClosed",
+    "requestId": "r4",
+    "by": "user",
+    "reply": {
+      "type": "answer",
+      "answers": [
+        {
+          "questionId": "0",
+          "labels": [
+            "Edit the message"
+          ]
+        }
+      ]
+    }
+  },
+  {
     "kind": "requestOpened",
     "request": {
       "type": "approval",
@@ -737,11 +804,27 @@
     }
   },
   {
+    "kind": "itemUpserted",
+    "turnId": "t2",
+    "item": {
+      "type": "steer",
+      "id": "t2/s1",
+      "prompt": {
+        "text": "And the discounts",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "state": "takenBack"
+    }
+  },
+  {
     "kind": "turnEnded",
     "turnId": "t2",
     "outcome": "stopped",
     "endedAt": 3500,
-    "withheld": "flagged"
+    "withheld": "flagged",
+    "takenBack": true
   },
   {
     "kind": "queueChanged",

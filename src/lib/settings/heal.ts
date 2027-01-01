@@ -123,6 +123,10 @@ export const AGENT_ISOLATIONS = ["worktree", "container"] as const;
  *  Settings picker lists them; 0 = never. */
 export const AGENT_TIDY_DAYS = [1, 3, 7, 14, 30, 0] as const;
 
+/** What Claude does when its safety check flags a message, in the order the Settings
+ *  picker lists them; "claude" = whatever Claude Code's own setting says. */
+export const FLAGGED_CHOICES = ["claude", "ask", "switch"] as const;
+
 /** Node base-image majors offered for the agent container image (current LTS
  *  first). The Settings picker renders this list; `loadSettings` heals against it. */
 export const NODE_VERSIONS = ["24", "22", "20"] as const;
@@ -186,6 +190,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   agentIsolation: "worktree",
   agentContinueAfterRestart: true,
   letAgentsAskAgents: true,
+  agentFlaggedMessage: "claude",
   agentTidyAfterDays: 7,
   agentImageNodeVersion: "24",
   agentImageProviders: ["claude", "codex"],
@@ -451,6 +456,12 @@ function healEnumerated(settings: AppSettings): AppSettings {
     agentContinueAfterRestart:
       (settings.agentContinueAfterRestart ?? true) === true,
     letAgentsAskAgents: (settings.letAgentsAskAgents ?? true) === true,
+    // The backend falls back the same way, so the picker never says otherwise.
+    agentFlaggedMessage: pick(
+      settings.agentFlaggedMessage,
+      FLAGGED_CHOICES,
+      DEFAULT_SETTINGS.agentFlaggedMessage,
+    ),
     agentTidyAfterDays: pick(
       settings.agentTidyAfterDays,
       AGENT_TIDY_DAYS,

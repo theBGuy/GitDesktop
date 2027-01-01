@@ -1,5 +1,6 @@
 // One rule: the box's text changes only by the user's own act. What the app has to give
-// back waits above it.
+// back waits above it, but for a flagged message that the user chose to edit
+// (agent-returned-message.test.tsx).
 import "./fixtures/agent/composer-mocks";
 import {
   act,

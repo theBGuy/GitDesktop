@@ -791,6 +791,7 @@ pub(super) fn question(form: &Value, item_id: Option<String>, now: i64) -> Optio
         at: now,
         blocking: true,
         questions,
+        flagged: None,
     })
 }
 
