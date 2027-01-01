@@ -390,16 +390,18 @@ pub(crate) fn words_before_stored(item: &Item, earlier: &str, final_text: &str) 
     };
     let is_plan = matches!(item, Item::Plan { .. });
     let all = format!("{earlier}{}", final_text.trim_end_matches(is_space));
-    let start = stored_start(&all, trim(markdown), is_plan)?;
+    let mut start = stored_start(&all, trim(markdown), is_plan)?;
+    if is_plan {
+        // Its title stood on the line ahead of it, which can begin in an earlier piece.
+        let ahead = all[..start].trim_end_matches(is_space);
+        let line = ahead.rfind('\n').map_or(0, |end| end + 1);
+        start = title_line(&ahead[line..]).map_or(start, |_| line);
+    }
     let Some(start) = start.checked_sub(all.len() - text.len()) else {
         return Some(String::new());
     };
     let words = if is_plan {
-        // Its title stood on the line ahead of it.
-        let ahead = text[..start].trim_end_matches(is_space);
-        let line = ahead.rfind('\n').map_or(0, |end| end + 1);
-        let title = title_line(&ahead[line..]).map(|_| line);
-        words_ahead(text, title.unwrap_or(start))
+        words_ahead(text, start)
     } else {
         // It can begin in a code block.
         Answer::of(text).words_up_to(start)
@@ -558,6 +560,11 @@ enum Pairs {
     Wide,
 }
 
+/// Whether a line is a heading of a section, at any level below the first.
+fn is_lower_heading(line: &str) -> bool {
+    line.starts_with("##") && is_heading(line)
+}
+
 /// An answer that holds a report, with its blocks in the order they open. A fence in code opens none.
 struct Answer<'a> {
     text: &'a str,
@@ -603,14 +610,33 @@ impl<'a> Answer<'a> {
             );
             (order, answer)
         };
-        let mut best = read(Pairs::Wide);
-        for pairs in [Pairs::Plain, Pairs::Nested] {
-            let other = read(pairs);
+        let (wide, plain) = (read(Pairs::Wide), read(Pairs::Plain));
+        // Two blocks of commands can begin and end an answer that stands in no wrapper.
+        let (mut best, second) = if is_wrapped && plain.1.begins_with_code() {
+            (plain, wide)
+        } else {
+            (wide, plain)
+        };
+        for other in [second, read(Pairs::Nested)] {
             if other.0 < best.0 {
                 best = other;
             }
         }
         best.1
+    }
+
+    /// Whether the first block reads as code, though it was taken for a wrapper: it ends at the next
+    /// fence and doesn't say Markdown, and no block holds a section, which would stand outside then.
+    fn begins_with_code(&self) -> bool {
+        let ends_next = self
+            .blocks
+            .first()
+            .is_some_and(|block| block.close == Some(1));
+        let holds_section = |block: &Block| {
+            let own = self.below(block.open);
+            lines_of(own).any(|line| is_lower_heading(&own[line]))
+        };
+        ends_next && !self.fences[0].is_markdown && !self.blocks.iter().any(holds_section)
     }
 
     /// The answer with its blocks by `pairs`, and whether those make sense.
@@ -758,7 +784,7 @@ impl<'a> Answer<'a> {
             let part = self.below(last);
             let lines = lines_of(part).map(|line| &part[line]);
             for line in lines.filter(|line| !trim(line).is_empty()) {
-                if has_heading && line.starts_with("##") && is_heading(line) {
+                if has_heading && is_lower_heading(line) {
                     return true;
                 }
                 if !has_heading && !is_heading(line) {
@@ -2339,6 +2365,78 @@ mod tests {
         }
     }
 
+    /// A report in a bare fence and words between two blocks can have the same fences.
+    #[test]
+    fn an_answer_that_begins_and_ends_with_code_stands_in_no_wrapper() {
+        for (text, title, said, report) in [
+            (
+                "```\n# a\nb\n```\n# r\n```\nc\n```",
+                "r",
+                "```\n# a\nb\n```",
+                "# r\n```\nc\n```",
+            ),
+            (
+                "```\na\n```\nb\n```\nc\n```",
+                "a",
+                "",
+                "```\na\n```\nb\n```\nc\n```",
+            ),
+            (
+                "~~~text\na\n~~~\nb\n~~~\nc\n~~~\nd\n~~~\ne\n~~~",
+                "a",
+                "",
+                "~~~text\na\n~~~\nb\n~~~\nc\n~~~\nd\n~~~\ne\n~~~",
+            ),
+            // The same with a comment like a section, in a block with a language.
+            (
+                "```\na\n```\nb\n```sh\n## c\n```\nd\n```\ne\n```",
+                "a",
+                "",
+                "```\na\n```\nb\n```sh\n## c\n```\nd\n```\ne\n```",
+            ),
+            // A wrapper by its name, a section in it, a block with a language, or the empty lines.
+            (
+                "```\n# a\n```\nb\n```\n## c\nd\n```",
+                "a",
+                "",
+                "# a\n```\nb\n```\n## c\nd",
+            ),
+            (
+                "```md\na\n```\nb\n```\nc\n```",
+                "a",
+                "",
+                "a\n```\nb\n```\nc",
+            ),
+            (
+                "```\na\n## s\n```\nb\n```\nc\n```",
+                "s",
+                "a",
+                "## s\n```\nb\n```\nc",
+            ),
+            (
+                "```\na\n```sh\nb\n```\nc\n```",
+                "a",
+                "",
+                "a\n```sh\nb\n```\nc",
+            ),
+            (
+                "```\na\n```sh\nb\n```\nc\n```\nd\n```\ne\n```",
+                "a",
+                "",
+                "a\n```sh\nb\n```\nc\n```\nd\n```\ne",
+            ),
+            (
+                "```\na\n\n```\nb\n```\n\nc\n```",
+                "a",
+                "",
+                "a\n\n```\nb\n```\n\nc",
+            ),
+        ] {
+            assert_eq!(parse_report(text), pair(title, report), "{text:?}");
+            assert_eq!(said_and_reported(text).0, said, "{text:?}");
+        }
+    }
+
     #[test]
     fn what_was_said_before_a_plan_or_report_stays() {
         let fence = "```";
@@ -2551,6 +2649,9 @@ mod tests {
                 "## S\na.md",
                 "",
             ),
+            // A note can cut the title's line in two.
+            ("Look.\nTitle: a", " t\n\n## S\nx", true, "## S\nx", ""),
+            ("Look.\nTitle: a", " t\n\n## S\nx", false, "## S\nx", "t"),
         ] {
             let words = words_before_stored(&item(is_plan, stored), earlier, text);
             assert_eq!(words.as_deref(), Some(before), "{text:?}");

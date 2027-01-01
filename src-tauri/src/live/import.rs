@@ -2907,8 +2907,11 @@ mod tests {
         let steps = ["Title: Fast\n\nFirst.", "\n\nSecond.", "\n\nDone."];
         let mut plan = run("p1", &steps, "");
         plan["draft"] = json!({ "title": "Fast", "body": "First.\n\nSecond.\n\nDone." });
-        write_plans(app.path(), &[plan]);
-        run_clean(app.path(), 8);
+        let cut = ["Look.\nTitle: Add", " caching\n\n## Steps\nx"];
+        let mut other = run("p2", &cut, "");
+        other["draft"] = json!({ "title": "Add caching", "body": "## Steps\nx" });
+        write_plans(app.path(), &[plan, other]);
+        run_clean(app.path(), 9);
         for (id, said) in [
             ("r1", &[begun[0], ""][..]),
             ("r2", &["I read.", "So:"]),
@@ -2918,6 +2921,7 @@ mod tests {
             ("r6", &["# Fast", ""]),
             ("r7", &["# Fast", ""]),
             ("p1", &[steps[0], steps[1], ""]),
+            ("p2", &[cut[0], ""]),
         ] {
             let session = loaded(app.path(), id);
             let items = session.turns[0].items.iter();
