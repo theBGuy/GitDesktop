@@ -50,7 +50,7 @@ pub(crate) fn literal(path: &str) -> String {
 ///
 /// For `restore --staged` and `stash push` the upper path does the whole job. `git add` of it
 /// alone can leave a conflict that both sides deleted, without an error, so Stage and Unstage
-/// send the whole list first and this one only after git refused.
+/// send the whole list first and this one only after git refused, with every conflict kept in it.
 ///
 /// Only [`literal`] paths count, in either role. Names compare byte for byte, since `Gone` and
 /// `gone/new.txt` are two entries, and a path with a `..` segment stays: git resolves it, so it

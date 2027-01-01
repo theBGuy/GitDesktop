@@ -4025,11 +4025,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **A file and a folder of one name can't both be in the index,** so git can
   refuse a list of picked paths that holds both. Stage and Unstage send the
   whole list first, and only after git refused it leave out the paths that lie
-  under another one (`git::pathspec::outermost`): the upper path alone can skip
-  a conflict that both sides deleted. The stash of picked files leaves them out
-  at once, since a failed `stash push` leaves an entry behind. Compare names
-  exactly. Unstage never runs `reset -q`: it refreshes the whole index, and a
-  later Abort then drops the edit of a file staged by hunks.
+  under another one (`git::pathspec::outermost`), but never a conflict: the
+  upper path alone can skip one that both sides deleted. The stash of picked
+  files leaves them out at once, since a failed `stash push` leaves an entry
+  behind. Compare names exactly. Unstage never runs `reset -q`: it refreshes
+  the whole index, and a later Abort then drops the edit of a file staged by
+  hunks.
 - **The kept review folder is written to or deleted only once it is proven
   ours:** a user can put a checkout, or a link to one, where the app keeps that
   folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts

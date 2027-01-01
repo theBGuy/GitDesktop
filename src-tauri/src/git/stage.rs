@@ -3,23 +3,41 @@ use std::collections::HashSet;
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::pathspec::outermost;
-use crate::git::runner::{blames_index_lock, run_git_mutating, run_git_raw, DEFAULT_TIMEOUT};
+use crate::git::pathspec::{literal, outermost};
+use crate::git::runner::{
+    blames_index_lock, run_git, run_git_mutating, run_git_raw, DEFAULT_TIMEOUT,
+};
 use crate::state::AppState;
 
 /// Keep each git invocation comfortably under the Windows ~32K command-line
 /// limit when staging/unstaging many files at once.
 const PATHS_PER_BATCH: usize = 100;
 
+/// Those of `paths` that git has a conflict recorded for, as [`literal`] paths.
+async fn conflicted(repo_path: &str, paths: &[&str]) -> AppResult<HashSet<String>> {
+    let mut args = vec!["ls-files", "-u", "-z", "--"];
+    args.extend(paths);
+    let out = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    // `<mode> <object> <stage>`, a tab and the name. What lies below a path is listed too.
+    Ok(out
+        .stdout_lossy()
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, name)| literal(name))
+        .filter(|path| paths.contains(&path.as_str()))
+        .collect())
+}
+
 /// Runs `command` over `paths` in batches. A batch that git refuses runs once more without the
-/// paths that [`outermost`] leaves out of the whole list, never before: git may need them, as for
-/// a conflict that both sides deleted.
+/// paths that [`outermost`] leaves out of the whole list, never before, and keeps each of those
+/// that is a conflict: the upper path alone can leave it open without an error.
 async fn run_in_batches(
     state: &AppState,
     repo_path: &str,
     command: &[&str],
     paths: &[String],
 ) -> AppResult<()> {
+    let mut upper: Option<HashSet<&str>> = None;
     for batch in paths.chunks(PATHS_PER_BATCH) {
         let mut args = command.to_vec();
         args.extend(batch.iter().map(String::as_str));
@@ -31,13 +49,25 @@ async fn run_in_batches(
         if !matches!(&refused, AppError::Git { stderr, .. } if !blames_index_lock(stderr)) {
             return Err(refused);
         }
-        let upper: HashSet<&str> = outermost(paths).into_iter().collect();
+        let upper = upper.get_or_insert_with(|| outermost(paths).into_iter().collect());
+        let covered: Vec<&str> = batch
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !upper.contains(path))
+            .collect();
+        if covered.is_empty() {
+            return Err(refused);
+        }
+        // Asked at each refused batch, since an earlier one can have cleared a conflict.
+        let Ok(conflicts) = conflicted(repo_path, &covered).await else {
+            return Err(refused);
+        };
         let mut args = command.to_vec();
         args.extend(
             batch
                 .iter()
                 .map(String::as_str)
-                .filter(|path| upper.contains(path)),
+                .filter(|path| upper.contains(path) || conflicts.contains(*path)),
         );
         if args.len() == command.len() + batch.len() {
             return Err(refused);
@@ -111,8 +141,7 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::git::pathspec::literal;
-    use crate::git::runner::{run_git, run_git_input, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD};
+    use crate::git::runner::{run_git_input, GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD};
 
     async fn git(repo: &str, args: &[&str]) -> String {
         let out = run_git(Some(repo), args, TEST_GIT_HANG_GUARD).await;
@@ -135,7 +164,9 @@ pub(crate) mod tests {
                 let name = path.strip_prefix(root).unwrap().to_string_lossy();
                 let name = name.replace(std::path::MAIN_SEPARATOR, "/");
                 if name == ".git" {
-                } else if path.is_dir() {
+                    continue;
+                }
+                if path.is_dir() {
                     folders.push(path);
                 } else {
                     found.insert(name, std::fs::read(&path).unwrap());
@@ -389,10 +420,14 @@ pub(crate) mod tests {
         assert_staged(&repo, paths, &before, &after).await;
     }
 
-    /// `git add` of `dir` alone exits 0 here and leaves the conflict of `dir/x.txt`.
-    #[tokio::test]
-    async fn stages_a_conflict_that_both_sides_deleted_under_what_is_a_file_now() {
-        let (_dir, repo) = repository().await;
+    /// A merge that stopped since one side made `dir` a file and the other moved `dir/x.txt` away.
+    /// `git add` of `dir` alone exits 0 here and leaves the conflict of `dir/x.txt`. Both sides
+    /// have `sub/y.txt`.
+    async fn merge_with_a_conflict_that_both_sides_deleted() -> (tempfile::TempDir, String) {
+        let (dir, repo) = repository().await;
+        write(&repo, "sub/y.txt", "old y\n");
+        git(&repo, &["add", "."]).await;
+        git(&repo, &["commit", "-qm", "another folder"]).await;
         git(&repo, &["switch", "-qc", "side"]).await;
         git(&repo, &["mv", "dir/x.txt", "moved.txt"]).await;
         git(&repo, &["commit", "-qm", "to another name"]).await;
@@ -403,13 +438,77 @@ pub(crate) mod tests {
         git(&repo, &["commit", "-qm", "to a file"]).await;
         let merge = run_git_raw(Some(&repo), &["merge", "side"], TEST_GIT_HANG_GUARD).await;
         assert_eq!(merge.unwrap().code, 1);
+        (dir, repo)
+    }
 
+    /// No conflict is left, and git commits the merge.
+    async fn assert_merge_commits(repo: &str) {
+        assert_eq!(git(repo, &["ls-files", "--unmerged"]).await, "");
+        git(repo, &["commit", "-qm", "merged"]).await;
+        assert_eq!(status(repo).await, "");
+    }
+
+    #[tokio::test]
+    async fn stages_a_conflict_that_both_sides_deleted_under_what_is_a_file_now() {
+        let (_dir, repo) = merge_with_a_conflict_that_both_sides_deleted().await;
         let paths = picked(&["dir", "dir/x.txt", "moved.txt"]);
         let before = "AU dir\nDD dir/x.txt\nUA moved.txt\n";
         assert_staged(&repo, paths, before, "A  moved.txt\n").await;
-        assert_eq!(git(&repo, &["ls-files", "--unmerged"]).await, "");
-        git(&repo, &["commit", "-qm", "merged"]).await;
-        assert_eq!(status(&repo).await, "");
+        assert_merge_commits(&repo).await;
+    }
+
+    /// Git refuses the second batch over `sub/y.txt`, and only `dir/x.txt` in it clears the
+    /// conflict.
+    #[tokio::test]
+    async fn stages_such_a_conflict_in_a_batch_that_git_refuses_over_another_pair() {
+        let (_dir, repo) = merge_with_a_conflict_that_both_sides_deleted().await;
+        std::fs::remove_dir_all(Path::new(&repo).join("sub")).unwrap();
+        write(&repo, "sub", "now a file\n");
+        let more = fillers(&repo);
+        let mut between = more.clone();
+        between[0] = "sub".to_string();
+        let mut paths = over_two_batches("dir", &between, "dir/x.txt");
+        paths.extend(picked(&["sub/y.txt", "moved.txt", &more[0]]));
+        let before = format!(
+            "AU dir\nDD dir/x.txt\nUA moved.txt\n D sub/y.txt\n{}?? sub\n",
+            rows("??", &more)
+        );
+        let after = format!("{}A  moved.txt\nA  sub\nD  sub/y.txt\n", rows("A ", &more));
+        assert_staged(&repo, paths, &before, &after).await;
+        assert_merge_commits(&repo).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stages_such_a_conflict_beside_a_folder_that_became_a_symbolic_link() {
+        let (dir, repo) = merge_with_a_conflict_that_both_sides_deleted().await;
+        std::fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink("other.txt", dir.path().join("sub")).unwrap();
+        let paths = picked(&["dir", "dir/x.txt", "moved.txt", "sub", "sub/y.txt"]);
+        let before = "AU dir\nDD dir/x.txt\nUA moved.txt\n D sub/y.txt\n?? sub\n";
+        let after = "A  moved.txt\nA  sub\nD  sub/y.txt\n";
+        assert_staged(&repo, paths, before, after).await;
+        assert_merge_commits(&repo).await;
+    }
+
+    /// Git refuses the whole list over `gone/new.txt`, and says no word of the conflict when
+    /// `dir` stands in for it.
+    #[tokio::test]
+    async fn unstaging_a_pair_and_a_conflict_under_a_picked_path_names_the_conflict() {
+        let (_dir, repo) = merge_with_a_conflict_that_both_sides_deleted().await;
+        write(&repo, "dir", "another text\n");
+        git(&repo, &["add", "--", "dir"]).await;
+        file_to_folder(&repo, "gone/new.txt");
+        git(&repo, &["add", "-A", "--", "gone"]).await;
+        let before = "M  dir\nDD dir/x.txt\nD  gone\nA  gone/new.txt\nUA moved.txt\n";
+        assert_eq!(status(&repo).await, before);
+        let paths = picked(&["dir", "dir/x.txt", "gone", "gone/new.txt"]);
+        let done = git_unstage_core(&AppState::default(), repo.clone(), paths).await;
+        let Err(AppError::Git { stderr, .. }) = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(stderr, "error: path 'dir/x.txt' is unmerged");
+        assert_eq!(status(&repo).await, before);
     }
 
     #[tokio::test]
