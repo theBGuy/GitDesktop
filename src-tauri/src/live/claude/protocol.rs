@@ -359,6 +359,20 @@ pub fn when_flagged(choice: WhenFlagged) -> Value {
     json!({ "subtype": "apply_flag_settings", "settings": { "switchModelsOnFlag": switches } })
 }
 
+/// Asks for the size at which Claude works on the conversation. It calls no model, a message in
+/// front of it or behind it goes out as fast as without, and a question about a flagged message
+/// stays open (measured on 2.1.354). `summary` leaves out a count that nobody needs here. Without
+/// `summary` no answer came in 40 s where the API was out of reach (2.1.296 and 2.1.354).
+pub fn context_size() -> Value {
+    json!({ "subtype": "get_context_usage", "detail": "summary" })
+}
+
+/// That size, from its answer: what Claude's own percentage is of.
+pub fn size_in(answer: &Value) -> Option<u64> {
+    let size = answer.get("maxTokens").and_then(Value::as_u64);
+    size.filter(|size| *size > 0)
+}
+
 /// What a process has from its start until its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Started {

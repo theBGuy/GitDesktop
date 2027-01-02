@@ -91,8 +91,10 @@ struct Played {
     /// What the files on this machine hold.
     there: fn(&Path) -> OnDisk,
     log: Vec<Entry>,
-    /// What GitDesktop wrote, automatic replies included.
+    /// What GitDesktop wrote, automatic replies included, questions about the size left out.
     written: Vec<Value>,
+    /// The ids of the questions about the size. One goes with nearly every first turn.
+    sizes_asked: Vec<String>,
 }
 
 impl Played {
@@ -102,6 +104,7 @@ impl Played {
             there: |_| OnDisk::Missing,
             log: Vec::new(),
             written: Vec::new(),
+            sizes_asked: Vec::new(),
         }
     }
 
@@ -158,7 +161,14 @@ impl Played {
                 .events
                 .extend(self.mapper.output_read(unread, held).events);
         }
-        self.written.append(&mut mapped.outgoing);
+        for message in mapped.outgoing.drain(..) {
+            match message["request"] == size_request() {
+                true => self
+                    .sizes_asked
+                    .push(tools::str_of(&message, "request_id").unwrap().into()),
+                false => self.written.push(message),
+            }
+        }
         self.log.extend(mapped.events.iter().cloned().map(Some));
         mapped
     }
@@ -1790,6 +1800,514 @@ fn context_shows_once_the_window_is_known_and_when_it_moves() {
         "it didn't move"
     );
     assert_eq!(meters(&played.json(used(1001))), [context(1112)]);
+}
+
+const HAIKU: &str = "claude-haiku-5-5";
+
+fn begins_by(model: &str) -> Value {
+    json!({ "type": "stream_event", "event": { "type": "message_start",
+        "message": { "id": "s", "model": model } } })
+}
+
+fn uses(tokens: u64) -> Value {
+    json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": {},
+        "usage": { "input_tokens": 0, "cache_read_input_tokens": tokens,
+            "cache_creation_input_tokens": 0, "output_tokens": 0 } } })
+}
+
+/// The turn's end, which says that both models take a million.
+fn ends_with_windows() -> Value {
+    let million = json!({ "contextWindow": 1_000_000 });
+    result(json!({ "modelUsage": { HAIKU: million, UNLISTED: million } }))
+}
+
+/// As Claude Code 2.1.354 answers, cut to what says something about the size.
+fn size_answer(id: &str, size: Value) -> Value {
+    size_answer_of(HAIKU, id, size)
+}
+
+fn size_refused(id: &str) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "error", "request_id": id,
+        "error": "Unsupported control request subtype" } })
+}
+
+fn size_request() -> Value {
+    json!({ "subtype": "get_context_usage", "detail": "summary" })
+}
+
+fn size_answer_of(model: &str, id: &str, size: Value) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id,
+        "response": { "totalTokens": 49690, "maxTokens": size, "percentage": 12, "model": model,
+            "autocompactSource": "settings", "autoCompactThreshold": 367_000,
+            "isAutoCompactEnabled": true } } })
+}
+
+/// Each new figure that these frames bring to the meter: how much is used, and of what.
+fn shown(played: &mut Played, frames: &[Value]) -> Vec<(u64, u64)> {
+    let events = frames.iter().flat_map(|frame| played.json(frame.clone()));
+    let meters = meters(&events.collect::<Vec<_>>());
+    let of = |meter: &Value, key: &str| meter["context"][key].as_u64().unwrap();
+    let both = meters
+        .iter()
+        .map(|meter| (of(meter, "used"), of(meter, "window")));
+    both.collect()
+}
+
+/// A first turn with Haiku whose question about the size is out.
+fn asked_for_size() -> Played {
+    let mut played = started();
+    assert_eq!(shown(&mut played, &[requesting(), begins_by(HAIKU)]), []);
+    assert_eq!(played.sizes_asked, ["gd-size-1"]);
+    played
+}
+
+fn next_turn(played: &mut Played) {
+    played.act(&json!({ "do": "turn", "uuid": "next" }));
+}
+
+#[test]
+fn a_size_below_what_the_model_takes_is_what_counts() {
+    let mut played = asked_for_size();
+    let told = size_answer("gd-size-1", json!(400_000));
+    assert_eq!(shown(&mut played, &[told]), [], "nothing is used yet");
+    assert_eq!(shown(&mut played, &[uses(367_000)]), [(367_000, 400_000)]);
+    assert_eq!(shown(&mut played, &[ends_with_windows()]), []);
+    next_turn(&mut played);
+    let again = [requesting(), begins_by(HAIKU), uses(20_000)];
+    assert_eq!(shown(&mut played, &again), [(20_000, 400_000)]);
+    assert_eq!(played.sizes_asked.len(), 1);
+}
+
+#[test]
+fn where_claude_names_no_size_what_the_model_takes_counts() {
+    let mut none = vec![size_refused("gd-size-1")];
+    let odd = [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!("400000"),
+        json!(4.5),
+    ];
+    none.extend(odd.map(|size| size_answer("gd-size-1", size)));
+    none.push(
+        json!({ "type": "control_response", "response": { "subtype": "success",
+        "request_id": "gd-size-1" } }),
+    );
+    for answer in none {
+        let mut played = asked_for_size();
+        assert_eq!(shown(&mut played, &[answer.clone(), uses(5)]), []);
+        let end = shown(&mut played, &[ends_with_windows()]);
+        assert_eq!(end, [(5, 1_000_000)], "{answer}");
+        next_turn(&mut played);
+        let next = shown(&mut played, &[requesting(), begins_by(HAIKU), uses(6)]);
+        assert_eq!(next, [(6, 1_000_000)], "{answer}");
+        assert_eq!(played.sizes_asked.len(), 1, "{answer}: asked once a model");
+        played.json(begins_by(UNLISTED));
+        assert_eq!(played.sizes_asked.len(), 2, "{answer}");
+    }
+}
+
+#[test]
+fn a_size_that_comes_late_still_counts() {
+    let mut played = asked_for_size();
+    assert_eq!(shown(&mut played, &[uses(5)]), []);
+    assert_eq!(shown(&mut played, &[ends_with_windows()]), [(5, 1_000_000)]);
+    // It may never come, so the next turn doesn't wait for it again.
+    next_turn(&mut played);
+    let next = shown(&mut played, &[requesting(), begins_by(HAIKU), uses(6)]);
+    assert_eq!(next, [(6, 1_000_000)]);
+    played.json(ends_with_windows());
+    let told = size_answer("gd-size-1", json!(400_000));
+    assert_eq!(shown(&mut played, &[told]), [(6, 400_000)]);
+    assert_eq!(played.sizes_asked.len(), 1);
+}
+
+#[test]
+fn no_size_outlives_its_model() {
+    let session = || json!({ "scope": "session", "original_model": HAIKU });
+    let took = || model_answer("m1", "success");
+    // Claude can say that it switched ahead of the other model's first answer or behind it, and
+    // one model can have two sizes, which its messages don't tell apart.
+    let switches = [
+        ("ours", UNLISTED, vec![took(), begins_by(UNLISTED)]),
+        (
+            "ours to another size of it",
+            HAIKU,
+            vec![took(), begins_by(HAIKU)],
+        ),
+        (
+            "its own",
+            UNLISTED,
+            vec![goes_to(UNLISTED, session()), begins_by(UNLISTED)],
+        ),
+        // As 2.1.354 did it against a server that declined.
+        (
+            "its own, ahead of the refused reply's figures",
+            UNLISTED,
+            vec![
+                begins_by(HAIKU),
+                goes_to(UNLISTED, session()),
+                uses(9),
+                begins_by(UNLISTED),
+            ],
+        ),
+        (
+            "its own, told late",
+            UNLISTED,
+            vec![begins_by(UNLISTED), goes_to(UNLISTED, session())],
+        ),
+        ("its own, never told", UNLISTED, vec![begins_by(UNLISTED)]),
+        (
+            "its own, never told, in one piece",
+            UNLISTED,
+            vec![by("a", UNLISTED)],
+        ),
+        (
+            "its own and back",
+            HAIKU,
+            vec![
+                goes_to(UNLISTED, session()),
+                begins_by(UNLISTED),
+                begins_by(HAIKU),
+            ],
+        ),
+    ];
+    for (name, model, frames) in switches {
+        for is_told in [true, false] {
+            let mut played = asked_for_size();
+            let before = size_answer("gd-size-1", json!(400_000));
+            if is_told {
+                played.json(before.clone());
+            }
+            played.json(uses(5));
+            played.json(ends_with_windows());
+            next_turn(&mut played);
+            played.mapper.asks_for_model("m1");
+            let mut frames = frames.clone();
+            frames.extend([uses(6), before]);
+            let meanwhile = shown(&mut played, &frames);
+            // Claude Code may be one that tells none, and then all is as if it weren't asked.
+            let of_a_million = |frame: &Value| {
+                let used = frame.pointer("/event/usage/cache_read_input_tokens")?;
+                Some((used.as_u64()?, 1_000_000))
+            };
+            let untold: Vec<_> = frames.iter().filter_map(of_a_million).collect();
+            let expected = if is_told { vec![] } else { untold };
+            assert_eq!(meanwhile, expected, "{name}");
+            let newest = played.sizes_asked.last().unwrap().clone();
+            assert_ne!(newest, "gd-size-1", "{name}");
+            let told = size_answer_of(model, &newest, json!(200_000));
+            assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{name}");
+            let asked = played.sizes_asked.len();
+            assert_eq!(shown(&mut played, &[uses(7)]), [(7, 200_000)], "{name}");
+            assert_eq!(played.sizes_asked.len(), asked, "{name}");
+        }
+    }
+}
+
+/// A question that the new model's reply led to can come too early, and is answered for the model
+/// before. Claude's own notice comes after that.
+#[test]
+fn an_answer_ahead_of_the_notice_counts_no_more() {
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.json(begins_by(UNLISTED));
+    let early = [size_answer("gd-size-2", json!(400_000)), uses(6)];
+    assert_eq!(shown(&mut played, &early), [(6, 400_000)]);
+    let session = json!({ "scope": "session", "original_model": HAIKU });
+    let notice = [goes_to(UNLISTED, session), uses(7)];
+    assert_eq!(shown(&mut played, &notice), []);
+    let told = size_answer_of(UNLISTED, "gd-size-3", json!(200_000));
+    assert_eq!(shown(&mut played, &[told]), [(7, 200_000)]);
+}
+
+/// Where no size is told, a switch changes nothing by itself: the model of the last streamed reply
+/// counts, until a turn starts with another.
+#[test]
+fn a_switch_takes_no_figure_where_no_size_is_told() {
+    let session = json!({ "scope": "session", "original_model": HAIKU });
+    let takes = |tokens: u64| json!({ "contextWindow": tokens });
+    let windows = json!({ HAIKU: takes(1_000_000), UNLISTED: takes(500_000) });
+    let took = || model_answer("m1", "success");
+    let late = || goes_to(UNLISTED, session.clone());
+    for (name, frames, window) in [
+        ("picked behind the last reply", vec![took()], 1_000_000),
+        (
+            "picked ahead of one",
+            vec![took(), begins_by(UNLISTED)],
+            500_000,
+        ),
+        ("told behind it", vec![begins_by(UNLISTED), late()], 500_000),
+    ] {
+        for is_refused in [true, false] {
+            let mut played = asked_for_size();
+            played.mapper.asks_for_model("m1");
+            for frame in &frames {
+                played.json(frame.clone());
+            }
+            if is_refused {
+                let newest = played.sizes_asked.last().unwrap().clone();
+                played.json(size_refused(&newest));
+            }
+            let end = [uses(5), result(json!({ "modelUsage": windows }))];
+            assert_eq!(shown(&mut played, &end), [(5, window)], "{name}");
+            // By then both are known, and a refusal is still no news.
+            next_turn(&mut played);
+            played.mapper.asks_for_model("m1");
+            let other = if window == 500_000 { HAIKU } else { UNLISTED };
+            let mut switch = vec![took(), begins_by(other)];
+            if is_refused {
+                let next = format!("gd-size-{}", played.sizes_asked.len() + 1);
+                switch.push(size_refused(&next));
+            }
+            assert_eq!(shown(&mut played, &switch), [], "{name}");
+            let other = 1_500_000 - window;
+            assert_eq!(shown(&mut played, &[uses(6)]), [(6, other)], "{name}");
+        }
+    }
+}
+
+/// The new model's first reply is no second switch.
+#[test]
+fn a_switch_is_asked_about_once() {
+    let session = json!({ "scope": "session", "original_model": HAIKU });
+    for switch in [model_answer("m1", "success"), goes_to(UNLISTED, session)] {
+        let mut played = asked_for_size();
+        played.mapper.asks_for_model("m1");
+        played.json(switch.clone());
+        let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
+        let reply = [told, begins_by(UNLISTED), uses(6)];
+        assert_eq!(shown(&mut played, &reply), [(6, 200_000)], "{switch}");
+        assert_eq!(played.sizes_asked.len(), 2, "{switch}");
+    }
+}
+
+/// The answer names a model too, which is compared with a first reply ahead of it or behind it.
+#[test]
+fn a_first_reply_by_another_model_is_a_switch() {
+    for is_ahead in [true, false] {
+        let first = |named: &str, by: &str| {
+            let mut played = started();
+            played.json(requesting());
+            let mut frames = [
+                size_answer_of(named, "gd-size-1", json!(400_000)),
+                begins_by(by),
+                uses(6),
+            ];
+            if is_ahead {
+                frames.swap(0, 1);
+            }
+            let shown = shown(&mut played, &frames);
+            (played, shown)
+        };
+        assert_eq!(first(HAIKU, HAIKU).1, [(6, 400_000)], "{is_ahead}");
+        let (played, suffixed) = first("claude-haiku-5-5[1m]", HAIKU);
+        assert_eq!(suffixed, [(6, 400_000)], "{is_ahead}");
+        assert_eq!(played.sizes_asked.len(), 1, "{is_ahead}");
+        let (mut played, held) = first(HAIKU, UNLISTED);
+        assert_eq!(held, [], "{is_ahead}");
+        let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
+        assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{is_ahead}");
+
+        // A provider can have a name of its own for it: one more question, and no third.
+        const OTHER: &str = "us.anthropic.claude-haiku-5-5-v1:0";
+        let (mut played, held) = first(OTHER, HAIKU);
+        assert_eq!(held, [], "{is_ahead}");
+        let told = size_answer_of(OTHER, "gd-size-2", json!(400_000));
+        let again = shown(&mut played, &[told, begins_by(HAIKU), uses(7)]);
+        assert_eq!(again, [(6, 400_000), (7, 400_000)], "{is_ahead}");
+        assert_eq!(played.sizes_asked.len(), 2, "{is_ahead}");
+    }
+}
+
+/// Behind a switch too. The reply can be one of the model before, which still ran.
+#[test]
+fn a_first_reply_behind_a_switch_is_compared_as_well() {
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let told = |id: &str| size_answer_of(UNLISTED, id, json!(200_000));
+    let switch = [
+        model_answer("m1", "success"),
+        begins_by(HAIKU),
+        told("gd-size-2"),
+        uses(6),
+    ];
+    assert_eq!(shown(&mut played, &switch), []);
+    assert_eq!(shown(&mut played, &[told("gd-size-3")]), [(6, 200_000)]);
+}
+
+/// Nothing stands in for a size in a process that tells them, so each turn asks for one that got
+/// lost.
+#[test]
+fn a_lost_size_is_asked_for_again_with_the_next_turn() {
+    for lost in [
+        None,
+        Some(size_refused("gd-size-2")),
+        // What it says about the model counts no more than the rest.
+        Some(size_answer("gd-size-2", Value::Null)),
+    ] {
+        let mut played = rests_with_another_model();
+        let lost: Vec<_> = lost.into_iter().collect();
+        assert_eq!(shown(&mut played, &lost), [], "{lost:?}");
+        assert_eq!(played.sizes_asked.len(), 2, "{lost:?}");
+        next_turn(&mut played);
+        let turn = [requesting(), begins_by(UNLISTED), uses(6)];
+        assert_eq!(shown(&mut played, &turn), [], "{lost:?}");
+        assert_eq!(played.sizes_asked.len(), 3, "{lost:?}");
+        let told = size_answer_of(UNLISTED, "gd-size-3", json!(200_000));
+        assert_eq!(shown(&mut played, &[told]), [(6, 200_000)], "{lost:?}");
+        played.json(ends_with_windows());
+        next_turn(&mut played);
+        played.json(requesting());
+        assert_eq!(played.sizes_asked.len(), 3, "{lost:?}");
+    }
+}
+
+#[test]
+fn an_answer_behind_the_end_of_its_turn_counts() {
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let end = [
+        model_answer("m1", "success"),
+        begins_by(UNLISTED),
+        uses(6),
+        ends_with_windows(),
+    ];
+    assert_eq!(shown(&mut played, &end), []);
+    let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
+    assert_eq!(shown(&mut played, &[told]), [(6, 200_000)]);
+}
+
+/// A turn that used 5 of 400,000, and then another model, picked while Claude rests.
+fn rests_with_another_model() -> Played {
+    let mut played = asked_for_size();
+    let told = size_answer("gd-size-1", json!(400_000));
+    assert_eq!(shown(&mut played, &[told, uses(5)]), [(5, 400_000)]);
+    assert_eq!(shown(&mut played, &[ends_with_windows()]), []);
+    played.mapper.asks_for_model("m1");
+    let took = model_answer("m1", "success");
+    assert_eq!(shown(&mut played, &[took]), []);
+    played
+}
+
+#[test]
+fn a_model_picked_at_rest_changes_the_meter_at_once() {
+    let mut played = rests_with_another_model();
+    assert_eq!(played.sizes_asked, ["gd-size-1", "gd-size-2"]);
+    let told = size_answer_of(UNLISTED, "gd-size-2", json!(200_000));
+    assert_eq!(shown(&mut played, &[told]), [(5, 200_000)]);
+}
+
+#[test]
+fn what_the_model_before_takes_counts_no_more() {
+    let mut played = rests_with_another_model();
+    assert_eq!(shown(&mut played, &[size_refused("gd-size-2")]), []);
+
+    // A Stop can be the first thing that the next turn hears of.
+    let mut played = rests_with_another_model();
+    next_turn(&mut played);
+    interrupts(&mut played);
+    assert_eq!(shown(&mut played, &[cancelled(&["next"])]), []);
+    assert!(played.mapper.is_idle());
+
+    // The turn in which it was picked can end before anything else is said.
+    let mut played = asked_for_size();
+    let told = size_answer("gd-size-1", json!(400_000));
+    played.json(told);
+    played.json(uses(5));
+    played.mapper.asks_for_model("m1");
+    let end = [model_answer("m1", "success"), ends_with_windows()];
+    assert_eq!(shown(&mut played, &end), []);
+
+    // Or go on without a size for the new one.
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    let end = [
+        model_answer("m1", "success"),
+        size_refused("gd-size-2"),
+        begins_by(UNLISTED),
+        uses(6),
+        ends_with_windows(),
+    ];
+    assert_eq!(shown(&mut played, &end), []);
+}
+
+#[test]
+fn what_changes_no_model_keeps_the_size() {
+    let of_subagent = |mut frame: Value| {
+        frame["parent_tool_use_id"] = json!("t");
+        frame
+    };
+    let mut nameless = begins_by(HAIKU);
+    nameless["event"]["message"]["model"] = Value::Null;
+    let mut played = asked_for_size();
+    played.json(size_answer("gd-size-1", json!(400_000)));
+    played.mapper.asks_for_model("m1");
+    for frame in [
+        model_answer("m1", "error"),
+        model_answer("e1", "success"),
+        goes_to(UNLISTED, json!({ "scope": "local" })),
+        of_subagent(begins_by(UNLISTED)),
+        of_subagent(by("a", UNLISTED)),
+        by("a", "<synthetic>"),
+        nameless,
+        by("b", HAIKU),
+        init(),
+    ] {
+        played.json(frame);
+    }
+    assert_eq!(shown(&mut played, &[uses(5)]), [(5, 400_000)]);
+    assert_eq!(played.sizes_asked.len(), 1);
+}
+
+#[test]
+fn the_size_is_asked_for_only_where_figures_are() {
+    let mut played = Played::new(setup());
+    let models = json!({ "type": "control_response", "response": { "subtype": "success",
+        "request_id": "i", "response": { "models": switching_models() } } });
+    played.mapper.asks_for_model("m1");
+    for frame in [models, init(), model_answer("m1", "success")] {
+        played.json(frame);
+    }
+    played.mapper.begin_copy("uuid_1");
+    played.play(COPY);
+    assert_eq!(played.sizes_asked, [""; 0], "a copy asks nothing either");
+    // One of the CLI's own.
+    played.json(requesting());
+    assert_eq!(played.sizes_asked.len(), 1);
+    played.json(ends_with_windows());
+    played.mapper.asks_for_model("m2");
+    played.json(model_answer("m2", "success"));
+    assert_eq!(played.sizes_asked.len(), 1);
+    next_turn(&mut played);
+    played.json(init());
+    assert_eq!(played.sizes_asked, ["gd-size-1", "gd-size-2"]);
+}
+
+/// Every other stand-in leaves the question unanswered, and no message waits for that.
+#[tokio::test]
+async fn every_process_that_takes_a_turn_is_asked_for_its_size() {
+    let mut fake = Fake::open("sized", Permission::AskAll, Some("s1")).await;
+    for goes_back in [false, true] {
+        if goes_back {
+            // So this turn is on another process.
+            assert!(fake.claude.rewind(Some("last")).await.unwrap());
+        }
+        fake.turn("uses", None).await.unwrap();
+        let (mut is_over, mut window) = (false, None);
+        while !is_over || window.is_none() {
+            match fake.next().await {
+                DriverEvent::Meter { context, .. } => window = context.map(|all| all.window),
+                DriverEvent::TurnDone { .. } => is_over = true,
+                _ => {}
+            }
+        }
+        assert_eq!(window, Some(400_000));
+    }
+    fake.claude.close().await;
 }
 
 #[test]
@@ -5021,8 +5539,8 @@ const BLOCKED: &str =
     "UserPromptSubmit operation blocked by hook:\nNot this one\n\nOriginal prompt: blocked";
 
 /// A stand-in for the CLI: this binary, run again with Claude's flags behind a `--`. It
-/// answers every message with what it was given: its flags, the control requests it heard,
-/// and the message's blocks.
+/// answers every message with what it was given: its flags, the control requests it heard
+/// (without questions about the size), and the message's blocks.
 #[test]
 #[ignore = "run by the other tests of this module"]
 fn fake_cli() {
@@ -5212,6 +5730,9 @@ fn fake_cli() {
             if let Some(model) = text.as_str().unwrap().strip_prefix("goes to ") {
                 switch(model);
             }
+            if text == "uses" {
+                say(uses(5));
+            }
             let by = text.as_str().unwrap().strip_prefix("is by ");
             let given = json!({ "args": args, "heard": heard, "content": content });
             say(
@@ -5267,6 +5788,15 @@ fn fake_cli() {
             continue;
         }
         let request = &message["request"];
+        if *request == size_request() {
+            if kind == "sized" {
+                say(size_answer(
+                    message["request_id"].as_str().unwrap(),
+                    json!(400_000),
+                ));
+            }
+            continue;
+        }
         let reply = |response: Value| {
             say(
                 json!({ "type": "control_response", "response": { "subtype": "success",
@@ -8077,6 +8607,7 @@ fn a_flagged_message_brings_one_question() {
         json!([{ "kind": "withheld", "why": "flagged" }, { "kind": "request", "request": request }])
     );
     assert_eq!(played.written, [Value::Null; 0]);
+    assert_eq!(played.sizes_asked.len(), 1, "the turn's own");
 }
 
 /// Claude Code would wait minutes for an answer that nobody can give.
@@ -9684,8 +10215,11 @@ async fn live_smoke() {
         agent: Agent::Claude,
         launch: Launch {
             program: program.clone(),
-            // Instructions and hooks of the signed-in account don't belong in this test.
-            args: vec!["--setting-sources".into(), String::new()],
+            // Instructions and hooks of the signed-in account don't belong in this test, and the
+            // size is one that no model has.
+            args: ["--setting-sources", "", "--autocompact", "300k"]
+                .map(String::from)
+                .into(),
             env: Vec::new(),
             cwd: cwd.clone(),
             container: None,
@@ -9788,9 +10322,35 @@ async fn live_smoke() {
     let mut asked = turn(recall);
     asked.settings.permission = Permission::EditFreely;
     claude.start_turn(asked).await.unwrap();
-    let answer = until!("the answer", DriverEvent::Item { item: Item::Text { text, r#final: true, .. } } => text);
+    // No message waits for the size, so its figure can come at any point. Behind the turn's end it
+    // follows one against the model's own maximum.
+    let (mut answer, mut window, mut end) = (None, None, None);
+    let all = tokio::time::timeout(LIMIT, async {
+        while answer.is_none() || window != Some(300_000) || end.is_none() {
+            match events.recv().await.expect("the driver is there") {
+                DriverEvent::Item {
+                    item:
+                        Item::Text {
+                            text,
+                            r#final: true,
+                            ..
+                        },
+                } => {
+                    answer.get_or_insert(text);
+                }
+                DriverEvent::Meter { context, .. } => {
+                    window = context.map(|all| all.window).or(window);
+                }
+                DriverEvent::TurnDone { outcome, error, .. } => end = Some((outcome, error)),
+                DriverEvent::Exited { .. } => panic!("it exited: {answer:?}, {window:?}, {end:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(all.is_ok(), "{answer:?}, {window:?}, {end:?}");
+    let answer = answer.unwrap();
     assert!(answer.to_lowercase().starts_with("no"), "{answer}");
-    until!("the answer's end", DriverEvent::TurnDone { outcome, .. } => outcome);
     claude.close().await;
     // The driver is gone and so is everything it could say.
     while let Some(event) = events.recv().await {
