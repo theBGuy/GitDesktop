@@ -2291,7 +2291,11 @@ fn the_size_is_asked_for_only_where_figures_are() {
 #[tokio::test]
 async fn every_process_that_takes_a_turn_is_asked_for_its_size() {
     let mut fake = Fake::open("sized", Permission::AskAll, Some("s1")).await;
-    for _ in 0..2 {
+    for goes_back in [false, true] {
+        if goes_back {
+            // So this turn is on another process.
+            assert!(fake.claude.rewind(Some("last")).await.unwrap());
+        }
         fake.turn("uses", None).await.unwrap();
         let (mut is_over, mut window) = (false, None);
         while !is_over || window.is_none() {
@@ -2302,8 +2306,6 @@ async fn every_process_that_takes_a_turn_is_asked_for_its_size() {
             }
         }
         assert_eq!(window, Some(400_000));
-        // The next turn is on another process.
-        assert!(fake.claude.rewind(Some("last")).await.unwrap());
     }
     fake.claude.close().await;
 }
@@ -10320,12 +10322,35 @@ async fn live_smoke() {
     let mut asked = turn(recall);
     asked.settings.permission = Permission::EditFreely;
     claude.start_turn(asked).await.unwrap();
-    let answer = until!("the answer", DriverEvent::Item { item: Item::Text { text, r#final: true, .. } } => text);
+    // No message waits for the size, so its figure can come at any point. Behind the turn's end it
+    // follows one against the model's own maximum.
+    let (mut answer, mut window, mut end) = (None, None, None);
+    let all = tokio::time::timeout(LIMIT, async {
+        while answer.is_none() || window != Some(300_000) || end.is_none() {
+            match events.recv().await.expect("the driver is there") {
+                DriverEvent::Item {
+                    item:
+                        Item::Text {
+                            text,
+                            r#final: true,
+                            ..
+                        },
+                } => {
+                    answer.get_or_insert(text);
+                }
+                DriverEvent::Meter { context, .. } => {
+                    window = context.map(|all| all.window).or(window);
+                }
+                DriverEvent::TurnDone { outcome, error, .. } => end = Some((outcome, error)),
+                DriverEvent::Exited { .. } => panic!("it exited: {answer:?}, {window:?}, {end:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(all.is_ok(), "{answer:?}, {window:?}, {end:?}");
+    let answer = answer.unwrap();
     assert!(answer.to_lowercase().starts_with("no"), "{answer}");
-    let window =
-        until!("its size", DriverEvent::Meter { context: Some(context), .. } => context.window);
-    assert_eq!(window, 300_000);
-    until!("the answer's end", DriverEvent::TurnDone { outcome, .. } => outcome);
     claude.close().await;
     // The driver is gone and so is everything it could say.
     while let Some(event) = events.recv().await {
