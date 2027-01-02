@@ -1850,7 +1850,7 @@ async fn are_one_folder(a: &Path, b: &Path) -> bool {
 /// Whether two paths name one folder. Windows is asked first, since text can't tell `Shop` from
 /// `shop` where a folder holds both. A name that isn't UTF-8 counts by its bytes alone: made
 /// into text, two different ones can read the same.
-fn is_same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_folder(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     if let Some(is_one) = is_one_folder(a, b) {
         return is_one;

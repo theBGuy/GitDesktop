@@ -93,18 +93,20 @@ export const REVIEW_HEAD_UNAVAILABLE =
 export const REVIEW_HEAD_UNKNOWN =
   "Couldn't tell which commit this review reads, so it didn't run.";
 
-const CODEX_FOLDER_LEFT_OUT =
-  "If this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.";
-
 const inCode = (names: string[]) =>
   names.map((name) => `\`${name}\``).join(", ");
 
 /** Ends the system prompt of a review in a worktree that something was left out of,
- *  which would otherwise read as a deletion by the change. */
-const LEFT_OUT_NOTE: Partial<Record<AgentKind, (names: string[]) => string>> = {
-  codex: () => CODEX_FOLDER_LEFT_OUT,
+ *  which would otherwise read as a deletion by the change. Null for an agent whose
+ *  worktree is always whole. */
+const LEFT_OUT_NOTE: Record<AgentKind, ((names: string[]) => string) | null> = {
+  claude: null,
+  codex: (names) =>
+    `GitDesktop left this repository's own Codex settings out of this copy on purpose: ${inCode(names)}. So they are missing here, and \`git status\` can list their files as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, \`git show HEAD:<path>\` prints it as the change leaves it, unless the change deletes it.`,
+  copilot: null,
   opencode: (names) =>
     `GitDesktop left this repository's own opencode settings out of this copy on purpose: ${inCode(names)}. So they are missing here, and a list of changes in this copy can show them as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, read it with the \`read_file\` tool and \`ref\` set to \`HEAD\`, if you have that tool and the change doesn't delete the file.`,
+  antigravity: null,
 };
 
 /** Ends the system prompt of a run that reviews no commit and reads a copy, which

@@ -4031,15 +4031,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   link as one.
 - **The kept review folder is written to or deleted only once it is proven
   ours:** a user can put a checkout, or a link to one, where the app keeps that
-  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts
-  in git's record of it before it fills the folder; no mark, or an error, is no
-  yes. `is_own_review_checkout` asks before git writes in it,
-  `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
-  the review a temporary checkout. A folder with files and no `.git` is never
-  proven ours, so `delete_review_checkout` deletes the `.git` last. The sweep at
-  the app's start asks for no proof. Name and age decide alone at the
-  released name, `gd-review-persistent`, which never had a mark. At today's name
-  they decide over what is no working checkout, and one without the mark stays
+  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app
+  puts in git's record of it before it fills the folder; no mark, or an error,
+  is no yes. `is_own_review_checkout` asks before git writes in it,
+  `may_rebuild_review_at` before a rebuild deletes anything, and a no there
+  gives the review a temporary checkout. A run that needs a copy and starts in
+  the kept folder, or in a worktree inside it, gets a temporary one too
+  (`is_in_kept_review`): the user can open that folder, and it then holds their
+  edits. A folder with files and no `.git` is never proven ours, so
+  `delete_review_checkout` deletes the `.git` last. The sweep at the app's
+  start asks for no proof. Name and age decide alone at the released name,
+  `gd-review-persistent`, which never had a mark. At today's name they decide
+  over what is no working checkout, and one without the mark stays
   (`may_sweep_kept_review`), unless it is an add that was stopped before it was
   used: a `.git` file alone, and no index in its record.
 - **A container session's folder is untrusted input to git:** a container start

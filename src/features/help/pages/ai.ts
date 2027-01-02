@@ -43,7 +43,8 @@ Bring your own model:
   \`opencode.json\` file), opencode 1.x (from 1.17.1) starts in such a folder too, with
   the prompt alone. Where Codex, or opencode 1.x from 1.17.1, reads files for
   **Debug with AI** or **Resolve with AI** in such a project, it reads a copy of your last
-  commit, without your uncommitted edits.
+  commit, without your uncommitted edits. If that copy can't be made, it starts in such an
+  empty folder instead.
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**

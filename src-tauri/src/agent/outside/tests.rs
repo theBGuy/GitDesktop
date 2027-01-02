@@ -550,10 +550,9 @@ fn settings_in_the_way(loads: Loads, folder: &Path) -> bool {
     waited(super::settings_in_the_way(loads, folder))
 }
 
-/// With a home folder of its own.
+/// Where Git names no root, as for the empty folders of ours, and with a home folder of its own.
 fn in_the_way(loads: Loads, folder: &Path, home: Option<&Path>) -> bool {
-    let root = waited(root_by_git(folder));
-    super::in_the_way(loads, folder, root.as_deref(), home)
+    super::in_the_way(loads, folder, None, home)
 }
 
 fn settings_place(

@@ -1722,13 +1722,37 @@ async fn is_own_review_checkout(repo_path: &str, path: &std::path::Path) -> bool
     if !is_real_folder(path) || !matches!(is_top, Ok(true)) {
         return false;
     }
+    match record_of(&path_str).await {
+        Some(record) => is_own_review_record(repo_path, record, path, false).await,
+        None => false,
+    }
+}
+
+/// Where git keeps its data for the checkout that `path` is in, as git tells it.
+async fn record_of(path: &str) -> Option<std::path::PathBuf> {
     let args = ["rev-parse", "--absolute-git-dir"];
-    let Ok(record) = run_git(Some(&path_str), &args, DEFAULT_TIMEOUT).await else {
-        return false;
-    };
+    let record = run_git(Some(path), &args, DEFAULT_TIMEOUT).await.ok()?;
     let record = record.stdout_lossy();
-    let record = std::path::PathBuf::from(record.trim_end_matches(['\n', '\r']));
-    is_own_review_record(repo_path, record, path, false).await
+    Some(record.trim_end_matches(['\n', '\r']).into())
+}
+
+/// Whether the checkout `repo_path` is the kept review checkout at `kept` or lies in it, as a
+/// worktree that the user made there does. They can open it like any folder, and by a path that
+/// doesn't show on disk which folder it is, so its marked record counts too. What can't be told
+/// counts as in it.
+async fn is_in_kept_review(repo_path: &str, kept: &std::path::Path) -> bool {
+    use crate::git::container_worktree::is_gone;
+    use crate::git::pr_checkout::is_same_folder;
+    let record = record_of(repo_path).await;
+    if record.is_none_or(|record| !is_gone(&record.join(REVIEW_MARK))) {
+        return true;
+    }
+    let (own, kept) = (repo_path.to_string(), kept.to_path_buf());
+    let look = move || {
+        let own = dunce::canonicalize(own)?;
+        Ok(own.ancestors().any(|folder| is_same_folder(folder, &kept)))
+    };
+    crate::fsops::off_thread(look).await.unwrap_or(true)
 }
 
 /// The place that `.git` in `folder` leads to, there or not. `None` for a missing or an empty one
@@ -2086,10 +2110,10 @@ async fn ephemeral_review_worktree(
 /// head's files without moving the user's active branch. One worktree per repository
 /// — shared by all its checkouts — is reused across reviews: a later run re-points it
 /// with `checkout --detach --force`, which rewrites only the files that differ. A
-/// review that finds it claimed gets a throwaway OS-temp mint instead. `Ok(None)` means
-/// only that the repo is already on that commit, so the caller reviews the repo root;
-/// any checkout that can't be prepared (an object that isn't local, a failed add, a git
-/// failure) is an `Err` with the reason, and the caller stops the review.
+/// review that finds it claimed, or that starts in it, gets a throwaway OS-temp mint
+/// instead. `Ok(None)` means only that the repo is already on that commit, so the caller
+/// reviews the repo root; any checkout that can't be prepared (an object that isn't local,
+/// a failed add, a git failure) is an `Err` with the reason, and the caller stops the review.
 ///
 /// `kind` and `bin_path` name the agent the checkout is for. One that would load settings of the
 /// repository (`Loads`) gets a place without them: `Ok(None)` then also means that none are in the
@@ -2224,7 +2248,13 @@ where
             "The commit {sha} isn't in this repository, so GitDesktop can't check it out for the review. Fetch it and try again."
         )));
     }
-    if let Some(persistent) = persistent_review_path(&repo_path).await {
+    let persistent = persistent_review_path(&repo_path).await;
+    // Bringing it to a commit would take the user's edits when they have it open.
+    let is_open = match &persistent {
+        Some(kept) => is_in_kept_review(&repo_path, kept).await,
+        None => false,
+    };
+    if let Some(persistent) = persistent.filter(|_| !is_open) {
         let path_str = persistent.to_string_lossy().into_owned();
         if claim_review_worktree(&persistent).await {
             // One that keeps its settings is left as it is: the next review's forcing checkout
@@ -4545,6 +4575,62 @@ mod tests {
             }
         }
         assert_eq!(everything_in(&top), before);
+    }
+
+    /// The user can have opened the kept review checkout itself, by a link too, or a worktree that
+    /// they made in it. Bringing it to a commit would take what they did there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_run_from_the_kept_review_checkout_leaves_what_the_user_did_there() {
+        let (base, repo, theirs, _) = seed_codex_repo("from-the-kept").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let own = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let kept = git_review_worktree_core(&state, repo.clone(), theirs.clone());
+        let kept = kept.await.unwrap().unwrap();
+        let_go(&state, &repo, &kept).await;
+        let top = std::path::Path::new(&kept);
+        assert_eq!(top, root.join(PERSISTENT_REVIEW_DIR), "control");
+        let mine = top.join("trees/mine");
+        let mine_s = mine.to_string_lossy().into_owned();
+        run(&kept, &["worktree", "add", "-q", "--detach", &mine_s]).await;
+        let link = base.path().join("link");
+        link_folder(&link, top);
+        std::fs::create_dir(top.join("deep")).unwrap();
+        for folder in [top, &mine] {
+            std::fs::write(folder.join("one.txt"), "edited\n").unwrap();
+            std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+        }
+        let before = everything_in(top);
+        for (sha, loads) in [
+            (None, Some(Loads::Codex)),
+            (Some(&theirs), Some(Loads::Codex)),
+            (Some(&own), Some(Loads::Codex)),
+            (Some(&own), None),
+        ] {
+            for from in [top, &top.join("deep"), &link, &mine] {
+                let what = format!("from {}: {sha:?} {loads:?}", from.display());
+                let from = from.to_string_lossy().into_owned();
+                let made =
+                    review_worktree(&state, from, sha.cloned(), loads, take_settings_out).await;
+                let made = made.expect(&what).expect(&what).path;
+                assert_eq!(everything_in(top), before, "{what}");
+                let copy = std::path::Path::new(&made);
+                assert!(is_review_worktree_temp_path(copy), "{what}: {made}");
+                let_go(&state, &kept, &made).await;
+                assert!(!copy.exists(), "{what}");
+            }
+        }
+        // Its record tells of it by a path that the disk can't match.
+        assert!(is_in_kept_review(&kept, &base.path().join("elsewhere")).await);
+        // From the repository's own checkout it is used as ever.
+        assert!(!is_in_kept_review(&repo, top).await);
+        let again = git_review_worktree_core(&state, repo.clone(), theirs).await;
+        assert_eq!(again.unwrap().unwrap(), kept);
+        let_go(&state, &repo, &kept).await;
     }
 
     /// Help with a conflict asks in the middle of a merge, which goes on undisturbed.

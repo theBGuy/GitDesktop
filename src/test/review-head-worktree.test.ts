@@ -575,14 +575,18 @@ describe("a review and the repository's own settings for its agent", () => {
     expect(runArgs()?.atCommit).toBe(false);
   });
 
-  it("a Codex review in a worktree is told last that the folder was left out", async () => {
-    const leftOut = [".codex"];
-    vi.mocked(gitReviewWorktree).mockResolvedValue({ path: "/wt", leftOut });
-    await streamWith(codexOff, HEAD, true);
-    expect(runArgs()?.systemPrompt).toBe(
-      "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.",
-    );
-  });
+  // Git tells `.Codex` from `.codex`, so the commit's own spelling counts.
+  it.each([".codex", ".Codex"])(
+    "a Codex review in a worktree is told last that %s was left out",
+    async (name) => {
+      const leftOut = [name];
+      vi.mocked(gitReviewWorktree).mockResolvedValue({ path: "/wt", leftOut });
+      await streamWith(codexOff, HEAD, true);
+      expect(runArgs()?.systemPrompt).toBe(
+        `s\n\nGitDesktop left this repository's own Codex settings out of this copy on purpose: \`${name}\`. So they are missing here, and \`git status\` can list their files as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, \`git show HEAD:<path>\` prints it as the change leaves it, unless the change deletes it.`,
+      );
+    },
+  );
 
   it("a Codex review in the user's checkout is told nothing about it", async () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue(null);
