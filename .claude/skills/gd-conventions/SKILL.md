@@ -4022,6 +4022,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   without a drive (`/mnt/c/x`) is taken on the repository's drive. Guard: the
   scan test in `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a
   link as one.
+- **A file and a folder of one name can't both be in the index,** so git can
+  refuse a list of picked paths that holds both. Stage and Unstage send the
+  whole list first, and only after git refused it leave out the paths that lie
+  under another one (`git::pathspec::outermost`), but never a conflict, which
+  the upper path alone can skip. Before that second run, `clash` (git/stage.rs)
+  refuses when a staged file that wasn't picked would lose its place in the
+  index. The stash of picked files leaves those paths out at once, since a
+  failed `stash push` leaves an entry behind. Compare names exactly. Unstage
+  never runs `reset -q`: it refreshes the whole index, and a later Abort then
+  drops the edit of a file staged by hunks.
 - **The kept review folder is written to or deleted only once it is proven
   ours:** a user can put a checkout, or a link to one, where the app keeps that
   folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts

@@ -4217,7 +4217,8 @@ pub(crate) async fn git_stash_paths_core(
 
     // The excludes still cover a directory or glob pathspec over such a file.
     let mut stash_args = vec!["stash", "push", "--include-untracked", "--"];
-    stash_args.extend(paths.iter().map(String::as_str));
+    // Left out at once: a push that fails leaves an entry behind, so the whole list can't go first.
+    stash_args.extend(crate::git::pathspec::outermost(&paths));
     stash_args.extend(excludes.iter().map(String::as_str));
 
     // A pathspec matching nothing still exits 0, so this stdout line is the only
@@ -4271,9 +4272,9 @@ pub(crate) async fn git_stash_paths_core(
     //    re-adds it.
     let source_arg = format!("--source={full_tree}");
     let mut restore: AppResult<()> = Ok(());
-    for chunk in unselected_staged.chunks(100) {
+    for chunk in crate::git::pathspec::outermost(&unselected_staged).chunks(100) {
         let mut args = vec!["restore", "--staged", source_arg.as_str(), "--"];
-        args.extend(chunk.iter().map(String::as_str));
+        args.extend(chunk);
         if let Err(e) = run_git(Some(&repo_path), &args, DEFAULT_TIMEOUT).await {
             restore = Err(e);
             break;
@@ -13909,6 +13910,7 @@ mod tests {
     use crate::git::runner::{
         expire_before_spawn, expire_in_hook, TestGitEnv, GIT_RUN_EXPIRY, TEST_GIT_HANG_GUARD,
     };
+    use crate::git::stage::tests as pair_tests;
     use crate::git::worktree::{plain_listing_paths, TEST_PLAIN_LISTING_ARGV};
     use crate::proc_tree::test_support::remove_when_free;
     // Test-only: the interleave control queues on the lock WITHOUT a wait bound.
@@ -45975,6 +45977,100 @@ mod tests {
 
         assert!(created);
         assert_eq!(stash_count(&repo).await, 1);
+    }
+
+    /// Stashes an unstaged edit of `other.txt` while the pair, staged as `staged`, isn't picked.
+    async fn assert_pair_stays_staged(repo: &str, staged: &str) {
+        let disk = pair_tests::files(repo);
+        git(repo, &["add", "-A"]).await;
+        pair_tests::write(repo, "other.txt", "edited\n");
+        let cached = ["diff", "--cached", "--name-status", "--no-renames"];
+        assert_eq!(git(repo, &cached).await, staged);
+
+        let paths = pair_tests::picked(&["other.txt"]);
+        let created = git_stash_paths_core(&AppState::default(), repo.to_string(), paths).await;
+        assert!(matches!(created, Ok(true)), "{created:?}");
+        assert_eq!(stash_count(repo).await, 1);
+        assert_eq!(stash_names(repo).await, ["other.txt"]);
+        assert_eq!(git(repo, &cached).await, staged);
+        // The same rows, with the column of unstaged changes blank.
+        assert_eq!(pair_tests::status(repo).await, staged.replace('\t', "  "));
+        // `other.txt` is as committed again, and nothing else changed.
+        assert_eq!(pair_tests::files(repo), disk);
+    }
+
+    #[tokio::test]
+    async fn stash_pair_not_picked_folder_to_file_stays_staged() {
+        let (_dir, repo) = pair_tests::repository().await;
+        pair_tests::folder_to_file(&repo);
+        assert_pair_stays_staged(&repo, "A\tdir\nD\tdir/x.txt\n").await;
+    }
+
+    #[tokio::test]
+    async fn stash_pair_not_picked_file_to_folder_stays_staged() {
+        let (_dir, repo) = pair_tests::repository().await;
+        pair_tests::file_to_folder(&repo, "gone/new.txt");
+        assert_pair_stays_staged(&repo, "D\tgone\nA\tgone/new.txt\n").await;
+    }
+
+    /// Stashes the staged pair `names` and pops it again with `--index`. With `beside`, a staged
+    /// edit of `other.txt` isn't picked and stays staged.
+    async fn assert_pair_stashed_and_back(
+        repo: &str,
+        names: [&str; 2],
+        replace: impl Fn(&str),
+        beside: bool,
+    ) {
+        let other = if beside {
+            pair_tests::write(repo, "other.txt", "edited\n");
+            "M  other.txt\n"
+        } else {
+            ""
+        };
+        let clean = pair_tests::files(repo);
+        replace(repo);
+        git(repo, &["add", "-A"]).await;
+        let (staged, disk) = (pair_tests::status(repo).await, pair_tests::files(repo));
+
+        let paths = pair_tests::picked(&names);
+        let created = git_stash_paths_core(&AppState::default(), repo.to_string(), paths).await;
+        assert!(matches!(created, Ok(true)), "{names:?}: {created:?}");
+        assert_eq!(stash_count(repo).await, 1);
+        assert_eq!(pair_tests::status(repo).await, other);
+        assert_eq!(pair_tests::files(repo), clean);
+
+        if beside {
+            // Git refuses any `pop --index` beside another staged change.
+            git(repo, &["commit", "-qm", "other"]).await;
+        }
+        git(repo, &["stash", "pop", "--index"]).await;
+        assert_eq!(stash_count(repo).await, 0);
+        assert_eq!(pair_tests::status(repo).await, staged.replace(other, ""));
+        assert_eq!(pair_tests::files(repo), disk);
+    }
+
+    #[tokio::test]
+    async fn stash_pair_picked_folder_to_file() {
+        for names in [["dir", "dir/x.txt"], ["dir/x.txt", "dir"]] {
+            let (_dir, repo) = pair_tests::repository().await;
+            assert_pair_stashed_and_back(&repo, names, pair_tests::folder_to_file, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stash_pair_picked_folder_to_file_beside_another_staged_file() {
+        let (_dir, repo) = pair_tests::repository().await;
+        let names = ["dir/x.txt", "dir"];
+        assert_pair_stashed_and_back(&repo, names, pair_tests::folder_to_file, true).await;
+    }
+
+    #[tokio::test]
+    async fn stash_pair_picked_file_to_folder() {
+        for names in [["gone", "gone/new.txt"], ["gone/new.txt", "gone"]] {
+            let (_dir, repo) = pair_tests::repository().await;
+            let replace = |repo: &str| pair_tests::file_to_folder(repo, "gone/new.txt");
+            assert_pair_stashed_and_back(&repo, names, replace, false).await;
+        }
     }
 
     /// A local-PR merge must never advance `base` while an update holds it. The marker
