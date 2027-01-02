@@ -5,7 +5,9 @@
 // the dir; both agent_session branches (container, then host) pass
 // opencode_session_env read_only, opencode_research, an OPENCODE_CONFIG
 // (container config_path, host mcp_config_path), mcp_names, and on the host the
-// mirrored read rules, which the container's opencode never reads. Each input
+// mirrored read rules, which the container's opencode never reads, and the
+// session's instruction files (no run reaches the container's 1.x branch). Each
+// of the three session routes builds those once. Each input
 // is pinned to its one producer: kind, repo_aware and read_only to a parameter
 // declared without `mut` and never rebound (agent_session's kind to its one
 // non-mut `let`); opencode_research, mcp_names, self_names and the container
@@ -238,6 +240,15 @@ const REVIEW_MIRROR =
   "let read_mirror = if kind == AgentKind::Opencode && repo_aware { opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&repo_path)) } else { OpencodeReadMirror::default() }";
 const HOST_MIRROR =
   "let read_mirror = if read_only { opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&worktree_path)) } else { OpencodeReadMirror::default() }";
+/** Where each session route gets its instruction files: from whether it only reads. */
+const TOLD = {
+  agent_session:
+    "let instructions = instructions::on_this_computer(read_only, instructions::Major::One, mcp_config_path.as_deref(), Path::new(&worktree_path))",
+  opencode2_host_session:
+    "let instructions = instructions::on_this_computer(pin.is_some(), instructions::Major::Two, mcp_config_path.as_deref(), Path::new(&worktree_path))",
+  opencode2_container_session:
+    "let instructions = instructions::in_container(pin.is_some(), &worktree_path)",
+};
 const RUN_DIR = "let dir = run_dir(container, &worktree_path)";
 /** Every opted-in server's name, so the pin admits each one's tools. */
 const MCP_NAMES =
@@ -482,6 +493,21 @@ function checkPinCallSites(text) {
       problems.push(
         `${FILE}:${call.line} ${branch} opencode_session_env must receive ${denies}, got ${call.args[4] ?? "nothing"}`,
       );
+    const told = branch === "host" ? "&instructions" : "&[]";
+    if (call.args[5] !== told)
+      problems.push(
+        `${FILE}:${call.line} ${branch} opencode_session_env must receive ${told}, got ${call.args[5] ?? "nothing"}`,
+      );
+  }
+  for (const [fn, text] of Object.entries(TOLD)) {
+    const body = fnBody(masked, fn);
+    const told = body && letStatement(masked, body, "instructions");
+    if (told?.count !== 1 || told.text !== collapse(text))
+      problems.push(`${FILE}: ${fn} must build instructions once: ${text}`);
+    if (fn === "agent_session") continue;
+    const handed = body && masked.slice(...body).split(/\binstructions: &instructions,/);
+    if (handed?.length !== 2)
+      problems.push(`${FILE}: ${fn} must hand its instructions to its inputs once`);
   }
   const sessionMirror = letStatement(masked, session, "read_mirror");
   if (
@@ -1610,9 +1636,9 @@ function mutate(edit, from = source) {
 }
 
 const CONTAINER_CALL =
-  "opencode_session_env(\n                read_only,\n                opencode_research,\n                config_path,\n                &mcp_names,\n                &OpencodeReadMirror::default(),\n            )";
+  "opencode_session_env(\n                read_only,\n                opencode_research,\n                config_path,\n                &mcp_names,\n                &OpencodeReadMirror::default(),\n                &[],\n            )";
 const HOST_CALL =
-  "opencode_session_env(\n            read_only,\n            opencode_research,\n            mcp_config_path,\n            &mcp_names,\n            &read_mirror,\n        )";
+  "opencode_session_env(\n            read_only,\n            opencode_research,\n            mcp_config_path,\n            &mcp_names,\n            &read_mirror,\n            &instructions,\n        )";
 const REVIEW_CALL =
   "review_env(\n        kind,\n        repo_aware,\n        mcp_config_path.as_deref(),\n        &self_names,\n        &read_mirror,\n    )";
 const REVIEW_RESOLVE =
@@ -1704,7 +1730,7 @@ test("P6: comments and strings cannot satisfy a pin", () => {
       ),
     ),
   );
-  assert.equal(problems.length, 2);
+  assert.equal(problems.length, 3);
   const quoted = checkPinCallSites(
     mutate((t) =>
       t.replace(
@@ -1827,6 +1853,35 @@ test("P9: the mirrored read rules reach each call from the resolver", () => {
       "container opencode_session_env must receive &OpencodeReadMirror::default(), got &read_mirror",
     ],
   );
+  // So do the instruction files, which a session without them never hears of.
+  for (const [edit, refused] of [
+    [
+      (t) =>
+        t.replace(HOST_CALL, () => HOST_CALL.replace("&instructions", "&[]")),
+      "host opencode_session_env must receive &instructions, got &[]",
+    ],
+    [
+      (t) => t.replace(/on_this_computer\(\s*read_only/, "on_this_computer(false"),
+      `agent_session must build instructions once: ${TOLD.agent_session}`,
+    ],
+    [
+      (t) =>
+        t.replace(/on_this_computer\(\s*pin\.is_some\(\)/, "on_this_computer(false"),
+      `opencode2_host_session must build instructions once: ${TOLD.opencode2_host_session}`,
+    ],
+    [
+      (t) => t.replace("in_container(pin.is_some()", "in_container(false"),
+      `opencode2_container_session must build instructions once: ${TOLD.opencode2_container_session}`,
+    ],
+    ...["opencode2_host_session", "opencode2_container_session"].map((fn) => [
+      (t) => {
+        const at = t.indexOf("instructions: &instructions,", t.indexOf(`fn ${fn}(`));
+        return `${t.slice(0, at)}instructions: &[],${t.slice(t.indexOf(",", at) + 1)}`;
+      },
+      `${fn} must hand its instructions to its inputs once`,
+    ]),
+  ])
+    assert.deepEqual(strip(checkPinCallSites(mutate(edit))), [refused]);
   const reviewRefused = `agent_review must build read_mirror once: ${REVIEW_MIRROR}`;
   const hostRefused = `agent_session's host branch must build read_mirror once: ${HOST_MIRROR}`;
   // A resolver fed no config path, or the wrong run dir, in either fn, is refused.

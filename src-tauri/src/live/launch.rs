@@ -1358,7 +1358,10 @@ fn abilities(
 ) -> Capabilities {
     match module_preview(driver, agent, version, access, asker) {
         Some(live) if live.live => live,
-        other => one_shot::capabilities(agent, container, access, other.and_then(why_not_live)),
+        other => {
+            let why = other.and_then(why_not_live);
+            one_shot::capabilities(agent, container, access, version, why)
+        }
     }
 }
 
@@ -1408,7 +1411,7 @@ fn one_shot_abilities_from(
     };
     let live = driver_for(agent, isolation, access, false).unwrap_or(DriverKind::OneShot);
     if live == DriverKind::OneShot {
-        return one_shot::capabilities(agent, container, access, None);
+        return one_shot::capabilities(agent, container, access, version, None);
     }
     let too_old = version.and_then(|version| {
         let preview = module_preview(live, agent, Some(version), access, Asker::Engine)?;
@@ -1420,7 +1423,7 @@ fn one_shot_abilities_from(
             one_shot::name_of(agent)
         )
     });
-    one_shot::capabilities(agent, container, access, Some(why))
+    one_shot::capabilities(agent, container, access, version, Some(why))
 }
 
 // ------------------------------------------------------------------ cold start

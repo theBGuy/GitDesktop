@@ -79,7 +79,7 @@ fn no_level_is_looser_than_its_row() {
                 }
                 assert!(driver(agent, Isolation::Unknown, access, one_shot).is_err());
             }
-            let offered = one_shot::capabilities(agent, false, access, None).permissions;
+            let offered = one_shot::capabilities(agent, false, access, None, None).permissions;
             assert_eq!(offered, [holds], "{agent:?} {access:?}");
         }
         assert!(driver(agent, Isolation::Host, Access::Unknown, true).is_err());
@@ -1618,6 +1618,29 @@ fn preview_and_the_one_shot_connection_say_the_same() {
         let live = &preview.notes[0];
         assert_eq!(live.feature, "live");
         assert_eq!(Some(&live.text), why_not_live(module).as_ref(), "{agent:?}");
+    }
+}
+
+/// The form and the open session both hand the version on.
+#[test]
+fn an_opencode_that_only_reads_is_told_apart_by_its_version() {
+    for (version, says) in [("1.19.6", true), ("opencode v2.6.5", false)] {
+        let agent = Agent::Opencode;
+        let driver = driver_for(agent, Isolation::Host, Access::Plan, false).unwrap();
+        let form = abilities(
+            driver,
+            agent,
+            false,
+            Access::Plan,
+            Some(version),
+            Asker::Page,
+        );
+        let opened = one_shot_abilities_from(agent, false, Access::Plan, Some(version));
+        for can in [form, opened] {
+            assert!(!can.live, "{version}");
+            let has_note = can.notes.iter().any(|note| note.feature == "plan");
+            assert_eq!(has_note, says, "{version}");
+        }
     }
 }
 

@@ -28,6 +28,7 @@ use crate::agent::{
     NOTICE_CUSTOM_IMAGE_UNUSED, NOTICE_SESSION_REKEY, NOTICE_SESSION_RESET, NOTICE_SIGN_INS_COPIED,
 };
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
+use crate::opencode2::{classify_version, Cli};
 use crate::state::AppState;
 
 pub(crate) mod attached;
@@ -1178,10 +1179,13 @@ fn theirs(agent: Agent, container: bool) -> Option<&'static str> {
 }
 
 /// What the user's or the repository's own files can let through and what a session can read.
+/// An opencode 2 needs no note at Research and Plan: no settings get past its lock. One of
+/// unknown `version` is taken for opencode 1.
 fn own_rules(
     agent: Agent,
     container: bool,
     access: Access,
+    version: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
     if container {
         return None;
@@ -1197,10 +1201,15 @@ fn own_rules(
         (Agent::Codex, _) => "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
         // Never asks is all it has for edits.
-        (Agent::Opencode, Access::Research | Access::Plan) => "opencode's settings and plugins, yours or this repository's, can allow more than reading.",
+        (Agent::Opencode, Access::Research | Access::Plan) if !has_lock(version) => "Your own opencode settings and plugins can let opencode 1 do more than read. It also starts this repository's plugins.",
         _ => return None,
     };
     Some((level, text))
+}
+
+/// Whether an opencode of `version` runs under the lock of `opencode2.rs` while it only reads.
+fn has_lock(version: Option<&str>) -> bool {
+    version.is_some_and(|text| matches!(classify_version(text), Ok(Cli::V2(_))))
 }
 
 /// `windows`: its sandbox can't keep every command offline there (measured), so the sentence
@@ -1217,11 +1226,13 @@ fn how_it_runs(agent: Agent, container: bool, edits: bool, windows: bool) -> Str
     }
 }
 
-/// `why` = why this session doesn't run live, when there is more to say than that.
+/// `version` = what the CLI printed, where that is known. `why` = why this session doesn't run
+/// live, when there is more to say than that.
 pub(crate) fn capabilities(
     agent: Agent,
     container: bool,
     access: Access,
+    version: Option<&str>,
     why: Option<String>,
 ) -> Capabilities {
     let name = name_of(agent);
@@ -1299,7 +1310,7 @@ pub(crate) fn capabilities(
     if !servers.is_empty() {
         notes.push(("mcp", servers.join(" ")));
     }
-    if let Some((feature, text)) = own_rules(agent, container, access) {
+    if let Some((feature, text)) = own_rules(agent, container, access, version) {
         notes.push((feature, text.to_string()));
     }
     if !web {

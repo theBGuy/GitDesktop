@@ -58,10 +58,6 @@
 //!   it, and reviews and generation never resume a session, so this reaches resumed Plan
 //!   and Research sessions only, and only through another client with API access to the
 //!   user's opencode;
-//! - in a session (project config on), a project `opencode.json` that defines a server
-//!   with the same name as one GitDesktop passes replaces it, and that server's tools pass
-//!   the lock's `<name>_* * allow`; reviews run with the project layer off and are
-//!   unaffected;
 //! - `--session <id>` for a session opencode no longer has creates a new, empty session
 //!   under the same id and exits 0 (`cli/src/session-target.ts`, 2.3.2), so a resumed turn
 //!   can run without the system prompt and without its history, and nothing in the stream
@@ -75,8 +71,8 @@
 //!   file and the run directory without consulting the read rules (as on 1.x), and follows
 //!   a linked one to wherever it points;
 //! - `--session` runs in the session's own stored directory, so a session moved by the user
-//!   or another client, or a repository relocated in GitDesktop, can run under another
-//!   folder's project config than the one the read-back probed;
+//!   or another client, or a repository relocated in GitDesktop, can run in another folder
+//!   than the one the read-back probed;
 //! - a rule whose action pattern is anything but the literal `read` (`*`, `r*`, `read*`)
 //!   keeps a home-spelled resource (`~`, `$HOME`) literal, while the same rule mirrored onto
 //!   `read` is expanded, so the mirrored deny covers the home path instead of the literal one;
@@ -644,7 +640,13 @@ fn json_string(s: &str) -> String {
 /// The document text, assembled by hand because the crate's `serde_json` map sorts keys.
 /// Research also carries the `websearch` provider its web search needs: Exa runs without
 /// a key, and without a provider the first search raises a form a run cannot answer.
-fn document_json(agent: &AgentId, rules: &[Rule], research: bool) -> String {
+/// `instructions`: see `agent::instructions`.
+fn document_json(
+    agent: &AgentId,
+    rules: &[Rule],
+    research: bool,
+    instructions: &[String],
+) -> String {
     let mut json = format!(
         "{{{}:{{{}:{{{}:{},{}:[",
         json_string("agents"),
@@ -676,6 +678,14 @@ fn document_json(agent: &AgentId, rules: &[Rule], research: bool) -> String {
             json_string("exa"),
         ));
     }
+    if !instructions.is_empty() {
+        let files: Vec<String> = instructions.iter().map(|file| json_string(file)).collect();
+        json.push_str(&format!(
+            ",{}:[{}]",
+            json_string("instructions"),
+            files.join(",")
+        ));
+    }
     json.push('}');
     json
 }
@@ -686,9 +696,11 @@ fn document(
     agent: AgentId,
     access: Access<'_>,
     mcp_servers: &[&str],
+    instructions: &[String],
 ) -> Result<LockDocument, LockError> {
     let rules = lock_rules(access, mcp_servers);
-    let json = document_json(&agent, &rules, matches!(access, Access::Research(_)));
+    let research = matches!(access, Access::Research(_));
+    let json = document_json(&agent, &rules, research, instructions);
     let units = json.encode_utf16().count();
     if units > LOCK_DOCUMENT_CAP {
         return Err(LockError::TooLarge { units });
@@ -715,15 +727,16 @@ pub(crate) fn probe_document(
         Pin::ReadOnly => Access::ReadOnly(&empty),
         Pin::Research => Access::Research(&empty),
     };
-    document(AgentId::mint(), access, mcp_servers)
+    document(AgentId::mint(), access, mcp_servers, &[])
 }
 
 /// Phase 2: the lock a run carries, under a fresh id of its own.
 pub(crate) fn lock_document(
     access: Access<'_>,
     mcp_servers: &[&str],
+    instructions: &[String],
 ) -> Result<LockDocument, LockError> {
-    document(AgentId::mint(), access, mcp_servers)
+    document(AgentId::mint(), access, mcp_servers, instructions)
 }
 
 fn agent_id(agent: &Value) -> Option<&str> {
@@ -962,8 +975,9 @@ pub(crate) fn review_env(
     env
 }
 
-/// The env of a session turn (and of a locked turn's read-back). Sessions keep the repo's
-/// opencode config, so neither project-disable variable is set.
+/// The env of a session turn (and of a locked turn's read-back). A locked one only reads, and
+/// the repository's opencode config is kept out of it (`project_disable_env`). A write turn
+/// keeps it.
 pub(crate) fn session_env(
     config_path: Option<String>,
     lock: Option<&LockDocument>,
@@ -975,8 +989,29 @@ pub(crate) fn session_env(
     env.push(("OPENCODE_DISABLE_MODELS_FETCH", "1".to_string()));
     if let Some(lock) = lock {
         env.push((CONTENT_ENV, lock.json.clone()));
+        env.extend(project_disable_env());
     }
     env
+}
+
+/// `settings` as opencode can take it from a variable: it replaces `{env:NAME}` and
+/// `{file:path}` in the raw text, so no `{` stays in a string.
+pub(crate) fn settings_text(settings: &Value) -> String {
+    struct Escaped;
+    impl serde_json::ser::Formatter for Escaped {
+        fn write_string_fragment<W: std::io::Write + ?Sized>(
+            &mut self,
+            writer: &mut W,
+            fragment: &str,
+        ) -> std::io::Result<()> {
+            writer.write_all(fragment.replace('{', LEFT_BRACE_ESCAPE).as_bytes())
+        }
+    }
+    let mut text = Vec::new();
+    let mut to = serde_json::Serializer::with_formatter(&mut text, Escaped);
+    // Neither can fail: the value holds only JSON, and it is written to memory as UTF-8.
+    let _ = serde::Serialize::serialize(settings, &mut to);
+    String::from_utf8(text).unwrap_or_default()
 }
 
 // ---- stream ----
@@ -1595,7 +1630,13 @@ mod tests {
     }
 
     fn lock_with(pin: Pin, servers: &[&str], mirror: &Mirror) -> LockDocument {
-        document(AgentId::from_bits(0x5eed), access(pin, mirror), servers).expect("under the cap")
+        document(
+            AgentId::from_bits(0x5eed),
+            access(pin, mirror),
+            servers,
+            &[],
+        )
+        .expect("under the cap")
     }
 
     /// The resolved list a run sees: the measured builtin rules, the lock, the fixed tail.
@@ -1790,7 +1831,7 @@ mod tests {
                     .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         };
         let probe = probe_document(Pin::DiffOnly, &[], None).expect("probe");
-        let lock = lock_document(Access::DiffOnly, &[]).expect("lock");
+        let lock = lock_document(Access::DiffOnly, &[], &[]).expect("lock");
         assert!(grammar(probe.agent().as_str()));
         assert!(grammar(lock.agent().as_str()));
         assert_ne!(
@@ -2482,7 +2523,7 @@ mod tests {
         let mirror = Mirror {
             rules: vec![rule("read", resource, Effect::Deny)],
         };
-        document(AgentId::from_bits(9), Access::ReadOnly(&mirror), &[])
+        document(AgentId::from_bits(9), Access::ReadOnly(&mirror), &[], &[])
     }
 
     #[test]
@@ -2516,12 +2557,12 @@ mod tests {
         let resolved = concat(&[&source, probe.rules(), &list(FIXED_TAIL)]);
         let mirror =
             read_back(&probe_output(&probe, &resolved), &probe, Pin::ReadOnly, S).expect("mirror");
-        let err = lock_document(Access::ReadOnly(&mirror), &[]).expect_err("too large");
+        let err = lock_document(Access::ReadOnly(&mirror), &[], &[]).expect_err("too large");
         let LockError::TooLarge { units } = err else {
             panic!("too large");
         };
         let rules = lock_rules(Access::ReadOnly(&mirror), &[]);
-        let expected = document_json(&AgentId::from_bits(0), &rules, false)
+        let expected = document_json(&AgentId::from_bits(0), &rules, false, &[])
             .encode_utf16()
             .count();
         assert_eq!(units, expected);
@@ -2894,7 +2935,7 @@ mod tests {
                     );
                     // Control: the builder the check guards accepts the same row.
                     let empty = Mirror::empty();
-                    assert!(document(AgentId::mint(), access(pin, &empty), &[]).is_ok());
+                    assert!(document(AgentId::mint(), access(pin, &empty), &[], &[]).is_ok());
                 } else {
                     assert!(got.is_ok(), "{pin:?} {inherited:?}");
                 }
@@ -3161,12 +3202,14 @@ mod tests {
     }
 
     #[test]
-    fn session_env_keeps_project_config() {
+    fn session_env_keeps_project_config_out_unless_the_session_edits() {
         let lock = lock_with(Pin::ReadOnly, &[], &Mirror::empty());
+        let edits = session_env(None, None);
         assert_eq!(
-            pairs(&session_env(None, None)),
+            pairs(&edits),
             [("OPENCODE_DISABLE_MODELS_FETCH".to_string(), "1".to_string())]
         );
+        assert!(!projects_disabled(&edits));
         let env = session_env(Some("p".to_string()), Some(&lock));
         assert_eq!(
             pairs(&env),
@@ -3174,10 +3217,54 @@ mod tests {
                 ("OPENCODE_CONFIG", "p"),
                 ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
                 ("OPENCODE_CONFIG_CONTENT", lock.json()),
+                ("OPENCODE_DISABLE_PROJECT_CONFIG", "1"),
+                ("OPENCODE_CONFIG_PROJECT_DISABLE", "1"),
             ]
             .map(|(key, value)| (key.to_string(), value.to_string()))
         );
-        assert!(env.iter().all(|(key, _)| !key.contains("PROJECT")));
+        assert!(projects_disabled(&env));
+    }
+
+    // ---- instructions ----
+
+    /// Names that JSON, opencode's own tokens or a glob would read as more than a name.
+    const ODD_FILES: [&str; 4] = [
+        "C:\\repos\\app\\AGENTS.md",
+        "/repos/{env:HOME}/AGENTS.md",
+        "/repos/{file:x}/a \"b\" [c]*/CLAUDE.md",
+        "/repos/ünï/AGENTS.md",
+    ];
+
+    #[test]
+    fn a_lock_names_the_instruction_files_it_is_given() {
+        let files = ODD_FILES.map(String::from);
+        let mirror = Mirror::empty();
+        for access in [Access::ReadOnly(&mirror), Access::Research(&mirror)] {
+            let told = lock_document(access, &[], &files).expect("lock");
+            let read: Value = serde_json::from_str(told.json()).expect("JSON");
+            assert_eq!(read["instructions"], serde_json::json!(files));
+            assert!(read["agents"][told.agent().as_str()].is_object());
+            assert!(!told.json().contains("{env:") && !told.json().contains("{file:"));
+            let untold = lock_document(access, &[], &[]).expect("lock");
+            assert!(!untold.json().contains("instructions"));
+        }
+    }
+
+    #[test]
+    fn settings_text_holds_no_token_and_loses_nothing() {
+        let settings = serde_json::json!({
+            "instructions": ODD_FILES,
+            "{env:KEY}": { "deep": ["{file:/etc/x}", "{", 1, null, true] },
+        });
+        let text = settings_text(&settings);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), settings);
+        assert!(
+            !text.contains("{env:") && !text.contains("{file:"),
+            "{text}"
+        );
+        // Control: the plain text holds both.
+        let plain = settings.to_string();
+        assert!(plain.contains("{env:") && plain.contains("{file:"));
     }
 
     #[test]

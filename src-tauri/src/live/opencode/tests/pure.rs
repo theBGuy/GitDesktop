@@ -1077,7 +1077,9 @@ fn settings_of_the_users_in_our_variable_are_never_replaced() {
 
 #[test]
 fn what_the_server_is_started_with() {
-    let repo = tempfile::tempdir().unwrap();
+    let place = tempfile::tempdir().unwrap();
+    let repo = place.path().join("{x}");
+    std::fs::create_dir(&repo).unwrap();
     let launch = crate::live::driver::Launch {
         program: "opencode".into(),
         args: Vec::new(),
@@ -1088,13 +1090,14 @@ fn what_the_server_is_started_with() {
     let servers = ["gd-web".to_string()];
     let password = Password::new();
     let start = |access, shell| {
-        let launch = server::prepared(&launch, repo.path(), &password, shell, access, &servers);
+        let launch = server::prepared(&launch, &repo, &password, shell, access, &servers);
         let get = |name: &str| {
             let mut found = launch.env.iter().filter(|(key, _)| key == name);
             found.next().map(|(_, value)| value.clone())
         };
-        let content: Value =
-            serde_json::from_str(&get(crate::opencode2::CONTENT_ENV).unwrap()).unwrap();
+        let content = get(crate::opencode2::CONTENT_ENV).unwrap();
+        assert!(!content.contains("{x}"), "{content}");
+        let content: Value = serde_json::from_str(&content).unwrap();
         (content, get("OPENCODE_CONFIG_PROJECT_DISABLE").is_some())
     };
     // A script in the repository that is named like a tool takes its type out of the lookup,
@@ -1103,13 +1106,18 @@ fn what_the_server_is_started_with() {
         env: vec![("PATHEXT".into(), ".EXE;.JS;.PY".into())],
         ..launch.clone()
     };
-    std::fs::write(repo.path().join("run.py"), "").unwrap();
+    std::fs::write(repo.join("run.py"), "").unwrap();
     for stand_in in [false, true] {
         if stand_in {
-            std::fs::write(repo.path().join("node.js"), "").unwrap();
+            std::fs::write(repo.join("node.js"), "").unwrap();
         }
         for access in [Access::Research, Access::Plan, Access::Edit] {
-            let prepared = server::prepared(&own, repo.path(), &password, None, access, &servers);
+            let prepared = server::prepared(&own, &repo, &password, None, access, &servers);
+            let text = prepared
+                .env
+                .iter()
+                .find(|(name, _)| name == crate::opencode2::CONTENT_ENV);
+            assert!(!text.unwrap().1.contains("instructions"), "{access:?}");
             let mut types = prepared.env.iter().filter(|(name, _)| name == "PATHEXT");
             let last = types.next_back().map(|(_, value)| value.as_str());
             let wanted = match cfg!(windows) && stand_in {
@@ -1119,10 +1127,13 @@ fn what_the_server_is_started_with() {
             assert_eq!(last, Some(wanted), "{access:?}");
         }
     }
+    let file = repo.join("AGENTS.md");
+    std::fs::write(&file, "").unwrap();
     let (edit, closed) = start(Access::Edit, Some(BASH));
     assert!(!closed, "a repository's settings load only while editing");
     assert_eq!(edit["shell"], BASH);
     assert_eq!(edit["websearch"], Value::Null);
+    assert_eq!(edit["instructions"], Value::Null, "it finds them by itself");
     assert_eq!(edit["update"], "disable");
     assert_eq!(edit["share"], "disabled");
     assert_eq!(edit["automations"], false);
@@ -1137,6 +1148,7 @@ fn what_the_server_is_started_with() {
         let (content, closed) = start(access, None);
         assert!(closed);
         assert_eq!(content["shell"], Value::Null);
+        assert_eq!(content["instructions"], json!([file]));
         assert_eq!(content["websearch"].is_object(), access == Access::Research);
     }
     assert_eq!(

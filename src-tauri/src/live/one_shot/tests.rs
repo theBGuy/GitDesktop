@@ -1698,7 +1698,7 @@ fn each_agent_says_what_it_cant_do() {
     ] {
         for container in [false, true] {
             for access in [Access::Research, Access::Plan, Access::Edit] {
-                let can = capabilities(agent, container, access, Some("Too old.".into()));
+                let can = capabilities(agent, container, access, None, Some("Too old.".into()));
                 let case = format!("{agent:?} {container} {access:?}");
                 assert!(!can.live && !can.approvals && !can.steer, "{case}");
                 assert_eq!(can.interrupt, Interrupt::Kill);
@@ -1766,7 +1766,7 @@ fn every_known_agent_takes_pictures_and_other_files_everywhere() {
     ] {
         for container in [false, true] {
             for access in [Access::Research, Access::Plan, Access::Edit] {
-                let can = capabilities(agent, container, access, None);
+                let can = capabilities(agent, container, access, None, None);
                 let both = AttachmentSupport {
                     images: takes,
                     files: takes,
@@ -1781,7 +1781,7 @@ fn every_known_agent_takes_pictures_and_other_files_everywhere() {
 
 #[test]
 fn whole_values_of_two_sessions() {
-    let codex = capabilities(Agent::Codex, false, Access::Edit, None);
+    let codex = capabilities(Agent::Codex, false, Access::Edit, None, None);
     let wanted = json!({
         "live": false, "steer": false, "interrupt": "kill", "stopItem": false, "approvals": false,
         "questions": "none", "declineFeedback": false, "permissions": ["editFreely"],
@@ -1798,14 +1798,14 @@ fn whole_values_of_two_sessions() {
         note.expect(feature).text.clone()
     };
     assert_eq!(text(&codex, "live"), "Codex runs one turn at a time here.");
-    let copilot = capabilities(Agent::Copilot, false, Access::Plan, None);
+    let copilot = capabilities(Agent::Copilot, false, Access::Plan, None, None);
     assert_eq!(copilot.permissions, [Permission::Full]);
     assert!(copilot.web && copilot.mcp && !copilot.move_folder);
     assert_eq!(
         text(&copilot, "live"),
         "Copilot runs one turn at a time here."
     );
-    let claude = capabilities(Agent::Claude, true, Access::Edit, None);
+    let claude = capabilities(Agent::Claude, true, Access::Edit, None, None);
     assert!(!claude.web);
     assert_eq!(
         text(&claude, "live"),
@@ -1825,7 +1825,7 @@ fn no_note_says_that_a_session_only_reads() {
     ];
     for (agent, container) in agents.into_iter().flat_map(|a| [(a, false), (a, true)]) {
         for access in [Access::Research, Access::Plan, Access::Edit] {
-            let notes = capabilities(agent, container, access, None).notes;
+            let notes = capabilities(agent, container, access, None, None).notes;
             for note in &notes {
                 // The page takes these for what a live Codex says about its own sandbox.
                 let lives = ["offline", "firstCommand", "background"];
@@ -1839,7 +1839,7 @@ fn no_note_says_that_a_session_only_reads() {
         }
     }
     let text = |agent, access, feature: &str| {
-        let notes = capabilities(agent, false, access, None).notes;
+        let notes = capabilities(agent, false, access, None, None).notes;
         let mut found = notes.into_iter().filter(|note| note.feature == feature);
         found.next().map(|note| note.text).unwrap_or_default()
     };
@@ -1856,14 +1856,40 @@ fn no_note_says_that_a_session_only_reads() {
         text(Agent::Codex, Access::Edit, "editFreely"),
         "Commands that Codex rules or hooks allow can run outside the sandbox."
     );
-    let own =
-        "opencode's settings and plugins, yours or this repository's, can allow more than reading.";
-    assert_eq!(text(Agent::Opencode, Access::Plan, "plan"), own);
-    assert_eq!(text(Agent::Opencode, Access::Research, "research"), own);
     assert!(text(Agent::Codex, Access::Plan, "mcp").ends_with("Codex can't use them here."));
     let theirs = "The MCP servers in your own opencode settings run here too.";
     assert_eq!(text(Agent::Opencode, Access::Edit, "mcp"), theirs);
     assert!(text(Agent::Opencode, Access::Plan, "mcp").ends_with(theirs));
+}
+
+/// opencode 2 reads under a lock that no settings get past. opencode 1 has none, and of an unknown
+/// version nothing better is said.
+#[test]
+fn only_opencode_1_says_what_can_let_it_do_more_than_read() {
+    let own = "Your own opencode settings and plugins can let opencode 1 do more than read. It also starts this repository's plugins.";
+    for (version, says) in [
+        (Some("1.19.6"), true),
+        (None, true),
+        (Some("opencode v2.2.0"), false),
+        (Some("opencode v2.6.5"), false),
+        (Some("opencode v2.6.7"), false),
+    ] {
+        for (access, level) in [(Access::Research, "research"), (Access::Plan, "plan")] {
+            for container in [false, true] {
+                let notes = capabilities(Agent::Opencode, container, access, version, None).notes;
+                let found: Vec<&str> = notes
+                    .iter()
+                    .filter(|note| note.feature == level)
+                    .map(|note| note.text.as_str())
+                    .collect();
+                // The image's opencode is a 2.
+                let want: &[&str] = if says && !container { &[own] } else { &[] };
+                assert_eq!(found, want, "{version:?} {level} {container}");
+            }
+        }
+        let notes = capabilities(Agent::Opencode, false, Access::Edit, version, None).notes;
+        assert!(notes.iter().all(|note| note.text != own), "{version:?}");
+    }
 }
 
 /// On Windows Codex's sandbox can't keep every command offline, so nothing says that it does.
@@ -1880,7 +1906,7 @@ fn codex_offline_is_claimed_only_where_it_holds() {
         assert!(text.ends_with(ends), "{text}");
         assert!(!text.contains("Never asks"), "{text}");
     }
-    let notes = capabilities(Agent::Codex, false, Access::Edit, None).notes;
+    let notes = capabilities(Agent::Codex, false, Access::Edit, None, None).notes;
     let full = notes.iter().find(|note| note.feature == "full").unwrap();
     assert_eq!(
         full.text,

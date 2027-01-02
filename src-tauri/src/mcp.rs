@@ -202,18 +202,16 @@ pub const GD_RESEARCH_AGENT: &str = "gd-research";
 /// allowlist there: a server's tools are callable only through its `<server>_*` allow
 /// and that allow's `<server>_?*` alias, which also admit any loaded server whose
 /// sanitized name starts with `<server>_`. The ReadOnly pin's `read` also reads the
-/// resources of any connected server. Plan/Research sessions carry the ReadOnly pin
-/// with no server allows (they pass no servers) but keep the repo's config, and a
-/// global config layer can still widen either (the residual `opencode_permission_json`
-/// documents). Write-capable sessions auto-approve server tools via
-/// `--dangerously-skip-permissions`.
+/// resources of any connected server. Plan/Research sessions run the same way under the
+/// ReadOnly pin, and a global config layer can still widen either (the residual
+/// `opencode_permission_json` documents). Write-capable sessions auto-approve server
+/// tools via `--dangerously-skip-permissions`.
 ///
 /// `research` adds the WEB agent (`GD_RESEARCH_AGENT`): the pin denies web to every
 /// agent (the builtin `plan` allows bash and webfetch by default) and opencode has no
 /// permission CLI flags, so only this agent's own `permission` re-allows web. Its
-/// read-only guarantee is the env pin; in sessions the repo's own opencode config can
-/// re-enable tools. (`websearch` also needs Exa enabled via the opencode provider or
-/// `OPENCODE_ENABLE_EXA`; `webfetch` always works.)
+/// read-only guarantee is the env pin. (`websearch` also needs Exa enabled via the
+/// opencode provider or `OPENCODE_ENABLE_EXA`; `webfetch` always works.)
 pub fn build_opencode_config(specs: &[McpServerSpec], research: bool) -> AppResult<Value> {
     let mut servers = Map::new();
     for spec in specs {
@@ -244,8 +242,7 @@ pub fn build_opencode_config(specs: &[McpServerSpec], research: bool) -> AppResu
                 "mode": "primary",
                 // Remove the write surface so `--dangerously-skip-permissions` can't
                 // auto-approve it. A second layer: the read-only guarantee is agent.rs's
-                // `OPENCODE_PERMISSION` pin (builtin `plan` denies edits only), and in
-                // sessions the repo's own opencode config can re-enable tools.
+                // `OPENCODE_PERMISSION` pin (builtin `plan` denies edits only).
                 "tools": {
                     "write": false,
                     "edit": false,

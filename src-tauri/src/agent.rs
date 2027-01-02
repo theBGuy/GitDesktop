@@ -28,6 +28,7 @@ use crate::live::launch::attached::{self, Attached};
 use crate::live::launch::CODEX_UNELEVATED;
 use crate::state::AppState;
 
+pub(crate) mod instructions;
 pub(crate) mod outside;
 
 pub(crate) const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -2623,6 +2624,7 @@ enum LockOutcome {
 async fn opencode2_lock<F, Fut>(
     pin: crate::opencode2::Pin,
     servers: &[&str],
+    instructions: &[String],
     inherited_content: Option<&str>,
     case: crate::opencode2::MatchCase,
     diff_only_proven: bool,
@@ -2670,7 +2672,8 @@ where
         // The tightest lock; a proven DiffOnly is the only pin that arrives without a mirror.
         _ => crate::opencode2::Access::DiffOnly,
     };
-    let lock = crate::opencode2::lock_document(access, servers).map_err(LockRefusal::Lock)?;
+    let lock = crate::opencode2::lock_document(access, servers, instructions)
+        .map_err(LockRefusal::Lock)?;
     Ok(LockOutcome::Locked {
         lock,
         read_back: mirror.is_some(),
@@ -2700,18 +2703,12 @@ fn opencode2_session_pin(read_only: bool, web: bool) -> Option<crate::opencode2:
 /// The `OPENCODE_CONFIG_CONTENT` a host spawn would inherit, read through the same
 /// child-env view as the 1.x read mirror (the spawn's own edits over the app's env).
 fn opencode2_inherited_content(config_path: Option<&str>) -> Option<String> {
-    // `std::env::var_os` may panic on an empty key or one holding `=` or NUL.
-    let inherited = |key: &str| {
-        (!key.is_empty() && !key.contains(['=', '\0']))
-            .then(|| std::env::var_os(key))
-            .flatten()
-    };
     let env = opencode_child_env(
         config_path,
         child_env_overrides(),
         merged_shell_path().as_deref(),
         cfg!(windows),
-        &inherited,
+        &app_env_var,
     );
     env(crate::opencode2::CONTENT_ENV)
 }
@@ -2749,6 +2746,9 @@ struct Opencode2Inputs<'a> {
     diff_only_proven: bool,
     /// What a session's run gets behind its other arguments, and its read-back never.
     attached: &'a [String],
+    /// The instruction files a session that only reads is told of (`agent::instructions`). A
+    /// review goes without.
+    instructions: &'a [String],
 }
 
 #[derive(Debug)]
@@ -2795,6 +2795,7 @@ where
             let outcome = opencode2_lock(
                 pin,
                 inputs.servers,
+                &[],
                 inputs.inherited_content,
                 inputs.case,
                 inputs.diff_only_proven,
@@ -2834,6 +2835,7 @@ where
             let outcome = opencode2_lock(
                 pin,
                 inputs.servers,
+                inputs.instructions,
                 inputs.inherited_content,
                 inputs.case,
                 inputs.diff_only_proven,
@@ -4556,7 +4558,6 @@ fn opencode_session_args(
         // The read-only control is `opencode_session_env`'s `OPENCODE_PERMISSION`
         // pin; `--agent` (`plan`, or Research's `gd-research`, which re-allows web) is
         // a second layer that fails open to the default agent on an unknown name.
-        // Sessions keep the repo's opencode config, which can re-enable tools here.
         args.push("--agent".into());
         args.push(
             if web {
@@ -4851,7 +4852,7 @@ enum OpencodeConfigSource {
 /// same-drive drive-relative path; the child's cwd for another drive (`=X:`) isn't
 /// modeled.
 /// Not listed: project config (`opencode.json(c)` and `.opencode/` dirs from the run
-/// dir up), which reviews disable and Plan/Research sessions keep; remote sources (an
+/// dir up), which reviews and Plan/Research sessions disable; remote sources (an
 /// auth entry's `.well-known/opencode`, the console org config); macOS managed
 /// preferences; and a legacy TOML `config`, which opencode folds into `config.json`.
 fn opencode_config_sources(
@@ -5547,6 +5548,14 @@ impl ChildEnv for ChildEnvEdits {
     }
 }
 
+/// A variable of the app's own environment, by any name.
+fn app_env_var(key: &str) -> Option<std::ffi::OsString> {
+    // `std::env::var_os` may panic on an empty key or one holding `=` or NUL.
+    (!key.is_empty() && !key.contains(['=', '\0']))
+        .then(|| std::env::var_os(key))
+        .flatten()
+}
+
 /// The env an opencode child sees, for the read mirror: `inherited` (the app's env)
 /// under the edits every opencode spawn makes (`sanitize_child_env_with` over
 /// `overrides` and `merged_path`, `NO_COLOR`, `CLICOLOR`, `OPENCODE_CONFIG`,
@@ -5596,18 +5605,12 @@ fn opencode_read_mirror(config_path: Option<&str>, dir: &Path) -> OpencodeReadMi
     if cfg!(test) {
         return OpencodeReadMirror::default();
     }
-    // `std::env::var_os` may panic on an empty key or one holding `=` or NUL.
-    let inherited = |key: &str| {
-        (!key.is_empty() && !key.contains(['=', '\0']))
-            .then(|| std::env::var_os(key))
-            .flatten()
-    };
     let env = opencode_child_env(
         config_path,
         child_env_overrides(),
         merged_shell_path().as_deref(),
         cfg!(windows),
-        &inherited,
+        &app_env_var,
     );
     let home = opencode_home(&env, cfg!(windows), &std::env::home_dir);
     opencode_read_mirror_with(config_path, dir, &env, home.as_deref(), &read_config_file)
@@ -5660,19 +5663,20 @@ fn review_env(
 
 /// The whole opencode env of an `agent_session` spawn (host and container). A
 /// read-only session carries the `ReadOnly` pin (its `<name>_*` allows only for
-/// servers it passes, and Plan/Research pass none today), but keeps the repo's
-/// project config, so the repo's own opencode config (agent `permission`,
-/// `.opencode/agent/*.md`, plugins) can re-enable tools there, and its read rules
-/// aren't mirrored: `mirror` holds those of the run's other local config sources
+/// servers it passes) with project config disabled, so only the user's own config can
+/// widen it. `mirror` holds the read rules of the run's config sources
 /// (`opencode_read_mirror`). A container passes none: its opencode loads none of the
 /// host's files, and configs baked into its image aren't mirrored either.
-/// A write-capable session carries no pin: its worktree confines it.
+/// `instructions`: see `agent::instructions`.
+/// A write-capable session carries no pin and keeps project config: its worktree
+/// confines it.
 fn opencode_session_env(
     read_only: bool,
     research: bool,
     config_path: Option<String>,
     mcp_servers: &[&str],
     mirror: &OpencodeReadMirror,
+    instructions: &[String],
 ) -> Vec<(&'static str, String)> {
     let mut env = Vec::new();
     if let Some(path) = config_path {
@@ -5688,6 +5692,12 @@ fn opencode_session_env(
             "OPENCODE_PERMISSION",
             opencode_permission_json(OpencodePin::ReadOnly, mcp_servers, mirror),
         ));
+        env.extend(crate::opencode2::project_disable_env());
+        if !instructions.is_empty() {
+            let settings = serde_json::json!({ "instructions": instructions });
+            let text = crate::opencode2::settings_text(&settings);
+            env.push((crate::opencode2::CONTENT_ENV, text));
+        }
     }
     env
 }
@@ -7474,7 +7484,7 @@ pub(crate) async fn agent_session(
     // for its read-only one (Claude read tools + no bypass, Codex `-s read-only` or, in a
     // container, a read-only mount, Copilot deny-write/shell, opencode its
     // `OPENCODE_PERMISSION` pin), so the turn can explore but never write, even in the live
-    // repo (for opencode, unless the repo's own opencode config re-enables a tool; see
+    // repo (for opencode 1, unless the user's own opencode config re-enables a tool; see
     // `opencode_session_env`).
     // An Antigravity turn runs from an empty GitDesktop folder with read access to the
     // repository by path.
@@ -8047,6 +8057,7 @@ pub(crate) async fn agent_session(
                 config_path,
                 &mcp_names,
                 &OpencodeReadMirror::default(),
+                &[],
             )
         } else {
             tool_start_env(kind, !mcp_specs.is_empty())
@@ -8103,6 +8114,12 @@ pub(crate) async fn agent_session(
     // opencode has no config-file flag: it reads `OPENCODE_CONFIG`, and merges
     // config layers, so ours adds to the user's rather than replacing it.
     let host_extra_env: Vec<(&str, String)> = if kind == AgentKind::Opencode {
+        let instructions = instructions::on_this_computer(
+            read_only,
+            instructions::Major::One,
+            mcp_config_path.as_deref(),
+            Path::new(&worktree_path),
+        );
         let read_mirror = if read_only {
             opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&worktree_path))
         } else {
@@ -8114,6 +8131,7 @@ pub(crate) async fn agent_session(
             mcp_config_path,
             &mcp_names,
             &read_mirror,
+            &instructions,
         )
     } else {
         limits.env(kind)
@@ -8259,6 +8277,7 @@ async fn opencode2_review(
             },
             diff_only_proven,
             attached: &[],
+            instructions: &[],
         };
         let notify: &Notify = &cancel;
         let variant = || {
@@ -8369,6 +8388,12 @@ async fn opencode2_host_session(
     let servers: Vec<&str> = mcp_specs.iter().map(|s| s.name.as_str()).collect();
     let inherited_content = opencode2_inherited_content(mcp_config_path.as_deref());
     let files = attached.add_to(AgentKind::Opencode, false, Vec::new());
+    let instructions = instructions::on_this_computer(
+        pin.is_some(),
+        instructions::Major::Two,
+        mcp_config_path.as_deref(),
+        Path::new(&worktree_path),
+    );
     let inputs = Opencode2Inputs {
         turn: Opencode2Turn::Session {
             pin,
@@ -8388,6 +8413,7 @@ async fn opencode2_host_session(
         },
         diff_only_proven: false,
         attached: &files,
+        instructions: &instructions,
     };
     let notify: &Notify = &cancel;
     let variant = || {
@@ -8614,6 +8640,7 @@ async fn opencode2_container_session(
         .map(|(_, path)| path)
         .filter(|_| !mcp_specs.is_empty());
     let servers: Vec<&str> = mcp_specs.iter().map(|s| s.name.as_str()).collect();
+    let instructions = instructions::in_container(pin.is_some(), &worktree_path);
     let inputs = Opencode2Inputs {
         turn: Opencode2Turn::Session {
             pin,
@@ -8631,6 +8658,7 @@ async fn opencode2_container_session(
         case: crate::opencode2::MatchCase::Sensitive,
         diff_only_proven: false,
         attached: &files,
+        instructions: &instructions,
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
@@ -14538,6 +14566,7 @@ opencode/x-preview-f-free
         let result = opencode2_lock(
             pin,
             &["gitdesktop"],
+            &[],
             inherited,
             crate::opencode2::MatchCase::Sensitive,
             proven,
@@ -14700,6 +14729,7 @@ opencode/x-preview-f-free
             case: crate::opencode2::MatchCase::Sensitive,
             diff_only_proven: false,
             attached: &[],
+            instructions: &[],
         }
     }
 
@@ -14724,6 +14754,7 @@ opencode/x-preview-f-free
             case: crate::opencode2::MatchCase::Sensitive,
             diff_only_proven: false,
             attached: &[],
+            instructions: &[],
         }
     }
 
@@ -14754,6 +14785,45 @@ opencode/x-preview-f-free
             assert_eq!(probes.len(), usize::from(read_only), "{row}");
             for probe in probes {
                 assert_eq!(probe.args, crate::opencode2::READBACK_ARGS, "{row}");
+            }
+        }
+    }
+
+    /// The run alone: the read-back lists agents, and a write turn or a review isn't told.
+    #[tokio::test]
+    async fn opencode2_compose_tells_a_session_that_only_reads_of_the_instructions() {
+        let content = crate::opencode2::CONTENT_ENV;
+        let files = ["/repo/AGENTS.md".to_string()];
+        let listed =
+            |_: usize, doc: &str| ProbeAnswer::Stdout(readback_listing(doc, TRAILING_DENIES));
+        let rows = [
+            (session_inputs(true, false, &[], None, None), true),
+            (session_inputs(true, true, &[], None, Some("ses_a")), true),
+            (session_inputs(false, false, &[], None, None), false),
+            (review_inputs(true, &[], None), false),
+            (review_inputs(false, &[], None), false),
+        ];
+        for (at, (plain, told)) in rows.into_iter().enumerate() {
+            let inputs = Opencode2Inputs {
+                instructions: &files,
+                ..plain
+            };
+            let (result, probes) = compose_with(&inputs, listed).await;
+            let Ok(TurnPlan::Run { run, .. }) = result else {
+                panic!("row {at}: {result:?}");
+            };
+            let names = |plan: &SpawnPlan| {
+                let text = env_value(plan, content).unwrap_or("{}");
+                let settings: serde_json::Value = serde_json::from_str(text).expect("JSON");
+                settings["instructions"].clone()
+            };
+            let want = match told {
+                true => serde_json::json!(files),
+                false => serde_json::Value::Null,
+            };
+            assert_eq!(names(&run), want, "row {at}");
+            for probe in &probes {
+                assert!(names(probe).is_null(), "row {at}");
             }
         }
     }
@@ -14949,12 +15019,11 @@ opencode/x-preview-f-free
                     let resumed = at.map(|at| run.args[at + 1].as_str());
                     assert_eq!(resumed, session_id, "{row}");
                     assert_eq!(env_value(&run, "OPENCODE_CONFIG"), config_path, "{row}");
-                    // A session keeps the repository's own opencode config.
-                    assert_eq!(
-                        env_value(&run, "OPENCODE_DISABLE_PROJECT_CONFIG"),
-                        None,
-                        "{row}"
-                    );
+                    // Only a session that edits keeps the repository's own opencode config.
+                    for (name, value) in crate::opencode2::project_disable_env() {
+                        let want = read_only.then_some(value.as_str());
+                        assert_eq!(env_value(&run, name), want, "{row}");
+                    }
                     if !read_only {
                         assert!(plans.is_empty(), "{row}: a write turn reads nothing back");
                         assert!(lock.is_none() && !read_back, "{row}");
@@ -15210,8 +15279,8 @@ opencode/x-preview-f-free
             "Model not found"
         );
         // The lock-dropped mapping applies at the deadline too.
-        let lock =
-            crate::opencode2::lock_document(crate::opencode2::Access::DiffOnly, &[]).expect("lock");
+        let lock = crate::opencode2::lock_document(crate::opencode2::Access::DiffOnly, &[], &[])
+            .expect("lock");
         let mut stream = Opencode2Stream {
             parser: crate::opencode2::StreamParser::new(Some(&lock)),
             native: None,
@@ -18668,13 +18737,20 @@ opencode/x-preview-f-free
                     Some("/home/node/.local/share/opencode/opencode-mcp.json"),
                     Some("C:/cfg/x.json"),
                 ] {
-                    for servers in [&[][..], &["docs"][..]] {
+                    let files = ["/repo/{env:X}/AGENTS.md".to_string()];
+                    let rows = [
+                        (&[][..], &[][..]),
+                        (&["docs"][..], &[][..]),
+                        (&["docs"][..], &files[..]),
+                    ];
+                    for (servers, instructions) in rows {
                         let env = opencode_session_env(
                             read_only,
                             research,
                             path.map(str::to_string),
                             servers,
                             &denies,
+                            instructions,
                         );
                         let get =
                             |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
@@ -18686,8 +18762,19 @@ opencode/x-preview-f-free
                         assert_eq!(get("OPENCODE_ENABLE_EXA"), research.then_some("1"));
                         assert_eq!(get("OPENCODE_CONFIG"), path);
                         assert_eq!(get("OPENCODE_DISABLE_MODELS_FETCH"), Some("1"));
-                        // Sessions keep the repo's project config.
-                        assert_eq!(get("OPENCODE_DISABLE_PROJECT_CONFIG"), None);
+                        // Only a session that edits keeps the repo's project config.
+                        for (name, value) in crate::opencode2::project_disable_env() {
+                            assert_eq!(get(name), read_only.then_some(value.as_str()));
+                        }
+                        // What that switch keeps opencode from finding, and nothing else.
+                        let told = get(crate::opencode2::CONTENT_ENV);
+                        assert_eq!(told.is_some(), read_only && !instructions.is_empty());
+                        if let Some(text) = told {
+                            let settings: serde_json::Value = serde_json::from_str(text).unwrap();
+                            let want = serde_json::json!({ "instructions": files });
+                            assert_eq!(settings, want);
+                            assert!(!text.contains("{env:"), "{text}");
+                        }
                     }
                 }
             }
@@ -24906,6 +24993,7 @@ mod repo_program_tests {
             let mut probes = 0;
             let refused = opencode2_lock(
                 pin,
+                &[],
                 &[],
                 None,
                 crate::opencode2::MatchCase::Insensitive,
