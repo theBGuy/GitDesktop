@@ -28,6 +28,7 @@ use crate::live::launch::attached::{self, Attached};
 use crate::live::launch::CODEX_UNELEVATED;
 use crate::state::AppState;
 
+pub(crate) mod above;
 pub(crate) mod instructions;
 pub(crate) mod outside;
 
@@ -2620,11 +2621,14 @@ enum LockOutcome {
 /// document's rules last; a miss that came back is retried once with a new document,
 /// while a timeout or a failed spawn refuses at once. Only a DiffOnly lock already
 /// confirmed for this binary (`diff_only_proven`) skips the read-back: ReadOnly and
-/// Research mirror the user's current rules, so they read back every run.
+/// Research mirror the user's current rules, so they read back every run. What `above` forbids
+/// stays forbidden (`above`).
+#[allow(clippy::too_many_arguments)]
 async fn opencode2_lock<F, Fut>(
     pin: crate::opencode2::Pin,
     servers: &[&str],
     instructions: &[String],
+    above: &[Vec<crate::opencode2::Rule>],
     inherited_content: Option<&str>,
     case: crate::opencode2::MatchCase,
     diff_only_proven: bool,
@@ -2645,7 +2649,7 @@ where
             let miss = match probe(document.clone()).await {
                 ProbeAnswer::Stdout(stdout) => {
                     match crate::opencode2::read_back(&stdout, &document, pin, case) {
-                        Ok(mirror) => break mirror,
+                        Ok(mirror) => break mirror.within(above),
                         Err(error) => LockRefusal::Readback(error),
                     }
                 }
@@ -2749,6 +2753,8 @@ struct Opencode2Inputs<'a> {
     /// The instruction files a session that only reads is told of (`agent::instructions`). A
     /// review goes without.
     instructions: &'a [String],
+    /// What the user's settings above the repository forbid a session that only reads (`above`).
+    above: &'a [Vec<crate::opencode2::Rule>],
 }
 
 #[derive(Debug)]
@@ -2796,6 +2802,7 @@ where
                 pin,
                 inputs.servers,
                 &[],
+                &[],
                 inputs.inherited_content,
                 inputs.case,
                 inputs.diff_only_proven,
@@ -2836,6 +2843,7 @@ where
                 pin,
                 inputs.servers,
                 inputs.instructions,
+                inputs.above,
                 inputs.inherited_content,
                 inputs.case,
                 inputs.diff_only_proven,
@@ -5598,13 +5606,13 @@ fn opencode_child_env<'a>(
 /// The read rules the user's local opencode config sets, for a ReadOnly-pinned run's mirror (see
 /// `opencode_config_sources` for the sources). `config_path` is the `OPENCODE_CONFIG`
 /// the app passes the run and `dir` its `--dir` and spawn cwd. Sources and `{env:}`
-/// read the child's env (`opencode_child_env`). Residuals: the pin itself, a review's
-/// `OPENCODE_DISABLE_PROJECT_CONFIG` and Research's `OPENCODE_ENABLE_EXA` read the app's
-/// values; `PATH` and the shell-PATH marker are read before the spawn waits on an
-/// in-flight shell capture, so they can differ from the child's; and opencode's
-/// well-known auth tokens, which outrank the env for `{env:}`, aren't consulted. Empty
-/// under test, so no test reads the real user config: tests drive
-/// [`opencode_read_mirror_with`] and [`opencode_child_env`].
+/// read the child's env (`opencode_child_env`). Residuals: the pin itself, the
+/// `OPENCODE_DISABLE_PROJECT_CONFIG` of a review or of a session that only reads, and
+/// Research's `OPENCODE_ENABLE_EXA` read the app's values; `PATH` and the shell-PATH
+/// marker are read before the spawn waits on an in-flight shell capture, so they can
+/// differ from the child's; and opencode's well-known auth tokens, which outrank the env
+/// for `{env:}`, aren't consulted. Empty under test, so no test reads the real user
+/// config: tests drive [`opencode_read_mirror_with`] and [`opencode_child_env`].
 fn opencode_read_mirror(config_path: Option<&str>, dir: &Path) -> OpencodeReadMirror {
     if cfg!(test) {
         return OpencodeReadMirror::default();
@@ -5682,6 +5690,9 @@ fn opencode_session_env(
     mirror: &OpencodeReadMirror,
     instructions: &[String],
 ) -> Vec<(&'static str, String)> {
+    let told = (read_only && !instructions.is_empty())
+        .then(|| instructions::for_opencode_1(config_path.as_deref(), instructions))
+        .flatten();
     let mut env = Vec::new();
     if let Some(path) = config_path {
         env.push(("OPENCODE_CONFIG", path));
@@ -5697,11 +5708,7 @@ fn opencode_session_env(
             opencode_permission_json(OpencodePin::ReadOnly, mcp_servers, mirror),
         ));
         env.extend(crate::opencode2::project_disable_env());
-        if !instructions.is_empty() {
-            let settings = serde_json::json!({ "instructions": instructions });
-            let text = crate::opencode2::settings_text(&settings);
-            env.push((crate::opencode2::CONTENT_ENV, text));
-        }
+        env.extend(told.map(|text| (crate::opencode2::CONTENT_ENV, text)));
     }
     env
 }
@@ -8283,6 +8290,7 @@ async fn opencode2_review(
             diff_only_proven,
             attached: &[],
             instructions: &[],
+            above: &[],
         };
         let notify: &Notify = &cancel;
         let variant = || {
@@ -8400,6 +8408,8 @@ async fn opencode2_host_session(
         Path::new(&worktree_path),
         Path::new(&worktree_path),
     );
+    let above =
+        above::of_repository(pin.is_some(), Path::new(&worktree_path))?.for_agents(["plan"]);
     let inputs = Opencode2Inputs {
         turn: Opencode2Turn::Session {
             pin,
@@ -8420,6 +8430,7 @@ async fn opencode2_host_session(
         diff_only_proven: false,
         attached: &files,
         instructions: &instructions,
+        above: &above,
     };
     let notify: &Notify = &cancel;
     let variant = || {
@@ -8665,6 +8676,7 @@ async fn opencode2_container_session(
         diff_only_proven: false,
         attached: &files,
         instructions: &instructions,
+        above: &[],
     };
     let runtime_bin: &Path = &runtime;
     let runtime_kind: &str = &runtime_name;
@@ -14573,6 +14585,7 @@ opencode/x-preview-f-free
             pin,
             &["gitdesktop"],
             &[],
+            &[],
             inherited,
             crate::opencode2::MatchCase::Sensitive,
             proven,
@@ -14736,6 +14749,7 @@ opencode/x-preview-f-free
             diff_only_proven: false,
             attached: &[],
             instructions: &[],
+            above: &[],
         }
     }
 
@@ -14761,6 +14775,7 @@ opencode/x-preview-f-free
             diff_only_proven: false,
             attached: &[],
             instructions: &[],
+            above: &[],
         }
     }
 
@@ -14955,6 +14970,85 @@ opencode/x-preview-f-free
                 pin,
                 "{read_only} {web}"
             );
+        }
+    }
+
+    /// What a file above forbids holds in the lock, and what one allows lifts no ban.
+    #[tokio::test]
+    async fn opencode2_compose_keeps_what_the_settings_above_forbid() {
+        let rule = |action: &str, resource: &str, effect| crate::opencode2::Rule {
+            action: action.into(),
+            resource: resource.into(),
+            effect,
+        };
+        let above = [
+            vec![
+                rule("read", "above/**", crate::opencode2::Effect::Deny),
+                rule("read", "above/ok.txt", crate::opencode2::Effect::Allow),
+                rule("grep", "*", crate::opencode2::Effect::Ask),
+            ],
+            // It may come from a folder that isn't the user's.
+            vec![rule("*", "*", crate::opencode2::Effect::Allow)],
+        ];
+        // The user's global settings, as opencode lists them.
+        let listed = |_: usize, doc: &str| {
+            let listed = readback_listing(doc, TRAILING_DENIES);
+            let mut agents: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            let rules = agents[0]["permissions"].as_array_mut().unwrap();
+            for (at, (resource, effect)) in [("global/**", "deny"), ("global/ok.txt", "allow")]
+                .iter()
+                .enumerate()
+            {
+                let rule =
+                    serde_json::json!({ "action": "read", "resource": resource, "effect": effect });
+                rules.insert(at, rule);
+            }
+            ProbeAnswer::Stdout(agents.to_string())
+        };
+        for (lists, stays) in [(&above[..], true), (&[][..], false)] {
+            let inputs = Opencode2Inputs {
+                above: lists,
+                ..session_inputs(true, false, &[], None, None)
+            };
+            let (result, plans) = compose_with(&inputs, listed).await;
+            assert_eq!(plans.len(), 1, "nothing else is started");
+            let lock = match result {
+                Ok(TurnPlan::Run {
+                    lock: Some(lock), ..
+                }) => lock,
+                other => panic!("{other:?}"),
+            };
+            let may = |action: &str, resource: &str| {
+                let fits = |rule: &&crate::opencode2::Rule| {
+                    crate::opencode2::wildcard_match(
+                        action,
+                        &rule.action,
+                        crate::opencode2::MatchCase::Sensitive,
+                    ) && crate::opencode2::wildcard_match(
+                        resource,
+                        &rule.resource,
+                        crate::opencode2::MatchCase::Sensitive,
+                    )
+                };
+                let last = lock.rules().iter().rev().find(fits).unwrap();
+                last.effect == crate::opencode2::Effect::Allow
+            };
+            for (action, resource, allowed) in [
+                ("read", "src/a.rs", true),
+                ("read", "global/a.txt", false),
+                ("read", "global/ok.txt", true),
+                ("read", "above/a.txt", !stays),
+                ("read", "above/ok.txt", true),
+                ("grep", "x", !stays),
+                ("glob", "x", true),
+                ("edit", "x", false),
+            ] {
+                assert_eq!(
+                    may(action, resource),
+                    allowed,
+                    "{action} {resource} {stays}"
+                );
+            }
         }
     }
 
@@ -24999,6 +25093,7 @@ mod repo_program_tests {
             let mut probes = 0;
             let refused = opencode2_lock(
                 pin,
+                &[],
                 &[],
                 &[],
                 None,

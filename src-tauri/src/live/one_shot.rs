@@ -216,7 +216,7 @@ impl OneShot {
         } = request;
         let Conversation { id, native_id, .. } = conversation;
         let container = launch.container.is_some();
-        let capabilities = launch::one_shot_abilities(agent, container, settings.access);
+        let capabilities = launch::one_shot_abilities(agent, &launch, settings.access);
         let mut env = launch.env.into_iter();
         let held = Held {
             runner,
@@ -1200,8 +1200,8 @@ fn own_rules(
         (Agent::Codex, Access::Edit) => "Commands that Codex rules or hooks allow can run outside the sandbox.",
         (Agent::Codex, _) => "Commands that Codex rules allow can run outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
-        // Never asks is all it has for edits.
         (Agent::Opencode, Access::Research | Access::Plan) if !has_lock(version) => "Your own opencode settings and plugins can let opencode 1 do more than read. It also starts this repository's plugins.",
+        // Opencode at Edit: that it never asks is all there is to say.
         _ => return None,
     };
     Some((level, text))

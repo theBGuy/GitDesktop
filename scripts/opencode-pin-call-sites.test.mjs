@@ -2418,6 +2418,46 @@ test("a live session's instruction files go by the folder its server starts in",
     assert.equal(told(mutate((t) => t.replace(from, () => to), server)), false);
 });
 
+// A session that only reads runs without the user's settings above the repository, so each
+// kind has to read what those forbid, and hold to it.
+test("a session that only reads keeps what the settings above the repository forbid", () => {
+  const live = "src-tauri/src/live/opencode/mod.rs";
+  const wired = {
+    [FILE]: [
+      'let above = above::of_repository(pin.is_some(), Path::new(&worktree_path))?.for_agents(["plan"]);',
+      "instructions: &instructions, above: &above, };",
+      "inputs.instructions, inputs.above, inputs.inherited_content,",
+      "Ok(mirror) => break mirror.within(above),",
+    ],
+    [live]: [
+      "let reads = settings.access != Access::Edit; let above = crate::agent::above::of_repository(reads, &settings.cwd)?; self.shared.with(|state| state.above = above);",
+    ],
+  };
+  // Without comments, and with the strings, since one of them is the agent's name.
+  const plain = (text) => lexRust(text).code.replace(/\s+/g, " ");
+  const missing = (file, text) =>
+    wired[file].filter((line) => plain(text).split(line).length !== 2);
+  for (const [file, breaks] of [
+    [
+      FILE,
+      [
+        ['.for_agents(["plan"])', '.for_agents(["build"])'],
+        ["above: &above,", "above: &[],"],
+        ["inputs.above,\n", "&[],\n"],
+        ["break mirror.within(above)", "break mirror"],
+      ],
+    ],
+    [live, [["let reads = settings.access != Access::Edit;", "let reads = false;"]]],
+  ]) {
+    const whole = readSource(file);
+    assert.deepEqual(missing(file, whole), [], file);
+    breaks.forEach(([from, to], at) => {
+      const broken = mutate((t) => t.replace(from, () => to), whole);
+      assert.deepEqual(missing(file, broken), [wired[file][at]]);
+    });
+  }
+});
+
 /** `t` with the block from `opens` through the first `closes` after it moved to
  *  just after the line holding `anchor`. */
 function moveBlock(t, opens, closes, anchor) {

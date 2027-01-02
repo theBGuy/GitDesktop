@@ -209,6 +209,8 @@ pub(super) struct State {
     /// The main session's agent, and each agent's own rules.
     agent: String,
     agents: HashMap<String, Vec<Rule>>,
+    /// What the user's settings above the repository forbid, where opencode runs without them.
+    pub(super) above: crate::agent::above::Above,
     pub(super) servers: Servers,
     pub(super) secrets: Secrets,
     /// The shell opencode was told to run commands in, on Windows.
@@ -278,6 +280,7 @@ impl State {
             given: Vec::new(),
             agent: String::new(),
             agents: HashMap::new(),
+            above: Default::default(),
             servers,
             secrets,
             shell: None,
@@ -550,7 +553,7 @@ impl State {
     }
 
     /// What `session` may do. Its agent's own rules count at every level, and where nothing
-    /// is changed those of opencode's `plan` agent too.
+    /// is changed those of opencode's `plan` agent too, with what `above` forbids either.
     fn decided(&self, session: &str) -> Vec<Rule> {
         let child = self.sessions.get(session);
         let agent = child.map_or(&self.agent, |child| &child.agent);
@@ -558,7 +561,13 @@ impl State {
             return rules::nothing();
         };
         let plan = self.agents.get("plan").filter(|_| self.level.reads_only());
-        let sources: Vec<&[Rule]> = plan.into_iter().chain([own]).map(Vec::as_slice).collect();
+        let names = [
+            Some(agent.as_str()),
+            self.level.reads_only().then_some("plan"),
+        ];
+        let above = self.above.for_agents(names.into_iter().flatten());
+        let sources = plan.into_iter().chain([own]).chain(&above);
+        let sources: Vec<&[Rule]> = sources.map(Vec::as_slice).collect();
         match child {
             Some(_) => rules::child_rules(self.level, &sources, self.servers.names()),
             None => rules::rules(self.level, &sources, self.servers.names()),

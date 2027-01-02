@@ -94,11 +94,7 @@ impl Level {
 }
 
 fn case() -> MatchCase {
-    if cfg!(windows) {
-        MatchCase::Insensitive
-    } else {
-        MatchCase::Sensitive
-    }
+    MatchCase::of_this_computer()
 }
 
 fn stricter(a: Effect, b: Effect) -> Effect {

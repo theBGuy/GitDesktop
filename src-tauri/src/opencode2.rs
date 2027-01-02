@@ -307,7 +307,7 @@ impl Effect {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "allow" => Some(Self::Allow),
             "deny" => Some(Self::Deny),
@@ -351,6 +351,17 @@ pub(crate) enum MatchCase {
     Insensitive,
 }
 
+impl MatchCase {
+    /// Of an opencode that runs here.
+    pub(crate) fn of_this_computer() -> Self {
+        if cfg!(windows) {
+            Self::Insensitive
+        } else {
+            Self::Sensitive
+        }
+    }
+}
+
 /// The user's own rules for the mirrored actions, projected from a read-back. Only
 /// `read_back` builds a non-empty one, so a ReadOnly or Research lock cannot skip it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +378,97 @@ impl Mirror {
     fn group<'a>(&'a self, action: &'a str) -> impl Iterator<Item = &'a Rule> + 'a {
         self.rules.iter().filter(move |rule| rule.action == action)
     }
+
+    /// The same with what each of `lists` forbids. What one allows counts against its own bans
+    /// alone.
+    pub(crate) fn within(self, lists: &[Vec<Rule>]) -> Self {
+        let case = MatchCase::of_this_computer();
+        lists.iter().fold(self, |mirror, list| {
+            let groups = MIRRORED_ACTIONS.iter().flat_map(|&action| {
+                let theirs = list
+                    .iter()
+                    .filter(|rule| wildcard_match(action, &rule.action, case))
+                    .map(|their| match their.effect {
+                        Effect::Allow => rule(action, &their.resource, Effect::Allow),
+                        // This lock can't ask.
+                        _ => rule(action, &their.resource, Effect::Deny),
+                    });
+                let ours: Vec<Rule> = mirror.group(action).cloned().collect();
+                both(&ours, &theirs.collect::<Vec<_>>())
+            });
+            Mirror {
+                rules: groups.collect(),
+            }
+        })
+    }
+}
+
+/// One list for an action that allows nothing which `ours` or `theirs` forbids, where each
+/// starts from an allow and its last match decides: one list, with the other's bans behind it. An
+/// exception of that other one is kept where the first list surely allows the same.
+fn both(ours: &[Rule], theirs: &[Rule]) -> Vec<Rule> {
+    let behind = |first: &[Rule], list: &[Rule]| {
+        let kept = (0..list.len()).filter(|&at| is_ban(&list[at]) || holds(list, at, first));
+        let kept = kept.map(|at| list[at].clone());
+        first.iter().cloned().chain(kept).collect()
+    };
+    let loses = |list: &[Rule], first: &[Rule]| {
+        let mut exceptions = (0..list.len()).filter(|&at| lifts(list, at));
+        exceptions.any(|at| !holds(list, at, first))
+    };
+    let ours_has_all = ours.iter().any(|rule| is_ban(rule) && rule.resource == "*");
+    if !loses(theirs, ours) || (ours_has_all && loses(ours, theirs)) {
+        behind(ours, theirs)
+    } else {
+        behind(theirs, ours)
+    }
+}
+
+fn is_ban(rule: &Rule) -> bool {
+    rule.effect == Effect::Deny
+}
+
+/// Whether the rule at `at` can lift a ban that `list` has before it.
+fn lifts(list: &[Rule], at: usize) -> bool {
+    let mut bans = list[..at].iter().filter(|rule| is_ban(rule));
+    !is_ban(&list[at]) && bans.any(|ban| !apart(&ban.resource, &list[at].resource))
+}
+
+/// Whether what the exception at `at` decides in `list` is allowed in `other` too: each ban there
+/// stands before an exception that covers this one, can't meet it, or stands behind it here.
+fn holds(list: &[Rule], at: usize, other: &[Rule]) -> bool {
+    let own = &list[at].resource;
+    let covers = |rule: &Rule| !is_ban(rule) && covers(&rule.resource, own);
+    let from = other.iter().rposition(covers).unwrap_or(0);
+    let mut bans = other[from..].iter().filter(|rule| is_ban(rule));
+    bans.all(|ban| apart(&ban.resource, own) || list[at..].contains(ban))
+}
+
+/// Whether `wide` surely matches all that `narrow` does: its stars then take in the other's
+/// wildcards as they stand.
+fn covers(wide: &str, narrow: &str) -> bool {
+    // A last ` *` also stands for nothing, and a `?` is no wildcard's match.
+    let plain = !wide.contains('?') && !narrow.ends_with(" *");
+    wide == narrow || (plain && wildcard_match(narrow, wide, MatchCase::Sensitive))
+}
+
+/// Whether the letters before the first wildcard, or those after the last one, tell that no text
+/// matches both patterns.
+fn apart(a: &str, b: &str) -> bool {
+    let wild = ['*', '?'];
+    let plain = |c: char| match c {
+        '\\' => '/',
+        c => c.to_ascii_lowercase(),
+    };
+    // How opencode folds the case of other letters isn't modeled.
+    let differ = |a: char, b: char| a.is_ascii() && b.is_ascii() && plain(a) != plain(b);
+    let ends = |pattern: &str| -> [Vec<char>; 2] {
+        let first = pattern.split(wild).next().unwrap_or_default();
+        let last = pattern.rsplit(wild).next().unwrap_or_default();
+        [first.chars().collect(), last.chars().rev().collect()]
+    };
+    let mut ends = ends(a).into_iter().zip(ends(b));
+    ends.any(|(a, b)| a.iter().zip(&b).any(|(a, b)| differ(*a, *b)))
 }
 
 /// A lock kind with the mirror it needs; DiffOnly needs none.
@@ -409,16 +511,26 @@ const LOCK_DOCUMENT_CAP: usize = 30_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LockError {
-    TooLarge { units: usize },
+    /// `files`: whether it names instruction files too, which then count as well.
+    TooLarge {
+        units: usize,
+        files: bool,
+    },
     InheritedContent,
 }
 
 impl LockError {
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::TooLarge { units } => format!(
-                "GitDesktop could not start this read-only opencode run: the read rules in your opencode config are too large to pass along ({units} characters, limit {LOCK_DOCUMENT_CAP}). Shorten the permission rules in your opencode config, then try again."
-            ),
+            Self::TooLarge { units, files } => {
+                let (what, shorten) = match files {
+                    true => ("read rules and instruction files", "permission rules or the `instructions` list"),
+                    false => ("read rules", "permission rules"),
+                };
+                format!(
+                    "GitDesktop could not start this read-only opencode run: the {what} in your opencode config are too large to pass along ({units} characters, limit {LOCK_DOCUMENT_CAP}). Shorten the {shorten} in your opencode config, then try again."
+                )
+            }
             Self::InheritedContent => "GitDesktop did not start this read-only opencode run because the OPENCODE_CONFIG_CONTENT environment variable is set. GitDesktop needs that variable for its read-only lock, and replacing yours could drop read rules you keep there. Move those settings into your opencode config file or unset the variable, then try again.".to_string(),
         }
     }
@@ -703,7 +815,8 @@ fn document(
     let json = document_json(&agent, &rules, research, instructions);
     let units = json.encode_utf16().count();
     if units > LOCK_DOCUMENT_CAP {
-        return Err(LockError::TooLarge { units });
+        let files = !instructions.is_empty();
+        return Err(LockError::TooLarge { units, files });
     }
     Ok(LockDocument { agent, rules, json })
 }
@@ -2536,7 +2649,10 @@ mod tests {
         }
         assert_eq!(
             sized(&"a".repeat(30_001 - base)).expect_err("over the cap"),
-            LockError::TooLarge { units: 30_001 }
+            LockError::TooLarge {
+                units: 30_001,
+                files: false
+            }
         );
         // An astral char is two units: under the cap in chars, over it in units.
         let count = (30_001 - base).div_ceil(2);
@@ -2544,9 +2660,220 @@ mod tests {
         assert_eq!(
             sized(&"\u{1F600}".repeat(count)).expect_err("over the cap"),
             LockError::TooLarge {
-                units: base + 2 * count
+                units: base + 2 * count,
+                files: false
             }
         );
+    }
+
+    /// Two long lists of bans need no more room than both together, and no list lifts a ban of
+    /// another.
+    #[test]
+    fn the_lists_from_above_only_forbid() {
+        let bans = |folder: &str| -> Vec<Rule> {
+            let names = (0..150).map(|n| format!("{folder}/{n:03}/**"));
+            names
+                .map(|name| rule("read", &name, Effect::Deny))
+                .collect()
+        };
+        let own = Mirror { rules: bans("own") };
+        let both = own.clone().within(&[bans("above")]);
+        assert_eq!(both.rules, concat(&[&bans("own"), &bans("above")]));
+        lock_document(Access::ReadOnly(&both), &[], &[]).expect("room for both");
+        assert_eq!(own.clone().within(&[]), own);
+        let lists = [
+            vec![rule("read", "x/**", Effect::Ask)],
+            vec![
+                rule("*", "*", Effect::Allow),
+                rule("gr*", "*", Effect::Deny),
+                rule("edit", "*", Effect::Deny),
+            ],
+            vec![
+                rule("read", "*", Effect::Deny),
+                rule("read", "x/a/**", Effect::Allow),
+            ],
+        ];
+        let lock = lock_document(Access::ReadOnly(&own.within(&lists)), &[], &[]).unwrap();
+        for (action, resource, allowed) in [
+            ("read", "own/001/a", false),
+            ("read", "x/b", false),
+            ("read", "x/a/b", false),
+            ("read", "free", false),
+            ("grep", "free", false),
+            ("glob", "free", true),
+        ] {
+            let fits = |rule: &&Rule| {
+                wildcard_match(action, &rule.action, S)
+                    && wildcard_match(resource, &rule.resource, S)
+            };
+            let last = lock.rules().iter().rev().find(fits).unwrap();
+            assert_eq!(last.effect == Effect::Allow, allowed, "{action} {resource}");
+        }
+        let few = Mirror::empty().within(&lists[2..]);
+        let lock = lock_document(Access::ReadOnly(&few), &[], &[]).unwrap();
+        let reads = |resource: &str| {
+            let fits = |rule: &&Rule| {
+                wildcard_match("read", &rule.action, S)
+                    && wildcard_match(resource, &rule.resource, S)
+            };
+            lock.rules().iter().rev().find(fits).unwrap().effect == Effect::Allow
+        };
+        assert!(
+            reads("x/a/b") && !reads("x/b"),
+            "a file's own exception holds"
+        );
+    }
+
+    #[test]
+    fn patterns_are_apart_only_when_no_text_matches_both() {
+        for (a, b, want) in [
+            ("a/*", "b/*", true),
+            ("*.env", "*.env.example", true),
+            ("a/*", "*.env", false),
+            ("*", "a", false),
+            ("a", "ab", true),
+            ("a *", "a", false),
+            (r"a\x", "a/x", false),
+            ("Docs/*", "docs/x", false),
+            ("\u{3c2}", "\u{3c3}", false),
+            ("\u{e9}*", "e*", false),
+        ] {
+            assert_eq!(apart(a, b), want, "{a} {b}");
+            assert_eq!(apart(b, a), want, "{b} {a}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_covers_another_only_when_it_surely_matches_as_much() {
+        for (wide, narrow, want) in [
+            ("src/*", "src/public/*", true),
+            ("*", "a?b", true),
+            ("a/*", "a/*", true),
+            ("src/public/*", "src/*", false),
+            ("a?", "a*", false),
+            ("a **", "a *", false),
+            ("Src/*", "src/a", false),
+        ] {
+            assert_eq!(covers(wide, narrow), want, "{wide} {narrow}");
+        }
+    }
+
+    /// Every pair of short lists: what both allow in one is allowed by each alone, and the lock
+    /// has no more rules than both lists. Where one makes no exception, or both are the same,
+    /// nothing is lost either.
+    #[test]
+    fn two_lists_together_allow_nothing_that_one_forbids() {
+        let patterns = ["*", "*.env", "a/*", "b/ok.env"];
+        let texts = ["c", "c.env", "a/y", "a/y.env", "b/ok.env"];
+        let rules: Vec<Rule> = patterns
+            .iter()
+            .flat_map(|at| [Effect::Allow, Effect::Deny].map(|effect| rule("read", at, effect)))
+            .collect();
+        let mut lists = vec![vec![]];
+        for length in 0..3 {
+            let longer = lists
+                .iter()
+                .filter(|list: &&Vec<Rule>| list.len() == length);
+            let longer = longer.flat_map(|list| {
+                let more = |rule: &Rule| concat(&[list, std::slice::from_ref(rule)]);
+                rules.iter().map(more).collect::<Vec<_>>()
+            });
+            lists.extend(longer.collect::<Vec<_>>());
+        }
+        let allows = |list: &[Rule], text: &str| {
+            let fits = |rule: &&Rule| wildcard_match(text, &rule.resource, S);
+            let last = list.iter().rev().find(fits);
+            last.is_none_or(|rule| rule.effect == Effect::Allow)
+        };
+        let plain = |list: &[Rule]| !(0..list.len()).any(|at| lifts(list, at));
+        let (mut pairs, mut exact) = (0, 0);
+        for ours in &lists {
+            let short = |theirs: &&Vec<Rule>| ours.len() + theirs.len() < 6 || *theirs == ours;
+            for theirs in lists.iter().filter(short) {
+                let made = both(ours, theirs);
+                assert!(made.len() <= ours.len() + theirs.len());
+                for text in texts {
+                    let each = allows(ours, text) && allows(theirs, text);
+                    let one = allows(&made, text);
+                    assert!(each || !one, "{ours:?} {theirs:?} {text}");
+                    if plain(theirs) || plain(ours) || ours == theirs {
+                        assert_eq!(one, each, "{ours:?} {theirs:?} {text}");
+                        exact += 1;
+                    }
+                }
+                pairs += 1;
+            }
+        }
+        assert!(pairs > 80_000 && exact > 50_000, "{pairs} {exact}");
+    }
+
+    /// An exception lifts its own file's ban, never one from before, and doesn't make the lock
+    /// grow with every pair of rules.
+    #[test]
+    fn an_exception_from_above_lifts_its_own_files_ban_alone() {
+        let own: Vec<Rule> = (0..40)
+            .map(|n| rule("read", &format!("dept{n:02}/*"), Effect::Deny))
+            .collect();
+        let mut theirs: Vec<Rule> = (0..40)
+            .map(|n| rule("read", &format!("*-{n:02}.md"), Effect::Deny))
+            .collect();
+        theirs.push(rule("read", "*/ok-*.md", Effect::Allow));
+        let both = Mirror { rules: own }.within(&[theirs]);
+        let lock = lock_document(Access::ReadOnly(&both), &[], &[]).expect("room for both");
+        for (resource, allowed) in [
+            ("src/a.md", true),
+            ("src/a-07.md", false),
+            ("src/ok-07.md", true),
+            ("dept07/ok-07.md", false),
+            ("dept07/a.md", false),
+        ] {
+            let fits = |rule: &&Rule| {
+                wildcard_match("read", &rule.action, S)
+                    && wildcard_match(resource, &rule.resource, S)
+            };
+            let last = lock.rules().iter().rev().find(fits).unwrap();
+            assert_eq!(last.effect == Effect::Allow, allowed, "{resource}");
+        }
+        // Someone who lets the agent read a few files alone keeps those, and a list that picks
+        // some of them keeps its own.
+        let few = vec![
+            rule("read", "*", Effect::Deny),
+            rule("read", "src/*", Effect::Allow),
+        ];
+        let keys = vec![
+            rule("read", "*.key", Effect::Deny),
+            rule("read", "pub.key", Effect::Allow),
+        ];
+        let fewer = vec![
+            rule("read", "*", Effect::Deny),
+            rule("read", "src/public/*", Effect::Allow),
+        ];
+        for (theirs, allowed) in [
+            (keys, ["src/a", "src/public/b"].as_slice()),
+            (fewer, ["src/public/a.key", "src/public/b"].as_slice()),
+        ] {
+            let both = Mirror { rules: few.clone() }.within(&[theirs]);
+            for resource in ["src/a", "src/public/b", "src/public/a.key", "pub.key", "c"] {
+                let mut last = both.rules.iter().rev();
+                let last = last.find(|rule| wildcard_match(resource, &rule.resource, S));
+                let may = last.unwrap().effect == Effect::Allow;
+                assert_eq!(may, allowed.contains(&resource), "{resource}");
+            }
+        }
+        // The rules that opencode starts from, and a file that says the same.
+        let env = vec![
+            rule("read", "*", Effect::Allow),
+            rule("read", "*.env", Effect::Deny),
+            rule("read", "*.env.*", Effect::Deny),
+            rule("read", "*.env.example", Effect::Allow),
+        ];
+        let twice = Mirror { rules: env.clone() }.within(&[env]);
+        let reads = |resource: &str| {
+            let last = twice.rules.iter().rev();
+            let mut last = last.filter(|rule| wildcard_match(resource, &rule.resource, S));
+            last.next().unwrap().effect == Effect::Allow
+        };
+        assert!(reads("a") && reads(".env.example") && !reads(".env") && !reads(".env.local"));
     }
 
     #[test]
@@ -2558,7 +2885,7 @@ mod tests {
         let mirror =
             read_back(&probe_output(&probe, &resolved), &probe, Pin::ReadOnly, S).expect("mirror");
         let err = lock_document(Access::ReadOnly(&mirror), &[], &[]).expect_err("too large");
-        let LockError::TooLarge { units } = err else {
+        let LockError::TooLarge { units, .. } = err else {
             panic!("too large");
         };
         let rules = lock_rules(Access::ReadOnly(&mirror), &[]);
@@ -2572,6 +2899,17 @@ mod tests {
         assert_eq!(
             message,
             format!("GitDesktop could not start this read-only opencode run: the read rules in your opencode config are too large to pass along ({units} characters, limit 30000). Shorten the permission rules in your opencode config, then try again.")
+        );
+        // With instruction files in it, those can be what is too much.
+        let files = vec!["f".repeat(LOCK_DOCUMENT_CAP)];
+        let few = Mirror::empty();
+        let err = lock_document(Access::ReadOnly(&few), &[], &files).expect_err("too large");
+        let LockError::TooLarge { units, files: true } = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            err.message(),
+            format!("GitDesktop could not start this read-only opencode run: the read rules and instruction files in your opencode config are too large to pass along ({units} characters, limit 30000). Shorten the permission rules or the `instructions` list in your opencode config, then try again.")
         );
     }
 
