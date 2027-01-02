@@ -222,7 +222,7 @@ describe("a repo-aware review's head worktree", () => {
   });
 
   it("runs in the prepared worktree and releases it after", async () => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
     expect(await streamRun()).toBe("Looks good.");
     expect(runDir()).toBe("/wt");
     expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
@@ -250,7 +250,7 @@ describe("a review cancelled before its agent starts", () => {
     const flag = { cancelled: false };
     vi.mocked(gitReviewWorktree).mockImplementation(async () => {
       flag.cancelled = true;
-      return "/wt";
+      return WT;
     });
     await cancellableRun(flag);
     expect(runAgentReview).not.toHaveBeenCalled();
@@ -403,6 +403,10 @@ const codexOff = {
   model: "",
   cliRepoAware: false,
 } as AiSettings;
+/** A prepared worktree with the whole commit in it. */
+const WT = { path: "/wt", leftOut: [] as string[] };
+/** How a run names Codex to the worktree command. */
+const CODEX = { kind: "codex", binPath: null };
 const claudeOff = {
   provider: "claude-cli",
   model: "",
@@ -435,9 +439,9 @@ function streamWith(
 
 describe("which CLI runs prepare the reviewed commit", () => {
   it("a Codex review with repository access off runs in the prepared worktree", async () => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
     await streamWith(codexOff, HEAD, true);
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD, true);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD, CODEX);
     expect(runDir()).toBe("/wt");
     expect(vi.mocked(runAgentReview).mock.calls[0]?.[0].repoAware).toBe(false);
     expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
@@ -480,30 +484,70 @@ describe("which CLI runs prepare the reviewed commit", () => {
   });
 });
 
-describe("a Codex review and the project's .codex folder", () => {
+describe("a review and the repository's own settings for its agent", () => {
   /** The arguments the one agent run was started with. */
   const runArgs = () => vi.mocked(runAgentReview).mock.calls[0]?.[0];
 
-  it.each([
-    "claude-cli",
-    "copilot-cli",
-    "opencode-cli",
-    "antigravity-cli",
-  ] as const)(
-    "a %s review asks for the reviewed commit alone, and its instructions stay as they are",
-    async (provider) => {
-      vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
-      await streamWith({ ...antigravityOn, provider }, HEAD, true);
-      // The whole call list, so a third argument fails too.
+  const EVERY_AGENT = [
+    ["claude-cli", "claude"],
+    ["copilot-cli", "copilot"],
+    ["opencode-cli", "opencode"],
+    ["antigravity-cli", "antigravity"],
+    ["codex-cli", "codex"],
+  ] as const;
+
+  it.each(EVERY_AGENT)(
+    "a %s review names its agent and runs in the worktree it gets",
+    async (provider, kind) => {
+      vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
+      const cliPath = " /bin/own ";
+      await streamWith({ ...antigravityOn, provider, cliPath }, HEAD, true);
+      // The whole call list, so a second call fails too.
       expect(vi.mocked(gitReviewWorktree).mock.calls).toStrictEqual([
-        ["/r", HEAD],
+        ["/r", HEAD, { kind, binPath: "/bin/own" }],
       ]);
+      expect(runDir()).toBe("/wt");
+      expect(runArgs()?.atCommit).toBe(true);
       expect(runArgs()?.systemPrompt).toBe("s");
+      expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
     },
   );
 
+  it.each(EVERY_AGENT)(
+    "a %s review with nothing to prepare runs in the user's own checkout",
+    async (provider) => {
+      vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+      await streamWith({ ...antigravityOn, provider }, HEAD, true);
+      expect(runDir()).toBe("/r");
+      expect(runArgs()?.atCommit).toBe(true);
+      expect(runArgs()?.systemPrompt).toBe("s");
+      expect(gitRemoveWorktree).not.toHaveBeenCalled();
+    },
+  );
+
+  it("an opencode review is told last which settings were left out", async () => {
+    const leftOut = [".opencode", "opencode.json"];
+    vi.mocked(gitReviewWorktree).mockResolvedValue({ path: "/wt", leftOut });
+    const provider = "opencode-cli";
+    await streamWith({ ...antigravityOn, provider }, HEAD, true);
+    expect(runArgs()?.systemPrompt).toBe(
+      "s\n\nGitDesktop left this repository's own opencode settings out of this copy on purpose: `.opencode`, `opencode.json`. So they are missing here, and a list of changes in this copy can show them as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, read it with the `read_file` tool and `ref` set to `HEAD`, if you have that tool.",
+    );
+  });
+
+  // The backend starts it outside a repository with settings for it, which a run
+  // at a prepared commit refuses.
+  it("an opencode review of the diff alone isn't at a prepared commit", async () => {
+    const diffOnly = { ...claudeOff, provider: "opencode-cli" } as AiSettings;
+    await streamWith(diffOnly, HEAD, true);
+    expect(gitReviewWorktree).not.toHaveBeenCalled();
+    expect(runDir()).toBe("/r");
+    expect(runArgs()?.atCommit).toBe(false);
+  });
+
   it("a Codex review in a worktree is told last that the folder was left out", async () => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    const leftOut = [".codex"];
+    vi.mocked(gitReviewWorktree).mockResolvedValue({ path: "/wt", leftOut });
     await streamWith(codexOff, HEAD, true);
     expect(runArgs()?.systemPrompt).toBe(
       "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.",
@@ -586,11 +630,14 @@ describe("the review panel, which reads the head itself", () => {
 
   it("a local pull request with no comparison reads its head from the branch tip", async () => {
     vi.mocked(gitBranchTips).mockResolvedValue({ feature: TIP });
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
     const run = await review(localTarget, antigravityOn, localContext);
     expect(run.phase).toBe("done");
     expect(gitBranchTips).toHaveBeenCalledWith("/r-local", ["main", "feature"]);
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-local", TIP);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-local", TIP, {
+      kind: "antigravity",
+      binPath: null,
+    });
     expect((await saved())?.headSha).toBe(TIP);
   });
 
@@ -611,12 +658,12 @@ describe("the review panel, which reads the head itself", () => {
 
   it("a remote pull request with no head reads it from the forge", async () => {
     vi.mocked(forgePrView).mockResolvedValue(pr(TIP));
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
     const run = await review(remoteTarget, codexOff, remoteContext);
     expect(run.phase).toBe("done");
     expect(forgePrView).toHaveBeenCalledTimes(1);
     expect(forgePrView).toHaveBeenCalledWith("/r-remote", 9, "upstream");
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-remote", TIP, true);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-remote", TIP, CODEX);
     expect((await saved())?.headSha).toBe(TIP);
   });
 
@@ -752,7 +799,7 @@ describe("a review's commit snapshot", () => {
       `${TIP}^{commit}`,
       200000,
     );
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP, true);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP, CODEX);
     expect((await saved())?.headSha).toBe(TIP);
   });
 
@@ -821,7 +868,7 @@ describe("a review's commit snapshot", () => {
     const run = await review(remoteTarget, codexOff, remoteContext);
     expect(run.phase).toBe("done");
     expect(diffHeads()).toEqual([NEXT, LAST]);
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap", LAST, true);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap", LAST, CODEX);
     expect((await saved())?.headSha).toBe(LAST);
   });
 

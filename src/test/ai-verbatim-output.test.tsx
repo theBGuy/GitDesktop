@@ -437,7 +437,10 @@ describe("a run asked for before the app knows the user's folders", () => {
   });
 
   it("gives the review worktree back when it is stopped meanwhile", async () => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue("D:/reviews/wt-1");
+    vi.mocked(gitReviewWorktree).mockResolvedValue({
+      path: "D:/reviews/wt-1",
+      leftOut: [],
+    });
     vi.mocked(gitRemoveWorktree).mockClear();
     vi.mocked(runAgentReview).mockClear();
     const home = await holdHome();
@@ -503,7 +506,10 @@ describe("a CLI run's texts and thoughts", () => {
   });
 
   it("lose the repository's folder and the review worktree's", async () => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue("D:/reviews/wt-1");
+    vi.mocked(gitReviewWorktree).mockResolvedValue({
+      path: "D:/reviews/wt-1",
+      leftOut: [],
+    });
     answerWith("See D:/reviews/wt-1/src/a.ts:5 and C:\\repos\\demo\\b.ts.");
     const setText = vi.fn();
     await runCliStream({

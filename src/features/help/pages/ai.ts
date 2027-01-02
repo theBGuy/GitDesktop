@@ -39,6 +39,9 @@ Bring your own model:
   In a project with a \`.codex\` folder it starts in an empty folder outside the project,
   with the prompt GitDesktop prepared and the project's \`AGENTS.md\` files, or
   \`AGENTS.override.md\` where a folder has one, up to 32 KiB in all.
+  In a project with opencode settings (such as a \`.opencode\` folder or an
+  \`opencode.json\` file), opencode 1.x (from 1.17.1) starts in such a folder too, with
+  the prompt alone.
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**

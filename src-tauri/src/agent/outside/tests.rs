@@ -35,6 +35,7 @@ impl World {
             data: self.at("one"),
             second: self.at("two"),
             copilot: Some(self.at("copilot")),
+            home: crate::agent::home_dir(),
             probe: no_git_entry,
             now: SystemTime::now(),
         }
@@ -539,6 +540,18 @@ fn link(at: &Path, to: &Path) {
     std::os::unix::fs::symlink(to, at).expect("link");
 }
 
+fn codex_settings_in_the_way(folder: &Path) -> bool {
+    settings_in_the_way(Loads::Codex, folder)
+}
+
+fn codex_place(
+    places: impl FnOnce() -> AppResult<Places>,
+    repo: &Path,
+    at_commit: bool,
+) -> AppResult<Option<Away>> {
+    settings_place(Loads::Codex, places, repo, at_commit)
+}
+
 #[test]
 fn codexs_settings_count_on_the_way_up_to_the_projects_root_only() {
     let world = World::new();
@@ -767,13 +780,17 @@ fn a_folder_codex_cant_be_told_refuses_the_run() {
     assert_eq!(text_of(away.as_text().unwrap_err()), CODEX_UNPREPARED);
 }
 
-/// Whichever of the two starts next, the old folders of both go.
+/// Whichever of them starts next, the old folders of all go.
 #[test]
-fn a_start_clears_away_what_a_crash_left_of_either() {
+fn a_start_clears_away_what_a_crash_left_of_any() {
     let world = World::new();
     world.with_codex_settings();
     let old = || {
-        let names = [("copilot-empty", &COPILOT), ("codex-empty", &CODEX)];
+        let names = [
+            ("copilot-empty", &COPILOT),
+            ("codex-empty", &CODEX),
+            ("opencode-empty", &OPENCODE),
+        ];
         let folders = names.map(|(data, program)| {
             let name = || format!("{}{}", program.run, uuid::Uuid::new_v4().simple());
             let own = world.at("one").join(data).join(name());
@@ -806,6 +823,375 @@ fn a_start_clears_away_what_a_crash_left_of_either() {
         }
         assert!(world.at("two").join("gitdesktop-codex-demo").exists());
     }
+}
+
+// ------------------------------------------------------------ opencode 1.x
+
+const OPENCODE_1: Loads = Loads::Opencode1(Some(Version::new(1, 19, 6)));
+
+/// A repository as Git takes it for one.
+fn git_project(folder: &Path) -> PathBuf {
+    for part in ["objects", "refs"] {
+        std::fs::create_dir_all(folder.join(".git").join(part)).expect("git dir");
+    }
+    project(folder)
+}
+
+#[test]
+fn opencode_takes_a_config_json_for_settings_in_some_versions_only() {
+    let usual = [".opencode", "opencode.json", "opencode.jsonc"];
+    let with_config = [&usual[..], &["config.json"]].concat();
+    for (version, names) in [
+        (None, &usual[..]),
+        (Some((1, 17, 1)), &with_config),
+        (Some((1, 17, 11)), &with_config),
+        (Some((1, 17, 12)), &usual),
+        (Some((1, 19, 6)), &usual),
+    ] {
+        let version = version.map(|(major, minor, patch)| Version::new(major, minor, patch));
+        assert_eq!(Loads::Opencode1(version).names(), names, "{version:?}");
+    }
+    assert_eq!(Loads::Codex.names(), [".codex"]);
+}
+
+#[test]
+fn opencodes_settings_count_on_the_way_up_to_gits_root_only() {
+    let world = World::new();
+    let repo = git_project(&world.at("repo"));
+    let start = repo.join("a").join("b");
+    for folder in [
+        start.join("below"),
+        repo.join("beside"),
+        repo.join("a/beside"),
+    ] {
+        std::fs::create_dir_all(folder).expect("folder");
+    }
+    for name in OPENCODE_1.names() {
+        for (folder, counts) in [
+            (repo.clone(), true),
+            (repo.join("a"), true),
+            (start.clone(), true),
+            (repo.join("beside"), false),
+            (repo.join("a").join("beside"), false),
+            (start.join("below"), false),
+            (world.root.path().to_path_buf(), false),
+        ] {
+            let settings = folder.join(name);
+            assert!(!settings_in_the_way(OPENCODE_1, &start), "control");
+            std::fs::write(&settings, "{}").expect("settings");
+            let found = settings_in_the_way(OPENCODE_1, &start);
+            assert_eq!(found, counts, "{}", settings.display());
+            assert!(
+                !settings_in_the_way(Loads::Codex, &start),
+                "not Codex's: {}",
+                settings.display()
+            );
+            std::fs::remove_file(&settings).expect("settings");
+        }
+    }
+    std::fs::create_dir(repo.join(".codex")).expect("settings");
+    assert!(!settings_in_the_way(OPENCODE_1, &start), "not opencode's");
+}
+
+/// What it leads to doesn't matter, nor whether that is there.
+#[test]
+fn whatever_is_named_like_opencodes_settings_counts() {
+    let world = World::new();
+    let repo = git_project(&world.at("repo"));
+    for name in OPENCODE_1.names() {
+        let settings = repo.join(name);
+        std::fs::create_dir(&settings).expect("folder");
+        assert!(settings_in_the_way(OPENCODE_1, &repo), "a folder: {name}");
+        std::fs::remove_dir(&settings).expect("folder");
+        std::fs::create_dir(world.at("gone")).expect("target");
+        link(&settings, &world.at("gone"));
+        assert!(settings_in_the_way(OPENCODE_1, &repo), "a link: {name}");
+        std::fs::remove_dir(world.at("gone")).expect("target");
+        assert!(settings_in_the_way(OPENCODE_1, &repo), "to nowhere: {name}");
+        crate::fsops::remove_entry(&settings).expect("link");
+        assert!(!settings_in_the_way(OPENCODE_1, &repo), "control: {name}");
+    }
+}
+
+/// Git passes over a `.git` folder that isn't a whole one.
+#[test]
+fn the_root_is_the_one_git_finds_for_opencode() {
+    let world = World::new();
+    let repo = git_project(&world.at("repo"));
+    let inner = repo.join("inner");
+    let git = inner.join(".git");
+    std::fs::create_dir_all(&git).expect("no repository");
+    std::fs::write(repo.join("opencode.json"), "{}").expect("settings");
+    for part in ["objects", "refs"] {
+        assert!(settings_in_the_way(OPENCODE_1, &inner), "without {part}");
+        std::fs::create_dir(git.join(part)).expect("part");
+    }
+    assert!(settings_in_the_way(OPENCODE_1, &inner), "without a HEAD");
+    std::fs::write(git.join("HEAD"), "").expect("HEAD");
+    assert!(settings_in_the_way(OPENCODE_1, &inner), "a damaged HEAD");
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main").expect("HEAD");
+    assert!(
+        !settings_in_the_way(OPENCODE_1, &inner),
+        "a root of its own"
+    );
+}
+
+/// A `.git` file is a root where Git can follow it, as in a linked worktree and a submodule. At any
+/// other Git ends with an error, and opencode then looks in every folder above.
+#[test]
+fn a_git_file_is_a_root_for_opencode_while_git_can_follow_it() {
+    let world = World::new();
+    if is_below_settings(&world) {
+        return;
+    }
+    let repo = git_project(&world.at("repo"));
+    let start = repo.join("inner").join("a");
+    std::fs::create_dir_all(&start).expect("folder");
+    let record = repo.join(".git").join("worktrees").join("inner");
+    std::fs::create_dir_all(&record).expect("record");
+    let head = record.join("HEAD");
+    std::fs::write(&head, "ref: refs/heads/other\n").expect("HEAD");
+    std::fs::write(record.join("commondir"), "../..\n").expect("record");
+    // A submodule's folder is a whole one and names no other.
+    let module = repo.join(".git").join("modules").join("inner");
+    for part in ["objects", "refs"] {
+        std::fs::create_dir_all(module.join(part)).expect("module");
+    }
+    std::fs::write(module.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    let check = |text: &str, counts: bool| {
+        let git = repo.join("inner").join(".git");
+        std::fs::write(git, text).expect("git file");
+        assert!(!settings_in_the_way(OPENCODE_1, &start), "control: {text}");
+        for folder in [repo.as_path(), world.root.path()] {
+            let settings = folder.join("opencode.json");
+            std::fs::write(&settings, "{}").expect("settings");
+            let found = settings_in_the_way(OPENCODE_1, &start);
+            assert_eq!(found, counts, "{text}: {}", settings.display());
+            std::fs::remove_file(&settings).expect("settings");
+        }
+    };
+    let worktree = "gitdir: ../.git/worktrees/inner\n";
+    check(worktree, false);
+    check(&format!("gitdir: {}\n", record.display()), false);
+    check("gitdir: ../.git/modules/inner\n", false);
+    check("gitdir: elsewhere\n", true);
+    check("", true);
+    check(&format!("\n{worktree}"), true);
+    check(&format!("{worktree}more\n"), true);
+    std::fs::write(&head, "").expect("HEAD");
+    check(worktree, true);
+    std::fs::remove_file(&head).expect("HEAD");
+    check(worktree, true);
+    std::fs::write(&head, "ref: refs/heads/other\n").expect("HEAD");
+    for common in ["../gone\n", ""] {
+        std::fs::write(record.join("commondir"), common).expect("record");
+        check(worktree, true);
+    }
+}
+
+/// It resolves its folder before it looks, so what is beside a link to it isn't on the way.
+#[test]
+fn opencode_looks_along_the_folder_a_link_leads_to() {
+    let world = World::new();
+    let (repo, other) = (
+        git_project(&world.at("repo")),
+        git_project(&world.at("one")),
+    );
+    std::fs::create_dir(repo.join("inner")).expect("folder");
+    let start = other.join("linked");
+    link(&start, &repo.join("inner"));
+    for (folder, counts) in [(&repo, true), (&other, false)] {
+        assert!(!settings_in_the_way(OPENCODE_1, &start), "control");
+        let settings = folder.join("opencode.json");
+        std::fs::write(&settings, "{}").expect("settings");
+        let found = settings_in_the_way(OPENCODE_1, &start);
+        assert_eq!(found, counts, "{}", settings.display());
+        std::fs::remove_file(&settings).expect("settings");
+    }
+}
+
+/// A link that leads to itself can't be looked behind.
+#[cfg(unix)]
+#[test]
+fn a_root_opencode_cant_be_told_counts_as_in_the_way() {
+    let world = World::new();
+    let repo = git_project(&world.at("repo"));
+    assert!(!settings_in_the_way(OPENCODE_1, &repo), "control");
+    let objects = repo.join(".git").join("objects");
+    std::fs::remove_dir(&objects).expect("part");
+    link(&objects, &objects);
+    assert!(settings_in_the_way(OPENCODE_1, &repo));
+}
+
+/// Whether something above `world` stands in the way of a folder without a repository. Real
+/// folders are there, whose settings aren't the test's to know.
+fn is_below_settings(world: &World) -> bool {
+    let above = world.root.path().parent().expect("the temporary folder");
+    let found = in_the_way(OPENCODE_1, above, crate::agent::home_dir().as_deref());
+    if found {
+        println!("not checked: the temporary folder is below opencode settings");
+    }
+    found
+}
+
+/// Outside Git it looks in every folder above. What is right in the home folder is the user's own
+/// there, and nothing else is.
+#[test]
+fn without_a_root_only_the_home_folders_settings_are_the_users_own() {
+    let world = World::new();
+    if is_in_a_repository(&world) || in_the_way(OPENCODE_1, world.root.path(), None) {
+        println!("not checked: the folders above hold settings");
+        return;
+    }
+    let home = world.at("home");
+    let start = home.join("data").join("run");
+    std::fs::create_dir_all(&start).expect("folder");
+    let in_home = |home: Option<&Path>| in_the_way(OPENCODE_1, &start, home);
+    for (folder, counts) in [
+        (home.clone(), false),
+        (home.join("data"), true),
+        (start.clone(), true),
+        (world.root.path().to_path_buf(), true),
+    ] {
+        assert!(!in_home(Some(&home)), "control");
+        let settings = folder.join("opencode.json");
+        std::fs::write(&settings, "{}").expect("settings");
+        assert_eq!(in_home(Some(&home)), counts, "{}", settings.display());
+        for unknown in [None, Some(Path::new("")), Some(Path::new("elsewhere"))] {
+            assert!(in_home(unknown), "{unknown:?}: {}", settings.display());
+        }
+        assert!(!in_the_way(Loads::Codex, &start, Some(&home)), "Codex");
+        std::fs::remove_file(&settings).expect("settings");
+    }
+    std::fs::write(home.join("opencode.json"), "{}").expect("settings");
+    std::fs::create_dir(home.join(".git")).expect("no repository");
+    assert!(in_home(Some(&home)), "a .git that was passed over");
+}
+
+/// Two folders there can differ in letter case alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_spelled_like_the_home_folder_isnt_it() {
+    let world = World::new();
+    if in_the_way(OPENCODE_1, world.root.path(), None) {
+        println!("not checked: the folders above hold settings");
+        return;
+    }
+    let start = world.at("Home").join("run");
+    std::fs::create_dir_all(&start).expect("folder");
+    std::fs::create_dir(world.at("home")).expect("folder");
+    std::fs::write(world.at("Home").join("opencode.json"), "{}").expect("settings");
+    for (home, counts) in [("Home", false), ("home", true)] {
+        let found = in_the_way(OPENCODE_1, &start, Some(&world.at(home)));
+        assert_eq!(found, counts, "{home}");
+    }
+}
+
+impl World {
+    /// The repository with opencode settings of its own.
+    fn with_opencode_settings(&self) -> PathBuf {
+        let repo = git_project(&self.at("repo"));
+        std::fs::write(repo.join("opencode.json"), "{}").expect("settings");
+        repo
+    }
+
+    fn opencode(&self, places: Places) -> AppResult<Away> {
+        let away = settings_place(OPENCODE_1, || Ok(places), &self.at("repo"), false);
+        away.map(|away| away.expect("a folder of its own"))
+    }
+}
+
+#[test]
+fn opencode_starts_in_a_repository_without_settings_for_it() {
+    let world = World::new();
+    let repo = git_project(&world.at("repo"));
+    for at_commit in [false, true] {
+        let places = || panic!("no folder is needed");
+        let place = settings_place(OPENCODE_1, places, &repo, at_commit);
+        assert!(place.expect("starts").is_none(), "{at_commit}");
+    }
+}
+
+/// It reads no `AGENTS.md` in the repository either, so none is put there.
+#[tokio::test]
+async fn opencode_starts_in_an_empty_folder_where_its_settings_are() {
+    let world = World::new();
+    if is_below_settings(&world) {
+        return;
+    }
+    let repo = world.with_opencode_settings();
+    std::fs::write(repo.join("AGENTS.md"), "text").expect("instructions");
+    let away = world.opencode(world.places()).expect("a folder");
+    let folder = away.path().to_path_buf();
+    assert_eq!(
+        folder.parent(),
+        Some(&*world.at("one").join("opencode-empty"))
+    );
+    let name = folder.file_name().and_then(|name| name.to_str());
+    assert!(name.is_some_and(|name| name.starts_with("gitdesktop-opencode-") && is_of_a_run(name)));
+    assert_eq!(away.add_instructions(&repo), None);
+    assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+    away.remove().await;
+    assert!(!folder.exists());
+    assert!(
+        repo.join("opencode.json").is_file(),
+        "nothing goes from the repository"
+    );
+}
+
+/// Its prompt says that the repository's files are there.
+#[test]
+fn an_opencode_review_that_was_prepared_doesnt_start_elsewhere() {
+    let world = World::new();
+    let repo = world.with_opencode_settings();
+    let place = settings_place(OPENCODE_1, || panic!("no folder is made"), &repo, true);
+    assert_eq!(text_of(place.unwrap_err()), OPENCODE_FOUND);
+}
+
+/// A place below settings that aren't the user's own isn't taken, and the folder made there goes.
+#[test]
+fn an_empty_folder_below_other_settings_isnt_taken() {
+    let world = World::new();
+    world.with_opencode_settings();
+    let left = |place: &str| std::fs::read_dir(world.at(place)).map_or(0, Iterator::count);
+    let above = world.root.path().join("opencode.json");
+    std::fs::write(&above, "{}").expect("settings");
+    let nowhere = world.opencode(world.places()).unwrap_err();
+    assert_eq!(text_of(nowhere), OPENCODE_IN_A_REPOSITORY);
+    assert_eq!(left("one/opencode-empty"), 0);
+    assert_eq!(left("two"), 0);
+    std::fs::remove_file(&above).expect("settings");
+    // With a home of its own here, what is in the real one counts.
+    if in_the_way(OPENCODE_1, world.root.path(), None) {
+        println!("not checked: the folders above hold settings");
+        return;
+    }
+    // Right in the home folder they are the user's own, and elsewhere they cost the one place.
+    std::fs::create_dir(world.at("one").join(".opencode")).expect("settings");
+    for (home, place) in [("one", "one"), ("copilot", "two")] {
+        let mut places = world.places();
+        places.home = Some(world.at(home));
+        let away = world.opencode(places).expect("a folder");
+        assert!(away.path().starts_with(world.at(place)), "{home}");
+    }
+}
+
+#[test]
+fn an_opencode_run_without_a_folder_says_why_in_its_own_words() {
+    let world = World::new();
+    let repo = world.with_opencode_settings();
+    let mut places = world.places();
+    places.probe = |_| Ok(());
+    let nowhere = world.opencode(places).unwrap_err();
+    assert_eq!(text_of(nowhere), OPENCODE_IN_A_REPOSITORY);
+    let mut places = world.places();
+    let file = world.at("file");
+    std::fs::write(&file, "x").expect("file");
+    (places.data, places.second) = (file.join("data"), file.join("second"));
+    let unmade = world.opencode(places).unwrap_err();
+    assert_eq!(text_of(unmade), OPENCODE_UNPREPARED);
+    let none = settings_place(OPENCODE_1, || Err(unprepared(())), &repo, false);
+    assert_eq!(text_of(none.unwrap_err()), OPENCODE_UNPREPARED);
 }
 
 /// What Codex finds in the empty folder when it would have started in `repo`, a folder of the
@@ -1305,7 +1691,7 @@ fn every_host_run_that_only_reads_starts_outside() {
     const ASKED: &str = "an older Copilot is found out before a folder is made";
     let source = include_str!("../../agent.rs");
     let session = "let away = if host_copilot && read_only { let places = outside::Places::of(&app)?; let repo = Path::new(&worktree_path); Some(outside::Away::open(&places, repo, true)?) } else { None };";
-    let review = "let away = match kind { AgentKind::Copilot => { let places = outside::Places::of(&app)?; let repo = Path::new(&repo_path); Some(outside::Away::open(&places, repo, repo_aware)?) } AgentKind::Codex => { let places = || outside::Places::of(&app); let repo = Path::new(&repo_path); outside::codex_place(places, repo, at_commit.unwrap_or(false))? } _ => None, };";
+    let review = "let away = match (kind, loads) { (AgentKind::Copilot, _) => { let places = outside::Places::of(&app)?; let repo = Path::new(&repo_path); Some(outside::Away::open(&places, repo, repo_aware)?) } (_, Some(loads)) => { let places = || outside::Places::of(&app); let repo = Path::new(&repo_path); outside::settings_place(loads, places, repo, at_commit.unwrap_or(false))? } _ => None, };";
     let told = "let told_its_folder = host_copilot && resume && outside::is_told_its_folder(None, read_only).await?;";
     for (name, opened, repo, resumed, reads) in [
         (
@@ -1453,6 +1839,7 @@ async fn live_review() {
         data: place.clone(),
         second: place,
         copilot: Some(copilot.into()),
+        home: None,
         probe: git_entry_on_disk,
         now: SystemTime::now(),
     };
@@ -1487,6 +1874,7 @@ async fn live_review() {
         true,
         &[],
         &Print,
+        None,
         None,
         None,
     )

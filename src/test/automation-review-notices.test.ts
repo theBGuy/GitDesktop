@@ -790,7 +790,10 @@ describe("an automated review that reads the repository", () => {
       args.onEvent(done);
       return done;
     });
-    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    vi.mocked(gitReviewWorktree).mockResolvedValue({
+      path: "/wt",
+      leftOut: [],
+    });
   });
 
   /** A pr-open event that carries no head, as a create dialog sends one whose
@@ -837,11 +840,10 @@ describe("an automated review that reads the repository", () => {
       openEvent("/r-open-forge", { type: "remote", number: 12 }),
     );
     await settled();
-    expect(gitReviewWorktree).toHaveBeenCalledWith(
-      "/r-open-forge",
-      PR_HEAD,
-      true,
-    );
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-forge", PR_HEAD, {
+      kind: "codex",
+      binPath: null,
+    });
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
     expect(savedRecord().headSha).toBe(PR_HEAD);
@@ -918,7 +920,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith(
       "/r-open-event-head",
       eventHead,
-      true,
+      { kind: "codex", binPath: null },
     );
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
@@ -951,11 +953,10 @@ describe("an automated review that reads the repository", () => {
     vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
     triggerAutomations(event);
     await settled();
-    expect(gitReviewWorktree).toHaveBeenCalledWith(
-      "/r-open-rerun",
-      PR_HEAD,
-      true,
-    );
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-rerun", PR_HEAD, {
+      kind: "codex",
+      binPath: null,
+    });
     remoteBody();
     expect(event).toEqual(before);
   });
@@ -1273,11 +1274,10 @@ describe("an automated review that reads the repository", () => {
         expect.objectContaining({ head: PR_HEAD, baseRef: "main" }),
       );
       expect(forgePrDiff).not.toHaveBeenCalled();
-      expect(gitReviewWorktree).toHaveBeenCalledWith(
-        "/r-sync-short",
-        PR_HEAD,
-        true,
-      );
+      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-short", PR_HEAD, {
+        kind: "codex",
+        binPath: null,
+      });
       remoteBody();
       await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
       expect(savedRecord().headSha).toBe(SHORT_HEAD);
@@ -1299,7 +1299,7 @@ describe("an automated review that reads the repository", () => {
       expect(gitReviewWorktree).toHaveBeenCalledWith(
         "/r-sync-lagging",
         PR_HEAD,
-        true,
+        { kind: "codex", binPath: null },
       );
     });
 
@@ -1487,11 +1487,10 @@ describe("an automated review that reads the repository", () => {
         "origin",
         expect.objectContaining({ head: PR_HEAD }),
       );
-      expect(gitReviewWorktree).toHaveBeenCalledWith(
-        "/r-sync-upper",
-        PR_HEAD,
-        true,
-      );
+      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-upper", PR_HEAD, {
+        kind: "codex",
+        binPath: null,
+      });
     });
 
     it("a pr-sync cancelled during its head check's wait reads nothing more", async () => {
@@ -1585,7 +1584,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith(
       "/r-open-local-head",
       LOCAL_HEAD,
-      true,
+      { kind: "codex", binPath: null },
     );
   });
 
@@ -1620,7 +1619,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith(
       "/r-open-local",
       LOCAL_HEAD,
-      true,
+      { kind: "codex", binPath: null },
     );
     expect(h.localBodies).toHaveLength(1);
   });
@@ -1982,16 +1981,15 @@ describe("the arguments a review's commands are sent", () => {
   /** The arguments of the last command, as they cross to the backend. */
   const sent = () => JSON.parse(JSON.stringify(h.commandArgs.at(-1)));
 
-  it("the worktree command names withoutCodex only when it is asked for", async () => {
+  it("the worktree command names the agent and the user's path to it", async () => {
     const { gitReviewWorktree: real } =
       await vi.importActual<typeof import("@/lib/git/api")>("@/lib/git/api");
-    await real("/r", PR_HEAD);
-    expect(sent()).toEqual({ repoPath: "/r", sha: PR_HEAD });
-    await real("/r", PR_HEAD, true);
+    await real("/r", PR_HEAD, { kind: "opencode", binPath: "/bin/oc" });
     expect(sent()).toEqual({
       repoPath: "/r",
       sha: PR_HEAD,
-      withoutCodex: true,
+      kind: "opencode",
+      binPath: "/bin/oc",
     });
   });
 

@@ -1741,7 +1741,7 @@ fn linked_worktrees(git_dir: &Path) -> std::io::Result<bool> {
 /// ([`stored_under_name`] reports one holding a valid `HEAD` as can't tell). Ok(false) when
 /// something is absent or `HEAD` is another kind of file; Err when a lookup or read fails
 /// otherwise.
-fn is_git_dir(dir: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_git_dir(dir: &Path) -> std::io::Result<bool> {
     if !matches!(head_kind(dir)?, Head::Valid) {
         return Ok(false);
     }
@@ -1764,7 +1764,7 @@ fn holds_parts(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// A dir's `HEAD` as git's `validate_headref` reads it (setup.c 2.56.1 :350-400).
-pub(in crate::git) enum Head {
+pub(crate) enum Head {
     /// Nothing there: git's `lstat` fails.
     Absent,
     /// The ref link or ref file [`is_git_dir`] describes.
@@ -1778,7 +1778,7 @@ pub(in crate::git) enum Head {
 }
 
 /// The [`Head`] of `dir`; Err when a lookup or read fails other than as absent.
-pub(in crate::git) fn head_kind(dir: &Path) -> std::io::Result<Head> {
+pub(crate) fn head_kind(dir: &Path) -> std::io::Result<Head> {
     use std::io::Read;
     let head = dir.join("HEAD");
     let meta = match std::fs::symlink_metadata(&head) {
