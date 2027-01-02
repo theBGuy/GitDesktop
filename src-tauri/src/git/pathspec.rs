@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 
 /// Turns globbing off for the one pathspec that it leads.
-const LITERAL: &str = ":(literal)";
+pub(super) const LITERAL: &str = ":(literal)";
 
 /// A concrete path as a pathspec that matches only itself.
 ///
@@ -44,34 +44,46 @@ pub(crate) fn literal(path: &str) -> String {
     format!("{LITERAL}{path}")
 }
 
+/// Whether `path` is a [`literal`] one that is spelled the way git lists names. Git resolves an
+/// absolute path, and an empty, `.` or `..` segment, so what it lists has another spelling there.
+pub(super) fn spelled_as_listed(path: &str) -> bool {
+    path.strip_prefix(LITERAL).is_some_and(|name| {
+        // One slash at the end is how git lists a repository inside.
+        let name = name.strip_suffix('/').unwrap_or(name);
+        // Git on Windows takes a backslash as a separator too.
+        let mut segments = name.split(['/', '\\']);
+        let on_a_drive = segments.clone().next().is_some_and(|it| it.ends_with(':'));
+        !on_a_drive && !segments.any(|segment| matches!(segment, "" | "." | ".."))
+    })
+}
+
 /// `paths` without those that lie under another one of the list, for a command that changes the
 /// index: a file and a folder of one name can't both be in it, so once git puts one there, a path
 /// that names the other can match nothing and fail the whole call.
 ///
-/// For `restore --staged` and `stash push` the upper path does the whole job. `git add` of it
-/// alone can leave a conflict that both sides deleted, without an error, so Stage and Unstage
-/// send the whole list first and this one only after git refused, with every conflict kept in it.
+/// For `stash push` the upper path does the whole job. `git add` or `restore --staged` of it
+/// alone can leave a conflict below it, without an error, so Stage and Unstage send the whole
+/// list first and this one only after git refused, with every conflict kept in it.
 ///
 /// Only [`literal`] paths count, in either role. Names compare byte for byte, since `Gone` and
-/// `gone/new.txt` are two entries, and a path with a `..` segment stays: git resolves it, so it
-/// can lead out of the folder that it starts with.
+/// `gone/new.txt` are two entries, and a path that isn't [`spelled_as_listed`] stays.
 pub(crate) fn outermost(paths: &[String]) -> Vec<&str> {
     let named: HashSet<&str> = paths
         .iter()
         .filter_map(|path| path.strip_prefix(LITERAL))
         .collect();
     let covered = |name: &str| {
-        // Git on Windows takes a backslash as a separator too.
-        !name.split(['/', '\\']).any(|segment| segment == "..")
-            && name.match_indices('/').any(|(at, _)| {
-                let folder = &name[..=at];
-                named.contains(&name[..at]) || (folder != name && named.contains(folder))
-            })
+        name.match_indices('/').any(|(at, _)| {
+            let folder = &name[..=at];
+            named.contains(&name[..at]) || (folder != name && named.contains(folder))
+        })
     };
     paths
         .iter()
         .map(String::as_str)
-        .filter(|path| !path.strip_prefix(LITERAL).is_some_and(covered))
+        .filter(|path| {
+            !(spelled_as_listed(path) && path.strip_prefix(LITERAL).is_some_and(covered))
+        })
         .collect()
 }
 
@@ -84,6 +96,33 @@ mod tests {
         // A bare `:(literal)` would match the whole repo past an is_empty guard.
         assert_eq!(literal(""), "");
         assert_eq!(literal("a[b]"), ":(literal)a[b]");
+    }
+
+    #[test]
+    fn only_a_literal_path_without_anything_to_resolve_is_spelled_as_listed() {
+        let listed = ["gone", "gone/", "gone/new.txt", "a:b/c", "..a/b", ".a/b."];
+        let others = [
+            "",
+            "/",
+            "/gone",
+            "C:/gone",
+            "C:\\gone",
+            "./gone",
+            "gone/.",
+            "p/../gone",
+            "p\\..\\gone",
+            "..",
+            "a//b",
+            "a\\\\b",
+            "gone//",
+        ];
+        for name in listed {
+            assert!(spelled_as_listed(&literal(name)), "{name}");
+            assert!(!spelled_as_listed(name), "raw {name}");
+        }
+        for name in others {
+            assert!(!spelled_as_listed(&literal(name)), "{name}");
+        }
     }
 
     #[test]
@@ -117,6 +156,9 @@ mod tests {
                 &["~src", "~src/a\\..\\..\\other.txt"],
             ),
             (&["~src", "~src/..a/b"], &["~src"]),
+            (&["~dir", "~dir/./x.txt"], &["~dir", "~dir/./x.txt"]),
+            (&["~dir", "~dir//x.txt"], &["~dir", "~dir//x.txt"]),
+            (&["~dir", "~dir/x.txt/"], &["~dir"]),
             // With a slash at the end: under the bare name, and above what is in the folder.
             (&["~gone/", "~gone"], &["~gone"]),
             (&["~dir/x.txt", "~dir/"], &["~dir/"]),

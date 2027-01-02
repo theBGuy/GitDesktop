@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::pathspec::{literal, outermost};
+use crate::git::pathspec::{literal, outermost, spelled_as_listed, LITERAL};
 use crate::git::runner::{
     blames_index_lock, run_git, run_git_mutating, run_git_raw, DEFAULT_TIMEOUT,
 };
@@ -28,12 +28,110 @@ async fn conflicted(repo_path: &str, paths: &[&str]) -> AppResult<HashSet<String
         .collect())
 }
 
-/// Runs `command` over `paths` in batches. A batch that git refuses runs once more without the
-/// paths that [`outermost`] leaves out of the whole list, never before, and keeps each of those
-/// that is a conflict: the upper path alone can leave it open without an error.
+/// What a run over the picked paths does to them.
+#[derive(Clone, Copy)]
+enum Action {
+    Stage,
+    Unstage,
+}
+
+/// The names of the folders that `name` lies in.
+fn folders_above(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('/').map(|(at, _)| &name[..at])
+}
+
+/// Those of `names` that are an untracked file or link on disk.
+async fn untracked_files(repo_path: &str, names: &[&str]) -> AppResult<HashSet<String>> {
+    let mut found = HashSet::new();
+    for batch in names.chunks(PATHS_PER_BATCH) {
+        let paths: Vec<String> = batch.iter().map(|name| literal(name)).collect();
+        // Never `std::fs`: behind a committed link, Windows can sign in to another computer.
+        let mut args = vec!["ls-files", "-o", "-z", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        // For a folder, git lists what is in it.
+        found.extend(out.stdout_lossy().split('\0').map(str::to_string));
+    }
+    Ok(found)
+}
+
+/// The error to end with when one of `paths`, each [`spelled_as_listed`], would push a staged file
+/// that isn't among them out of the index, which can't hold a file and a folder of one name. A path
+/// that is no file now, nor becomes one, was picked as a folder, with the files in it.
+async fn clash(repo_path: &str, action: Action, paths: &[String]) -> AppResult<Option<AppError>> {
+    let args = [
+        "diff",
+        "--cached",
+        "--no-renames",
+        // The user's settings can hide a staged submodule.
+        "--ignore-submodules=none",
+        "--name-status",
+        "-z",
+    ];
+    let out = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+    let out = out.stdout_lossy();
+    let picked: HashSet<&str> = paths
+        .iter()
+        .filter_map(|path| path.strip_prefix(LITERAL))
+        .map(|name| name.strip_suffix('/').unwrap_or(name))
+        .collect();
+    let (mut deleted, mut entries) = (HashSet::new(), HashSet::new());
+    let mut clashes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut fields = out.split('\0');
+    while let (Some(status), Some(name)) = (fields.next(), fields.next()) {
+        if status == "D" {
+            deleted.insert(name);
+            continue;
+        }
+        entries.insert(name);
+        if !picked.contains(name) {
+            for folder in folders_above(name).filter(|folder| picked.contains(folder)) {
+                clashes.entry(folder).or_default().push(name);
+            }
+        }
+    }
+    match action {
+        Action::Stage => {
+            let above: Vec<&str> = clashes.keys().copied().collect();
+            let files = untracked_files(repo_path, &above).await?;
+            // Git lists no conflict as untracked, but what has an entry of its own is no folder.
+            clashes.retain(|path, _| files.contains(*path) || entries.contains(path));
+        }
+        // It comes back as the file of the last commit.
+        Action::Unstage => clashes.retain(|path, _| deleted.contains(path)),
+    }
+    let left_out = |name: &&str| entries.contains(name) && !picked.contains(name);
+    for path in &picked {
+        for folder in folders_above(path).filter(left_out) {
+            clashes.entry(path).or_default().push(folder);
+        }
+    }
+    let Some((path, staged)) = clashes.pop_first() else {
+        return Ok(None);
+    };
+    let (verb, advice) = match action {
+        Action::Stage => ("stage", "Stage"),
+        Action::Unstage => ("unstage", "Unstage"),
+    };
+    let more = match staged.len() {
+        1 => String::new(),
+        2 => " and 1 more file".to_string(),
+        count => format!(" and {} more files", count - 1),
+    };
+    Ok(Some(AppError::InvalidArgument(format!(
+        "Can't {verb} {path} and leave {}{more} staged: Git can't hold a file and a folder of \
+         one name. {advice} them together.",
+        staged[0]
+    ))))
+}
+
+/// Runs `command` over `paths` in batches. A batch that git refuses runs once more with only its
+/// [`outermost`] paths and its conflicts, so that nothing that was picked is left behind, and only
+/// when nothing staged that wasn't picked loses its place.
 async fn run_in_batches(
     state: &AppState,
     repo_path: &str,
+    action: Action,
     command: &[&str],
     paths: &[String],
 ) -> AppResult<()> {
@@ -49,14 +147,23 @@ async fn run_in_batches(
         if !matches!(&refused, AppError::Git { stderr, .. } if !blames_index_lock(stderr)) {
             return Err(refused);
         }
+        let first = upper.is_none();
         let upper = upper.get_or_insert_with(|| outermost(paths).into_iter().collect());
         let covered: Vec<&str> = batch
             .iter()
             .map(String::as_str)
             .filter(|path| !upper.contains(path))
             .collect();
-        if covered.is_empty() {
+        // The checks below compare the paths with the names that git lists.
+        if covered.is_empty() || (first && !paths.iter().all(|path| spelled_as_listed(path))) {
             return Err(refused);
+        }
+        if first {
+            match clash(repo_path, action, paths).await {
+                Ok(None) => {}
+                Ok(Some(clash)) => return Err(clash),
+                Err(_) => return Err(refused),
+            }
         }
         // Asked at each refused batch, since an earlier one can have cleared a conflict.
         let Ok(conflicts) = conflicted(repo_path, &covered).await else {
@@ -94,7 +201,7 @@ pub(crate) async fn git_stage_core(
     repo_path: String,
     paths: Vec<String>,
 ) -> AppResult<()> {
-    run_in_batches(state, &repo_path, &["add", "--"], &paths).await
+    run_in_batches(state, &repo_path, Action::Stage, &["add", "--"], &paths).await
 }
 
 #[tauri::command]
@@ -131,12 +238,11 @@ pub(crate) async fn git_unstage_core(
         // No HEAD to restore from (empty repo): drop from the index instead.
         vec!["rm", "--cached", "-r", "--quiet", "--"]
     };
-    run_in_batches(state, &repo_path, &command, &paths).await
+    run_in_batches(state, &repo_path, Action::Unstage, &command, &paths).await
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
@@ -197,11 +303,12 @@ pub(crate) mod tests {
         (dir, repo)
     }
 
-    /// One commit with the files `gone`, `dir/x.txt` and `other.txt`.
+    /// One commit with the files `gone`, `dir/x.txt`, `sub/y.txt` and `other.txt`.
     pub(crate) async fn repository() -> (tempfile::TempDir, String) {
         let (dir, repo) = empty_repository().await;
         write(&repo, "gone", "old gone\n");
         write(&repo, "dir/x.txt", "old x\n");
+        write(&repo, "sub/y.txt", "old y\n");
         write(&repo, "other.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
         git(&repo, &["add", "."]).await;
         git(&repo, &["commit", "-qm", "base"]).await;
@@ -212,6 +319,15 @@ pub(crate) mod tests {
     pub(crate) fn file_to_folder(repo: &str, new: &str) {
         std::fs::remove_file(Path::new(repo).join("gone")).unwrap();
         write(repo, new, "brand new\n");
+    }
+
+    /// [`repository`] with these files staged, the first one in a folder that replaced `gone`.
+    async fn gone_as_folder(files: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        let (dir, repo) = repository().await;
+        file_to_folder(&repo, files[0].0);
+        files.iter().for_each(|file| write(&repo, file.0, file.1));
+        git(&repo, &["add", "-A"]).await;
+        (dir, repo)
     }
 
     /// Replaces the folder `dir` with a file.
@@ -243,38 +359,43 @@ pub(crate) mod tests {
     }
 
     fn rows(code: &str, names: &[String]) -> String {
-        names
-            .iter()
-            .map(|name| format!("{code} {name}\n"))
-            .collect()
+        names.iter().map(|n| format!("{code} {n}\n")).collect()
     }
 
-    /// Unstages `paths`; no file on disk may change.
+    /// Runs `action`, which ends with `error`, or without one when that is empty. The status goes
+    /// from the first of `rows` to the second, and no file on disk may change.
+    async fn run(action: Action, repo: &str, paths: Vec<String>, rows: [&str; 2], error: &str) {
+        assert_eq!(status(repo).await, rows[0]);
+        let disk = files(repo);
+        let (state, at, sent) = (AppState::default(), repo.to_string(), paths.clone());
+        let done = match action {
+            Action::Stage => git_stage_core(&state, at, sent).await,
+            Action::Unstage => git_unstage_core(&state, at, sent).await,
+        };
+        let said = done.map_or_else(|e| e.to_string(), |()| String::new());
+        assert_eq!((said.as_str(), &*status(repo).await), (error, rows[1]));
+        assert_eq!(files(repo), disk, "{paths:?}");
+    }
+
     async fn assert_unstaged(repo: &str, paths: Vec<String>, before: &str, after: &str) {
-        assert_eq!(status(repo).await, before);
-        let disk = files(repo);
-        let done = git_unstage_core(&AppState::default(), repo.to_string(), paths.clone()).await;
-        assert!(done.is_ok(), "{done:?}");
-        assert_eq!(status(repo).await, after, "{paths:?}");
-        assert_eq!(files(repo), disk);
+        run(Action::Unstage, repo, paths, [before, after], "").await;
     }
 
-    /// Stages `paths`; no file on disk may change.
     async fn assert_staged(repo: &str, paths: Vec<String>, before: &str, after: &str) {
-        assert_eq!(status(repo).await, before);
-        let disk = files(repo);
-        let done = git_stage_core(&AppState::default(), repo.to_string(), paths).await;
-        assert!(done.is_ok(), "{done:?}");
-        assert_eq!(status(repo).await, after);
-        assert_eq!(files(repo), disk);
+        run(Action::Stage, repo, paths, [before, after], "").await;
+    }
+
+    /// Unstaging `paths` ends with the error that begins with `start`, and changes nothing.
+    async fn assert_kept(repo: &str, paths: Vec<String>, rows: &str, start: &str) {
+        let why = "Git can't hold a file and a folder of one name. Unstage them together.";
+        let error = format!("invalid argument: Can't unstage {start} staged: {why}");
+        run(Action::Unstage, repo, paths, [rows, rows], &error).await;
     }
 
     #[tokio::test]
     async fn unstages_a_file_that_became_a_folder() {
         for paths in [["gone", "gone/new.txt"], ["gone/new.txt", "gone"]] {
-            let (_dir, repo) = repository().await;
-            file_to_folder(&repo, "gone/new.txt");
-            git(&repo, &["add", "-A"]).await;
+            let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n")]).await;
             let before = "D  gone\nA  gone/new.txt\n";
             let after = " D gone\n?? gone/new.txt\n";
             assert_unstaged(&repo, picked(&paths), before, after).await;
@@ -283,10 +404,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unstages_a_file_that_became_a_folder_of_several_files() {
-        let (_dir, repo) = repository().await;
-        file_to_folder(&repo, "gone/a/b.txt");
-        write(&repo, "gone/second.txt", "second\n");
-        git(&repo, &["add", "-A"]).await;
+        let (_dir, repo) =
+            gone_as_folder(&[("gone/a/b.txt", "b\n"), ("gone/second.txt", "2\n")]).await;
         let paths = picked(&["gone", "gone/a/b.txt", "gone/second.txt"]);
         let before = "D  gone\nA  gone/a/b.txt\nA  gone/second.txt\n";
         let after = " D gone\n?? gone/a/b.txt\n?? gone/second.txt\n";
@@ -296,10 +415,7 @@ pub(crate) mod tests {
     /// One row in the list, whose two names the page sends with the new one first.
     #[tokio::test]
     async fn unstages_a_rename_into_a_folder_of_its_own_name() {
-        let (_dir, repo) = repository().await;
-        file_to_folder(&repo, "gone/new.txt");
-        write(&repo, "gone/new.txt", "old gone\n");
-        git(&repo, &["add", "-A"]).await;
+        let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "old gone\n")]).await;
         let before = "R  gone -> gone/new.txt\n";
         let after = " D gone\n?? gone/new.txt\n";
         assert_unstaged(&repo, picked(&["gone/new.txt", "gone"]), before, after).await;
@@ -420,14 +536,117 @@ pub(crate) mod tests {
         assert_staged(&repo, paths, &before, &after).await;
     }
 
+    #[tokio::test]
+    async fn unstaging_a_rename_keeps_the_staged_text_of_a_file_beside_it() {
+        let (_dir, repo) =
+            gone_as_folder(&[("gone/new.txt", "old gone\n"), ("gone/other.txt", "v1\n")]).await;
+        write(&repo, "gone/other.txt", "v2\n");
+        let rows = "R  gone -> gone/new.txt\nAM gone/other.txt\n";
+        let paths = picked(&["gone/new.txt", "gone"]);
+        assert_kept(&repo, paths, rows, "gone and leave gone/other.txt").await;
+        assert_eq!(git(&repo, &["show", ":gone/other.txt"]).await, "v1\n");
+    }
+
+    #[tokio::test]
+    async fn the_error_counts_the_files_that_would_lose_their_place() {
+        let (_dir, repo) = gone_as_folder(&[("gone/a.txt", "a\n"), ("gone/b.txt", "b\n")]).await;
+        let mut rows = "D  gone\nA  gone/a.txt\nA  gone/b.txt\n".to_string();
+        for (name, more) in [("c", "1 more file"), ("d", "2 more files")] {
+            write(&repo, &format!("gone/{name}.txt"), name);
+            git(&repo, &["add", "-A"]).await;
+            rows += &format!("A  gone/{name}.txt\n");
+            let start = format!("gone and leave gone/b.txt and {more}");
+            assert_kept(&repo, picked(&["gone", "gone/a.txt"]), &rows, &start).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unstaging_a_file_keeps_a_staged_file_in_the_place_of_its_folder() {
+        let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n")]).await;
+        folder_to_file(&repo);
+        let mut more = fillers(&repo);
+        git(&repo, &["add", "-A"]).await;
+        let pairs = "A  dir\nD  dir/x.txt\nD  gone\nA  gone/new.txt\n";
+        let staged = format!("{pairs}{}", rows("A ", &more));
+        more[0] = "gone/new.txt".to_string();
+        let in_one_batch = picked(&["dir/x.txt", "gone", "gone/new.txt"]);
+        let clash_in_the_second = over_two_batches("gone", &more, "dir/x.txt");
+        for paths in [in_one_batch, clash_in_the_second] {
+            assert_kept(&repo, paths, &staged, "dir/x.txt and leave dir").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_a_file_keeps_a_staged_edit_in_the_folder_it_replaced() {
+        let (_dir, repo) = repository().await;
+        write(&repo, "dir/x.txt", "staged\n");
+        git(&repo, &["add", "."]).await;
+        folder_to_file(&repo);
+        std::fs::remove_dir_all(Path::new(&repo).join("sub")).unwrap();
+        write(&repo, "sub", "now a file\n");
+        let more = fillers(&repo);
+        let mut paths = over_two_batches("sub", &more, "sub/y.txt");
+        paths.extend(picked(&["dir"]));
+        let (new, added) = (rows("??", &more), rows("A ", &more));
+        let before = format!("MD dir/x.txt\n D sub/y.txt\n?? dir\n{new}?? sub\n");
+        let after = format!("MD dir/x.txt\n{added}A  sub\nD  sub/y.txt\n?? dir\n");
+        let error = "invalid argument: Can't stage dir and leave dir/x.txt staged: Git can't hold \
+                     a file and a folder of one name. Stage them together.";
+        run(Action::Stage, &repo, paths, [&before, &after], error).await;
+        assert_eq!(git(&repo, &["show", ":dir/x.txt"]).await, "staged\n");
+    }
+
+    /// The index can hold a conflict `new` and the staged file `new/y.txt`.
+    #[tokio::test]
+    async fn staging_a_conflict_keeps_a_staged_file_below_it() {
+        let (_dir, repo) = repository().await;
+        let blob = git(&repo, &["rev-parse", "HEAD:gone"]).await;
+        let blob = blob.trim();
+        let entries = format!("100644 {blob} 2\tnew\n100644 {blob} 0\tnew/y.txt\n");
+        let args = ["update-index", "--index-info"];
+        let put = run_git_input(Some(&repo), &args, Some(&entries), TEST_GIT_HANG_GUARD).await;
+        put.unwrap();
+        write(&repo, "new", "a file\n");
+        folder_to_file(&repo);
+        git(&repo, &["add", "-A", "--", "dir"]).await;
+        let rows = "A  dir\nD  dir/x.txt\nAU new\nAD new/y.txt\n";
+        let paths = picked(&["dir", "dir/x.txt", "new"]);
+        let error = "invalid argument: Can't stage new and leave new/y.txt staged: Git can't hold \
+                     a file and a folder of one name. Stage them together.";
+        run(Action::Stage, &repo, paths, [rows, rows], error).await;
+    }
+
+    /// Git takes `./gone` for `gone`, which would push `gone/new.txt` out.
+    #[tokio::test]
+    async fn unstaging_a_path_that_git_has_to_resolve_ends_with_the_error_of_git() {
+        let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n")]).await;
+        std::fs::remove_file(Path::new(&repo).join("other.txt")).unwrap();
+        write(&repo, "other.txt/n.txt", "n\n");
+        git(&repo, &["add", "-A"]).await;
+        let before = "D  gone\nA  gone/new.txt\nD  other.txt\nA  other.txt/n.txt\n";
+        assert_eq!(status(&repo).await, before);
+        let paths = picked(&["other.txt", "other.txt/n.txt", "./gone"]);
+        let done = git_unstage_core(&AppState::default(), repo.clone(), paths).await;
+        let Err(AppError::Git { stderr, .. }) = done else {
+            panic!("{done:?}");
+        };
+        assert!(stderr.contains("other.txt/n.txt"), "{stderr}");
+        assert_eq!(status(&repo).await, before);
+    }
+
+    #[tokio::test]
+    async fn unstages_a_pair_and_a_folder_picked_with_what_is_in_it() {
+        let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n"), ("sub/y.txt", "y")]).await;
+        let before = "D  gone\nA  gone/new.txt\nM  sub/y.txt\n";
+        let after = " D gone\n M sub/y.txt\n?? gone/new.txt\n";
+        let paths = picked(&["sub", "gone", "gone/new.txt"]);
+        assert_unstaged(&repo, paths, before, after).await;
+    }
+
     /// A merge that stopped since one side made `dir` a file and the other moved `dir/x.txt` away.
-    /// `git add` of `dir` alone exits 0 here and leaves the conflict of `dir/x.txt`. Both sides
-    /// have `sub/y.txt`.
+    /// `git add` of `dir` alone exits 0 here and leaves the conflict of `dir/x.txt`.
     async fn merge_with_a_conflict_that_both_sides_deleted() -> (tempfile::TempDir, String) {
         let (dir, repo) = repository().await;
-        write(&repo, "sub/y.txt", "old y\n");
-        git(&repo, &["add", "."]).await;
-        git(&repo, &["commit", "-qm", "another folder"]).await;
         git(&repo, &["switch", "-qc", "side"]).await;
         git(&repo, &["mv", "dir/x.txt", "moved.txt"]).await;
         git(&repo, &["commit", "-qm", "to another name"]).await;
@@ -513,9 +732,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unstaging_a_pair_and_a_name_that_is_nowhere_names_only_that_one() {
-        let (_dir, repo) = repository().await;
-        file_to_folder(&repo, "gone/new.txt");
-        git(&repo, &["add", "-A"]).await;
+        let (_dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n")]).await;
         let before = status(&repo).await;
         let paths = picked(&["gone", "gone/new.txt", "nowhere"]);
         let done = git_unstage_core(&AppState::default(), repo.clone(), paths).await;
@@ -530,9 +747,7 @@ pub(crate) mod tests {
     /// Two runs: the whole list, and the runner's own second try over the lock.
     #[tokio::test]
     async fn a_locked_index_is_no_reason_to_leave_a_path_out() {
-        let (dir, repo) = repository().await;
-        file_to_folder(&repo, "gone/new.txt");
-        git(&repo, &["add", "-A"]).await;
+        let (dir, repo) = gone_as_folder(&[("gone/new.txt", "new\n")]).await;
         std::fs::write(dir.path().join(".git/index.lock"), "").unwrap();
         let runs = Arc::new(Mutex::new(Vec::new()));
         let log = {
