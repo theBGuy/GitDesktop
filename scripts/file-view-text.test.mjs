@@ -6,14 +6,13 @@ import { test } from "node:test";
 
 import { splitLines } from "../src/features/files/file-text.ts";
 import {
-  comparePositions,
-  digitsOf,
-  endOfText,
   carriedLine,
+  comparePositions,
+  textBetween as copied,
+  digitsOf,
   keptLine,
   movedBlock,
   movedLine,
-  textBetween,
   typedLine,
 } from "../src/features/files/line-positions.ts";
 import { hiddenMark, rowSegments } from "../src/features/files/row-segments.ts";
@@ -24,7 +23,6 @@ import {
 import { findInLines } from "../src/features/find/find-text.ts";
 
 const at = (line, column) => ({ line, column });
-const copied = (text, a, b) => textBetween(text, splitLines(text), a, b);
 
 test("a copy keeps the file's own line endings", () => {
   for (const [text, a, b, want] of [
@@ -37,30 +35,34 @@ test("a copy keeps the file's own line endings", () => {
     ["ab\ncd", at(0, 2), at(1, 0), "\n"],
     ["ab\ncd", at(0, 0), at(0, 1), "a"],
     ["ab\ncd", at(1, 1), at(1, 2), "d"],
-    ["\n\n", at(0, 0), at(1, 0), "\n\n"],
+    ["\n\n", at(0, 0), at(1, 0), "\n"],
   ]) {
     assert.equal(copied(text, a, b), want, JSON.stringify([text, a, b]));
     assert.equal(copied(text, b, a), want, "the ends in the other order");
   }
 });
 
-test("a copy of everything is the text itself, its final newline included", () => {
-  for (const text of ["ab\ncd\n", "ab\r\ncd\r\n", "ab\ncd", "x", "a\n\n"]) {
+test("a copy from the first character to the last leaves the final line break", () => {
+  for (const [text, want] of [
+    ["ab\ncd\n", "ab\ncd"],
+    ["ab\r\ncd\r\n", "ab\r\ncd"],
+    ["ab\ncd", "ab\ncd"],
+    ["x", "x"],
+    ["a\n\n", "a\n"],
+  ]) {
     const lines = splitLines(text);
-    const last = endOfText(lines);
-    assert.equal(textBetween(text, lines, at(0, 0), last), text);
-    assert.equal(textBetween(text, lines, last, at(0, 0)), text);
+    const last = at(lines.length - 1, lines.at(-1).length);
+    assert.equal(copied(text, at(0, 0), last), want, JSON.stringify(text));
+    assert.equal(copied(text, last, at(0, 0)), want, JSON.stringify(text));
   }
   // Short of either end it stops where the selection stops.
   assert.equal(copied("ab\ncd\n", at(0, 0), at(1, 1)), "ab\nc");
   assert.equal(copied("ab\ncd\n", at(0, 1), at(1, 2)), "b\ncd");
 });
 
-test("a copy of one place is empty, and a text without lines has no end", () => {
+test("a copy of one place is empty", () => {
   assert.equal(copied("\n", at(0, 0), at(0, 0)), "");
   assert.equal(copied("ab\n", at(0, 1), at(0, 1)), "");
-  assert.equal(endOfText([]), null);
-  assert.deepEqual(endOfText(["ab", "c"]), at(1, 1));
   assert.ok(comparePositions(at(1, 0), at(0, 9)) > 0);
 });
 
@@ -153,7 +155,13 @@ test("the line that stands for another says which way from it it was", () => {
       [1, 0],
     ],
     // Equal lines on both sides: the one below stands for it.
-    ["gone between two alike", ["A", "x", "B", "x", "C"], ["A", "x", "x", "C"], 2, [2, 1]],
+    [
+      "gone between two alike",
+      ["A", "x", "B", "x", "C"],
+      ["A", "x", "x", "C"],
+      2,
+      [2, 1],
+    ],
     ["gone, all others indented", ["A", "B", "C"], ["  A", "  C"], 1, [1, 1]],
   ]) {
     const { at, was } = carriedLine(old, next, line);
@@ -234,6 +242,19 @@ test("a search with nothing to find ends after one look at the file", () => {
   assert.ok(reads < 1_100_000, `${reads} lines read`);
 });
 
+test("a large file that shrank to one line or none doesn't slow the search", () => {
+  const old = Array(10_000_000).fill("x");
+  for (const next of [["y"], []]) {
+    // The best of three, so that one pause of the machine isn't taken for the search.
+    const took = [1, 2, 3].map(() => {
+      const start = performance.now();
+      assert.equal(keptLine(old, next, old.length - 1), 0);
+      return performance.now() - start;
+    });
+    assert.ok(Math.min(...took) < 500, `${next.length} left: ${took} ms`);
+  }
+});
+
 test("lines of very many spaces don't slow the search", () => {
   const spaces = " ".repeat(300_000);
   const cases = {
@@ -255,6 +276,11 @@ test("lines of very many spaces don't slow the search", () => {
       ),
       Array(60).fill(`\t${spaces.slice(1)}x`),
       50,
+    ],
+    "many lines, each long enough to be remembered": [
+      Array.from({ length: 66 }, (_, i) => (i % 16 === 0 ? "z" : "x")),
+      Array(15_000).fill(`${" ".repeat(490)}x`),
+      55,
     ],
   };
   for (const [name, [old, next, index]] of Object.entries(cases)) {
@@ -368,6 +394,7 @@ test("a text that is found is the same text, and one that stands at one place is
   };
   const some = (least) =>
     Array.from({ length: least + upTo(9 - least) }, () => "abc"[upTo(3)]);
+  const textOf = (lines) => lines.map((line) => `${line}\n`).join("");
   const counts = { found: 0, gone: 0, searched: 0 };
   for (let round = 0; round < 20_000; round++) {
     const [old, next] = [some(1), some(0)];
@@ -386,8 +413,8 @@ test("a text that is found is the same text, and one that stands at one place is
       assert.ok(places.includes(by), told);
       const down = (place) => at(place.line + by, place.column);
       assert.equal(
-        textBetween(next.join("\n"), next, down(a), down(b)),
-        textBetween(old.join("\n"), old, a, b),
+        copied(textOf(next), down(a), down(b)),
+        copied(textOf(old), a, b),
         told,
       );
     }

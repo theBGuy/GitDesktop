@@ -407,8 +407,9 @@ export function FileRows({
   const waiting = useRef<Places | null>(null);
   /** The lines the keys selected: a selected empty line is a collapsed selection. */
   const keyed = useRef<KeyedLines | null>(null);
-  /** The lines a Select all took: in a file of one line break its two ends are one place, as a
-   *  caret's are. */
+  /** The lines a Select all took, whose copy alone takes the final line break. Its places don't
+   *  tell: lines can be selected from end to end, and in a file of one line break its two ends are
+   *  one place, as a caret's are. */
   const allOf = useRef<readonly string[] | null>(null);
 
   const allPlaces = (): Places | null => {
@@ -501,6 +502,7 @@ export function FileRows({
       if (!isSame) {
         pressed.selects = true;
         keyed.current = null;
+        allOf.current = null;
       }
     }
     return readSelectionAs(pressed?.selects ?? false);
@@ -583,10 +585,17 @@ export function FileRows({
   const onPointerDown = useEffectEvent((e: PointerEvent) => {
     if (e.button !== 0) return;
     press.current = null;
-    press.current = { y: e.clientY, at: selectedPlaces(), selects: false };
+    const at = selectedPlaces();
+    press.current = { y: e.clientY, at, selects: false };
     // A caret put where a Select all or the keys' empty line stands changes nothing, so no event
-    // would tell of it. A press beside the text keeps both.
-    if (e.target instanceof Element && e.target.closest("[data-line-text]")) {
+    // would tell of it. A press beside the text keeps both, and so does one on a longer selection,
+    // which may leave it as it is.
+    const isOnePlace = !at || comparePositions(at.anchor, at.focus) === 0;
+    if (
+      isOnePlace &&
+      e.target instanceof Element &&
+      e.target.closest("[data-line-text]")
+    ) {
       allOf.current = null;
       keyed.current = null;
     }
@@ -614,7 +623,8 @@ export function FileRows({
       select({ anchor: now.anchor.at, focus: now.focus.at });
   });
 
-  // Of the pointer, or of the press by a drag of the selected text, whose release never comes.
+  // Of the pointer, or of the press by what can keep its release from coming: a drag of the selected
+  // text, or the context menu that Ctrl with the main button opens on a Mac.
   const onPressEnd = useEffectEvent(() => {
     press.current = null;
   });
@@ -626,7 +636,10 @@ export function FileRows({
     if (!places) return;
     const isCaret = comparePositions(places.anchor, places.focus) === 0;
     const all = allOf.current === lines ? allPlaces() : null;
-    if (isCaret && !wasAll && !(all && samePlaces(places, all))) return;
+    // Only a Select all takes the final line break: told by place, selected lines would gain or
+    // lose it as the file changes below them.
+    const isWholeFile = wasAll || (all !== null && samePlaces(places, all));
+    if (isCaret && !isWholeFile) return;
     const forward = comparePositions(places.anchor, places.focus) <= 0;
     const from = forward ? places.anchor : places.focus;
     const last = forward ? places.focus : places.anchor;
@@ -636,7 +649,7 @@ export function FileRows({
       last.column >= drawnLength(lines[last.line] ?? "")
         ? { line: last.line, column: length }
         : last;
-    const copied = isCaret ? text : textBetween(text, lines, from, to);
+    const copied = isWholeFile ? text : textBetween(text, from, to);
     if (copied === "") return;
     e.preventDefault();
     writeClipboard(copied).then(
@@ -668,6 +681,7 @@ export function FileRows({
     doc.addEventListener("pointerup", onPointerUp, true);
     doc.addEventListener("pointercancel", onPressEnd, true);
     doc.addEventListener("dragstart", onPressEnd, true);
+    doc.addEventListener("contextmenu", onPressEnd, true);
     doc.addEventListener("copy", onCopy);
     return () => {
       doc.removeEventListener("selectionchange", onSelectionChange);
@@ -676,6 +690,7 @@ export function FileRows({
       doc.removeEventListener("pointerup", onPointerUp, true);
       doc.removeEventListener("pointercancel", onPressEnd, true);
       doc.removeEventListener("dragstart", onPressEnd, true);
+      doc.removeEventListener("contextmenu", onPressEnd, true);
       doc.removeEventListener("copy", onCopy);
       onLeave();
     };

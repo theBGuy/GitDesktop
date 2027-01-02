@@ -544,7 +544,7 @@ describe("copy", () => {
       setBaseAndExtent: () => undefined,
     } as unknown as Selection);
     onTestFinished(() => void vi.restoreAllMocks());
-    expect(copied()).toBe("ab\ncd\n");
+    expect(copied()).toBe("ab\ncd");
   });
 
   it("leaves a field's copy and a press without a selection alone", async () => {
@@ -733,6 +733,89 @@ describe("a drag of the selected text itself", () => {
   });
 });
 
+describe("a press in the text after a Select all", () => {
+  const all = async (text: string) => {
+    await open(text);
+    await userEvent.keyboard("{Control>}a{/Control}");
+    expect(copied()).toBe(text);
+  };
+  const send = (...events: Event[]) =>
+    act(async () => {
+      for (const event of events) fireEvent(cell(1), event);
+    });
+
+  it.each([
+    [
+      "a cancelled drag of it",
+      async () => {
+        await pointer("Down", EDGE + 9, cell(1));
+        await send(
+          new Event("dragstart", { bubbles: true }),
+          new Event("dragend", { bubbles: true }),
+        );
+      },
+    ],
+    [
+      "a scroll by touch",
+      async () => {
+        await pointer("Down", EDGE + 9, cell(1));
+        await pointer("Cancel", EDGE + 9, cell(1));
+      },
+    ],
+    [
+      "a press for the context menu",
+      () => {
+        // The main button: on a Mac, Ctrl with it opens the menu.
+        const press = { bubbles: true, button: 0 };
+        return send(
+          new MouseEvent("pointerdown", press),
+          new MouseEvent("contextmenu", press),
+        );
+      },
+    ],
+  ])("leaves the whole file selected: %s", async (_, pressed) => {
+    await all("aa\nbb\n");
+    await pressed();
+    const first = copied();
+    await reads("aa\nbb\ncc\n");
+    expect([first, copied()]).toEqual(["aa\nbb\n", "aa\nbb\ncc\n"]);
+  });
+
+  it("ends it with a caret, and with a drag over the same text", async () => {
+    await all("aa\nbb\n");
+    await pointer("Down", EDGE + 9, cell(1));
+    await select(at(1, 0), at(1, 0));
+    expect(copied()).toBeNull();
+    await select(at(1, 0), at(2, 2));
+    await pointer("Up", EDGE + 27, cell(2));
+    expect(copied()).toBe("aa\nbb");
+  });
+
+  it("ends it with a drag past the edge that takes the same text at once", async () => {
+    await all("aa\nbb\n");
+    await pointer("Down", EDGE + 9, cell(1));
+    await pointer("Move", EDGE + VIEW + 40);
+    await select(at(1, 0), at(1, 1));
+    await pointer("Up", EDGE + VIEW + 40);
+    expect(ends()).toEqual([
+      [1, 0],
+      [2, 2],
+    ]);
+    expect(copied()).toBe("aa\nbb");
+  });
+
+  it("is over once the context menu opens, also for the next Select all", async () => {
+    const text = numbered(1_000);
+    await open(text);
+    await pointer("Down", EDGE + 9, cell(1));
+    await select(at(1, 2), at(1, 2));
+    await send(new MouseEvent("contextmenu", { bubbles: true }));
+    // No release came, and this is the browser's own.
+    await select(title(), at(drawnLines().at(-1) ?? 0, 7));
+    expect(copied()).toBe(text);
+  });
+});
+
 describe("select all", () => {
   it("takes the whole file from the keyboard", async () => {
     const text = numbered(1_000);
@@ -783,6 +866,13 @@ describe("select all", () => {
     expect(copied()).toBe(text);
     // It is on the rows by now, so a scroll changes nothing.
     await scrollTo(500 * ROW);
+    expect(copied()).toBe(text);
+  });
+
+  it("takes a cut last line whole, and the final line break", async () => {
+    const text = `a\n${"x".repeat(9_000)}\n`;
+    await open(text);
+    await userEvent.keyboard("{Control>}a{/Control}");
     expect(copied()).toBe(text);
   });
 
@@ -1210,7 +1300,7 @@ describe("whole lines from the keyboard", () => {
     await first();
     await userEvent.keyboard("{Control>}a{/Control}");
     await toEdge("End");
-    expect(copied()).toBe(text);
+    expect(copied()).toBe(text.slice(0, -1));
     expect(box().scrollTop).toBe(BOTTOM);
     await toEdge("Home");
     expect(copied()).toBe("line 1");
@@ -2194,7 +2284,7 @@ describe("a file that changed", () => {
       await open("same\nmiddle\nsame\n");
       fireEvent.click(screen.getByRole("button", { name: from }));
       for (let i = 0; i < 3; i++) await extend(key);
-      expect(copied()).toBe("same\nmiddle\nsame\n");
+      expect(copied()).toBe("same\nmiddle\nsame");
       await reads("same\n");
       expectGone();
     });
@@ -2228,6 +2318,43 @@ describe("a file that changed", () => {
         [18, 1],
         [20, 2],
       ]);
+    });
+
+    describe.each([
+      ["LF", "\n"],
+      ["CRLF", "\r\n"],
+    ])("are at the file's own, with %s", (_, br) => {
+      const textOf = (...lines: string[]) =>
+        lines.map((line) => line + br).join("");
+      const two = textOf("aa", "bb");
+      const three = textOf("aa", "bb", "cc");
+
+      it.each([
+        ["by pointer, once the last line went", false, three, two],
+        ["by keys, once the last line went", true, three, two],
+        ["by pointer, once a line was added", false, two, three],
+        ["by keys, once a line was added", true, two, three],
+      ])("copies the same lines %s", async (_, byKeys, before, after) => {
+        await open(before);
+        if (byKeys) {
+          fireEvent.click(screen.getByRole("button", { name: "Line 1" }));
+          for (let i = 0; i < 2; i++) await extend("ArrowDown");
+        } else await select(at(1, 0), at(2, 2));
+        const first = copied();
+        await reads(after);
+        expect([first, copied()]).toEqual([`aa${br}bb`, `aa${br}bb`]);
+      });
+
+      it.each([
+        ["the last line went", three, two],
+        ["a line was added", two, three],
+      ])("copies the new file after Ctrl+A, once %s", async (_, was, now) => {
+        await open(was);
+        await userEvent.keyboard("{Control>}a{/Control}");
+        expect(copied()).toBe(was);
+        await reads(now);
+        expect(copied()).toBe(now);
+      });
     });
 
     it("have a nearer twin stays with its own lines", async () => {

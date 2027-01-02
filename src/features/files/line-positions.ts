@@ -12,12 +12,6 @@ export function comparePositions(a: LinePosition, b: LinePosition): number {
   return a.line - b.line || a.column - b.column;
 }
 
-/** The end of the last line. Null for a text without lines. */
-export function endOfText(lines: readonly string[]): LinePosition | null {
-  const line = lines.length - 1;
-  return line < 0 ? null : { line, column: lines[line].length };
-}
-
 /** Where line `line` starts in `text`, walking its line feeds on from `from`, the start of line
  *  `fromLine`. */
 function lineStart(
@@ -36,23 +30,15 @@ function lineStart(
 }
 
 /** The file's own characters between two places, given in either order, line endings as stored.
- *  From the first character to the last it is the whole text, its final newline included. */
+ *  The final line break comes after the last place there is, so it is never among them. */
 export function textBetween(
   text: string,
-  lines: readonly string[],
   a: LinePosition,
   b: LinePosition,
 ): string {
   const order = comparePositions(a, b);
   if (order === 0) return "";
   const [start, end] = order < 0 ? [a, b] : [b, a];
-  const last = endOfText(lines);
-  if (
-    last !== null &&
-    comparePositions(start, { line: 0, column: 0 }) === 0 &&
-    comparePositions(end, last) === 0
-  )
-    return text;
   const startLine = lineStart(text, start.line, 0, 0);
   const endLine = lineStart(text, end.line, startLine, start.line);
   return text.slice(startLine + start.column, endLine + end.column);
@@ -67,7 +53,7 @@ const AROUND = 8;
 
 /** From this length on a line is trimmed once in a lookup, since it can come up in a million pairs.
  *  A shorter one costs more to remember than to trim. */
-const LONG_LINE = 500;
+const LONG_LINE = 250;
 
 /** Line `index`, given as `line`, without the spaces around it; `known` keeps it for the next time. */
 function trimOnce(
@@ -147,7 +133,9 @@ export function keptLine(
     let twin = 0;
     let most = 0;
     const reach = Math.max(from - head, changedEnd - 1 - from);
-    for (let away = 0; away <= reach && most < 2 * AROUND; away++)
+    // Where the file got much shorter, the changed part ends a long way above.
+    const nearest = Math.max(0, from - changedEnd + 1);
+    for (let away = nearest; away <= reach && most < 2 * AROUND; away++)
       for (const at of [from - away, from + away]) {
         if (at < head || at >= changedEnd) continue;
         compared++;

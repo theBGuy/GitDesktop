@@ -2671,9 +2671,9 @@ mod tests {
     use base64::Engine;
 
     async fn run(repo: &str, args: &[&str]) -> String {
-        run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!("git {args:?} in {repo}: {e}"))
             .stdout_lossy()
     }
 
@@ -4835,7 +4835,10 @@ mod tests {
                 let full = text(&dunce::canonicalize(&record).unwrap());
                 assert!(!is_long || full.len() > 220, "the premise: {full}");
                 if what.ends_with("a rebase") {
-                    run(&path_s, &["rebase", "-q", "-x", "false", "HEAD~1"]).await;
+                    // It stops at the command that fails.
+                    let rebase = ["rebase", "-q", "-x", "false", "HEAD~1"];
+                    let stopped = run_git_raw(Some(&path_s), &rebase, TEST_GIT_HANG_GUARD).await;
+                    assert_ne!(stopped.unwrap().code, 0, "the premise");
                     assert!(record.join("rebase-merge").is_dir(), "the premise");
                 }
                 if what.ends_with("a bisect") {
@@ -4906,8 +4909,18 @@ mod tests {
                     continue;
                 }
                 let head = run(&checkout, &["log", "-1", "--format=%H %D"]).await;
+                // A bare repository has no status, so git's refusal is its answer.
                 let status = ["status", "--porcelain", "--ignored"];
-                said.push((checkout.clone(), head + &run(&checkout, &status).await));
+                let status = run_git_raw(Some(&checkout), &status, TEST_GIT_HANG_GUARD);
+                let status = status.await.unwrap();
+                let is_bare = run(&checkout, &["rev-parse", "--is-bare-repository"]).await;
+                assert!(
+                    status.code == 0 || is_bare.trim() == "true",
+                    "{kind}, {checkout}: {}",
+                    status.stderr
+                );
+                let status = format!("{head}{} {}", status.code, status.stdout_lossy());
+                said.push((checkout, status));
             }
             for owner in &owners {
                 let listed = run(owner, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
@@ -5265,7 +5278,9 @@ mod tests {
                     .join(PERSISTENT_REVIEW_DIR)
                     .to_string_lossy()
                     .into_owned();
-                run(&repo, &["worktree", "remove", "--force", &kept]).await;
+                if is_there(std::path::Path::new(&kept)) {
+                    run(&repo, &["worktree", "remove", "--force", &kept]).await;
+                }
                 assert!(!is_there(std::path::Path::new(&kept)), "control: {shape}");
                 let made = git_review_worktree_core(&state, repo.clone(), sha.clone()).await;
                 let made = made.unwrap().unwrap();
