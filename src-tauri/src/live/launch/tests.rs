@@ -79,7 +79,7 @@ fn no_level_is_looser_than_its_row() {
                 }
                 assert!(driver(agent, Isolation::Unknown, access, one_shot).is_err());
             }
-            let offered = one_shot::capabilities(agent, false, access, None).permissions;
+            let offered = one_shot::capabilities(agent, false, access, None, None).permissions;
             assert_eq!(offered, [holds], "{agent:?} {access:?}");
         }
         assert!(driver(agent, Isolation::Host, Access::Unknown, true).is_err());
@@ -118,7 +118,7 @@ fn no_launch_carries_a_loosening_argument_or_a_secret() {
             for_codex("codex".into(), cwd, None, None),
             plain("opencode".into(), cwd),
             for_copilot("copilot".into(), cwd, access, Some(&file), &own),
-            per_turn(cwd, None),
+            per_turn("claude".into(), cwd, None),
             contained(cwd, ID),
         ];
         for launch in &launches {
@@ -457,7 +457,7 @@ fn what_a_launch_checks_and_hands_on() {
                 ),
                 RULES,
             ),
-            (one("per_turn", &["cwd", "temp.as_deref()"]), PER_TURN),
+            (one("per_turn", &["found", "cwd", "temp.as_deref()"]), PER_TURN),
             (
                 within(
                     scan.methods("holds"),
@@ -517,8 +517,8 @@ fn what_a_launch_checks_and_hands_on() {
             RULES,
         ),
         (
-            "per_turn(cwd, temp",
-            "per_turn(cwd, None.or(temp)",
+            "per_turn(found, cwd, temp",
+            "per_turn(found, cwd, None.or(temp)",
             "no folder for Codex",
             PER_TURN,
         ),
@@ -799,8 +799,9 @@ fn a_live_codex_gets_its_path_once_from_its_launch() {
     flips(&check, &scan, &mutant, twice, STARTED);
 
     let temp = Path::new("t");
-    let turn = per_turn(Path::new("f"), Some(temp));
+    let turn = per_turn("claude".into(), Path::new("f"), Some(temp));
     assert!(turn.args.is_empty());
+    assert_eq!(turn.program, Path::new("claude"));
     assert_eq!(turn.env, temp_variables(temp));
 }
 
@@ -1417,7 +1418,8 @@ fn codex_gets_a_temporary_folder_of_the_conversations_own() {
     ];
     let live = for_codex("codex".into(), Path::new("f"), None, Some(&one));
     assert_eq!(live.env, pair);
-    assert_eq!(per_turn(Path::new("f"), Some(&one)).env, pair);
+    let turn = per_turn("codex".into(), Path::new("f"), Some(&one));
+    assert_eq!(turn.env, pair);
     let blocked = root.0.join("file");
     std::fs::write(&blocked, "x").unwrap();
     let error = message(codex_temp(true, &blocked, ID).unwrap_err());
@@ -1527,6 +1529,17 @@ async fn a_version_is_kept_for_a_minute_and_its_file() {
         Some("codex-cli 2")
     );
     assert_eq!(versions.known(AgentKind::Claude), None);
+    // A turn that would run another program goes by no version of this one.
+    let other = folder.0.join("other");
+    std::fs::write(&other, "longer").unwrap();
+    for (program, version) in [
+        (program.as_path(), Some("codex-cli 2")),
+        (other.as_path(), None),
+        (Path::new(""), None),
+    ] {
+        let known = versions.known_of(AgentKind::Codex, Some(program));
+        assert_eq!(known.as_deref(), version, "{program:?}");
+    }
     assert_eq!(asked.load(Ordering::SeqCst), 3, "knowing starts nothing");
 }
 
@@ -1618,6 +1631,29 @@ fn preview_and_the_one_shot_connection_say_the_same() {
         let live = &preview.notes[0];
         assert_eq!(live.feature, "live");
         assert_eq!(Some(&live.text), why_not_live(module).as_ref(), "{agent:?}");
+    }
+}
+
+/// The form and the open session both hand the version on.
+#[test]
+fn an_opencode_that_only_reads_is_told_apart_by_its_version() {
+    for (version, says) in [("1.19.6", true), ("opencode v2.6.5", false)] {
+        let agent = Agent::Opencode;
+        let driver = driver_for(agent, Isolation::Host, Access::Plan, false).unwrap();
+        let form = abilities(
+            driver,
+            agent,
+            false,
+            Access::Plan,
+            Some(version),
+            Asker::Page,
+        );
+        let opened = one_shot_abilities_from(agent, false, Access::Plan, Some(version));
+        for can in [form, opened] {
+            assert!(!can.live, "{version}");
+            let has_note = can.notes.iter().any(|note| note.feature == "plan");
+            assert_eq!(has_note, says, "{version}");
+        }
     }
 }
 

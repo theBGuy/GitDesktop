@@ -681,6 +681,34 @@ fn what_the_plan_agent_may_not_holds_for_every_agent_that_reads_only() {
     assert_eq!(denied("kid"), ["grep", "glob"]);
 }
 
+/// What a file above forbids one agent, or every one, and never what it allows.
+#[test]
+fn what_the_settings_above_forbid_holds_for_each_agent() {
+    let mut state = started(Level::Research);
+    let bans = r#"{"permission":{"webfetch":"deny","edit":"allow"},"agent":{"general":{"permission":{"glob":"deny"}},
+      "plan":{"permission":{"read":{"a.txt":"ask","b.txt":"deny"}}},"reviewer":{"permission":{"grep":"deny"}}}}"#;
+    state.above = crate::agent::above::Above::of_text(bans);
+    let allow = json!([{ "action": "*", "resource": "*", "effect": "allow" }]);
+    let agents = ["build", "plan", "general"].map(|id| json!({ "id": id, "permissions": allow }));
+    state.set_agents("build", &json!(agents));
+    state.set_level(Level::Research);
+    play(&mut state, &subagent("kid", "ses_main"));
+    for (action, main, kid) in [
+        ("webfetch", Effect::Deny, Effect::Deny),
+        ("glob", Effect::Allow, Effect::Deny),
+        ("grep", Effect::Allow, Effect::Allow),
+        ("read", Effect::Ask, Effect::Ask),
+        ("edit", Effect::Deny, Effect::Deny),
+    ] {
+        assert_eq!(effect_of(&state, "ses_main", action), main, "{action}");
+        assert_eq!(effect_of(&state, "kid", action), kid, "{action}");
+    }
+    // What the plan agent may not counts where the user has switched that agent off as well.
+    state.set_agents("build", &json!(agents[..1]));
+    state.set_level(Level::Research);
+    assert_eq!(effect_of(&state, "ses_main", "read"), Effect::Ask);
+}
+
 fn edits(path: &str) -> Value {
     json!({
         "action": "edit", "resources": [path],

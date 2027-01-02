@@ -522,6 +522,10 @@ impl Live {
     /// Waits until the folder's settings and agents are all in. The agents are listed before
     /// that, without the user's own rules in them.
     async fn load_folder(&mut self, settings: &TurnSettings) -> AppResult<()> {
+        // At the levels that only read, it was started without the settings above the repository.
+        let reads = settings.access != Access::Edit;
+        let above = crate::agent::above::of_repository(reads, &settings.cwd)?;
+        self.shared.with(|state| state.above = above);
         let asked = settings.cwd.to_string_lossy();
         let location = Call::get(&["location"])
             .query("location[directory]", &asked)

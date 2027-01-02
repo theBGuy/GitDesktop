@@ -479,8 +479,9 @@ const READS: Record<Exclude<Access, "edit">, string> = {
   unknown: "",
 };
 
-/** An opencode that can't ask runs one turn at a time: its settings and plugins can turn tools
- *  back on there, so nothing is promised for it. */
+/** An opencode that can't ask runs one turn at a time and can be an opencode 1, where the
+ *  user's own settings and plugins can turn tools back on. Its version isn't known here, so
+ *  nothing is promised for any of them. */
 const mayChange = (agent: Agent, approvals: boolean): boolean =>
   agent === "opencode" && !approvals;
 

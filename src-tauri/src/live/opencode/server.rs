@@ -13,10 +13,11 @@ use tauri_plugin_http::reqwest::{
 
 use super::super::contract::Access;
 use super::super::driver::{Launch, ResolvedMcp};
+use crate::agent::instructions::{self, Major};
 use crate::error::{AppError, AppResult};
 use crate::opencode2::{
-    classify_version, parse_model_catalog, pick_variant, project_disable_env, Cli, ModelCatalog,
-    Version, VersionRefusal, CONTENT_ENV,
+    classify_version, parse_model_catalog, pick_variant, project_disable_env, settings_text, Cli,
+    ModelCatalog, Version, VersionRefusal, CONTENT_ENV,
 };
 
 /// The only 2.x whose `serve` was measured; the one-shot runner takes the older ones.
@@ -146,8 +147,8 @@ pub(super) async fn with_whole_command(
     Some(server)
 }
 
-/// `launch` with what the driver adds. The agent's commands can read the settings text, so it
-/// holds no secret and no folder of the repository, which is `repo`.
+/// `launch` with what the driver adds for a session in `repo`. The agent's commands can read the
+/// settings text, so it holds no secret.
 pub(super) fn prepared(
     launch: &Launch,
     repo: &Path,
@@ -177,14 +178,19 @@ pub(super) fn prepared(
         // Without a provider the first search opens a form nobody can fill in.
         content["websearch"] = json!({ "provider": "exa" });
     }
+    let reads = access != Access::Edit;
+    let instructions = instructions::on_this_computer(reads, Major::Two, None, repo, &launch.cwd);
+    if !instructions.is_empty() {
+        content["instructions"] = json!(instructions);
+    }
     let mut launch = launch.clone();
     let mut add = |name: &str, value: String| launch.env.push((name.into(), value));
     add("OPENCODE_PASSWORD", password.0.clone());
     // A build that reads only the older name must not run without a password.
     add("OPENCODE_SERVER_PASSWORD", password.0.clone());
-    add(CONTENT_ENV, content.to_string());
+    add(CONTENT_ENV, settings_text(&content));
     add("OPENCODE_DISABLE_MODELS_FETCH", "1".into());
-    if access != Access::Edit {
+    if reads {
         for (name, value) in project_disable_env() {
             add(name, value);
         }

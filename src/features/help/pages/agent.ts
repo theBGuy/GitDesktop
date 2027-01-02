@@ -120,8 +120,10 @@ Research and Plan are held to reading by the agent's own rules. In a container, 
 held by a folder it can't write to. Codex and Antigravity can also read files outside the
 repository at these levels, and settings, rules, hooks or plugins of the agent, yours or
 the repository's, can let some actions run without asking. The page says so for the agent
-you picked. Look at what a repository brings along before you start an agent in one you
-don't trust.
+you picked. opencode runs without the repository's opencode settings at these levels, and
+still follows the repository's \`AGENTS.md\` or \`CLAUDE.md\`. opencode 1 also starts the
+repository's plugins. Look at what a repository brings along before you start an agent in
+one you don't trust.
 
 ## Where it works
 

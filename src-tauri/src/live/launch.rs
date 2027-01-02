@@ -115,7 +115,7 @@ fn not_installed(kind: AgentKind) -> AppError {
 /// connection has closed: it writes the files the new one reads.
 ///
 /// For the one-shot driver on the host, `env` is what `OneShot` adds to each of its runs; the
-/// runner finds the program itself, on every turn.
+/// runner finds the program itself, on every turn, and `program` is the one it would find now.
 pub(crate) async fn launch(
     app: &AppHandle,
     record: &SessionRecord,
@@ -147,7 +147,8 @@ pub(crate) async fn launch(
             // The per-turn runner brings its own rules, and a live one's would add to them.
             write_rules(&agy_home(&local_data(app)?, id)?, false)?;
         }
-        return Ok((driver, per_turn(cwd, temp.as_deref())));
+        let found = crate::agent::resolve(kind, None).await.unwrap_or_default();
+        return Ok((driver, per_turn(found, cwd, temp.as_deref())));
     }
     let program = program_of(kind).await?;
     let launch = match kind {
@@ -245,10 +246,10 @@ fn contained(cwd: &Path, conversation_id: &str) -> Launch {
     }
 }
 
-fn per_turn(cwd: &Path, codex_temp: Option<&Path>) -> Launch {
+fn per_turn(program: PathBuf, cwd: &Path, codex_temp: Option<&Path>) -> Launch {
     Launch {
         env: codex_temp.map(temp_variables).unwrap_or_default(),
-        ..plain(PathBuf::new(), cwd)
+        ..plain(program, cwd)
     }
 }
 
@@ -1160,10 +1161,16 @@ impl Versions {
 
     /// The last answer of the file that still stands there, whatever its age. Starts nothing.
     fn known(&self, kind: AgentKind) -> Option<String> {
+        self.known_of(kind, None)
+    }
+
+    /// The same, and only where that file is `program`.
+    fn known_of(&self, kind: AgentKind, program: Option<&Path>) -> Option<String> {
         let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let version = last[Self::slot(kind)].as_ref()?;
-        let same = crate::agent::binary_identity(&version.program).as_ref() == Some(&version.of);
-        same.then(|| version.text.clone())
+        let asked = program.is_none_or(|program| program == version.program);
+        let same = || crate::agent::binary_identity(&version.program).as_ref() == Some(&version.of);
+        (asked && same()).then(|| version.text.clone())
     }
 }
 
@@ -1358,7 +1365,10 @@ fn abilities(
 ) -> Capabilities {
     match module_preview(driver, agent, version, access, asker) {
         Some(live) if live.live => live,
-        other => one_shot::capabilities(agent, container, access, other.and_then(why_not_live)),
+        other => {
+            let why = other.and_then(why_not_live);
+            one_shot::capabilities(agent, container, access, version, why)
+        }
     }
 }
 
@@ -1389,9 +1399,13 @@ fn why_not_live(preview: Capabilities) -> Option<String> {
 }
 
 /// What a one-shot connection of this session says it can do: what `preview` said, or, for a
-/// CLI new enough, that its live start failed.
-pub(super) fn one_shot_abilities(agent: Agent, container: bool, access: Access) -> Capabilities {
-    let version = kind_of(agent).ok().and_then(|kind| VERSIONS.known(kind));
+/// CLI new enough, that its live start failed. It holds until the connection opens again: asked
+/// at each turn without starting the CLI, every update of one would read as an unknown version.
+pub(super) fn one_shot_abilities(agent: Agent, launch: &Launch, access: Access) -> Capabilities {
+    let container = launch.container.is_some();
+    let program = (!container).then_some(launch.program.as_path());
+    let kind = kind_of(agent).ok();
+    let version = kind.and_then(|kind| VERSIONS.known_of(kind, program));
     one_shot_abilities_from(agent, container, access, version.as_deref())
 }
 
@@ -1408,7 +1422,7 @@ fn one_shot_abilities_from(
     };
     let live = driver_for(agent, isolation, access, false).unwrap_or(DriverKind::OneShot);
     if live == DriverKind::OneShot {
-        return one_shot::capabilities(agent, container, access, None);
+        return one_shot::capabilities(agent, container, access, version, None);
     }
     let too_old = version.and_then(|version| {
         let preview = module_preview(live, agent, Some(version), access, Asker::Engine)?;
@@ -1420,7 +1434,7 @@ fn one_shot_abilities_from(
             one_shot::name_of(agent)
         )
     });
-    one_shot::capabilities(agent, container, access, Some(why))
+    one_shot::capabilities(agent, container, access, version, Some(why))
 }
 
 // ------------------------------------------------------------------ cold start
