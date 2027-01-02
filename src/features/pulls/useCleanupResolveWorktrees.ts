@@ -1,6 +1,7 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { gitCleanupOrphanedResolveWorktrees } from "@/lib/git/api";
+import { normPath } from "@/lib/git/path";
 import {
   isResolveWorktreeStarting,
   type LocalPrUpdateDiscardVars,
@@ -24,7 +25,11 @@ import {
 } from "@/lib/pulls/local";
 import { isOver, keepListsOf, namedIn } from "@/lib/pulls/named-resolves";
 import { localPrKey, useLocalPrs } from "@/lib/pulls/queries";
-import { useResolvePass } from "@/lib/stores/resolve-pass";
+import {
+  beginResolvePass,
+  beginResolveVisit,
+  type ResolveVisit,
+} from "@/lib/stores/resolve-pass";
 
 /** The open PRs' unfinished updates as one pass of the sweep saw them. */
 export interface SeenUpdates {
@@ -120,10 +125,16 @@ interface SweepWindow {
   repo: string;
   since: number;
   requested: boolean;
+  /** Its pass was run or skipped, so no other one follows in this visit. */
+  isDone: boolean;
 }
 
-const isPassRunning = (passes: Set<{ repo: string }>, repo: string) =>
-  [...passes].some((pass) => pass.repo === repo);
+const openWindow = (repo: string): SweepWindow => ({
+  repo,
+  since: Date.now(),
+  requested: false,
+  isDone: false,
+});
 
 /**
  * Reclaims what a local PR's conflict resolution leaves behind. Three behaviours, all
@@ -161,9 +172,9 @@ const isPassRunning = (passes: Set<{ repo: string }>, repo: string) =>
  * - A closed PR's field too malformed to name a worktree is dropped from the record,
  *   once per PR.
  *
- * It also says when the sweep is over for this visit (`useResolvePass`), done or skipped,
- * since the list of kept checkouts must not show what a pass may still take, an earlier
- * visit's included. Only for the repository that is open, and not once the hook is gone.
+ * It also reports its visits and passes to `resolve-pass.ts`, which decides when the list of
+ * kept checkouts may be read: that list must not show what a pass may still take, an earlier
+ * hook's included.
  *
  * Best-effort: errors are swallowed and nothing toasts. Mount once per repo.
  */
@@ -180,34 +191,28 @@ export function useCleanupResolveWorktrees(repoPath: string) {
   // The read the sweep may use must be requested after `since`: a new object per
   // window, so a continuation whose window moved on recognises itself as stale.
   const fresh = useRef<SweepWindow | null>(null);
-  const passes = useRef(new Set<{ repo: string }>());
   const request = useRef<(() => void) | null>(null);
   const seen = useRef<SeenUpdates | null>(null);
   const handed = useRef(new Set<string>());
   const openRepo = useRef(repoPath);
   const cleared = useRef(new Set<string>());
-  /** The repository whose pass may say that it ended; null once the hook is gone. */
-  const endsFor = useRef<string | null>(null);
+  const visit = useRef<ResolveVisit | null>(null);
   const { isSuccess, data, refetch } = prs;
 
-  // First, so that no effect below can end the pass before this clears it.
+  // First, so that the passes below begin inside their visit.
   useEffect(() => {
-    const { clear, end } = useResolvePass.getState();
-    clear();
     // What an earlier visit read must not show before this one's read.
     queryClient.removeQueries({ queryKey: keptResolvesKey(repoPath) });
-    // Back before another repository's pass began: this one's may be over already. One that
-    // still runs says so itself, or the one that follows it does.
-    if (
-      repoPath &&
-      swept.current?.repo === repoPath &&
-      !isPassRunning(passes.current, repoPath)
-    )
-      end(repoPath);
-    endsFor.current = repoPath;
+    // Back before another repository's pass began: this one's may be done with already.
+    const { current: last } = swept;
+    const begun = beginResolveVisit(
+      repoPath,
+      last?.repo === repoPath && last.isDone,
+    );
+    visit.current = begun;
     return () => {
-      endsFor.current = null;
-      clear();
+      visit.current = null;
+      begun.end();
     };
   }, [repoPath, queryClient]);
 
@@ -217,7 +222,7 @@ export function useCleanupResolveWorktrees(repoPath: string) {
     const sweepWhenFresh = () => {
       if (!repoPath) return;
       if (fresh.current?.repo !== repoPath)
-        fresh.current = { repo: repoPath, since: Date.now(), requested: false };
+        fresh.current = openWindow(repoPath);
       if (
         startsInFlight() ||
         !isSuccess ||
@@ -259,24 +264,20 @@ export function useCleanupResolveWorktrees(repoPath: string) {
         if (done) return;
         // A start began or the repository switched mid-pass: this open is still
         // unswept, so ask again (the request waits until no start is in flight). A later
-        // pass's mark stays: taken back, nothing would say that pass's end.
+        // pass's mark stays: taken back, this visit would be swept once more.
         if (swept.current === token) swept.current = null;
         request.current?.();
       };
-      const running = { repo: repoPath };
-      passes.current.add(running);
-      const pass = sweep().then(() => {
-        passes.current.delete(running);
-        // A pass that gave way took its mark back, and a later one follows it. An earlier visit's
-        // can run beside this one's: the last to end says it. One whose hook is gone would write
-        // over what another hook's pass says.
-        if (
-          swept.current?.repo === repoPath &&
-          endsFor.current === repoPath &&
-          !isPassRunning(passes.current, repoPath)
-        )
-          useResolvePass.getState().end(repoPath);
-      });
+      const passSettled = beginResolvePass(repoPath);
+      const settle = () => {
+        // One that gave way has no mark any more: another one follows it, or has taken its
+        // place and can still give way itself.
+        if (swept.current === token) {
+          token.isDone = true;
+          if (visit.current?.repo === repoPath) visit.current.passDone();
+        }
+      };
+      const pass = sweep().then(settle).finally(passSettled);
       // Starts wait this out before their command runs (`resolveSweeps`).
       resolveSweeps.track(repoPath, pass);
     };
@@ -296,11 +297,7 @@ export function useCleanupResolveWorktrees(repoPath: string) {
           (start) => key?.[0] === start[0] && key[1] === start[1],
         );
         if (!isStart || !fresh.current) return;
-        fresh.current = {
-          repo: fresh.current.repo,
-          since: Date.now(),
-          requested: false,
-        };
+        fresh.current = openWindow(fresh.current.repo);
         request.current?.();
       }),
     [queryClient],
@@ -315,17 +312,18 @@ export function useCleanupResolveWorktrees(repoPath: string) {
       read ??= listEveryLocalPr();
       return read;
     };
-    /** Whether no record names the update of a record that was deleted here, and of an ended
-     *  one, whether none does that isn't ended itself. The discard goes to the repository that
-     *  is open when it starts, so a switch meanwhile is a no. */
+    /** Whether no record names this update or its folder. For an ended record's, the update of
+     *  another one that is ended itself doesn't count; a paused merge does in any. The discard
+     *  goes to the repository that is open when it starts, so a switch meanwhile is a no. */
     const isNobodys = async (vars: LocalPrUpdateDiscardVars) => {
       const every = await everyRecord();
+      const path = normPath(vars.worktreePath);
+      const isNamedBy = (pending: unknown) =>
+        namedIn(pending, "opId").includes(vars.opId) ||
+        namedIn(pending, "worktreePath").some((p) => normPath(p) === path);
       const isNamed = (pr: LocalPr) =>
-        (vars.id === null || !isOver(pr)) &&
-        (namedIn(pr.pendingUpdate, "opId").includes(vars.opId) ||
-          namedIn(pr.pendingUpdate, "worktreePath").includes(
-            vars.worktreePath,
-          ));
+        isNamedBy(pr.pendingMerge) ||
+        ((vars.id === null || !isOver(pr)) && isNamedBy(pr.pendingUpdate));
       return openRepo.current === repoPath && !every.some(isNamed);
     };
     const discard = async (vars: LocalPrUpdateDiscardVars) => {

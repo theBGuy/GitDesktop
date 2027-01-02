@@ -1300,6 +1300,61 @@ describe("createResumedLocalPr", () => {
     },
   );
 
+  it.each([
+    ["an object", { text: "x" }],
+    ["a number", 7],
+    ["missing", undefined],
+    ["blank text", " \n"],
+  ])("names a record whose title is %s by words", async (_what, title) => {
+    const { store } = await opened(
+      JSON.stringify({
+        [OTHER]: [{ ...PR, title, status: "closed", pendingUpdate: UPDATE }],
+      }),
+    );
+    expect(
+      await store.createResumedLocalPr(REPO, {
+        ...input,
+        pendingUpdate: UPDATE,
+      }),
+    ).toEqual({ namedBy: { title: "Untitled", status: "closed" } });
+  });
+
+  it.each([
+    ["an unknown word", "draft"],
+    ["a name that every object has", "constructor"],
+    ["no text", { text: "closed" }],
+    ["missing", undefined],
+  ])(
+    "takes a record whose status is %s for one that isn't over",
+    async (_what, status) => {
+      const { store } = await opened(
+        JSON.stringify({ [OTHER]: [{ ...PR, status, pendingUpdate: UPDATE }] }),
+      );
+      expect(
+        await store.createResumedLocalPr(REPO, {
+          ...input,
+          pendingUpdate: UPDATE,
+        }),
+      ).toEqual({ namedBy: { title: PR.title, status: "open" } });
+    },
+  );
+
+  it("names a record of unknown status ahead of a closed one", async () => {
+    const closed = { ...PR, status: "closed", title: "Over" };
+    const { store } = await opened(
+      fileWith(
+        { ...closed, pendingUpdate: UPDATE },
+        { ...PR, id: "another", status: "draft", pendingUpdate: UPDATE },
+      ),
+    );
+    expect(
+      await store.createResumedLocalPr(REPO, {
+        ...input,
+        pendingUpdate: UPDATE,
+      }),
+    ).toEqual({ namedBy: { title: PR.title, status: "open" } });
+  });
+
   it("goes by what another window saved since this one last read", async () => {
     const { file, store } = await opened(fileWith(PR));
     file.text = fileWith({ ...PR, pendingUpdate: UPDATE });

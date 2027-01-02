@@ -1,7 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import {
   staleUpdateDiscards,
   useCleanupResolveWorktrees,
@@ -133,6 +141,10 @@ const merging = (id: string, opId: string | null = null) =>
       startedAt: "x",
     },
   });
+const mergingAt = (worktreePath: string): LocalPr["pendingMerge"] => {
+  const paused = merging("paused", "op-merge").pendingMerge;
+  return paused && { ...paused, worktreePath };
+};
 
 let qc: QueryClient;
 /** Each repo's records; a list read snapshots them when it STARTS. */
@@ -237,11 +249,12 @@ afterEach(() => {
 });
 
 describe("the worktree sweep", () => {
-  it("keeps paused merges and OPEN updates, then closes the rest of the journal", async () => {
+  it("keeps paused merges and the updates of all but closed and merged records, then closes the rest of the journal", async () => {
     setList(REPO, [
       merging("merge"),
       pr("open", { pendingUpdate: update(1) }),
       pr("closed", { status: "closed", pendingUpdate: update(2) }),
+      pr("odd", { status: "draft" as never, pendingUpdate: update(3) }),
     ]);
     vi.mocked(gitCloseAbandonedLocalPrUpdates).mockResolvedValue(1);
     const invalidate = vi.spyOn(qc, "invalidateQueries");
@@ -249,9 +262,12 @@ describe("the worktree sweep", () => {
     await waitFor(() =>
       expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
     );
-    expect(keepLists()).toEqual([[MERGE_PATH, update(1).worktreePath]]);
+    expect(keepLists()).toEqual([
+      [MERGE_PATH, update(1).worktreePath, update(3).worktreePath],
+    ]);
     expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledWith(REPO, [
       "op-1",
+      "op-3",
     ]);
     expect(
       vi.mocked(gitCleanupOrphanedResolveWorktrees).mock.invocationCallOrder[0],
@@ -288,7 +304,7 @@ describe("the worktree sweep", () => {
     ]);
   });
 
-  it("keeps the paused merges and open updates that are stored under another repository's key", async () => {
+  it("keeps the paused merges, and the updates of all but closed and merged records, that are stored under another repository's key", async () => {
     setList(REPO, []);
     setList(OTHER_REPO, [
       merging("merge", "op-merge"),
@@ -815,6 +831,67 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
       { initialProps: { repo: REPO }, wrapper },
     );
 
+  const unstick: (() => void)[] = [];
+  /** Stays under way until the test is over, and then fails: a pass that never settles would
+   *  hold its repository's list back in the tests that follow. */
+  const stuck = () =>
+    new Promise<void>((_, reject) => {
+      unstick.push(() => reject(new Error("the test is over")));
+    });
+  afterEach(async () => {
+    for (const end of unstick.splice(0)) end();
+    await settle();
+  });
+
+  /** Starts an update of "open"; the answer settles its command. */
+  function startUpdate() {
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    const starter = renderHook(
+      () => useStartLocalPrUpdate(REPO, localPrKey(REPO)),
+      { wrapper },
+    );
+    let started!: Promise<unknown>;
+    act(() => {
+      started = starter.result.current.mutateAsync({
+        id: "open",
+        base: "main",
+        head: "head-open",
+      });
+    });
+    return () =>
+      act(async () => {
+        command.resolve({
+          status: "updated",
+          conflicts: [],
+          headTip: "c".repeat(40),
+          worktreePath: null,
+          worktreeId: null,
+          opId: "op-9",
+          journalRepo: REPO,
+        });
+        await started;
+      });
+  }
+
+  /** A hook for REPO that is gone, with its pass still in the closer; the answer ends that. */
+  async function goneMidPass() {
+    const closer = deferred<number>();
+    vi.mocked(gitCloseAbandonedLocalPrUpdates).mockReturnValueOnce(
+      closer.promise,
+    );
+    const view = mount(REPO);
+    await waitFor(() =>
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
+    );
+    view.unmount();
+    return () => act(async () => closer.resolve(0));
+  }
+  const closerCalls = (n: number) =>
+    waitFor(() =>
+      expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(n),
+    );
+
   beforeEach(() => {
     useResolvePass.setState({ endedFor: null });
     setList(REPO, [pr("open")]);
@@ -860,37 +937,83 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
     await waitFor(() =>
       expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalledTimes(1),
     );
-    const command = deferred<LocalPrUpdateOutcome>();
-    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
-    const starter = renderHook(
-      () => useStartLocalPrUpdate(REPO, localPrKey(REPO)),
-      { wrapper },
-    );
-    let started!: Promise<unknown>;
-    act(() => {
-      started = starter.result.current.mutateAsync({
-        id: "open",
-        base: "main",
-        head: "head-open",
-      });
-    });
+    const answer = startUpdate();
     await act(async () => cleanup.resolve());
     await waitFor(() => expect(gitUpdateLocalPrHead).toHaveBeenCalled());
     await settle();
     expect(ended()).toBeNull();
-    await act(async () => {
-      command.resolve({
-        status: "updated",
-        conflicts: [],
-        headTip: "c".repeat(40),
-        worktreePath: null,
-        worktreeId: null,
-        opId: "op-9",
-        journalRepo: REPO,
-      });
-      await started;
-    });
+    await answer();
     await waitFor(() => expect(ended()).toBe(REPO));
+  });
+
+  it("doesn't come from a gone hook's pass that outlasts one that gave way to a start", async () => {
+    const endFirst = await goneMidPass();
+    const cleanup = deferred<void>();
+    vi.mocked(gitCleanupOrphanedResolveWorktrees).mockReturnValueOnce(
+      cleanup.promise,
+    );
+    mount(REPO);
+    await waitFor(() => expect(keepLists()).toHaveLength(2));
+    const answer = startUpdate();
+    await act(async () => cleanup.resolve());
+    await settle();
+    await endFirst();
+    await waitFor(() => expect(gitUpdateLocalPrHead).toHaveBeenCalled());
+    await settle();
+    expect(ended()).toBeNull();
+    await answer();
+    await waitFor(() => expect(ended()).toBe(REPO));
+    expect(keepLists()).toHaveLength(3);
+  });
+
+  it("waits for a gone hook's pass that settles last, and comes then", async () => {
+    const endFirst = await goneMidPass();
+    const view = mountBoth();
+    await closerCalls(2);
+    await settle();
+    expect(ended()).toBeNull();
+    expect(gitKeptResolves).not.toHaveBeenCalled();
+    await endFirst();
+    expect(ended()).toBe(REPO);
+    await waitFor(() => expect(view.result.current.isShown).toBe(true));
+  });
+
+  it("comes from the hook's own pass when a gone hook's settled first", async () => {
+    const endFirst = await goneMidPass();
+    const own = deferred<number>();
+    vi.mocked(gitCloseAbandonedLocalPrUpdates).mockReturnValueOnce(own.promise);
+    mount(REPO);
+    await closerCalls(2);
+    await endFirst();
+    await settle();
+    expect(ended()).toBeNull();
+    await act(async () => own.resolve(0));
+    expect(ended()).toBe(REPO);
+  });
+
+  it("never comes once every hook is gone in the middle of a pass", async () => {
+    const heard: (string | null)[] = [];
+    onTestFinished(useResolvePass.subscribe((s) => heard.push(s.endedFor)));
+    const endFirst = await goneMidPass();
+    const view = mount(REPO);
+    await closerCalls(2);
+    await settle();
+    view.unmount();
+    await endFirst();
+    await settle();
+    expect(heard.filter((repo) => repo !== null)).toEqual([]);
+  });
+
+  it("waits for a gone hook's pass on the way back from another repository", async () => {
+    const endFirst = await goneMidPass();
+    const view = mount(OTHER_REPO);
+    await waitFor(() => expect(ended()).toBe(OTHER_REPO));
+    view.rerender({ repo: REPO });
+    await closerCalls(3);
+    await settle();
+    expect(ended()).toBeNull();
+    await endFirst();
+    expect(ended()).toBe(REPO);
   });
 
   it("doesn't come from a pass whose repository was left", async () => {
@@ -902,11 +1025,74 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
     await waitFor(() =>
       expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalled(),
     );
-    vi.mocked(reloadLocalPrs).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(reloadLocalPrs).mockReturnValue(stuck());
     view.rerender({ repo: OTHER_REPO });
     await act(async () => closer.resolve(0));
     await settle();
     expect(ended()).toBeNull();
+  });
+
+  it("doesn't come from a left repository's pass for one whose list isn't read yet", async () => {
+    const closer = deferred<number>();
+    vi.mocked(gitCloseAbandonedLocalPrUpdates).mockReturnValueOnce(
+      closer.promise,
+    );
+    const view = mount(REPO);
+    await closerCalls(1);
+    const list = deferred<LocalPr[]>();
+    vi.mocked(listLocalPrs).mockReturnValueOnce(list.promise);
+    view.rerender({ repo: OTHER_REPO });
+    await act(async () => closer.resolve(0));
+    await settle();
+    expect(ended()).toBeNull();
+    await act(async () => list.resolve([]));
+    await waitFor(() => expect(ended()).toBe(OTHER_REPO));
+  });
+
+  it("doesn't come from a first visit's pass when the second's gives way to a start", async () => {
+    const closer = deferred<number>();
+    vi.mocked(gitCloseAbandonedLocalPrUpdates).mockReturnValueOnce(
+      closer.promise,
+    );
+    const view = mount(REPO);
+    await closerCalls(1);
+    view.rerender({ repo: OTHER_REPO });
+    await waitFor(() => expect(ended()).toBe(OTHER_REPO));
+    const cleanup = deferred<void>();
+    vi.mocked(gitCleanupOrphanedResolveWorktrees).mockReturnValueOnce(
+      cleanup.promise,
+    );
+    view.rerender({ repo: REPO });
+    await waitFor(() => expect(keepLists()).toHaveLength(3));
+    await act(async () => closer.resolve(0));
+    await settle();
+    const answer = startUpdate();
+    await act(async () => cleanup.resolve());
+    await waitFor(() => expect(gitUpdateLocalPrHead).toHaveBeenCalled());
+    await settle();
+    expect(ended()).toBeNull();
+    await answer();
+    await waitFor(() => expect(ended()).toBe(REPO));
+  });
+
+  it("doesn't come from a first visit's pass that gives way to a start after the way back", async () => {
+    const cleanup = deferred<void>();
+    vi.mocked(gitCleanupOrphanedResolveWorktrees).mockReturnValueOnce(
+      cleanup.promise,
+    );
+    const view = mount(REPO);
+    await waitFor(() => expect(keepLists()).toHaveLength(1));
+    vi.mocked(listLocalPrs).mockReturnValueOnce(new Promise(() => undefined));
+    view.rerender({ repo: OTHER_REPO });
+    await settle();
+    view.rerender({ repo: REPO });
+    const answer = startUpdate();
+    await act(async () => cleanup.resolve());
+    await waitFor(() => expect(gitUpdateLocalPrHead).toHaveBeenCalled());
+    await settle();
+    expect(ended()).toBeNull();
+    await answer();
+    await waitFor(() => expect(ended()).toBe(REPO));
   });
 
   it("doesn't come from a pass once no repository is open", async () => {
@@ -924,37 +1110,14 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
     expect(ended()).toBeNull();
   });
 
-  it.each([
-    ["another repository's", OTHER_REPO],
-    ["the same one's next", REPO],
-  ])(
-    "doesn't come from a pass whose hook is gone, over %s",
-    async (_whose, repo) => {
-      const first = deferred<number>();
-      const second = deferred<number>();
-      vi.mocked(gitCloseAbandonedLocalPrUpdates)
-        .mockReturnValueOnce(first.promise)
-        .mockReturnValueOnce(second.promise);
-      const old = mount(REPO);
-      await waitFor(() =>
-        expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(1),
-      );
-      old.unmount();
-      mount(repo);
-      await waitFor(() =>
-        expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalledTimes(2),
-      );
-      if (repo === OTHER_REPO) {
-        second.resolve(0);
-        await waitFor(() => expect(ended()).toBe(OTHER_REPO));
-      }
-      await act(async () => first.resolve(0));
-      await settle();
-      expect(ended()).toBe(repo === OTHER_REPO ? OTHER_REPO : null);
-      second.resolve(0);
-      await waitFor(() => expect(ended()).toBe(repo));
-    },
-  );
+  it("doesn't come from a pass whose hook is gone, over another repository's", async () => {
+    const endFirst = await goneMidPass();
+    mount(OTHER_REPO);
+    await waitFor(() => expect(ended()).toBe(OTHER_REPO));
+    await endFirst();
+    await settle();
+    expect(ended()).toBe(OTHER_REPO);
+  });
 
   it("comes from the one pass of a hook that StrictMode mounts twice", async () => {
     const mounted = vi.spyOn(qc, "removeQueries");
@@ -979,7 +1142,7 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
     await waitFor(() =>
       expect(gitCleanupOrphanedResolveWorktrees).toHaveBeenCalledTimes(1),
     );
-    vi.mocked(reloadLocalPrs).mockReturnValueOnce(new Promise(() => undefined));
+    vi.mocked(reloadLocalPrs).mockReturnValueOnce(stuck());
     view.rerender({ repo: OTHER_REPO });
     await settle();
     view.rerender({ repo: REPO });
@@ -1004,7 +1167,7 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
     await waitFor(() =>
       expect(gitCloseAbandonedLocalPrUpdates).toHaveBeenCalled(),
     );
-    vi.mocked(reloadLocalPrs).mockReturnValueOnce(new Promise(() => undefined));
+    vi.mocked(reloadLocalPrs).mockReturnValueOnce(stuck());
     view.rerender({ repo: OTHER_REPO });
     await settle();
     view.rerender({ repo: REPO });
@@ -1048,7 +1211,7 @@ describe("the end of the sweep, for the list of kept checkouts", () => {
   it("comes at once on the way back from a repository that was left before its own pass swept", async () => {
     const view = mountBoth();
     await waitFor(() => expect(view.result.current.isShown).toBe(true));
-    vi.mocked(reloadLocalPrs).mockReturnValueOnce(new Promise(() => undefined));
+    vi.mocked(reloadLocalPrs).mockReturnValueOnce(stuck());
     view.rerender({ repo: OTHER_REPO });
     await settle();
     expect(ended()).toBeNull();
@@ -1292,6 +1455,36 @@ describe("abandoned updates", () => {
       { status: "draft" },
       update(6, { opId: "op-other" }),
     ],
+    [
+      "an open one, by its folder with the other kind of slash",
+      OTHER_REPO,
+      { status: "open" },
+      update(6, {
+        opId: "op-other",
+        worktreePath: update(6).worktreePath.replaceAll("/", "\\"),
+      }),
+    ],
+    [
+      "an open one's paused merge, by its folder",
+      OTHER_REPO,
+      { status: "open", pendingMerge: mergingAt(update(6).worktreePath) },
+      undefined,
+    ],
+    [
+      "an open one's paused merge, by its journal entry",
+      OTHER_REPO,
+      {
+        status: "open",
+        pendingMerge: merging("paused", "op-6").pendingMerge,
+      },
+      undefined,
+    ],
+    [
+      "an ended one's paused merge, by its folder",
+      OTHER_REPO,
+      { status: "closed", pendingMerge: mergingAt(update(6).worktreePath) },
+      undefined,
+    ],
   ])(
     "leaves a closed PR's update alone while another record names it: %s",
     async (_what, repo, over, pendingUpdate) => {
@@ -1310,10 +1503,10 @@ describe("abandoned updates", () => {
         await new Promise((r) => setTimeout(r, 20));
       });
       expect(discarded()).toEqual([]);
-      // Nothing but ended records name it by then.
+      // Nothing but the updates of ended records name it by then.
       setList(repo, [
         ...(repo === REPO ? [closed] : []),
-        { ...other, status: "merged" },
+        { ...other, status: "merged", pendingMerge: undefined },
       ]);
       // A list of the same content is no new one for the hook.
       storeOf(REPO).set("new", pr("new"));

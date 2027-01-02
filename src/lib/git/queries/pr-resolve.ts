@@ -1253,7 +1253,8 @@ export const anyResolveWorktreeStarting = (cache: MutationCache) =>
   );
 
 /** {@link anyResolveWorktreeStarting} outside a render: a start is pending in the cache before
- *  any render shows it, and can settle before one does. */
+ *  any render shows it, and can settle before one does. Spelled out again, since the
+ *  `mutation-cache-access` guard lets nobody hand the client's cache on. */
 export const isResolveWorktreeStarting = (queryClient: QueryClient) =>
   RESOLVE_WORKTREE_START_KEYS.some(
     (mutationKey) =>

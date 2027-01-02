@@ -55,6 +55,7 @@ import { CONFIRM_POPUP_ATTR, useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useResolvePass } from "@/lib/stores/resolve-pass";
 import { useUiStore } from "@/lib/stores/ui";
+import { putFile } from "./fixtures/settings-disk";
 
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), {
@@ -68,6 +69,11 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
 }));
+// For the one test whose answer comes from the real store.
+vi.mock(
+  "@/lib/app-store-lock",
+  async () => (await import("./fixtures/settings-disk")).storeLock,
+);
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeStatus: vi.fn(() => new Promise(() => undefined)),
@@ -400,7 +406,7 @@ describe("the list and the details", () => {
     expect(options().map((o) => o.textContent)).toEqual([
       "Merge 1Started 2 days ago · 1 file in conflict · 2 commits on no branch",
       "Merge xFolder from 3 days ago · 1 file in conflict",
-      "Unfinished merge or update2 files changed · 1 commit on no branch · folder is gone · can't be read",
+      "Unfinished merge or update2 files changed · 1 commit on no branch · folder is gone · can't be checked in full",
     ]);
   });
 
@@ -438,6 +444,55 @@ describe("the list and the details", () => {
     await user.click(fold);
     expect(fold).toHaveAttribute("aria-expanded", "true");
     expect(items("As the merge left them").at(-1)).toBe("and 192 more");
+  });
+
+  it("makes eight rows at most of a group with thousands of names", async () => {
+    /** `list`, and the places of it that were read. */
+    const watched = <T,>(list: T[]) => {
+      const read = new Set<string>();
+      const proxy = new Proxy(list, {
+        get(target, key, self) {
+          if (typeof key === "string" && /^\d+$/.test(key)) read.add(key);
+          return Reflect.get(target, key, self);
+        },
+      });
+      return { proxy, read };
+    };
+    const conflicts = watched(names(5000, "c"));
+    const edited = watched(names(5000, "e"));
+    const merged = watched(names(5000, "m"));
+    const ignored = watched(names(5000, "i"));
+    const commits = watched(
+      Array.from({ length: 50 }, (_, i) => ({ id: `c${i}`, subject: "S" })),
+    );
+    rows = [
+      kept(1, {
+        conflicts: conflicts.proxy,
+        edited: edited.proxy,
+        merged: merged.proxy,
+        ignored: ignored.proxy,
+        commits: commits.proxy,
+        commitCount: 5000,
+      }),
+    ];
+    const user = await openList();
+    await user.click(button("5000 files"));
+    for (const name of [
+      "In conflict",
+      "Changed or new",
+      "As the merge left them",
+      "Ignored by Git",
+      "Commits that no branch has",
+    ]) {
+      const group = within(dialog()).getByRole("group", { name });
+      const items = within(group).getAllByRole("listitem");
+      expect(items).toHaveLength(9);
+      expect(items[8]).toHaveTextContent("and 4992 more");
+    }
+    const counts = [conflicts, edited, merged, ignored, commits].map(
+      ({ read }) => read.size,
+    );
+    expect(counts).toEqual([8, 8, 8, 8, 8]);
   });
 
   it("says so when a merge is in progress with nothing else to show", async () => {
@@ -524,7 +579,11 @@ describe("the list and the details", () => {
       null,
       `GitDesktop can't tell which merge or update this folder belongs to, so it can't finish it.${TAKE_OUT}`,
     ],
-    ["ended", null, `This can't be finished any more.${TAKE_OUT}`],
+    [
+      "ended",
+      null,
+      `GitDesktop can't confirm that this folder still holds the whole merge or update, so it won't finish it.${TAKE_OUT}`,
+    ],
     [
       "unproven",
       null,
@@ -573,7 +632,7 @@ describe("the list and the details", () => {
     ];
     const user = await openList();
     const words =
-      "GitDesktop can't read everything in this folder, so it can't say what you would lose, and it won't remove it. Open the folder to take out what you need, then delete it by hand.";
+      "GitDesktop can't be sure that it is safe to remove this, so it won't.";
     expect(described(button("Remove…"))).toBe(words);
     expect(button("Continue…")).toHaveAttribute("aria-disabled", "true");
     expect(
@@ -584,6 +643,21 @@ describe("the list and the details", () => {
     expect(useConfirm.getState().request).toBeNull();
     await user.click(button("Open folder"));
     expect(openWithDefault).toHaveBeenCalledWith(kept(1).worktreePath);
+  });
+
+  it("leaves the way out to the reason, and shows each of its lines", async () => {
+    const unread =
+      "Another program keeps src/auth open. Close it, then read the list again.\nfatal: src/auth: Permission denied";
+    rows = [kept(1, { unread })];
+    await openList();
+    const reason = within(dialog()).getByText(
+      (_text, el) => el?.textContent === unread,
+    );
+    expect(reason).toHaveClass("whitespace-pre-line");
+    expect(reason.parentElement?.textContent).toBe(
+      `GitDesktop can't be sure that it is safe to remove this, so it won't.${unread}`,
+    );
+    expect(dialog()).not.toHaveTextContent(/delete/i);
   });
 
   it("sends nobody to a folder that is gone and can't be read", async () => {
@@ -597,7 +671,7 @@ describe("the list and the details", () => {
     ];
     await openList();
     expect(described(button("Remove…"))).toBe(
-      "GitDesktop can't read everything in this folder, so it can't say what you would lose, and it won't remove it.",
+      "GitDesktop can't be sure that it is safe to remove this, so it won't.",
     );
   });
 
@@ -1260,29 +1334,32 @@ describe("Continue", () => {
     );
   });
 
+  const ALL_COMMITTED =
+    "The merge is already committed in the folder and keeps the message it has there, so the title and description are for the pull request alone.";
   const OWN_COMMIT =
-    " A commit that was already made in the folder keeps its own message.";
+    "Its title and description become the message of the merge commit. A commit that was already made in the folder keeps its own message.";
   const byHand = { inProgress: false, commitCount: 1, conflicts: [] };
   it.each([
-    ["merge", byHand, true],
-    ["merge", { ...byHand, edited: ["a"] }, true],
-    ["squash", { ...byHand, commitCount: 2 }, true],
+    ["merge", byHand, ALL_COMMITTED],
+    ["merge", { ...byHand, edited: ["a"] }, OWN_COMMIT],
+    ["squash", { ...byHand, commitCount: 2 }, ALL_COMMITTED],
     // The finish puts what is still to commit into that commit, under the new message.
-    ["squash", { ...byHand, edited: ["a"] }, false],
-    ["squash", { ...byHand, merged: ["a"] }, false],
-    ["squash", { ...byHand, conflicts: ["a"] }, false],
-    ["rebase", byHand, false],
-    ["merge", { ...byHand, inProgress: true }, false],
-    ["merge", { ...byHand, commitCount: 0 }, false],
+    ["squash", { ...byHand, edited: ["a"] }, null],
+    ["squash", { ...byHand, merged: ["a"] }, null],
+    ["squash", { ...byHand, conflicts: ["a"] }, null],
+    ["rebase", byHand, null],
+    ["merge", { ...byHand, inProgress: true }, null],
+    ["merge", { ...byHand, commitCount: 0 }, null],
   ])(
-    "says that a commit made by hand keeps its message: %s, %o",
-    async (how, over, isSaid) => {
+    "says what message a commit that was already made keeps: %s, %o",
+    async (how, over, said) => {
       const strategy = how as KeptResume["strategy"];
       rows = [kept(1, { ...over, resume: resumeOf(1, { strategy }) })];
       const user = await openList();
       await toStep(user);
       const text = dialog().textContent ?? "";
-      expect(text.includes(OWN_COMMIT)).toBe(isSaid);
+      if (said) expect(text).toContain(said);
+      else expect(text).not.toMatch(/already (made|committed)/);
     },
   );
 
@@ -1573,6 +1650,42 @@ describe("Continue", () => {
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+
+  it.each([
+    [
+      "title",
+      { title: { text: "x" }, status: "closed" },
+      "The closed pull request “Untitled” still has the conflict resolution “Merge 1”, so no new one was made. Reopen it to go on.",
+    ],
+    [
+      "status",
+      { title: "Other", status: "constructor" },
+      "A local pull request has the conflict resolution “Merge 1” by now, so no new one was made.",
+    ],
+  ])(
+    "says in words that a record with a damaged %s has it",
+    async (_what, over, words) => {
+      const { worktreePath } = kept(1);
+      const damaged = {
+        ...record("bad"),
+        ...over,
+        pendingMerge: { worktreePath },
+      };
+      putFile("local-prs.json", JSON.stringify({ [REPO]: [damaged] }));
+      const real =
+        await vi.importActual<typeof import("@/lib/pulls/local")>(
+          "@/lib/pulls/local",
+        );
+      vi.mocked(createResumedLocalPr).mockImplementation(async (...args) => {
+        rows = [];
+        return real.createResumedLocalPr(...args);
+      });
+      const user = await openList();
+      await toStep(user);
+      await user.click(button("Continue"));
+      await waitFor(() => expect(toast.info).toHaveBeenCalledWith(words));
+    },
+  );
 
   it.each([
     [

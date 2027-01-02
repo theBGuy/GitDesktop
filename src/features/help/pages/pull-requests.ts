@@ -1209,17 +1209,18 @@ opens the same list.
 
 - **Continue…** makes a local PR for the same two branches again and opens the conflict
   editor. For a merge commit or a squash, the title and description you give it become the
-  commit message; a commit that you already made in the folder can keep its own. The
-  button is held, and says why, when the work can't be finished any more, when a branch
-  has moved (newer commits on the branch that is being brought in are fine), when a
-  branch or the folder is gone, when GitDesktop can't read the folder in full, and when
-  it can't tell which merge or update the folder belongs to, as with one that an older
-  version started.
+  commit message; a commit that was already made in the folder can keep its own. The
+  button is held, and says why, when GitDesktop can't confirm that the folder still holds
+  the whole merge or update, for example after a commit was skipped or when you committed
+  a squash there yourself. It is also held when a branch has moved (newer commits on the
+  branch that is being brought in are fine), when a branch or the folder is gone, when
+  GitDesktop can't read the folder or its own history in full, and when it can't tell
+  which merge or update the folder belongs to, as with one that an older version started.
 - **Open folder** shows the files.
 - **Remove…** names what goes and asks first; your branches stay as they are. A folder
-  that GitDesktop can't read in full, that holds another Git repository, or that changed
-  after the list was last read, is not removed. Folders that Git ignores are named, but
-  GitDesktop doesn't look into them.
+  that GitDesktop can't read in full, that holds another Git repository, that may still be
+  in use, or that changed after the list was last read, is not removed. Folders that Git
+  ignores are named, but GitDesktop doesn't look into them.
 
 ### Archive or delete a local PR
 

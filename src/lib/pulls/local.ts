@@ -16,7 +16,7 @@ import {
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { queryClient } from "@/lib/query-client";
 import { withoutApprovals } from "./approval";
-import { namedIn } from "./named-resolves";
+import { isOver, namedIn } from "./named-resolves";
 
 export interface LocalPrComment {
   id: string;
@@ -516,7 +516,7 @@ export async function createLocalPr(
 }
 
 /** A record that names the checkout or the journal entry of `work`, under any key and in any
- *  status, an open one first. The file is untrusted JSON, read as {@link listEveryLocalPr}
+ *  status, one that isn't over first. The file is untrusted JSON, read as {@link listEveryLocalPr}
  *  reads it. */
 async function recordNaming(
   store: LocalPrStore,
@@ -533,8 +533,18 @@ async function recordNaming(
           namedIn(pending, "opId").some((opId) => opId === work.opId),
       ),
     );
-  return naming.find((pr) => pr.status === "open") ?? naming[0];
+  return naming.find((pr) => !isOver(pr)) ?? naming[0];
 }
+
+/** What the user is told of a record, which can hold anything in these two: a status that is no
+ *  known word is no end (see {@link isOver}). */
+const namedBy = (pr: LocalPr): Pick<LocalPr, "title" | "status"> => ({
+  title:
+    typeof pr.title === "string" && pr.title.trim() !== ""
+      ? pr.title
+      : "Untitled",
+  status: isOver(pr) ? pr.status : "open",
+});
 
 export type ResumedLocalPr =
   { pr: LocalPr } | { namedBy: Pick<LocalPr, "title" | "status"> };
@@ -561,8 +571,7 @@ export async function createResumedLocalPr(
           store,
           work.pendingMerge ?? work.pendingUpdate,
         );
-        if (naming)
-          return { namedBy: { title: naming.title, status: naming.status } };
+        if (naming) return { namedBy: namedBy(naming) };
         if (isGone(found)) await dropApprovals(store, reach);
         const key = await keyFor(repo, identity);
         const pr: LocalPr = { ...openRecord(input), ...work };

@@ -91,7 +91,7 @@ import {
   TAKEN_WORDS,
   THIS_RESOLUTION,
   theResolution,
-  unreadNote,
+  UNREAD_NOTE,
 } from "./kept-resolve-words";
 
 const NAMES_SHOWN = 8;
@@ -339,7 +339,7 @@ function KeptResolvesBody({
         return;
       case "taken": {
         // An open one is where to go on, so its row leaves this list; any other says why here.
-        const words = TAKEN_WORDS[result.by.status] ?? TAKEN_WORDS.open;
+        const words = TAKEN_WORDS[result.by.status];
         goBackWith(
           words(result.by, THIS_RESOLUTION),
           words(result.by, theResolution(title)),
@@ -411,7 +411,7 @@ function KeptResolvesBody({
     }
   })();
   const hold = keptHold(row);
-  const removeHeld = held ?? (row.unread === null ? null : unreadNote(row));
+  const removeHeld = held ?? (row.unread === null ? null : UNREAD_NOTE);
   const continueHeld = held ?? hold;
 
   return (
@@ -464,8 +464,9 @@ function KeptResolvesBody({
             case row.unread !== null:
               return (
                 <IconLine icon={<WarningIcon className="text-warning" />}>
-                  {unreadNote(row)}
-                  <span className="block text-muted-foreground">
+                  {UNREAD_NOTE}
+                  {/* It can have git's own error on lines of its own. */}
+                  <span className="block whitespace-pre-line text-muted-foreground">
                     {row.unread}
                   </span>
                 </IconLine>
@@ -588,7 +589,7 @@ function KeptDetails({ row }: { row: KeptResolve }) {
     names: string[],
     icon = <FileIcon className="size-3.5 shrink-0 text-muted-foreground" />,
   ) =>
-    names.map((name) => (
+    names.slice(0, NAMES_SHOWN).map((name) => (
       <span key={name} className="flex min-w-0 items-center gap-2">
         {icon}
         <PathText path={name} />
@@ -632,7 +633,7 @@ function KeptDetails({ row }: { row: KeptResolve }) {
       <Group
         label="Commits that no branch has"
         total={row.commitCount}
-        items={row.commits.map(({ id, subject }) => (
+        items={row.commits.slice(0, NAMES_SHOWN).map(({ id, subject }) => (
           <span key={id} className="flex min-w-0 items-center gap-2">
             <GitCommitIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <span className="truncate" onMouseEnter={clipTitleFromText}>
@@ -656,23 +657,23 @@ function Group({
   label: string;
   /** How many there are, which can be more than `items`. */
   total: number;
+  /** The first {@link NAMES_SHOWN} at most. */
   items: ReactNode[];
   /** Shows and folds the names. */
   control?: ReactNode;
 }) {
   const labelId = useId();
   if (total === 0) return null;
-  const shown = items.slice(0, NAMES_SHOWN);
-  const more = total - shown.length;
+  const more = total - items.length;
   return (
     <div role="group" aria-labelledby={labelId}>
       <p id={labelId} className="text-[11px] text-muted-foreground">
         {label}
       </p>
       {control}
-      {shown.length > 0 ? (
+      {items.length > 0 ? (
         <ul className="space-y-0.5 pt-0.5">
-          {shown.map((item, i) => (
+          {items.map((item, i) => (
             <li key={i}>{item}</li>
           ))}
           {more > 0 ? (

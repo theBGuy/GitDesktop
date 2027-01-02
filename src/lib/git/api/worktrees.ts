@@ -27,8 +27,9 @@ export const gitRemoveWorktree = (repoPath: string, worktreePath: string) =>
 /** Reclaims leaked local-PR conflict worktrees: removes every hidden `gd-resolve-*`
  *  worktree whose path is NOT in `keepPaths` and that has nothing unfinished in it (the
  *  list of PRs can be lost, so a missing name alone removes nothing). Pass every active
- *  paused merge's `pendingMerge.worktreePath` (as it came from the merge outcome) AND every
- *  open local PR's unfinished update worktree path, which stay whatever is in them.
+ *  paused merge's `pendingMerge.worktreePath` (as it came from the merge outcome) AND the
+ *  unfinished update's worktree path of every local PR that isn't closed or merged, an unknown
+ *  status included. Those stay whatever is in them.
  *  Best-effort housekeeping, run once on repo open. */
 export const gitCleanupOrphanedResolveWorktrees = (
   repoPath: string,

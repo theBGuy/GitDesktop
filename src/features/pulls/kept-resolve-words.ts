@@ -17,9 +17,6 @@ export const IN_PROGRESS_ONLY =
   "It isn't finished yet, and nothing in it is in conflict or changed.";
 
 const TAKE_OUT = " Open the folder to take out what you need.";
-/** Remove stays held for such a folder, so this is the way out. */
-const DELETE_BY_HAND =
-  " Open the folder to take out what you need, then delete it by hand.";
 
 const countOf = (n: number, one: string, many: string) =>
   `${n} ${n === 1 ? one : many}`;
@@ -59,6 +56,7 @@ export function newestFirst(rows: KeptResolve[]): KeptResolve[] {
   return [...rows].sort((a, b) => {
     const [at, bt] = [timeOf(a), timeOf(b)];
     if (at !== bt) return at > bt ? -1 : 1;
+    if (a.worktreeId === b.worktreeId) return 0;
     return a.worktreeId < b.worktreeId ? -1 : 1;
   });
 }
@@ -74,7 +72,7 @@ export function keptFacts(row: KeptResolve): string[] {
     commitCount > 0 &&
       `${countOf(commitCount, "commit", "commits")} on no branch`,
     row.isFolderGone && "folder is gone",
-    row.unread !== null && "can't be read",
+    row.unread !== null && "can't be checked in full",
   ].filter((fact) => fact !== false);
 }
 
@@ -94,7 +92,9 @@ export const isInProgressOnly = (row: KeptResolve) =>
 const HOLD_WORDS: Record<KeptHoldWhy, (branch: string | null) => string> = {
   noRecord: () =>
     "GitDesktop can't tell which merge or update this folder belongs to, so it can't finish it.",
-  ended: () => "This can't be finished any more.",
+  // Also where all of it may be there and nothing proves it, as in a squash that the user committed.
+  ended: () =>
+    "GitDesktop can't confirm that this folder still holds the whole merge or update, so it won't finish it.",
   unproven: () =>
     "GitDesktop can't match this folder to its entry in the operation history, and it won't guess.",
   branchGone: (branch) =>
@@ -130,10 +130,10 @@ export function keptHold(row: KeptResolve): string | null {
   return why === "folderGone" || why === "unread" ? words : words + TAKE_OUT;
 }
 
-export const unreadNote = (row: KeptResolve) =>
-  `GitDesktop can't read everything in this folder, so it can't say what you would lose, and it won't remove it.${
-    row.isFolderGone ? "" : DELETE_BY_HAND
-  }`;
+/** Above every reason in `unread`, a folder that was read whole included. It gives no way out: only
+ *  the reason knows whether the folder is the checkout's own to delete. */
+export const UNREAD_NOTE =
+  "GitDesktop can't be sure that it is safe to remove this, so it won't.";
 
 export const resumeNote = ({ head, base }: KeptResume) =>
   `Continue makes a local pull request for ${head} → ${base} again and opens it in the conflict editor.`;
@@ -245,8 +245,13 @@ const TEXT_USE: Record<"update" | NonNullable<KeptResume["strategy"]>, string> =
     update: "The title and description are for the pull request alone.",
   };
 
-/** For a merge or a squash that the user committed in the folder by hand. Not for a squash with
- *  more to commit: its finish amends that commit, under the new message. */
+/** In the place of {@link TEXT_USE} for a merge that the user committed in the folder, and a squash
+ *  that an earlier finish did, with nothing left to commit. */
+const ALL_COMMITTED =
+  "The merge is already committed in the folder and keeps the message it has there, so the title and description are for the pull request alone.";
+
+/** For such a merge with more to commit, which the finish puts into a commit of its own. A squash
+ *  has none of these: its finish amends that commit, under the new message. */
 const OWN_COMMIT =
   " A commit that was already made in the folder keeps its own message.";
 
@@ -254,12 +259,21 @@ export function continueIntro(
   row: KeptResolve,
   { strategy, base, head }: KeptResume,
 ): string {
-  const hasOwnCommit =
-    (strategy === "merge" ||
-      (strategy === "squash" && !hasChangedFiles(row))) &&
+  const isCommitted =
+    (strategy === "merge" || strategy === "squash") &&
     !row.inProgress &&
     row.commitCount > 0;
-  return `GitDesktop makes a local pull request for ${head} → ${base} again and opens it in the conflict editor. ${TEXT_USE[strategy ?? "update"]}${hasOwnCommit ? OWN_COMMIT : ""}`;
+  const textUse = ((): string => {
+    switch (true) {
+      case isCommitted && !hasChangedFiles(row):
+        return ALL_COMMITTED;
+      case isCommitted && strategy === "merge":
+        return TEXT_USE.merge + OWN_COMMIT;
+      default:
+        return TEXT_USE[strategy ?? "update"];
+    }
+  })();
+  return `GitDesktop makes a local pull request for ${head} → ${base} again and opens it in the conflict editor. ${textUse}`;
 }
 
 /** What the two fields start with: a plain merge has the text it was started with. */

@@ -3,17 +3,20 @@
 //! carried on with, and the user's own removal of one. That removal deletes work for good, so
 //! every doubt here means that nothing is deleted.
 //!
-//! Which ones they are is decided in one place, [`why_kept`](crate::git::ops), that the clean-up
-//! reads too. Whose each is, its start says with [`START_MARK`].
+//! There is one look, [`look_at`]. The clean-up takes a checkout only when [`KeptResolve::is_empty`]
+//! says so of what it found, and the list shows each other one. Whose each is, its start says with
+//! [`START_MARK`].
 //!
-//! Not covered: an edit made between the last look and git's delete; and a finish that takes or
-//! meets no claim, which is one of a merge whose entry is done already, or one beside the removal
-//! of a checkout without a mark. Nor is a repository inside an ignored folder looked for: the list
-//! names that folder.
+//! Not covered: an edit made between the last look and git's delete, and one that git's own status
+//! doesn't see, as of a file whose size and time are those that git noted; and a finish that takes
+//! or meets no claim, which is one of a merge whose entry is done already, or one beside the
+//! removal of a checkout without a mark. Nor is a bare repository whose files are staged looked
+//! for, nor one inside an ignored folder: that one goes with the checkout when nothing else keeps
+//! it, and the list names its folder when something does.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -29,20 +32,22 @@ use crate::fsops::off_thread;
 use crate::git::branches::{
     branch_spelling, exact_branch_tip, full_object_id, validate_branch_name, BranchSpelling,
 };
+use crate::git::compare::{PrivateIndex, INDEX_PINS};
 use crate::git::container_worktree::is_gone;
+use crate::git::init_folder::is_bare_repository;
 use crate::git::junctions::common_dir;
 use crate::git::ops::{
     absolute_git_dir_strict, changed_on_disk, changed_on_disk_by, comment_string, has_lost_its_git,
     has_no_usable_git, has_work_to_finish, head_history, holding_claim, holds_its_own, ids_in_log,
     is_ancestor, is_listed_worktree, is_own_resolve_leaf, is_place_to_finish, marks_in_tables,
     merge_worktree_roots, orphaned_resolve_worktrees, own_git_dir, remove_resolve_worktree_held,
-    takes_journal_hint, unheld_commits, unsaved_in, unsaved_paths, why_kept_in, worktree_head,
-    worktrees_base_dir, KeptFor, BRINGS, CLAIM_RENEWAL_EVERY, MERGE_LOCAL_PR_OP, UNFINISHED_MARKS,
+    takes_journal_hint, unheld_commits, unsaved_in, unsaved_paths, worktree_head,
+    worktrees_base_dir, BRINGS, CLAIM_RENEWAL_EVERY, MERGE_LOCAL_PR_OP, UNFINISHED_MARKS,
     UPDATE_LOCAL_PR_HEAD_OP,
 };
 use crate::git::runner::{
-    acquire_repo_lock, run_git, run_git_input, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
-    WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, run_git, run_git_input, run_git_raw_env, run_git_raw_input_env,
+    DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::worktree::{
     clear_own_records, gitlink_names, is_one_place, list_worktree_records, WorktreeRecord,
@@ -60,7 +65,8 @@ const UTF8: &str = "--encoding=UTF-8";
 /// How many of a checkout's commits are named.
 const NAMED_COMMITS: usize = 50;
 
-/// How many checkouts are looked at together: each look starts about seventeen git processes.
+/// How many checkouts are looked at together: each look starts 22 to 24 git processes (38 at a
+/// replay, 9 where it finds nothing), and 5 or 6 more where refs are in tables.
 const LOOKS_AT_ONCE: usize = 4;
 
 /// How much older than `MERGE_MSG` the tree of the same stop can be.
@@ -93,6 +99,35 @@ pub(super) async fn mark_start(repo_path: &str, path: &str, op_id: Option<&str>,
         mark.write_all(id.as_bytes())
     };
     let _ = off_thread(write).await;
+}
+
+/// Takes [`BRINGS`] back from the checkout at `path` once nothing of it is needed any more, and each
+/// other ref of its own for that commit, such as the one that a merge names it by. Where the removal
+/// fails, these could be the last names of commits that a deleted branch had, and would keep the
+/// checkout for them. Best effort.
+pub(super) async fn forget_brings(repo_path: &str, path: &str) {
+    let Ok(common) = common_dir(repo_path).await else {
+        return;
+    };
+    let Ok(Some(git_dir)) = own_git_dir(&common, repo_path, path).await else {
+        return;
+    };
+    let own = format!("--git-dir={}", git_dir.to_string_lossy());
+    let find = [
+        &own,
+        "for-each-ref",
+        "--format=delete %(refname)",
+        "--points-at",
+        BRINGS,
+        "refs/worktree/",
+    ];
+    let Ok(found) = run_git(Some(repo_path), &find, DEFAULT_TIMEOUT).await else {
+        return;
+    };
+    // Else a symbolic one would take the branch that it leads to (measured, git 2.51.1).
+    let erase = [&own, "update-ref", "--no-deref", "--stdin"];
+    let all = found.stdout_lossy();
+    let _ = run_git_input(Some(repo_path), &erase, Some(&all), DEFAULT_TIMEOUT).await;
 }
 
 /// The entry that the mark at `at` names; None without one, and for any other text.
@@ -143,6 +178,40 @@ pub struct KeptResolve {
     /// Exactly one of this and `resume_hold` is there.
     pub resume: Option<KeptResume>,
     pub resume_hold: Option<ResumeHold>,
+}
+
+impl KeptResolve {
+    /// Whether nothing in the checkout keeps it, so that the clean-up takes it. Without a `..`, so
+    /// that a new field has to say here whether it does.
+    fn is_empty(&self) -> bool {
+        let Self {
+            in_progress,
+            conflicts,
+            edited,
+            merged,
+            commits,
+            commit_count,
+            unread,
+            // What git was told to ignore is made again, and isn't work.
+            ignored: _,
+            // These only describe it.
+            worktree_path: _,
+            worktree_id: _,
+            token: _,
+            label: _,
+            message_line: _,
+            started_at: _,
+            folder_since: _,
+            is_folder_gone: _,
+            resume: _,
+            resume_hold: _,
+        } = self;
+        let has_files = [conflicts, edited, merged]
+            .iter()
+            .any(|all| !all.is_empty());
+        let has_commits = *commit_count > 0 || !commits.is_empty();
+        !in_progress && !has_files && !has_commits && unread.is_none()
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -381,7 +450,7 @@ async fn kept_resolves(
         repo: &repo,
         places,
         paths: &paths,
-        journal: journal.as_ref().ok(),
+        journal: journal.as_ref(),
         named: keep_op_ids,
     };
     let mut looks = Vec::new();
@@ -462,15 +531,16 @@ async fn is_in_use(
             found.is_ours && is_near && !named.contains(&found.entry.id)
         }
     };
+    // None when its time can't be read.
     let is_young = |entry: &OpLogEntry| {
-        DateTime::parse_from_rfc3339(&entry.started_at).is_ok_and(|began| {
-            let age = now.signed_duration_since(began).num_seconds();
-            age.unsigned_abs() < LONGEST_START.as_secs()
-        })
+        let began = DateTime::parse_from_rfc3339(&entry.started_at).ok()?;
+        let age = now.signed_duration_since(began).num_seconds();
+        Some(age.unsigned_abs() < LONGEST_START.as_secs())
     };
     let entries: Vec<&FiledEntry> = journal.iter().filter(can_be_its).collect();
     let is_busy = |found: &&FiledEntry| {
-        found.is_claimed || (found.entry.status == "pending" && is_young(&found.entry))
+        found.is_claimed
+            || (found.entry.status == "pending" && is_young(&found.entry) == Some(true))
     };
     if entries.iter().any(is_busy) {
         return Ok(true);
@@ -478,7 +548,14 @@ async fn is_in_use(
     // A check of the journal calls a start that still runs done, while a start that ended well has
     // moved its branch.
     for FiledEntry { entry, .. } in entries {
-        if entry.status == "done" && is_young(entry) && is_at_its_start(repo_path, entry).await? {
+        if !matches!(&*entry.status, "pending" | "done") {
+            continue;
+        }
+        let Some(is_young) = is_young(entry) else {
+            let odd = "The journal doesn't say when this began.";
+            return Err(AppError::Command(odd.to_string()));
+        };
+        if entry.status == "done" && is_young && is_at_its_start(repo_path, entry).await? {
             return Ok(true);
         }
     }
@@ -509,22 +586,46 @@ struct Look {
     /// The whole of `MERGE_MSG`.
     message: Option<String>,
     comment: String,
+    /// Git answers in its folder, and for this very checkout.
+    is_proven: bool,
+    /// The one in `kept.unread`, whose words are put together at the end.
+    why: Option<Reason>,
+    /// That git's own folder for it has a submodule's data. Told ahead of `why` where a way out could
+    /// delete that, and else only where there is no other reason.
+    data: Option<Reason>,
+    /// Why a checkout that something else keeps can't be told whole. It keeps none by itself.
+    late: Option<Reason>,
 }
 
-/// What a removal would destroy, as it is hashed.
-struct Token(Sha256);
+/// What a removal would destroy, as it is hashed. None for the clean-up, which asks only whether
+/// there is anything.
+struct Token(Option<Sha256>);
 
 impl Token {
+    fn asked() -> Self {
+        Self(Some(Sha256::new()))
+    }
+
+    fn is_asked(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// With its length ahead, so that two fields never read as one.
     fn add(&mut self, field: &[u8]) {
-        self.0.update((field.len() as u64).to_le_bytes());
-        self.0.update(field);
+        if let Some(hash) = &mut self.0 {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field);
+        }
     }
 
     fn text(self) -> String {
-        let digest = self.0.finalize();
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        self.0.map(hex_of).unwrap_or_default()
     }
+}
+
+fn hex_of(hash: Sha256) -> String {
+    let digest = hash.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 const NOT_ITS_RECORD: &str = "Git's data for this checkout can't be matched to its folder, so \
@@ -536,6 +637,10 @@ const LOST_GIT: &str = "Its folder has lost its connection to the repository, so
                         connect it again.";
 const NO_GIT: &str = "Git doesn't take its folder for a checkout of its own, so it can't tell \
                       what was changed in it.";
+/// For a folder in which git can't be asked. It writes the file again only where that is missing or
+/// has no pointer in it, and never over a folder (measured, 2.51.1).
+const CONNECT: &str = "If the `.git` in its folder is damaged or a folder, move it out, then run \
+                       `git worktree repair` in the repository to connect it again.";
 const NO_HEAD: &str = "Git doesn't say which commit this checkout is at.";
 const SUBMODULE_DATA: &str = "It has a submodule with data of its own, and Git can't tell \
                               whether work in that would be lost.";
@@ -544,6 +649,100 @@ const NOT_CHECKED: &str = "Git was told not to check some files in it for change
 const LOOK_ALIKE: &str = "Some of its files have different names that look the same here, so this \
                           list can't name them all.";
 const NOT_ALL_READ: &str = "Not everything in this checkout could be read.";
+const NO_HISTORY: &str = "GitDesktop can't read its operation history, so it can't tell whether \
+                          this is in use.";
+const USE_UNKNOWN: &str = "GitDesktop can't tell whether this is in use.";
+const LOOK_AGAIN: &str = "Close the programs that use its folder and open this list again.";
+
+/// What the user can do about a reason, since Remove stays held for it.
+#[derive(Clone, Copy)]
+enum Way {
+    /// Its own words name it, or there is none.
+    Told,
+    /// A program can be in the way. Deleting isn't safe, since the checkout may be in use.
+    LookAgain,
+    /// The same, and else to delete the checkout.
+    LookAgainOrDelete,
+    Delete,
+    /// To delete it, once the user has the submodule's data that goes with it.
+    DeleteWithData,
+}
+
+/// Why a checkout can't be told whole.
+struct Reason {
+    text: String,
+    way: Way,
+    /// Shown on a line of its own.
+    error: Option<String>,
+}
+
+impl From<&str> for Reason {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl From<String> for Reason {
+    fn from(text: String) -> Self {
+        let (way, error) = (Way::Told, None);
+        Self { text, way, error }
+    }
+}
+
+impl Reason {
+    fn with(text: &str, way: Way, error: Option<String>) -> Self {
+        let text = text.to_string();
+        Self { text, way, error }
+    }
+
+    fn unread(way: Way, error: &AppError) -> Self {
+        Self::with(NOT_ALL_READ, way, Some(error_line(error)))
+    }
+
+    /// As the list shows it for `kept`. `is_ours`: the folder is proven to be this checkout's, or is
+    /// gone and git's record names it; of any other nobody is told to delete it. What is damaged
+    /// can be in git's own folder for the checkout, which outlasts the other, so git's removal is
+    /// named too (measured with each such file damaged, 2.51.1); it refuses a locked checkout.
+    fn told(self, kept: &KeptResolve, is_ours: bool, is_locked: bool) -> String {
+        let path = &kept.worktree_path;
+        let unlock = match is_locked {
+            true => format!("`git worktree unlock \"{path}\"` and then "),
+            false => String::new(),
+        };
+        let clear =
+            format!("run {unlock}`git worktree remove --force \"{path}\"` in the repository.");
+        let delete = |once: &str| {
+            format!(
+                "{once} you have what you need from it, delete its folder by hand, then {clear}"
+            )
+        };
+        let way = match (self.way, kept.is_folder_gone) {
+            // Git's record can be that of a checkout in use, too.
+            (Way::Told, _) | (Way::LookAgain, true) => None,
+            (Way::LookAgain, false) => Some(LOOK_AGAIN.to_string()),
+            _ if !is_ours => None,
+            (Way::DeleteWithData, is_gone) => {
+                let first = match is_gone {
+                    true => "",
+                    // By itself: git for Windows up to 2.53 deletes through a junction in it.
+                    false => "delete the folder of this checkout, then ",
+                };
+                Some(format!(
+                    "Once you have what you need from it, {first}{clear}"
+                ))
+            }
+            (_, true) => Some(format!("To clear what Git still keeps of it, {clear}")),
+            (Way::LookAgainOrDelete, false) => {
+                let delete = delete("once");
+                Some(format!("{LOOK_AGAIN} If that doesn't help: {delete}"))
+            }
+            (Way::Delete, false) => Some(delete("Once")),
+        };
+        let way = way.map(|way| format!(" {way}")).unwrap_or_default();
+        let error = self.error.map(|line| format!("\n{line}"));
+        format!("{}{way}{}", self.text, error.unwrap_or_default())
+    }
+}
 
 /// Why the checkout isn't removed over the repository at `path` in it, whose commits would go too.
 fn other_repository(path: &str) -> String {
@@ -553,26 +752,20 @@ fn other_repository(path: &str) -> String {
     )
 }
 
-/// [`SUBMODULE_DATA`] and how to delete the checkout at `path` by hand, since its Remove stays
-/// held. `git_dir` is git's folder for it, once its own is gone. Else that is to go first, by
-/// itself: git for Windows up to 2.53 deletes through a junction in it.
-fn submodule_data(path: &str, git_dir: Option<&Path>) -> String {
-    let (at, first) = match git_dir {
-        Some(git_dir) => {
-            let at = git_dir.join("modules").to_string_lossy().into_owned();
-            let at = if cfg!(windows) {
-                at.replace('\\', "/")
-            } else {
-                at
-            };
-            (format!(" That data is in {at}."), "")
-        }
-        None => (String::new(), "delete the folder of this checkout, then "),
+/// The reason of [`SUBMODULE_DATA`]. `git_dir` is git's folder for the checkout, once its own is
+/// gone: that data is in there.
+fn submodule_data(git_dir: Option<&Path>) -> Reason {
+    let Some(git_dir) = git_dir else {
+        return Reason::with(SUBMODULE_DATA, Way::DeleteWithData, None);
     };
-    format!(
-        "{SUBMODULE_DATA}{at} Once you have what you need from it, {first}run \
-         `git worktree remove --force \"{path}\"` in the repository."
-    )
+    let at = git_dir.join("modules").to_string_lossy().into_owned();
+    let at = if cfg!(windows) {
+        at.replace('\\', "/")
+    } else {
+        at
+    };
+    let text = format!("{SUBMODULE_DATA} That data is in {at}.");
+    Reason::with(&text, Way::DeleteWithData, None)
 }
 
 /// The line of `text` that says what went wrong.
@@ -585,48 +778,80 @@ fn first_error_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// `lead` with the reason of `error` below it.
-fn with_reason(lead: &str, error: &AppError) -> String {
+/// The line of `stderr`, from a run of git that succeeded, that says what it warned of.
+fn warning_in(stderr: &str) -> Option<String> {
+    let line = first_error_line(stderr);
+    (!line.is_empty()).then(|| line.to_string())
+}
+
+/// The line of `error` that says what went wrong.
+fn error_line(error: &AppError) -> String {
     let text = match error {
         AppError::Git { stderr, .. } if !stderr.trim().is_empty() => stderr.clone(),
         other => other.to_string(),
     };
-    format!("{lead}\n{}", first_error_line(&text))
+    first_error_line(&text).to_string()
+}
+
+/// `lead` with the reason of `error` below it.
+fn with_reason(lead: &str, error: &AppError) -> String {
+    format!("{lead}\n{}", error_line(error))
 }
 
 impl Look {
     /// Notes why the checkout can't be told whole. The first reason is the one that is shown.
-    fn note(&mut self, why: impl Into<String>) {
-        self.kept.unread.get_or_insert_with(|| why.into());
+    fn note(&mut self, why: impl Into<Reason>) {
+        if self.why.is_none() {
+            let why = why.into();
+            self.kept.unread = Some(why.text.clone());
+            self.why = Some(why);
+        }
     }
 
-    /// Notes it when two of `names` are shown as one.
-    fn note_look_alikes<'n>(&mut self, names: impl Iterator<Item = &'n [u8]>) {
-        let names: BTreeSet<&[u8]> = names.collect();
-        let shown: BTreeSet<Cow<str>> = names.iter().map(|n| String::from_utf8_lossy(n)).collect();
-        if shown.len() != names.len() {
-            self.note(LOOK_ALIKE);
+    /// As [`Self::note`], for a submodule's data. A doubt from before, about use, stays ahead of it.
+    fn note_data(&mut self, why: Reason) {
+        if self.why.is_none() {
+            self.kept.unread = Some(why.text.clone());
+            self.data = Some(why);
         }
+    }
+
+    /// As [`Self::note`], for what keeps no checkout by itself.
+    fn note_late(&mut self, why: impl Into<Reason>) {
+        self.late.get_or_insert_with(|| why.into());
+    }
+
+    /// Notes that git only warned of something that it couldn't read.
+    fn note_warning(&mut self, warning: String) {
+        let way = Way::LookAgainOrDelete;
+        self.note(Reason::with(NOT_ALL_READ, way, Some(warning)));
     }
 
     /// `read`'s value; its error is noted.
     fn take<T>(&mut self, read: AppResult<T>) -> Option<T> {
-        read.map_err(|e| self.note(with_reason(NOT_ALL_READ, &e)))
+        read.map_err(|e| self.note(Reason::unread(Way::LookAgainOrDelete, &e)))
             .ok()
     }
 }
 
-/// Looks at the checkout of `record`. None when the clean-up would take it, so that it isn't kept.
-/// Each read that fails, `origin`'s too, is noted in `unread`, and the rest goes on.
+/// Whether two of `names` are shown as one.
+fn look_alike<'n>(names: impl Iterator<Item = &'n [u8]>) -> bool {
+    let names: BTreeSet<&[u8]> = names.collect();
+    let shown: BTreeSet<Cow<str>> = names.iter().map(|n| String::from_utf8_lossy(n)).collect();
+    shown.len() != names.len()
+}
+
+/// Looks at the checkout of `record`. None when nothing keeps it: the clean-up, the list and the
+/// user's removal all go by this. Each read that fails, `origin`'s too, is noted in `unread`, and
+/// the rest goes on; `doubt` is one from before. Without a `token` to fill it reads no file for one,
+/// and it ends early when git's own folder for the checkout already gave any reason to keep it.
 async fn look_at(
     repo: &Repo<'_>,
     record: &WorktreeRecord,
     origin: &AppResult<Origin>,
+    doubt: Option<Reason>,
+    mut token: Token,
 ) -> Option<Look> {
-    let why = Box::pin(why_kept_in(&repo.common, repo.path, record)).await;
-    if matches!(why, Ok(None)) {
-        return None;
-    }
     let path = record.path.as_str();
     let name = Path::new(path).file_name().unwrap_or_default();
     let name = name.to_string_lossy();
@@ -653,25 +878,72 @@ async fn look_at(
         },
         message: None,
         comment: "#".to_string(),
+        is_proven: false,
+        why: None,
+        data: None,
+        late: None,
     };
-    let mut token = Token(Sha256::new());
-    if let Err(e) = origin {
-        look.note(with_reason(NOT_ALL_READ, e));
+    if let Some(doubt) = doubt {
+        look.note(doubt);
     }
-    if look.take(why) == Some(Some(KeptFor::NotProven)) {
-        look.note(NOT_ITS_RECORD);
+    if let Err(e) = origin {
+        // Without its mark nothing says whether it is in use.
+        look.note(Reason::unread(Way::LookAgain, e));
     }
     let own = repo.own_git_dir(path).await;
-    match look.take(own).flatten() {
-        Some(git_dir) => look.fill(repo, record, git_dir, &mut token).await,
+    let own = look.take(own).flatten();
+    match &own {
+        Some(git_dir) => {
+            let git_dir = git_dir.clone();
+            look.fill(repo, record, git_dir, &mut token).await;
+        }
         None => look.note(NOT_ITS_RECORD),
+    }
+    if look.kept.is_empty() {
+        return None;
+    }
+    let is_ours = look.is_proven || (look.kept.is_folder_gone && own.is_some());
+    if let Some(why) = look.late.take() {
+        look.note(why);
+    }
+    if is_ours || look.why.is_none() {
+        look.why = look.data.take().or(look.why);
+    }
+    if let Some(why) = look.why.take() {
+        let is_locked = own.is_some_and(|git_dir| !is_gone(&git_dir.join("locked")));
+        look.kept.unread = Some(why.told(&look.kept, is_ours, is_locked));
     }
     look.kept.token = token.text();
     Some(look)
 }
 
+/// Whether the clean-up may take what `listed` has at `path`: [`look_at`] finds nothing that keeps
+/// it, and it is neither being started nor finished. Any doubt is a no.
+pub(super) async fn may_sweep(repo_path: &str, listed: &[WorktreeRecord], path: &str) -> bool {
+    let record = listed.iter().find(|record| record.path == path);
+    let (Some(record), Ok(repo)) = (record, Repo::of(repo_path).await) else {
+        return false;
+    };
+    let origins = [origin_of(&repo, path).await];
+    let is_free = async || {
+        let paths = listed.iter().map(|record| record.path.clone()).collect();
+        let journal = Box::pin(journal_of(repo_path, paths, &origins)).await;
+        match (&origins[0], journal) {
+            (Ok(origin), Ok(journal)) => !is_removal_held(repo_path, &journal, origin).await,
+            _ => false,
+        }
+    };
+    // Before the look too: a start can stop on its conflicts after it, and isn't in use from then on.
+    if !is_free().await {
+        return false;
+    }
+    let look = Box::pin(look_at(&repo, record, &origins[0], None, Token(None))).await;
+    look.is_none() && is_free().await
+}
+
 impl Look {
-    /// Reads what the checkout holds, `git_dir` being git's own folder for it.
+    /// Reads what the checkout holds, `git_dir` being git's own folder for it. What is in progress
+    /// first: a finish elsewhere commits, which ends that and moves HEAD, before it moves the branch.
     async fn fill(
         &mut self,
         repo: &Repo<'_>,
@@ -681,9 +953,18 @@ impl Look {
     ) {
         let path = record.path.as_str();
         let repo_path = repo.path;
+        // First, so that only a doubt about use is there before it: the way out of another reason can
+        // delete that data.
+        let modules = git_dir.join("modules");
+        let has_modules = off_thread(move || modules.try_exists()).await;
+        if self.take(has_modules.map_err(AppError::from)) == Some(true) {
+            let is_gone = self.kept.is_folder_gone;
+            self.note_data(submodule_data(is_gone.then_some(&git_dir)));
+        }
         match &repo.comment {
             Ok(comment) => self.comment = comment.clone(),
-            Err(e) => self.note(with_reason(NOT_ALL_READ, e)),
+            // The repository's settings are at fault, and deleting a checkout is no help there.
+            Err(e) => self.note(Reason::unread(Way::Told, e)),
         }
         let from = git_dir.clone();
         let data = off_thread(move || GitData::read(&from)).await;
@@ -697,23 +978,23 @@ impl Look {
         self.kept.folder_since = data.since.take();
         // Before it is decoded, so that no change of it goes unseen.
         token.add(data.message.as_deref().unwrap_or_default());
+        token.add(data.squash_message.as_deref().unwrap_or_default());
         let message = data.message.take();
         self.message = message.map(|text| String::from_utf8_lossy(&text).into_owned());
         let line = self.message.as_deref().and_then(|text| text.lines().next());
         let is_told = |line: &&str| !line.trim().is_empty() && !line.starts_with(&self.comment);
         self.kept.message_line = line.filter(is_told).map(|line| line.trim_end().to_string());
-        if data.has_modules {
-            let is_gone = self.kept.is_folder_gone;
-            self.note(submodule_data(path, is_gone.then_some(&git_dir)));
-        }
         for mark in &data.marks {
             token.add(mark.as_bytes());
+        }
+        if !token.is_asked() && !self.kept.is_empty() {
+            return;
         }
 
         let head = if self.kept.is_folder_gone {
             self.fill_staged(repo_path, &git_dir, token).await;
             record.head.clone()
-        } else if self.is_readable(path, &git_dir).await {
+        } else if self.is_readable(repo_path, path, &git_dir).await {
             self.fill_files(path, data.stop_tree.take(), token).await;
             let head = worktree_head(path).await;
             self.take(head)
@@ -721,14 +1002,18 @@ impl Look {
             record.head.clone()
         };
         let Some(head) = head else {
-            self.note(NO_HEAD);
+            self.note(Reason::with(NO_HEAD, Way::Delete, None));
             return;
         };
         token.add(head.as_bytes());
         // Newest first, and never a commit ahead of what was built on it.
         let shape = ["--date-order", UTF8, "--format=%H%x00%s"];
         let named = data.commits_named(repo_path, &git_dir, &self.comment).await;
-        let from = [vec![head], self.take(named).unwrap_or_default()].concat();
+        let (named, warning) = self.take(named).unwrap_or_default();
+        if let Some(warning) = warning {
+            self.note_warning(warning);
+        }
+        let from = [vec![head], named].concat();
         let told = unheld_commits(repo_path, &git_dir, &from.join("\n"), &shape).await;
         let told = self.take(told).unwrap_or_default();
         let commits: Vec<KeptCommit> = told
@@ -750,25 +1035,36 @@ impl Look {
     /// Whether git can be asked in the folder at `path`, and answers there for `git_dir`; if not,
     /// why is noted. Else it would answer for a repository around it, for what a link leads to, or
     /// for the repository that this one is a copy of.
-    async fn is_readable(&mut self, path: &str, git_dir: &Path) -> bool {
+    async fn is_readable(&mut self, repo_path: &str, path: &str, git_dir: &Path) -> bool {
         if !is_own_resolve_leaf(path) {
             self.note(NO_LEAF);
         } else if has_lost_its_git(path) {
-            self.note(LOST_GIT);
+            let has_work = Box::pin(has_work_without_git(repo_path, git_dir, path)).await;
+            match self.take(has_work) {
+                Some(true) => self.note(LOST_GIT),
+                // What a removal left of it, which the clean-up finishes.
+                Some(false) => self.note_late(LOST_GIT),
+                None => {}
+            }
         } else {
-            let answer = has_no_usable_git(path).await;
-            match self.take(answer) {
-                Some(false) => {
+            match has_no_usable_git(path).await {
+                Ok(false) => {
                     let led = absolute_git_dir_strict(path).await;
                     let own = git_dir.to_string_lossy();
                     match self.take(led) {
-                        Some(led) if is_one_place(&led.to_string_lossy(), &own) => return true,
+                        Some(led) if is_one_place(&led.to_string_lossy(), &own) => {
+                            self.is_proven = true;
+                            return true;
+                        }
                         Some(_) => self.note(NOT_ITS_RECORD),
                         None => {}
                     }
                 }
-                Some(true) => self.note(NO_GIT),
-                None => {}
+                Ok(true) => self.note(format!("{NO_GIT} {CONNECT}")),
+                Err(e) => {
+                    let text = format!("{NOT_ALL_READ} {CONNECT}");
+                    self.note(Reason::with(&text, Way::Told, Some(error_line(&e))));
+                }
             }
         }
         false
@@ -778,8 +1074,8 @@ impl Look {
     /// stopped, if that is known. What the token is made of is read first: an edit in between is
     /// then told, or makes the token an old one.
     async fn fill_files(&mut self, path: &str, stop_tree: Option<String>, token: &mut Token) {
-        let status = status_of(path).await;
-        let entries = match self.take(status) {
+        let status = status_of(path, &[], None).await;
+        let mut entries = match self.take(status) {
             Some(Status { entries, warning }) => {
                 // Asked for every new file, git names a folder only for a repository.
                 let is_repository = |e: &&Entry| e.kind == Kind::New && e.path.ends_with(b"/");
@@ -787,7 +1083,7 @@ impl Look {
                     self.note(other_repository(&inside.shown()));
                 }
                 if let Some(warning) = warning {
-                    self.note(format!("{NOT_ALL_READ}\n{warning}"));
+                    self.note_warning(warning);
                 }
                 entries
             }
@@ -796,19 +1092,31 @@ impl Look {
         for entry in &entries {
             token.add(&entry.record);
         }
-        let top = PathBuf::from(path);
-        let stamps = off_thread(move || Ok((stamps_of(&top, &entries), entries))).await;
-        let Some((stamps, entries)) = self.take(stamps.map_err(AppError::from)) else {
-            return;
-        };
-        let stamps = self.take(stamps.map_err(AppError::from));
-        token.add(&stamps.unwrap_or_default());
+        if token.is_asked() {
+            let top = PathBuf::from(path);
+            let stamps = off_thread(move || Ok((stamps_of(&top, &entries), entries))).await;
+            let Some((stamps, back)) = self.take(stamps.map_err(AppError::from)) else {
+                return;
+            };
+            entries = back;
+            match stamps {
+                Ok(stamps) => token.add(&stamps),
+                // The clean-up doesn't read these, so they can't be what keeps the checkout.
+                Err(e) => {
+                    self.note_late(Reason::unread(Way::LookAgainOrDelete, &AppError::from(e)));
+                }
+            }
+        }
         #[cfg(test)]
         run_between_reads();
 
         let index = index_in(path, &[]).await;
         let index = self.take(index).unwrap_or_default();
         let inside = repository_in_folder_of(path, &index.staged).await;
+        if let Some(inside) = self.take(inside).flatten() {
+            self.note(other_repository(&inside));
+        }
+        let inside = bare_repository_in(path, &entries).await;
         if let Some(inside) = self.take(inside).flatten() {
             self.note(other_repository(&inside));
         }
@@ -819,9 +1127,16 @@ impl Look {
             Some(tree) => staged_since(path, &[], &tree).await.ok(),
             None => None,
         };
-        let names = entries.iter().map(|entry| &entry.path);
+        let is_ignored = |entry: &&Entry| entry.kind == Kind::Ignored;
+        let (ignored, others): (Vec<&Entry>, Vec<&Entry>) = entries.iter().partition(is_ignored);
+        let names = others.iter().map(|entry| &entry.path);
         let names = names.chain(since_stop.iter().flatten()).chain(&unmerged);
-        self.note_look_alikes(names.map(Vec::as_slice));
+        let names = names.map(Vec::as_slice);
+        if look_alike(names.clone()) {
+            self.note(Reason::with(LOOK_ALIKE, Way::Delete, None));
+        } else if look_alike(names.chain(ignored.iter().map(|entry| &entry.path[..]))) {
+            self.note_late(Reason::with(LOOK_ALIKE, Way::Delete, None));
+        }
         let conflicts = shown(&unmerged);
         let found = Found {
             conflicts: &conflicts,
@@ -830,17 +1145,16 @@ impl Look {
         };
         let since_stop = since_stop.as_ref().map(shown);
         (self.kept.edited, self.kept.merged) = found.split(path, since_stop).await;
-        let ignored = entries.iter().filter(|entry| entry.kind == Kind::Ignored);
-        self.kept.ignored = ignored.map(Entry::shown).collect();
+        self.kept.ignored = ignored.into_iter().map(Entry::shown).collect();
         self.kept.ignored.sort();
         self.kept.conflicts = conflicts.into_iter().collect();
         let is_hiding = has_files_in_link_of(path, &index.staged).await;
         if self.take(is_hiding) == Some(true) {
-            self.note(submodule_data(path, None));
+            self.note(submodule_data(None));
         }
         let is_hiding = has_edit_unchecked(path, &[], index.unchecked).await;
         if self.take(is_hiding) == Some(true) {
-            self.note(NOT_CHECKED);
+            self.note(Reason::with(NOT_CHECKED, Way::Delete, None));
         }
     }
 
@@ -848,9 +1162,11 @@ impl Look {
     /// still has the index. The token's part first, as in [`Self::fill_files`].
     async fn fill_staged(&mut self, repo_path: &str, git_dir: &Path, token: &mut Token) {
         let own = format!("--git-dir={}", git_dir.to_string_lossy());
-        let index = index_in(repo_path, &[&own]).await;
-        if let Some(index) = self.take(index) {
-            token.add(&index.staged);
+        if token.is_asked() {
+            let index = index_in(repo_path, &[&own]).await;
+            if let Some(index) = self.take(index) {
+                token.add(&index.staged);
+            }
         }
         #[cfg(test)]
         run_between_reads();
@@ -859,7 +1175,9 @@ impl Look {
         let conflicts = conflicts_of(&self.take(index).unwrap_or_default().staged);
         let staged = staged_without_folder(repo_path, git_dir).await;
         let staged = self.take(staged).unwrap_or_default();
-        self.note_look_alikes(staged.union(&conflicts).map(Vec::as_slice));
+        if look_alike(staged.union(&conflicts).map(Vec::as_slice)) {
+            self.note(Reason::with(LOOK_ALIKE, Way::Delete, None));
+        }
         let edited = staged.difference(&conflicts).cloned().collect();
         self.kept.edited = shown(&edited).into_iter().collect();
         self.kept.conflicts = shown(&conflicts).into_iter().collect();
@@ -884,10 +1202,10 @@ fn run_between_reads() {
 #[derive(Default)]
 struct GitData {
     marks: Vec<&'static str>,
-    /// Submodules that were set up there keep their repositories in it.
-    has_modules: bool,
     since: Option<String>,
     message: Option<Vec<u8>>,
+    /// `SQUASH_MSG`, which the user can have written in.
+    squash_message: Option<Vec<u8>>,
     stop_tree: Option<String>,
     /// The ids in the [`STATE_HEADS`].
     heads: Vec<String>,
@@ -932,30 +1250,40 @@ impl GitData {
         }
         Ok(Self {
             marks,
-            has_modules: git_dir.join("modules").try_exists()?,
             since: made_at(git_dir),
             message: bytes_of("MERGE_MSG")?,
+            squash_message: bytes_of("SQUASH_MSG")?,
             stop_tree: tree_of_stop(git_dir),
             heads,
             todo: text_of("sequencer/todo")?,
         })
     }
 
-    /// The commits that the checkout's own merge, pick or revert names: once a branch is deleted,
-    /// these names can be the last. One that git no longer has is left out.
+    /// The commits that the checkout's own merge, pick or revert names, or a ref that is its alone:
+    /// once a branch is deleted, these names can be the last. One that git no longer has is left out.
+    /// With git's warning: it only warns, with exit 0, about a ref that it can't read (measured, git
+    /// 2.51.1), so a commit can be missing then.
     async fn commits_named(
         &self,
         repo_path: &str,
         git_dir: &Path,
         comment: &str,
-    ) -> AppResult<Vec<String>> {
+    ) -> AppResult<(Vec<String>, Option<String>)> {
         let own = format!("--git-dir={}", git_dir.to_string_lossy());
         let mut ids = self.heads.clone();
-        // Where a merge names the commit that was approved.
-        let format = "--format=%(objectname)";
-        let args = [&own, "for-each-ref", format, "refs/worktree/"];
+        // Those that git keeps for each checkout by itself (measured, 2.51.1). A start names the
+        // commit that it merges in the first.
+        let args = [
+            &own,
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/worktree/",
+            "refs/bisect/",
+            "refs/rewritten/",
+        ];
         let refs = run_git(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
         ids.extend(refs.stdout_lossy().lines().map(str::to_string));
+        let warning = warning_in(&refs.stderr);
 
         let mut asked = Vec::new();
         for line in self.todo.as_deref().unwrap_or_default().lines() {
@@ -979,7 +1307,7 @@ impl GitData {
             ids.extend(found.stdout_lossy().lines().map(str::to_string));
         }
         if ids.is_empty() {
-            return Ok(ids);
+            return Ok((ids, warning));
         }
         let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
         let asked = ids.join("\n") + "\n";
@@ -987,7 +1315,7 @@ impl GitData {
         let found = found.stdout_lossy();
         let found = found.lines().filter_map(|line| line.split_once(' '));
         let commits = found.filter(|(_, kind)| matches!(*kind, "commit" | "tag"));
-        Ok(commits.map(|(id, _)| id.to_string()).collect())
+        Ok((commits.map(|(id, _)| id.to_string()).collect(), warning))
     }
 }
 
@@ -1156,9 +1484,10 @@ struct Status {
     warning: Option<String>,
 }
 
-/// Git's status of the checkout at `path`, with every new file by itself and the ignored ones.
-async fn status_of(path: &str) -> AppResult<Status> {
-    let args = [
+/// Git's status of the checkout at `path`, with every new file by itself and the ignored ones. Git
+/// finds it with the options `lead`, and its index at `index` where that isn't its own.
+async fn status_of(path: &str, lead: &[&str], index: Option<&PrivateIndex>) -> AppResult<Status> {
+    let status = [
         "--no-optional-locks",
         "status",
         "--porcelain=v2",
@@ -1168,16 +1497,18 @@ async fn status_of(path: &str) -> AppResult<Status> {
         "--ignore-submodules=none",
         "--no-renames",
     ];
-    let out = run_git(Some(path), &args, DEFAULT_TIMEOUT).await?;
+    let args = [lead, &status].concat();
+    let envs: Vec<(&str, &str)> = index.iter().map(|index| index.env()).collect();
+    let out = run_git_raw_env(Some(path), &args, &envs, DEFAULT_TIMEOUT).await?;
+    let out = out.exit_verdict()?;
     let records = out.stdout.split(|&b| b == 0);
     // A header: `status.showStash` adds one, which says nothing of this checkout.
     let records = records.filter(|record| !record.is_empty() && !record.starts_with(b"# "));
     let entries: Option<Vec<Entry>> = records.map(Entry::read).collect();
     let odd = || AppError::Command("Git's status has a line that can't be read.".to_string());
-    let warning = first_error_line(&out.stderr);
     Ok(Status {
         entries: entries.ok_or_else(odd)?,
-        warning: (!warning.is_empty()).then(|| warning.to_string()),
+        warning: warning_in(&out.stderr),
     })
 }
 
@@ -1281,21 +1612,19 @@ async fn staged_without_folder(repo_path: &str, git_dir: &Path) -> AppResult<BTr
     staged_since(repo_path, &[&own], "HEAD").await
 }
 
-/// Whether a checkout that lost its `.git` holds work, or may: staged, or as a changed or new file
-/// in what is `left` of its folder, if that is there. A file that is missing is no work, since a
-/// removal that was cut off leaves the folder so.
-pub(super) async fn has_work_without_git(
-    repo_path: &str,
-    git_dir: &Path,
-    left: Option<&str>,
-) -> AppResult<bool> {
+/// Whether a checkout that lost its `.git` holds work, or may: staged, as a changed or new file in
+/// what is `left` of its folder, or as another repository there. A file that is missing is no work,
+/// since a removal that was cut off leaves the folder so.
+async fn has_work_without_git(repo_path: &str, git_dir: &Path, left: &str) -> AppResult<bool> {
     if !staged_without_folder(repo_path, git_dir).await?.is_empty() {
         return Ok(true);
     }
     let index = git_dir.join("index");
-    let (Some(left), true) = (left, off_thread(move || index.try_exists()).await?) else {
-        return Ok(false);
-    };
+    let (at, top) = (index.clone(), PathBuf::from(left));
+    if !off_thread(move || at.try_exists()).await? {
+        // Nothing says which files are git's own then.
+        return Ok(off_thread(move || has_any_file(&top)).await?);
+    }
     let own = format!("--git-dir={}", git_dir.to_string_lossy());
     let around = format!("--work-tree={left}");
     let lead = [own.as_str(), around.as_str()];
@@ -1304,55 +1633,88 @@ pub(super) async fn has_work_without_git(
         unchecked,
         skipped,
     } = index_in(left, &lead).await?;
-    if repository_in_folder_of(left, &staged).await?.is_some()
+    if has_files_in_link_of(left, &staged).await?
+        || has_file_for_link_of(left, &staged).await?
+        || repository_in_folder_of(left, &staged).await?.is_some()
         || has_edit_unchecked(left, &lead, unchecked).await?
     {
         return Ok(true);
     }
-    let top = PathBuf::from(left);
-    let is_ignoring = move || {
-        for name in names_of(&staged) {
-            let is_list = name == b".gitignore" || name.ends_with(b"/.gitignore");
-            // Git reads one that a sparse checkout left out from the index (measured, 2.51.1).
-            let is_list = is_list && !skipped.contains(name);
-            if is_list && !matches!(spot_of(&top, name)?, Spot::There(..)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    // Once such a list is deleted, what it ignored reads as new.
-    let new = match off_thread(is_ignoring).await? {
-        true => "--untracked-files=normal",
-        false => "--untracked-files=no",
-    };
-    // A submodule's own files can't be told from what a removal left of them.
-    let options = [new, "--ignore-submodules=all"];
+    // The new ones are asked for below.
+    let options = ["--untracked-files=no", "--ignore-submodules=all"];
     let changed = unsaved_in(left, &lead, &options, true).await?.0;
-    let top = PathBuf::from(left);
+    let at = top.clone();
     let is_there = move || {
         for name in changed {
             // Decoded, it can't be looked up.
             let is_odd = name.contains('\u{fffd}');
-            if is_odd || !matches!(spot_of(&top, name.as_bytes())?, Spot::Absent) {
+            if is_odd || !matches!(spot_of(&at, name.as_bytes())?, Spot::Absent) {
                 return Ok(true);
             }
         }
         Ok(false)
     };
-    Ok(off_thread(is_there).await?)
+    if off_thread(is_there).await? {
+        return Ok(true);
+    }
+    let index = index_with_lost_lists(&top, &lead, index, staged, skipped).await?;
+    let Status { entries, warning } = status_of(left, &lead, index.as_ref()).await?;
+    let has_new = entries.iter().any(|entry| entry.kind == Kind::New);
+    Ok(warning.is_some() || has_new || bare_repository_in(left, &entries).await?.is_some())
 }
 
-/// Whether the checkout at `path` holds work that git's status doesn't show, or may: anything in a
-/// submodule's folder, a repository in a folder of tracked files, or an edit of a file that git was
-/// told not to check.
-pub(super) async fn has_work_unseen(path: &str) -> AppResult<bool> {
-    let index = index_in(path, &[]).await?;
-    Ok(has_files_in_link_of(path, &index.staged).await?
-        || repository_in_folder_of(path, &index.staged)
-            .await?
-            .is_some()
-        || has_edit_unchecked(path, &[], index.unchecked).await?)
+/// A copy of `index` by which git reads each list of ignored files that `top` lost from the index, as
+/// it does one that a sparse checkout left out (measured, 2.51.1): else what it ignored reads as
+/// new. None when `top` has all of them. `staged` and `skipped` are the index's, and git finds the
+/// checkout with the options `lead`.
+async fn index_with_lost_lists(
+    top: &Path,
+    lead: &[&str],
+    index: PathBuf,
+    staged: Vec<u8>,
+    skipped: BTreeSet<Vec<u8>>,
+) -> AppResult<Option<PrivateIndex>> {
+    let at = top.to_path_buf();
+    let find = move || {
+        let mut lost = Vec::new();
+        for name in names_of(&staged) {
+            let is_list = name == b".gitignore" || name.ends_with(b"/.gitignore");
+            let is_list = is_list && !skipped.contains(name);
+            if is_list && !matches!(spot_of(&at, name)?, Spot::There(..)) {
+                lost.push(name.to_vec());
+            }
+        }
+        Ok(lost)
+    };
+    let lost = off_thread(find).await?;
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    let odd = "A list of ignored files is in a folder whose name isn't UTF-8.";
+    let mut names = String::new();
+    for name in &lost {
+        let name = std::str::from_utf8(name);
+        names.push_str(name.map_err(|_| AppError::Command(odd.to_string()))?);
+        names.push('\0');
+    }
+    let copy = PrivateIndex::copy_existing(index).await?;
+    let mark = ["update-index", "--skip-worktree", "-z", "--stdin"];
+    let args = [&INDEX_PINS[..], lead, &mark].concat();
+    let (folder, envs) = (top.to_string_lossy(), [copy.env()]);
+    let marked = run_git_raw_input_env(Some(&folder), &args, Some(&names), &envs, DEFAULT_TIMEOUT);
+    marked.await?.exit_verdict()?;
+    Ok(Some(copy))
+}
+
+/// Whether anything but folders is in `folder`, at any depth and with no link followed.
+fn has_any_file(folder: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(folder)? {
+        let place = entry?.path();
+        if !place.symlink_metadata()?.is_dir() || has_any_file(&place)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether one of the `unchecked` files of an index is on disk, where a sparse checkout has none of
@@ -1398,6 +1760,24 @@ async fn has_files_in_link_of(path: &str, staged: &[u8]) -> AppResult<bool> {
     Ok(off_thread(look).await?)
 }
 
+/// Whether anything but a folder is in the place of a submodule's that `staged` records. Where git
+/// has the checkout's `.git`, its status names that file, unless the index has a bit against that.
+async fn has_file_for_link_of(path: &str, staged: &[u8]) -> AppResult<bool> {
+    let odd = || AppError::Command("Git's index has a line that can't be read.".to_string());
+    let names = gitlink_names(staged).ok_or_else(odd)?;
+    let names: Vec<Vec<u8>> = names.into_iter().map(<[u8]>::to_vec).collect();
+    let top = PathBuf::from(path);
+    let look = move || {
+        for name in names {
+            if matches!(spot_of(&top, &name)?, Spot::There(_, there) if !there.is_dir()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok(off_thread(look).await?)
+}
+
 /// A folder of the checkout at `path` that has files of `staged` and a `.git` of its own, with a `/`
 /// at its end as git shows a new one. Git's status goes into such a folder and says nothing of the
 /// repository, and even its unforced removal deletes that (measured, 2.51.1).
@@ -1414,6 +1794,38 @@ async fn repository_in_folder_of(path: &str, staged: &[u8]) -> AppResult<Option<
             let own = [&folder[..], b".git"].concat();
             if matches!(spot_of(&top, &own)?, Spot::There(..)) {
                 return Ok(Some(String::from_utf8_lossy(&folder).into_owned()));
+            }
+        }
+        Ok(None)
+    };
+    Ok(off_thread(look).await?)
+}
+
+/// A folder of the checkout at `path` that is a bare repository, with a `/` at its end. It has no
+/// `.git`, so git shows its files one by one: `entries` has its `HEAD` and `config` as new or as
+/// ignored, but for an ignored folder's. One whose files the index has is a fixture of the
+/// repository's own.
+async fn bare_repository_in(path: &str, entries: &[Entry]) -> AppResult<Option<String>> {
+    let mut folders = BTreeSet::new();
+    let is_untracked = |entry: &&Entry| matches!(entry.kind, Kind::New | Kind::Ignored);
+    for entry in entries.iter().filter(is_untracked) {
+        let slash = entry.path.iter().rposition(|&b| b == b'/');
+        let (folder, name) = entry.path.split_at(slash.map_or(0, |at| at + 1));
+        if name.eq_ignore_ascii_case(b"HEAD") || name.eq_ignore_ascii_case(b"config") {
+            folders.insert(folder.to_vec());
+        }
+    }
+    let top = PathBuf::from(path);
+    let look = move || {
+        for folder in folders {
+            // The checkout's own top is there, too.
+            let Spot::There(place, there) = spot_of(&top, &folder)? else {
+                continue;
+            };
+            if there.is_dir() && is_bare_repository(&place)? {
+                let shown = String::from_utf8_lossy(&folder).into_owned();
+                let is_top = shown.is_empty();
+                return Ok(Some(if is_top { "./".to_string() } else { shown }));
             }
         }
         Ok(None)
@@ -1474,15 +1886,27 @@ fn place_of(top: &Path, name: &[u8]) -> PathBuf {
     top.join(String::from_utf8_lossy(name).as_ref())
 }
 
-/// The size and time of every file of `entries` under `top`, no link followed. A folder that is one
-/// record of git's, such as a submodule's without a `.git`, is walked; an ignored one isn't.
+/// What a removal would destroy of each of `entries` under `top`: a file's content and where a link
+/// leads, since size and time outlast many an edit. Of anything else, and of what is ignored, only
+/// size and time; a folder that is one record of git's, such as a submodule's without a `.git`, is
+/// walked for them, an ignored one isn't. No link is followed.
 fn stamps_of(top: &Path, entries: &[Entry]) -> std::io::Result<Vec<u8>> {
     let mut stamps = Vec::new();
     for entry in entries {
+        let is_work = entry.kind != Kind::Ignored;
         match spot_of(top, &entry.path)? {
+            Spot::There(place, there) if is_work && there.is_file() => {
+                stamps.extend(format!("file {}\n", digest_of(&place)?).bytes());
+            }
+            Spot::There(place, there) if is_work && there.is_symlink() => {
+                let to = std::fs::read_link(&place)?;
+                let to = to.as_os_str().as_encoded_bytes();
+                stamps.extend(format!("link of {} ", to.len()).bytes());
+                stamps.extend(to);
+            }
             Spot::There(place, there) => {
                 stamp(&there, &mut stamps)?;
-                if there.is_dir() && entry.kind != Kind::Ignored {
+                if there.is_dir() && is_work {
                     stamp_all_in(&place, &mut stamps)?;
                 }
             }
@@ -1491,6 +1915,31 @@ fn stamps_of(top: &Path, entries: &[Entry]) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(stamps)
+}
+
+/// The digest of the regular file at `place`; an `Err` when something else took its place.
+fn digest_of(place: &Path) -> std::io::Result<String> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A pipe would hold the open for good.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(place)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let (mut hash, mut part) = (Sha256::new(), vec![0; 1 << 16]);
+    loop {
+        match file.read(&mut part) {
+            Ok(0) => return Ok(hex_of(hash)),
+            Ok(read) => hash.update(&part[..read]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn stamp(there: &std::fs::Metadata, stamps: &mut Vec<u8>) -> std::io::Result<()> {
@@ -1529,8 +1978,7 @@ struct Asked<'a> {
     places: &'a Places,
     /// Every checkout that git lists.
     paths: &'a [String],
-    /// None when the journal can't be read.
-    journal: Option<&'a Vec<FiledEntry>>,
+    journal: Result<&'a Vec<FiledEntry>, &'a AppError>,
     /// The entries that records name, which already carry these on.
     named: &'a [String],
 }
@@ -1545,20 +1993,28 @@ struct Start<'a> {
 
 impl Asked<'_> {
     /// The checkout of `record` as the list shows it; None when it is in use or the clean-up would
-    /// take it.
+    /// take it. Where its use can't be told the clean-up leaves it, so it is shown whatever is in it.
     async fn look_up(
         &self,
         record: &WorktreeRecord,
         origin: &AppResult<Origin>,
     ) -> Option<KeptResolve> {
-        if let (Some(journal), Ok(origin)) = (self.journal, origin) {
-            let in_use = is_in_use(self.repo.path, journal, self.named, origin, Utc::now());
-            // One that can't be told is shown, and its removal asks again.
-            if matches!(Box::pin(in_use).await, Ok(true)) {
-                return None;
+        let doubt = match (self.journal, origin) {
+            (Err(e), _) => Some((NO_HISTORY, error_line(e))),
+            // The look tells that one.
+            (_, Err(_)) => None,
+            (Ok(journal), Ok(origin)) => {
+                let in_use = is_in_use(self.repo.path, journal, self.named, origin, Utc::now());
+                match Box::pin(in_use).await {
+                    Ok(true) => return None,
+                    Ok(false) => None,
+                    Err(e) => Some((USE_UNKNOWN, error_line(&e))),
+                }
             }
-        }
-        let mut look = Box::pin(look_at(self.repo, record, origin)).await?;
+        };
+        let doubt = doubt.map(|(text, error)| Reason::with(text, Way::Told, Some(error)));
+        let look = look_at(self.repo, record, origin, doubt, Token::asked());
+        let mut look = Box::pin(look).await?;
         let mark = origin.as_ref().ok().and_then(|origin| origin.mark.as_ref());
         Box::pin(self.decide(&mut look, mark)).await;
         Some(look.kept)
@@ -1571,7 +2027,8 @@ impl Asked<'_> {
             let id = &found.entry.id;
             mark == Some(id) && !self.named.contains(id)
         };
-        let mut own = self.journal.and_then(|all| all.iter().find(is_own));
+        let journal = self.journal.ok();
+        let mut own = journal.and_then(|all| all.iter().find(is_own));
         if let Some(found) = own.filter(|found| !found.is_ours) {
             let anchor = found.entry.pre_op_tip.as_deref();
             if !takes_journal_hint(self.repo.path, &found.key, anchor).await {
@@ -1596,7 +2053,7 @@ impl Asked<'_> {
         if look.kept.is_folder_gone {
             return Ok(Err(HoldWhy::FolderGone.into()));
         }
-        if look.kept.unread.is_some() || self.journal.is_none() {
+        if look.kept.unread.is_some() || self.journal.is_err() {
             return Ok(Err(HoldWhy::Unread.into()));
         }
         let Some(own) = own else {
@@ -1893,7 +2350,7 @@ async fn remove_claimed(
     let (repo_path, path) = (repo.path, record.path.clone());
     let nested = crate::git::nested_worktree::refuse_nested(repo_path, &path);
     let nested = Box::pin(nested).await;
-    let look = Box::pin(look_at(repo, record, &origins[0])).await;
+    let look = Box::pin(look_at(repo, record, &origins[0], None, Token::asked())).await;
     // Again after the look, since without a claim of its own an entry can be taken at any moment.
     let journal = Box::pin(journal_of(repo_path, paths.to_vec(), origins)).await;
     let mut journal = journal.map_err(not_removed)?;
@@ -1956,7 +2413,7 @@ mod tests {
     use super::*;
     use crate::git::ops::approval_fixtures::merge_approving_the_tip as merge_local_pr;
     use crate::git::ops::{
-        cleanup_orphaned_resolve_worktrees, close_abandoned_local_pr_updates,
+        abort_local_pr_merge, cleanup_orphaned_resolve_worktrees, close_abandoned_local_pr_updates,
         finish_local_pr_merge, finish_local_pr_update, update_local_pr_head,
     };
     use crate::git::runner::{run_git_raw, TestGitEnv, TEST_GIT_HANG_GUARD};
@@ -2831,8 +3288,7 @@ mod tests {
         let wt = f.start(Merge).await.wt;
         std::fs::create_dir(f.own_data(&wt).join("modules")).unwrap();
         let kept = f.kept(&wt).await.unwrap();
-        let why = submodule_data(&kept.worktree_path, None);
-        assert_eq!(kept.unread, Some(why));
+        assert_eq!(kept.unread, Some(submodule_words(&kept)));
         assert_eq!(f.hold(&wt).await.0, Some(HoldWhy::Unread));
     }
 
@@ -2861,7 +3317,7 @@ mod tests {
             (&before.edited, &vec![]),
             "the premise"
         );
-        let why = Some(submodule_data(&kept.worktree_path, None));
+        let why = Some(submodule_words(&kept));
         assert_eq!(kept.unread, why);
         let refused = f.remove(&wt, &kept.token).await.unwrap_err().to_string();
         assert!(refused.contains(SUBMODULE_DATA), "{refused}");
@@ -2904,11 +3360,550 @@ mod tests {
         assert!(Path::new(&wt).join("deep/sub/mine.txt").exists());
     }
 
+    /// The way out that a reason of `kept` ends in while its folder is there.
+    fn by_hand(kept: &KeptResolve, is_read: bool) -> String {
+        let path = &kept.worktree_path;
+        let once = match is_read {
+            true => {
+                "Close the programs that use its folder and open this list again. If that doesn't \
+                 help: once"
+            }
+            false => "Once",
+        };
+        format!(
+            "{once} you have what you need from it, delete its folder by hand, then run \
+             `git worktree remove --force \"{path}\"` in the repository."
+        )
+    }
+
+    /// What `kept` says of a submodule's data while its folder is there.
+    fn submodule_words(kept: &KeptResolve) -> String {
+        let path = &kept.worktree_path;
+        format!(
+            "{SUBMODULE_DATA} Once you have what you need from it, delete the folder of this \
+             checkout, then run `git worktree remove --force \"{path}\"` in the repository."
+        )
+    }
+
     /// The clean-up over every checkout that no record names.
     async fn sweep(f: &Fixture) {
         let (state, base) = (AppState::default(), &f.places.base);
         let swept = cleanup_orphaned_resolve_worktrees(&state, &f.repo, &[], base);
         swept.await.unwrap();
+    }
+
+    /// Each state is a checkout of its own, all of them there at once. What is kept is a row of the
+    /// list, but for what is in use, and what isn't goes. In tables it is asked from a sibling.
+    #[tokio::test]
+    async fn every_hidden_state_is_a_row_exactly_when_the_sweep_leaves_it() {
+        const RESET: &str = "a squash that was reset";
+        let states = [
+            ("nothing", false),
+            (RESET, true),
+            ("a commit that a bisect names", true),
+            ("a commit that a rebase names", true),
+            ("a folder that git can't open", true),
+            ("lost lists, a new file", true),
+            ("lost lists, a new file beside the second", true),
+            ("lost lists, what they ignored", false),
+            ("no index, a file", true),
+            ("no index, empty folders", false),
+            ("no .git, a file of a submodule's", true),
+            ("no .git, a folder that git can't open", true),
+        ];
+        let mut wrong = Vec::new();
+        for in_tables in [false, true] {
+            let f = Fixture::new().await;
+            if in_tables && !f.keep_refs_in_tables().await {
+                continue;
+            }
+            git(&f.repo, &["switch", "main"]).await;
+            write(&f.repo, "my sub/.gitignore", "gen.txt\n");
+            write(&f.repo, "my sub/s.txt", "v0\n");
+            git(&f.repo, &["add", "-A"]).await;
+            let link = format!("160000,{},deep/sub", rev(&f.repo, "HEAD").await);
+            git(&f.repo, &["update-index", "--add", "--cacheinfo", &link]).await;
+            git(&f.repo, &["commit", "-m", "more"]).await;
+            git(&f.repo, &["switch", "work"]).await;
+            let mut from = f.repo.clone();
+            if in_tables {
+                let sibling = f.places.base.parent().unwrap().join("a sibling");
+                from = sibling.to_string_lossy().into_owned();
+                git(&f.repo, &["worktree", "add", "--detach", &from, "other"]).await;
+            }
+            let (mut all, mut closed) = (Vec::new(), Vec::new());
+            for (state, is_kept) in states {
+                let wt = match state {
+                    RESET => f.start(Squash).await.wt,
+                    _ => f.leftover("main").await,
+                };
+                let at = |file: &str| Path::new(&wt).join(file);
+                match state {
+                    RESET => drop(git(&wt, &["reset", "--hard"]).await),
+                    "a commit that a bisect names" | "a commit that a rebase names" => {
+                        let name = match state.contains("bisect") {
+                            true => "refs/bisect/bad",
+                            false => "refs/rewritten/onto",
+                        };
+                        let args = ["commit-tree", "-m", state, "HEAD^{tree}"];
+                        let id = git(&wt, &args).await;
+                        git(&wt, &["update-ref", name, id.trim()]).await;
+                    }
+                    "lost lists, a new file" => write(&wt, "new/mine.txt", "mine\n"),
+                    "lost lists, a new file beside the second" => {
+                        write(&wt, "my sub/mine.txt", "mine\n");
+                    }
+                    "no .git, a file of a submodule's" => write(&wt, "deep/sub/a.txt", "mine\n"),
+                    _ if state.ends_with("can't open") => write(&wt, "mine/new.txt", "mine\n"),
+                    _ => {}
+                }
+                if state.starts_with("lost lists") {
+                    for file in ["my sub/gen.txt", "x.log", "build/out.txt"] {
+                        write(&wt, file, "made\n");
+                    }
+                    for file in [".gitignore", "my sub/.gitignore"] {
+                        std::fs::remove_file(at(file)).unwrap();
+                    }
+                }
+                if state == "no index, empty folders" {
+                    std::fs::remove_dir_all(&wt).unwrap();
+                    std::fs::create_dir_all(at("one/two")).unwrap();
+                } else if state.starts_with("lost lists") || state.starts_with("no ") {
+                    std::fs::remove_file(at(".git")).unwrap();
+                }
+                if state.starts_with("no index") {
+                    std::fs::remove_file(f.own_data(&wt).join("index")).unwrap();
+                }
+                if state.ends_with("can't open") {
+                    let Some(shut) = Closed::new(at("mine")) else {
+                        continue;
+                    };
+                    closed.push(shut);
+                }
+                all.push((state, is_kept, wt));
+            }
+            git(&f.repo, &["branch", "-D", "feature", "twin"]).await;
+
+            let list = kept_resolves(&from, &[], &[], &f.places).await.unwrap();
+            let (app, base) = (AppState::default(), &f.places.base);
+            let swept = cleanup_orphaned_resolve_worktrees(&app, &from, &[], base).await;
+            swept.unwrap();
+            drop(closed);
+            for (state, is_kept, wt) in &all {
+                let row = list.iter().find(|kept| is_at(kept, wt));
+                let now = (row.is_some(), f.lists(wt).await, Path::new(wt).exists());
+                if now != (*is_kept, *is_kept, *is_kept) {
+                    wrong.push(format!(
+                        "{state}, {in_tables}: (row, listed, there) {now:?}"
+                    ));
+                }
+                let Some(row) = row else {
+                    continue;
+                };
+                let commits = row.commits.iter().map(|commit| commit.subject.as_str());
+                let commits: Vec<&str> = commits.collect();
+                match *state {
+                    RESET => assert_eq!(commits, ["feat b", "feat a"]),
+                    _ if state.starts_with("a commit") => assert_eq!(commits, [*state]),
+                    _ if state.starts_with("a folder") => {
+                        let why = row.unread.as_deref().unwrap();
+                        let (first, second) = why.split_once('\n').unwrap();
+                        assert_eq!(first, format!("{NOT_ALL_READ} {}", by_hand(row, true)));
+                        assert!(second.contains("could not open directory"), "{why}");
+                    }
+                    _ => assert_eq!(row.unread.as_deref(), Some(LOST_GIT), "{state}"),
+                }
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Another window's start makes its checkout before there is anything in it to keep.
+    #[tokio::test]
+    async fn the_sweep_leaves_a_checkout_that_is_in_use_or_may_be() {
+        let mut wrong = Vec::new();
+        for (case, stays) in [
+            ("a start that runs", true),
+            ("one without its mark yet", true),
+            ("a finish that runs", true),
+            ("a journal that can't be read", true),
+            ("one that doesn't say where it began", true),
+            ("a start whose time can't be read", true),
+            ("one called done whose time can't be read", true),
+            ("a start that ended", false),
+            ("one that ended, whose time can't be read", false),
+        ] {
+            let f = Fixture::new().await;
+            let wt = f.leftover("main").await;
+            let tip = rev(&f.repo, "main").await;
+            let op = f.entry(&f.repo, "Merge feature → main", "main", &tip);
+            let op = op.await;
+            if case != "one without its mark yet" {
+                std::fs::write(f.mark(&wt), &op).unwrap();
+            }
+            match case {
+                "a finish that runs" => {
+                    crate::oplog::claim_finish_at(&f.repo, &op, "them", Utc::now()).unwrap();
+                }
+                "a journal that can't be read" => {
+                    let store = crate::oplog::store_path(&f.repo).unwrap();
+                    std::fs::write(store, "no json").unwrap();
+                }
+                "one that doesn't say where it began" => {
+                    let change = json!({"status": "done", "preOpTip": null});
+                    Fixture::rewrite(&f.repo, &op, Some(change));
+                }
+                "a start that ended" => {
+                    Fixture::rewrite(&f.repo, &op, Some(json!({"status": "failed"})));
+                }
+                _ if case.ends_with("time can't be read") => {
+                    let status = match case {
+                        "a start whose time can't be read" => "pending",
+                        "one called done whose time can't be read" => "done",
+                        _ => "failed",
+                    };
+                    let change = json!({"status": status, "startedAt": "yesterday"});
+                    Fixture::rewrite(&f.repo, &op, Some(change));
+                }
+                _ => Fixture::rewrite(&f.repo, &op, Some(json!({"status": "pending"}))),
+            }
+            let row = f.kept(&wt).await;
+            let told = match case {
+                "a journal that can't be read" => Some(NO_HISTORY),
+                "one that doesn't say where it began" => Some(USE_UNKNOWN),
+                _ if stays && case.ends_with("time can't be read") => Some(USE_UNKNOWN),
+                _ => None,
+            };
+            let why = row.as_ref().and_then(|row| row.unread.as_deref());
+            let first = why.and_then(|why| why.split_once('\n'));
+            if (row.is_some(), first.map(|(first, _)| first)) != (told.is_some(), told) {
+                wrong.push(format!("{case}: {row:?}"));
+            }
+            if let (Some(row), Some((_, error))) = (&row, first) {
+                assert!(!error.is_empty(), "{case}");
+                assert_eq!(row.resume_hold, Some(HoldWhy::Unread.into()), "{case}");
+                assert!(f.remove(&wt, &row.token).await.ok() != Some(RemovalStatus::Removed));
+            }
+            sweep(&f).await;
+            if f.lists(&wt).await != stays {
+                wrong.push(format!("{case}: the clean-up"));
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// A finish can take the entry while the clean-up looks, and a start can stop meanwhile, after
+    /// which it isn't in use. So each of the two questions around the look counts by itself.
+    #[tokio::test]
+    async fn the_sweep_asks_for_use_before_and_after_its_look() {
+        for case in [
+            "taken during the look",
+            "stopped during the look",
+            "neither",
+        ] {
+            let f = Fixture::new().await;
+            let wt = f.leftover("main").await;
+            let tip = rev(&f.repo, "main").await;
+            let op = f.entry(&f.repo, "Merge feature → main", "main", &tip).await;
+            std::fs::write(f.mark(&wt), &op).unwrap();
+            let (repo, mark) = (f.repo.clone(), f.own_data(&wt).join("MERGE_HEAD"));
+            match case {
+                "taken during the look" => BETWEEN_READS.set(Some(Box::new(move || {
+                    crate::oplog::claim_finish_at(&repo, &op, "them", Utc::now()).unwrap();
+                }))),
+                "stopped during the look" => {
+                    Fixture::rewrite(&repo, &op, Some(json!({"status": "pending"})));
+                    BETWEEN_READS.set(Some(Box::new(move || {
+                        std::fs::write(mark, tip).unwrap();
+                        Fixture::rewrite(&repo, &op, Some(json!({"status": "paused"})));
+                    })));
+                }
+                _ => {}
+            }
+            let listed = list_worktree_records(&f.repo).await.unwrap();
+            let record = listed.iter().find(|r| is_same(&r.path, &wt)).unwrap();
+            let may = may_sweep(&f.repo, &listed, &record.path).await;
+            BETWEEN_READS.take();
+            assert_eq!(may, case == "neither", "{case}");
+        }
+    }
+
+    /// Runs each command of git that `why` names, in the repository.
+    async fn follow(f: &Fixture, why: &str) {
+        let commands = why.split('`').filter(|text| text.starts_with("git "));
+        let mut count = 0;
+        for command in commands {
+            let (words, path) = command.split_once(" \"").expect(command);
+            let mut args: Vec<&str> = words.split(' ').skip(1).collect();
+            args.push(path.strip_suffix('"').unwrap());
+            git(&f.repo, &args).await;
+            count += 1;
+        }
+        assert!(count > 0, "{why}");
+    }
+
+    /// Git's own folder for the checkout outlasts the other one, and so does what is damaged in it.
+    #[tokio::test]
+    async fn the_way_out_of_a_damaged_checkout_ends_its_row() {
+        let damages = [
+            ("the index", "index"),
+            ("the history", "logs/HEAD"),
+            ("the list of picks", "sequencer/todo"),
+            ("a commit of the stop", "CHERRY_PICK_HEAD"),
+            ("a ref of its own", "refs/worktree/rescue"),
+            ("the index of a locked one", "index"),
+            #[cfg(target_os = "linux")]
+            ("two staged names", ""),
+        ];
+        for (case, file) in damages {
+            for is_told_gone in [false, true] {
+                let f = Fixture::new().await;
+                let wt = f.start(Rebase).await.wt;
+                if file.is_empty() {
+                    #[cfg(target_os = "linux")]
+                    for name in [&b"n\xe8"[..], b"n\xe9"] {
+                        use std::os::unix::ffi::OsStrExt;
+                        let name = std::ffi::OsStr::from_bytes(name);
+                        std::fs::write(Path::new(&wt).join(name), "mine").unwrap();
+                    }
+                    git(&wt, &["add", "-A"]).await;
+                } else {
+                    std::fs::write(f.own_data(&wt).join(file), [0; 64]).unwrap();
+                }
+                if case.contains("locked") {
+                    git(&f.repo, &["worktree", "lock", &wt]).await;
+                }
+                let there = f.kept(&wt).await.expect(case);
+                let why = there.unread.clone().expect(case);
+                let first = why.lines().next().unwrap();
+                let (is_read, lead) = match file {
+                    "" => (false, LOOK_ALIKE),
+                    _ => (true, NOT_ALL_READ),
+                };
+                let path = &there.worktree_path;
+                if case.contains("locked") {
+                    let unlock = format!("run `git worktree unlock \"{path}\"` and then `git");
+                    assert!(first.contains(&unlock), "{case}: {why}");
+                } else {
+                    assert_eq!(
+                        first,
+                        format!("{lead} {}", by_hand(&there, is_read)),
+                        "{case}"
+                    );
+                }
+                assert_eq!(
+                    why.lines().count(),
+                    1 + usize::from(is_read),
+                    "{case}: {why}"
+                );
+
+                std::fs::remove_dir_all(&wt).unwrap();
+                let gone = f.kept(&wt).await.expect(case);
+                let gone = gone.unread.expect(case);
+                let lead = format!("{lead} To clear what Git still keeps of it, run `git worktree");
+                assert!(gone.starts_with(&lead), "{case}: {gone}");
+                assert!(!gone.contains("its folder"), "{case}: {gone}");
+                follow(&f, if is_told_gone { &gone } else { &why }).await;
+                assert!(f.kept(&wt).await.is_none(), "{case}");
+                assert!(!f.lists(&wt).await && !f.own_data(&wt).exists(), "{case}");
+            }
+        }
+    }
+
+    /// Git only warns about such a ref, which can be the last name of a commit.
+    #[tokio::test]
+    async fn a_ref_of_its_own_that_git_cant_read_keeps_the_checkout() {
+        let f = Fixture::new().await;
+        let wt = f.leftover("main").await;
+        let own = ["commit-tree", "-m", "a good one", "HEAD^{tree}"];
+        let own = git(&wt, &own).await;
+        git(&wt, &["update-ref", "refs/worktree/own", own.trim()]).await;
+        let lost = ["commit-tree", "-m", "only here", "HEAD^{tree}"];
+        let lost = git(&wt, &lost).await;
+        let at = f.own_data(&wt).join("refs/worktree/rescue");
+        std::fs::write(at, format!("{}x\n", lost.trim())).unwrap();
+        for is_named in [true, false] {
+            if !is_named {
+                git(&wt, &["update-ref", "-d", "refs/worktree/own"]).await;
+            }
+            let kept = f.kept(&wt).await.expect("shown");
+            let why = kept.unread.as_deref().expect("told as unread");
+            let (first, second) = why.split_once('\n').unwrap();
+            assert_eq!(first, format!("{NOT_ALL_READ} {}", by_hand(&kept, true)));
+            assert!(second.contains("refs/worktree/rescue"), "{why}");
+            // What could be read is told all the same.
+            assert_eq!(kept.commit_count, u32::from(is_named));
+            assert!(f.remove(&wt, &kept.token).await.is_err());
+        }
+        sweep(&f).await;
+        assert!(f.lists(&wt).await && Path::new(&wt).exists());
+    }
+
+    /// What the way out of another reason deletes with git's folder is told ahead of that reason.
+    #[tokio::test]
+    async fn a_submodules_data_is_told_ahead_of_damage() {
+        let f = Fixture::new().await;
+        let wt = f.start(Merge).await.wt;
+        std::fs::create_dir(f.own_data(&wt).join("modules")).unwrap();
+        std::fs::write(f.own_data(&wt).join("MERGE_HEAD"), [0; 64]).unwrap();
+        let kept = f.kept(&wt).await.unwrap();
+        assert_eq!(kept.unread, Some(submodule_words(&kept)));
+    }
+
+    /// The way out that the data has would delete a checkout that may be in use.
+    #[tokio::test]
+    async fn a_doubt_about_use_is_told_ahead_of_a_submodules_data() {
+        let f = Fixture::new().await;
+        let wt = f.start(Merge).await.wt;
+        std::fs::create_dir(f.own_data(&wt).join("modules")).unwrap();
+        std::fs::write(crate::oplog::store_path(&f.repo).unwrap(), "no json").unwrap();
+        let why = f.kept(&wt).await.unwrap().unread.unwrap();
+        assert!(why.starts_with(&format!("{NO_HISTORY}\n")), "{why}");
+    }
+
+    /// Git can't be asked in the folder then, or answers for a repository around it.
+    #[tokio::test]
+    async fn the_way_out_of_a_damaged_git_file_connects_the_folder_again() {
+        for (case, lead) in [
+            ("no pointer", NOT_ALL_READ),
+            ("a folder", NOT_ALL_READ),
+            ("a folder, in another repository", NO_GIT),
+        ] {
+            let f = Fixture::new().await;
+            let wt = f.start(Merge).await.wt;
+            let at = Path::new(&wt).join(".git");
+            if case.ends_with("repository") {
+                git(&f.places.base.to_string_lossy(), &["init"]).await;
+            }
+            std::fs::remove_file(&at).unwrap();
+            match case {
+                "no pointer" => std::fs::write(&at, "no pointer\n").unwrap(),
+                _ => std::fs::create_dir(&at).unwrap(),
+            }
+            let why = f.kept(&wt).await.unwrap().unread.expect(case);
+            let first = why.lines().next().unwrap();
+            assert_eq!(first, format!("{lead} {CONNECT}"), "{case}");
+            assert_eq!(why.lines().count() == 2, lead == NOT_ALL_READ, "{case}");
+            std::fs::rename(&at, f.places.base.with_extension("out")).unwrap();
+            git(&f.repo, &["worktree", "repair"]).await;
+            assert_eq!(f.kept(&wt).await.unwrap().unread, None, "{case}");
+        }
+    }
+
+    /// Where the removal after a finish was stopped, what the start noted is gone all the same, so that
+    /// the clean-up takes the checkout although nothing else names the merged commits any more.
+    #[tokio::test]
+    async fn a_finished_checkout_that_couldnt_be_removed_goes_once_its_branch_is_deleted() {
+        for (verb, in_tables) in [(Squash, false), (Rebase, false), (Squash, true)] {
+            let f = Fixture::new().await;
+            if in_tables && !f.keep_refs_in_tables().await {
+                continue;
+            }
+            let wt = f.start(verb).await.wt;
+            git(&f.repo, &["worktree", "lock", &wt]).await;
+            assert_eq!(f.finish_whole(&wt).await, "merged", "{verb:?}");
+            assert!(f.lists(&wt).await, "{verb:?}: the premise");
+            let noted = git(&wt, &["for-each-ref", "refs/worktree/"]).await;
+            assert_eq!(noted, "", "{verb:?}");
+            git(&f.repo, &["worktree", "unlock", &wt]).await;
+            git(&f.repo, &["branch", "-D", "feature", "twin"]).await;
+            sweep(&f).await;
+            assert!(!f.lists(&wt).await, "{verb:?}");
+            assert!(!Path::new(&wt).exists(), "{verb:?}");
+        }
+    }
+
+    /// A symbolic ref of the user's own can lead out of the checkout.
+    #[tokio::test]
+    async fn giving_up_what_a_start_noted_leaves_the_branch_that_an_alias_leads_to() {
+        let f = Fixture::new().await;
+        let wt = f.start(Squash).await.wt;
+        git(&wt, &["branch", "save", BRINGS]).await;
+        git(
+            &wt,
+            &["symbolic-ref", "refs/worktree/alias", "refs/heads/save"],
+        )
+        .await;
+        let saved = git(&f.repo, &["for-each-ref", "refs/heads/save"]).await;
+        assert_ne!(saved, "", "the premise");
+        forget_brings(&f.repo, &wt).await;
+        let left = git(&f.repo, &["for-each-ref", "refs/heads/save"]).await;
+        assert_eq!(left, saved);
+        let noted = git(&wt, &["for-each-ref", "refs/worktree/"]).await;
+        assert_eq!(noted, "");
+    }
+
+    /// An abort whose removal is stopped keeps its record, so the checkout can still be finished.
+    #[tokio::test]
+    async fn an_abort_that_was_stopped_leaves_what_a_start_noted() {
+        let f = Fixture::new().await;
+        let stopped = f.start(Squash).await;
+        let (app, roots) = (AppState::default(), &f.places.roots);
+        let abort = async || {
+            let (wt, op, key) = (&stopped.wt, Some(&*stopped.op), Some(&*f.repo));
+            let out = abort_local_pr_merge(&app, &f.repo, wt, roots, op, key).await;
+            out.unwrap().removed
+        };
+        git(&f.repo, &["worktree", "lock", &stopped.wt]).await;
+        assert!(!abort().await, "the premise");
+        assert_eq!(
+            rev(&stopped.wt, BRINGS).await,
+            rev(&f.repo, "feature").await
+        );
+        git(&f.repo, &["worktree", "unlock", &stopped.wt]).await;
+        assert!(abort().await && !f.lists(&stopped.wt).await);
+    }
+
+    /// The copy of the index that stands in for the lost lists is git's to write, and a split one
+    /// has a part in the repository.
+    #[tokio::test]
+    async fn a_look_at_a_lost_folder_leaves_the_repository_as_it_was() {
+        fn files_in(folder: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let place = entry.unwrap().path();
+                match place.is_dir() {
+                    true => files_in(&place, found),
+                    false => found.push((place.clone(), std::fs::read(&place).unwrap())),
+                }
+            }
+        }
+        for is_split in ["false", "true"] {
+            let f = Fixture::new().await;
+            git(&f.repo, &["config", "core.splitIndex", is_split]).await;
+            let wt = f.leftover("main").await;
+            settle(&wt, "a.txt").await;
+            git(&wt, &["reset", "--hard"]).await;
+            write(&wt, "x.log", "made\n");
+            for file in [".git", ".gitignore"] {
+                std::fs::remove_file(Path::new(&wt).join(file)).unwrap();
+            }
+            let git_dir = Path::new(&f.repo).join(".git");
+            let hook = git_dir.join("hooks/post-index-change");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            let ran = f.places.base.parent().unwrap().join("ran");
+            let at = ran
+                .to_string_lossy()
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            crate::test_exec::write_executable(&hook, &format!("#!/bin/sh\necho > '{at}'\n"));
+            let files = || {
+                let mut found = Vec::new();
+                files_in(&git_dir, &mut found);
+                found.sort();
+                found
+            };
+            let before = files();
+            let is_shared = |(at, _): &(PathBuf, _)| at.to_string_lossy().contains("sharedindex.");
+            assert_eq!(before.iter().any(is_shared), is_split == "true", "premise");
+            assert!(f.kept(&wt).await.is_none(), "split {is_split}");
+            write(&wt, "mine.txt", "mine\n");
+            assert!(f.kept(&wt).await.is_some(), "split {is_split}");
+            assert!(files() == before, "split {is_split}");
+            assert!(!ran.exists(), "split {is_split}: a hook ran");
+            let mut control = std::process::Command::new("git");
+            control.args(["-C", &f.repo, "read-tree", "HEAD"]);
+            assert!(control.test_git_env().status().unwrap().success());
+            assert!(ran.exists(), "control");
+        }
     }
 
     /// Git's status shows no edit of a file that it was told not to check.
@@ -2928,11 +3923,13 @@ mod tests {
                 assert_eq!(status, "", "{bit}: the premise");
             }
             let kept = f.kept(&stopped).await.unwrap();
-            assert_eq!(kept.unread.as_deref(), Some(NOT_CHECKED), "{bit}");
+            let why = format!("{NOT_CHECKED} {}", by_hand(&kept, false));
+            assert_eq!(kept.unread.as_deref(), Some(&*why), "{bit}");
             let refused = f.remove(&stopped, &kept.token).await.unwrap_err();
-            assert!(refused.to_string().contains(NOT_CHECKED), "{refused}");
+            assert!(refused.to_string().contains(&why), "{refused}");
             let kept = f.kept(&done).await.expect("the clean-up keeps it");
-            assert_eq!(kept.unread.as_deref(), Some(NOT_CHECKED), "{bit}");
+            let why = format!("{NOT_CHECKED} {}", by_hand(&kept, false));
+            assert_eq!(kept.unread.as_deref(), Some(&*why), "{bit}");
             sweep(&f).await;
             for wt in [&stopped, &done] {
                 let text = std::fs::read_to_string(Path::new(wt).join("e.txt"));
@@ -2941,6 +3938,12 @@ mod tests {
             // What is no longer there is nobody's work.
             std::fs::remove_file(Path::new(&done).join("e.txt")).unwrap();
             assert!(f.kept(&done).await.is_none(), "{bit}: deleted");
+            // And the way that the words name ends the row.
+            write(&done, "e.txt", "mine\n");
+            assert!(f.kept(&done).await.is_some(), "{bit}: again");
+            std::fs::remove_dir_all(&done).unwrap();
+            sweep(&f).await;
+            assert!(!f.lists(&done).await, "{bit}: deleted by hand");
         }
     }
 
@@ -2988,7 +3991,9 @@ mod tests {
                     }
                 }
                 let kept = f.kept(&wt).await;
-                let is_kept = matches!(case, "a new file" | "a conflict");
+                // Nothing says that what is left without an index is git's own.
+                let is_left = case == "no index" && !is_gone;
+                let is_kept = is_left || matches!(case, "a new file" | "a conflict");
                 assert_eq!(kept.is_some(), is_kept, "{case}, gone {is_gone}");
                 if let (Some(kept), true) = (kept, is_gone) {
                     let told = (kept.edited.join(" "), kept.conflicts.join(" "));
@@ -3037,13 +4042,74 @@ mod tests {
                 assert_eq!(kept.unread.as_deref(), Some(LOST_GIT), "{case}");
                 assert!(LOST_GIT.contains("`git worktree repair`"));
                 git(&f.repo, &["worktree", "repair"]).await;
-                let again = f.kept(&wt).await.unwrap().unread;
-                let still = case.contains("doesn't check").then_some(NOT_CHECKED);
-                assert_eq!(again.as_deref(), still, "{case}: connected again");
+                let again = f.kept(&wt).await.unwrap();
+                let still = format!("{NOT_CHECKED} {}", by_hand(&again, false));
+                let still = case.contains("doesn't check").then_some(still);
+                assert_eq!(again.unread, still, "{case}: connected again");
             }
             sweep(&f).await;
             assert_eq!(Path::new(&wt).join("a.txt").exists(), is_kept, "{case}");
         }
+    }
+
+    /// Git takes a file there for a change of a tracked path, so it is none of the new ones.
+    #[tokio::test]
+    async fn a_file_in_the_place_of_a_submodules_folder_keeps_a_folder_without_its_git() {
+        let mut wrong = Vec::new();
+        for (case, is_kept) in [
+            ("a file", true),
+            ("a file under a bit of the index", true),
+            ("an empty folder", false),
+            ("nothing", false),
+            ("a file that git always shows as changed", false),
+        ] {
+            let f = Fixture::new().await;
+            git(&f.repo, &["switch", "main"]).await;
+            let link = format!("160000,{},deep/sub", rev(&f.repo, "HEAD").await);
+            write(&f.repo, "crlf.txt", "one\r\n");
+            git(&f.repo, &["add", "-A"]).await;
+            git(&f.repo, &["update-index", "--add", "--cacheinfo", &link]).await;
+            git(&f.repo, &["commit", "-m", "a submodule"]).await;
+            if case.ends_with("as changed") {
+                write(&f.repo, ".gitattributes", "crlf.txt text\n");
+                git(&f.repo, &["add", ".gitattributes"]).await;
+                git(&f.repo, &["commit", "-m", "attributes"]).await;
+            }
+            git(&f.repo, &["switch", "-f", "work"]).await;
+            let wt = f.leftover("main").await;
+            let sub = Path::new(&wt).join("deep/sub");
+            if case.ends_with("as changed") {
+                let shown = git(&wt, &["status", "--porcelain"]).await;
+                assert_eq!(shown, " M crlf.txt\n", "the premise");
+            } else if case != "an empty folder" {
+                std::fs::remove_dir(&sub).unwrap();
+            }
+            if case.starts_with("a file") && is_kept {
+                std::fs::write(&sub, "only copy\n").unwrap();
+            }
+            if case.ends_with("the index") {
+                git(&wt, &["update-index", "--skip-worktree", "deep/sub"]).await;
+            }
+            std::fs::remove_file(Path::new(&wt).join(".git")).unwrap();
+            let kept = f.kept(&wt).await;
+            let why = kept.and_then(|kept| kept.unread);
+            if why.as_deref() != is_kept.then_some(LOST_GIT) {
+                wrong.push(format!("{case}: {why:?}"));
+            }
+            sweep(&f).await;
+            if Path::new(&wt).exists() != is_kept {
+                wrong.push(format!("{case}: the clean-up"));
+            }
+            if case == "a file" && wrong.is_empty() {
+                git(&f.repo, &["worktree", "repair"]).await;
+                let again = f.kept(&wt).await.unwrap();
+                assert_eq!(
+                    (again.edited, again.unread),
+                    (vec!["deep/sub".into()], None)
+                );
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
     }
 
     /// A list of ignored files that a sparse checkout left out still counts for git, by the index.
@@ -3064,21 +4130,39 @@ mod tests {
     /// A submodule's own repository goes with the checkout, whatever state the folder is in.
     #[tokio::test]
     async fn a_submodules_repository_keeps_a_checkout_in_every_state() {
-        for state in ["whole", "without its .git", "gone"] {
+        for state in ["whole", "without its .git", "with a damaged .git", "gone"] {
             let f = Fixture::new().await;
             let wt = f.leftover("main").await;
+            let pointer = Path::new(&wt).join(".git");
+            let is_damaged = state == "with a damaged .git";
             match state {
                 "gone" => std::fs::remove_dir_all(&wt).unwrap(),
                 "whole" => {}
-                _ => std::fs::remove_file(Path::new(&wt).join(".git")).unwrap(),
+                "without its .git" => std::fs::remove_file(&pointer).unwrap(),
+                _ => std::fs::write(&pointer, "no pointer\n").unwrap(),
             }
-            assert!(f.kept(&wt).await.is_none(), "{state}: control");
+            assert_eq!(f.kept(&wt).await.is_some(), is_damaged, "{state}: control");
             let modules = f.own_data(&wt).join("modules");
             std::fs::create_dir(&modules).unwrap();
-            let kept = f.kept(&wt).await.expect(state);
-            assert!(kept.unread.unwrap().starts_with(SUBMODULE_DATA), "{state}");
+            let why = f.kept(&wt).await.expect(state).unread.unwrap();
+            let connect = format!("{NOT_ALL_READ} {CONNECT}");
+            // Git can't be asked in the folder then, and connecting it again deletes nothing.
+            let first = match state {
+                "without its .git" => LOST_GIT,
+                "with a damaged .git" => &connect,
+                _ => SUBMODULE_DATA,
+            };
+            assert!(why.starts_with(first), "{state}: {why}");
             sweep(&f).await;
             assert!(f.lists(&wt).await && modules.exists(), "{state}");
+            if state.ends_with(".git") {
+                if is_damaged {
+                    std::fs::remove_file(&pointer).unwrap();
+                }
+                git(&f.repo, &["worktree", "repair"]).await;
+                let again = f.kept(&wt).await.expect(state);
+                assert_eq!(again.unread, Some(submodule_words(&again)), "{state}");
+            }
         }
     }
 
@@ -3117,13 +4201,29 @@ mod tests {
         mine(b"n\xe9");
         let two = f.kept(&wt).await.unwrap();
         assert_eq!(two.edited.len(), 1, "the premise");
-        assert_eq!(two.unread.as_deref(), Some(LOOK_ALIKE));
+        let why = format!("{LOOK_ALIKE} {}", by_hand(&two, false));
+        assert_eq!(two.unread, Some(why));
         assert!(f.remove(&wt, &two.token).await.is_err());
+        // Two that git ignores keep nothing, and are named with what does.
+        let done = f.leftover("main").await;
+        for name in [&b"n\xe8.log"[..], b"n\xe9.log"] {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::write(Path::new(&done).join(name), "log").unwrap();
+        }
+        assert!(f.kept(&done).await.is_none(), "ignored ones alone");
+        write(&done, "mine.txt", "mine");
+        let kept = f.kept(&done).await.unwrap();
+        let why = format!("{LOOK_ALIKE} {}", by_hand(&kept, false));
+        assert_eq!(kept.unread, Some(why), "beside a new file");
         // Where the folder is gone, by what is staged.
         git(&wt, &["add", "-A"]).await;
         std::fs::remove_dir_all(&wt).unwrap();
         let gone = f.kept(&wt).await.unwrap();
-        assert_eq!(gone.unread.as_deref(), Some(LOOK_ALIKE));
+        let why = gone.unread.unwrap();
+        assert!(
+            why.starts_with(&format!("{LOOK_ALIKE} To clear what Git")),
+            "{why}"
+        );
     }
 
     /// Behind a link there is nothing of the checkout, and a look there can go to another computer.
@@ -3213,7 +4313,13 @@ mod tests {
     /// Remove stays held for a checkout with submodule data, so its words name the way by hand.
     #[tokio::test]
     async fn the_way_to_delete_a_checkout_with_submodule_data_works() {
-        for case in ["one set up", "plain files", "one set up, the folder gone"] {
+        for case in [
+            "one set up",
+            "plain files",
+            "one set up, the folder gone",
+            "one set up, locked",
+            "one set up, locked, the folder gone",
+        ] {
             let f = Fixture::new().await;
             let inner = f.places.base.parent().unwrap().join("inner");
             let inner = inner.to_string_lossy().into_owned();
@@ -3231,6 +4337,10 @@ mod tests {
             if case.ends_with("gone") {
                 std::fs::remove_dir_all(&wt).unwrap();
             }
+            let is_locked = case.contains("locked");
+            if is_locked {
+                git(&f.repo, &["worktree", "lock", &wt]).await;
+            }
             let kept = f.kept(&wt).await.unwrap();
             let path = &kept.worktree_path;
             let why = kept.unread.unwrap();
@@ -3245,11 +4355,33 @@ mod tests {
             if first {
                 std::fs::remove_dir_all(path).unwrap();
             }
-            let command = format!("`git worktree remove --force \"{path}\"`");
-            assert!(why.contains(&command), "{why}");
-            git(&f.repo, &["worktree", "remove", "--force", path]).await;
+            let unlock = match is_locked {
+                true => format!("`git worktree unlock \"{path}\"` and then "),
+                false => String::new(),
+            };
+            let end =
+                format!("run {unlock}`git worktree remove --force \"{path}\"` in the repository.");
+            assert!(why.ends_with(&end), "{case}: {why}");
+            follow(&f, &why).await;
             assert!(!f.lists(&wt).await && !f.own_data(&wt).exists(), "{case}");
         }
+    }
+
+    /// Git's record still names the place of a checkout that was moved away by hand, and another
+    /// repository can be there by now.
+    #[tokio::test]
+    async fn nobody_is_told_to_delete_a_folder_that_isnt_the_checkouts_for_a_submodules_data() {
+        let f = Fixture::new().await;
+        let wt = f.start(Merge).await.wt;
+        std::fs::create_dir(f.own_data(&wt).join("modules")).unwrap();
+        std::fs::rename(&wt, format!("{wt}-saved")).unwrap();
+        git(&f.repo, &["init", &wt]).await;
+        write(&wt, "mine.txt", "mine\n");
+        let kept = f.kept(&wt).await.unwrap();
+        assert_eq!(kept.unread.as_deref(), Some(NOT_ITS_RECORD));
+        let refused = f.remove(&wt, &kept.token).await.unwrap_err().to_string();
+        assert_eq!(refused, format!("{NOTHING_REMOVED} {NOT_ITS_RECORD}"));
+        assert!(Path::new(&wt).join("mine.txt").exists());
     }
 
     /// Once a branch is deleted, what a stop names it by can be all that still has its commits.
@@ -3312,10 +4444,6 @@ mod tests {
             for is_folder_gone in [false, true] {
                 if is_folder_gone {
                     std::fs::remove_dir_all(&wt).unwrap();
-                    // The clean-up doesn't keep that one then, which the app itself never makes.
-                    if case == "a tag of its own" {
-                        continue;
-                    }
                 }
                 let kept = f.kept(&wt).await.unwrap();
                 let subjects = kept.commits.iter().map(|commit| commit.subject.as_str());
@@ -3470,7 +4598,7 @@ mod tests {
             (Update, "aborted", false),
             (Update, "committed", true),
             (Squash, "aborted", false),
-            (Squash, "committed", true),
+            (Squash, "committed", false),
             (Squash, "aborted, and a file staged", false),
             (Squash, "elsewhere", false),
             (Rebase, "aborted", false),
@@ -3533,9 +4661,10 @@ mod tests {
             };
             assert_eq!(f.hold(&wt).await, expected, "{case}");
 
-            // The one that the finish would take: it lands that file as the pull request's squash.
-            let is_taken = is_taken || is_staged;
-            let _ = is_taken || std::fs::remove_file(Path::new(&wt).join("mine.txt")).is_ok();
+            // The two that the finish would take: it lands that file as the pull request's squash,
+            // and whatever the user committed by hand.
+            let is_taken = is_taken || is_staged || (verb, way) == (Squash, "committed");
+            let _ = is_staged || std::fs::remove_file(Path::new(&wt).join("mine.txt")).is_ok();
             let finished = f.press_finish(&offer).await;
             assert_eq!(finished.is_ok(), is_taken, "{case}: {finished:?}");
             if let Err(e) = finished {
@@ -3946,11 +5075,22 @@ mod tests {
         };
         let kept = f.kept(&wt).await.unwrap();
         let refused = f.remove(&wt, &token).await;
+        let saved = format!("{wt}-saved");
+        std::fs::rename(&wt, &saved).unwrap();
+        let gone = f.kept(&wt).await.unwrap();
+        std::fs::rename(&saved, &wt).unwrap();
         drop(closed);
+        assert!(gone.is_folder_gone, "the premise");
+        // Nor to clear what git keeps of it, while it may be in use.
+        let why = gone.unread.unwrap();
+        assert_eq!(why.lines().next(), Some(NOT_ALL_READ), "{why}");
+        assert_eq!(why.lines().count(), 2, "{why}");
         assert!(kept.unread.unwrap().starts_with(NOT_ALL_READ));
         assert_eq!(kept.resume_hold, Some(HoldWhy::Unread.into()));
         let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains(NOT_ALL_READ), "{refused}");
+        // Whether it is in use can't be told, so nobody is sent to delete it.
+        let first = format!("{NOTHING_REMOVED} {NOT_ALL_READ} {LOOK_AGAIN}");
+        assert_eq!(refused.lines().next(), Some(&*first));
         assert!(Path::new(&wt).join("a.txt").exists());
     }
 
@@ -4189,7 +5329,12 @@ mod tests {
                 let at = f.own_data(wt).join("gd-replay-complete");
                 return std::fs::write(at, rev(wt, "HEAD").await).unwrap();
             }
+            "add" => {
+                write(wt, rest, "mine\n");
+                return drop(git(wt, &["add", rest]).await);
+            }
             "commit" => (&["commit", "--no-edit"], ""),
+            "restore" => (&["restore", "-SW", "--source=HEAD", "."], ""),
             "undo" => match verb {
                 Update | Merge => (&["merge", "--abort"], ""),
                 Squash => (&["reset", "--hard"], ""),
@@ -4225,27 +5370,31 @@ mod tests {
     /// test of their own); `e` is held as ended, `m` as made again, `u` as unread; `-` is another
     /// line's, says nothing of that strategy, or git refuses to get there.
     const LEFT_THERE: &str = "
-        # Its own work, in every state.
+        # Its own work, in every state. A squash that the user committed by hand may hold anything.
         oooo
         Oooo resolve
-        oOoo resolve, commit
-        OOOO resolve, commit, own
+        oOeo resolve, commit
+        OOeO resolve, commit, own
         ooOo undo, bring SOURCE
         oooO newer
         OOOo newer, undo, bring SOURCE
-        Oooo newer, undo, bring SOURCE, resolve, commit
+        Ooeo newer, undo, bring SOURCE, resolve, commit
         mmmm again
-        mmmm again, resolve, commit
+        mmem again, resolve, commit
 
-        # A part of it, or something else. Nothing says what a squash made by hand was made from.
+        # Taken back with git's note of a squash left behind, which the next pick's message takes.
+        ooeo resolve, restore
+        --e- resolve, restore, pick SOURCE, resolve, commit
+
+        # A part of it, or something else.
         eeee undo, bring SOURCE~1
-        eeoe undo, bring SOURCE~1, resolve, commit
+        eeee undo, bring SOURCE~1, resolve, commit
         eeeO undo, bring SOURCE~2, resolve, commit, pick SOURCE~2..SOURCE
         eeee undo, pick SOURCE
         eeee undo, bring stranger
-        eeoe undo, bring stranger, resolve, commit
+        eeee undo, bring stranger, resolve, commit
         eeee undo, beside
-        eeoe undo, beside, resolve, commit
+        eeee undo, beside, resolve, commit
         --e- undo, squash SOURCE, also extra
 
         # Another kind in the place of the right one. Only the merge committed under a squash gets to
@@ -4261,7 +5410,7 @@ mod tests {
         --ee resolve, commit, merge SOURCE, resolve, commit
         eeee resolve, commit, merge stranger
         eeee resolve, commit, merge stranger, resolve, commit
-        eeOe newer, resolve, commit, squash SOURCE
+        eeee newer, resolve, commit, squash SOURCE
         eeee resolve, commit, squash stranger
         eeeo resolve, commit, pick SOURCE
         eeee resolve, commit, pick stranger
@@ -4292,16 +5441,23 @@ mod tests {
 
     impl Again {
         async fn new(f: &Fixture, verb: StartVerb) -> Self {
-            let wt = f.start(verb).await.wt;
-            let (own, saved) = (f.own_data(&wt), tempfile::tempdir().unwrap());
-            copy_all(Path::new(&wt), &saved.path().join("wt"));
+            Self::of(f, &f.start(verb).await.wt)
+        }
+
+        fn of(f: &Fixture, wt: &str) -> Self {
+            let (own, saved) = (f.own_data(wt), tempfile::tempdir().unwrap());
+            copy_all(Path::new(wt), &saved.path().join("wt"));
             copy_all(&own, &saved.path().join("own"));
+            let wt = wt.to_string();
             Self { wt, own, saved }
         }
 
         fn put_back(&self) {
             for (at, name) in [(Path::new(&self.wt), "wt"), (&self.own, "own")] {
-                std::fs::remove_dir_all(at).unwrap();
+                // A finish took both.
+                if at.exists() {
+                    std::fs::remove_dir_all(at).unwrap();
+                }
                 copy_all(&self.saved.path().join(name), at);
             }
         }
@@ -4366,7 +5522,8 @@ mod tests {
         assert_eq!(wrong, Vec::<String>::new());
     }
 
-    /// Commits of one author and second look the same, and one that landed isn't all of them.
+    /// Commits of one author and second look the same, so once one is off git's list nothing says
+    /// whether it landed or another of them did.
     #[tokio::test]
     async fn a_pick_stands_for_one_commit_alone() {
         let f = Fixture::new().await;
@@ -4377,12 +5534,279 @@ mod tests {
         }
         git(&f.repo, &["switch", "work"]).await;
         let wt = f.start_on(&f.repo, Rebase, "same", "main").await.wt;
-        for step in ["resolve", "commit", "continue"] {
+        let start = Again::of(&f, &wt);
+        assert_eq!(f.hold(&wt).await, (None, None), "nothing landed");
+        for step in ["resolve", "commit"] {
             act(&f, &wt, Rebase, step).await;
+            assert_eq!(f.hold(&wt).await, (None, None), "{step}: still on the list");
         }
-        assert_eq!(f.hold(&wt).await, (None, None), "the first one landed");
-        act(&f, &wt, Rebase, "skip").await;
+        let mut offered = Vec::new();
+        for steps in [&["resolve", "commit", "continue"][..], &["skip"]] {
+            start.put_back();
+            for step in steps {
+                act(&f, &wt, Rebase, step).await;
+            }
+            if f.hold(&wt).await != (Some(HoldWhy::Ended), None) {
+                offered.push(steps);
+            }
+        }
+        assert!(offered.is_empty(), "{offered:?}");
+    }
+
+    /// The name, mail and second of a commit's author.
+    type By = (&'static str, &'static str, u64);
+
+    /// Where the list breaks its promise on the ways through one replay that open with `first`: what
+    /// is offered lacks a commit, or holds one that is whole. Each of the three commits stops it, is
+    /// by its name, mail and second of `authors`, and adds a file that no resolution touches.
+    async fn broken_promises(authors: [By; 3], first: &'static str) -> (usize, Vec<String>) {
+        let f = Fixture::new().await;
+        git(&f.repo, &["switch", "-c", "three", "main~1"]).await;
+        let mut ids = Vec::new();
+        for (file, (name, mail, at)) in ["a.txt", "b.txt", "e.txt"].into_iter().zip(authors) {
+            git(&f.repo, &["config", "user.name", name]).await;
+            git(&f.repo, &["config", "user.email", mail]).await;
+            write(&f.repo, file, "three-side\n");
+            write(&f.repo, &format!("own-{}", ids.len()), "three-side\n");
+            commit_at(&f.repo, file, at).await;
+            ids.push(rev(&f.repo, "HEAD").await);
+        }
+        git(&f.repo, &["switch", "work"]).await;
+        let (repo, main) = (f.repo.as_str(), rev(&f.repo, "main").await);
+        let store = crate::oplog::store_path(repo).unwrap();
+        let wt = f.start_on(repo, Rebase, "three", "main").await.wt;
+        let is_alone = |of: usize| authors.iter().filter(|by| **by == authors[of]).count() == 1;
+
+        // The commits whose own file isn't in `at`.
+        let lacks = async |at: &str| -> Vec<usize> {
+            let files = git(repo, &["ls-tree", "--name-only", at]).await;
+            let has = |of: usize| files.lines().any(|file| file == format!("own-{of}"));
+            (0..3).filter(|of| !has(*of)).collect()
+        };
+        // Those that git's continue applies: what is on its list, but for the first one where no
+        // pick is in progress any more.
+        let applies = || -> Vec<usize> {
+            let list = std::fs::read_to_string(f.own_data(&wt).join("sequencer/todo"));
+            let list = list.unwrap_or_default();
+            let ended = usize::from(!f.own_data(&wt).join("CHERRY_PICK_HEAD").exists());
+            let on_list = list.lines().skip(ended).filter_map(|line| {
+                let id = line.split(' ').nth(1)?;
+                ids.iter().position(|full| full.starts_with(id))
+            });
+            on_list.collect()
+        };
+        let (mut asked, mut broken) = (0, Vec::new());
+        let mut check = async |done: &[&str], state: &str| {
+            asked += 1;
+            let case = format!("{authors:?} {}, then {state}", done.join(", "));
+            // One where nothing landed and nothing is in progress isn't even listed.
+            let is_offered = f.kept(&wt).await.is_some_and(|kept| kept.resume.is_some());
+            // Git ended the replay and no finish did, which leaves one nothing to conclude.
+            let is_over = state == "over";
+            if !is_offered {
+                // Each commit that is off git's list landed, and no other looks like it.
+                let is_known = !done.contains(&"skip") && (0..done.len()).all(is_alone);
+                if is_known && !is_over {
+                    broken.push(format!("{case}: held"));
+                }
+                return;
+            }
+            let (left, mut lost) = (applies(), lacks(&rev(&wt, "HEAD").await).await);
+            lost.retain(|commit| !left.contains(commit));
+            if !lost.is_empty() || is_over {
+                broken.push(format!("{case}: offered without {lost:?}"));
+            }
+            if done.len() >= 2 {
+                let (again, entries) = (Again::of(&f, &wt), std::fs::read(&store).unwrap());
+                let status = f.finish_whole(&wt).await;
+                let lost = lacks("main").await;
+                if status != "merged" || !lost.is_empty() {
+                    broken.push(format!("{case}: {status} without {lost:?}"));
+                }
+                git(repo, &["branch", "-f", "main", &main]).await;
+                std::fs::write(&store, entries).unwrap();
+                again.put_back();
+            }
+        };
+
+        let mut stops = vec![(Again::of(&f, &wt), Vec::new())];
+        while let Some((stop, done)) = stops.pop() {
+            let every = ["continue", "skip", "by hand"];
+            let ways = every
+                .into_iter()
+                .filter(|w| !done.is_empty() || *w == first);
+            for way in ways {
+                stop.put_back();
+                // The copied files' own times aren't the index's, which a skip would refuse.
+                let refresh = ["update-index", "-q", "--refresh"];
+                let refreshed = run_git_raw(Some(&wt), &refresh, TEST_GIT_HANG_GUARD).await;
+                assert!(refreshed.unwrap().code <= 1);
+                let is_over = done.len() == 2;
+                let mut args = vec!["-c", "core.editor=true", "cherry-pick", "--continue"];
+                if way == "skip" {
+                    args[3] = "--skip";
+                } else {
+                    if way == "continue" {
+                        Box::pin(check(&done, "a stop")).await;
+                    }
+                    act(&f, &wt, Rebase, "resolve").await;
+                    if way == "continue" {
+                        Box::pin(check(&done, "resolved")).await;
+                    } else {
+                        act(&f, &wt, Rebase, "commit").await;
+                    }
+                }
+                // A commit by hand at the last stop ends the replay by itself (measured, git 2.51.1).
+                let has_ended = way == "by hand" && is_over;
+                let list = f.own_data(&wt).join("sequencer");
+                assert_eq!(list.exists(), !has_ended, "{done:?}: the premise");
+                if way == "by hand" && !is_over {
+                    Box::pin(check(&done, "committed by hand")).await;
+                }
+                let done = [&done[..], &[way]].concat();
+                if !has_ended {
+                    let out = run_git_raw(Some(&wt), &args, TEST_GIT_HANG_GUARD).await;
+                    let out = out.unwrap();
+                    let text = out.full_failure_text();
+                    assert_eq!(out.code, i32::from(!is_over), "{done:?}: {text}");
+                }
+                if !is_over {
+                    stops.push((Again::of(&f, &wt), done));
+                    continue;
+                }
+                Box::pin(check(&done, "over")).await;
+                // As a finish leaves it that was refused after the last pick.
+                act(&f, &wt, Rebase, "completed").await;
+                Box::pin(check(&done, "completed")).await;
+            }
+        }
+        (asked, broken)
+    }
+
+    /// The one promise of the list, held against every way through a short replay: what is offered
+    /// has all of the approved work, whatever two commits look alike. What is offered at the last stop,
+    /// or once all picks have landed, is really finished too. Windows walks one of the patterns, since
+    /// all three take over a minute there.
+    #[tokio::test]
+    async fn every_offered_replay_has_the_whole_of_it() {
+        let (one, later) = (("t", "t@t", 1), ("t", "t@t", 2));
+        // In the first, no two are by one author, though all are of one second.
+        let patterns = [
+            [one, ("u", "t@t", 1), ("t", "u@t", 1)],
+            [one, one, later],
+            [one, later, later],
+        ];
+        let ways = ["continue", "skip", "by hand"];
+        let walked = if cfg!(windows) { 1..2 } else { 0..3 };
+        let count = walked.len();
+        let walks = patterns[walked].iter();
+        let walks = walks.flat_map(|pattern| ways.map(|way| (*pattern, way)));
+        let walks = walks.map(|(authors, first)| Box::pin(broken_promises(authors, first)));
+        let (asked, broken): (Vec<_>, Vec<_>) = futures_join_all(walks).await.into_iter().unzip();
+        assert_eq!(broken.concat(), Vec::<String>::new());
+        // Three states at each of the first 4 stops, two at each of 9 last ones and of 27 ends.
+        assert_eq!(
+            asked.iter().sum::<usize>(),
+            count * (4 * 3 + 9 * 2 + 27 * 2)
+        );
+    }
+
+    /// A finish notes what the squash that it commits was made from, which is nothing where the user
+    /// had committed by hand before it. No message counts, whatever it names.
+    #[tokio::test]
+    async fn a_squash_that_a_finish_committed_counts_as_what_it_was_made_from() {
+        let mut wrong = Vec::new();
+        for (steps, is_whole) in [
+            ("resolve", true),
+            ("resolve, commit, add more.txt", false),
+            ("undo, bring stranger, resolve", false),
+            ("undo, bring SOURCE~1, resolve", false),
+            ("undo, bring SOURCE~1, resolve, commit, add more.txt", false),
+        ] {
+            for presses in [1, 2] {
+                let case = format!("{steps}, {presses} times");
+                let f = Fixture::with_more().await;
+                let wt = f.start(Squash).await.wt;
+                let mut pressed = f.kept(&wt).await.unwrap();
+                let title = format!("Mine\n\ncommit {}", rev(&f.repo, "feature").await);
+                pressed.resume.as_mut().unwrap().message = Some(title);
+                for step in steps.split(", ") {
+                    act(&f, &wt, Squash, step).await;
+                }
+                let main = rev(&f.repo, "main").await;
+                git(&f.repo, &["branch", "-f", "main", "extra"]).await;
+                for press in 0..presses {
+                    act(&f, &wt, Squash, &format!("add late-{press}.txt")).await;
+                    let before = rev(&wt, "HEAD").await;
+                    let refused = f.press_finish(&pressed).await;
+                    assert!(refused.is_err(), "{case}: the premise: {refused:?}");
+                    assert_ne!(rev(&wt, "HEAD").await, before, "{case}: the premise");
+                }
+                let made = git(&wt, &["rev-list", "--count", &format!("{main}..HEAD")]).await;
+                assert_eq!(made.trim(), "1", "{case}: the premise");
+                git(&f.repo, &["branch", "-f", "main", &main]).await;
+                let expected = match is_whole {
+                    true => (None, None),
+                    false => (Some(HoldWhy::Ended), None),
+                };
+                let answer = f.hold(&wt).await;
+                if answer != expected {
+                    wrong.push(format!("{case}: {answer:?}"));
+                } else if is_whole {
+                    assert_eq!(f.finish_whole(&wt).await, "merged", "{case}");
+                    let text = git(&f.repo, &["log", "-1", "--format=%s", "main"]).await;
+                    assert_eq!(text.trim(), "Mine", "{case}");
+                    assert_eq!(git(&f.repo, &["show", "main:late-0.txt"]).await, "mine\n");
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// A finish's note says nothing of a commit that the user made in the place of its squash.
+    #[tokio::test]
+    async fn a_squash_that_was_replaced_after_a_finish_is_held() {
+        let f = Fixture::with_more().await;
+        let wt = f.start(Squash).await.wt;
+        act(&f, &wt, Squash, "resolve").await;
+        let pressed = f.kept(&wt).await.unwrap();
+        let main = rev(&f.repo, "main").await;
+        git(&f.repo, &["branch", "-f", "main", "extra"]).await;
+        let refused = f.press_finish(&pressed).await;
+        assert!(refused.is_err(), "the premise: {refused:?}");
+        let made = rev(&wt, "HEAD").await;
+        git(&wt, &["commit", "--amend", "-m", "replaced"]).await;
+        assert_ne!(rev(&wt, "HEAD").await, made, "the premise");
+        let note = std::fs::read_to_string(f.own_data(&wt).join("gd-squashed-from")).unwrap();
+        let note: Vec<&str> = note.lines().collect();
+        assert_eq!((note[0], note.len()), (&*made, 4), "the premise");
+        git(&f.repo, &["branch", "-f", "main", &main]).await;
         assert_eq!(f.hold(&wt).await, (Some(HoldWhy::Ended), None));
+    }
+
+    /// HEAD is a record in git's tables then, and a finish takes it off the branch all the same.
+    #[tokio::test]
+    async fn a_branch_in_the_folder_stays_where_it_was_with_refs_in_tables() {
+        let mut moved = Vec::new();
+        for verb in [Merge, Update, Squash, Rebase] {
+            let f = Fixture::with_more().await;
+            if !f.keep_refs_in_tables().await {
+                return;
+            }
+            let wt = f.start(verb).await.wt;
+            let start = rev(&wt, "HEAD").await;
+            git(&wt, &["branch", "mine"]).await;
+            git(&wt, &["symbolic-ref", "HEAD", "refs/heads/mine"]).await;
+            let status = f.finish_whole(&wt).await;
+            assert!(matches!(&*status, "merged" | "updated"), "{status}");
+            let (_, into) = sides(verb);
+            let landed = git(&f.repo, &["show", &format!("{into}:b.txt")]).await;
+            assert_eq!(landed, "resolved\n", "{verb:?}");
+            if rev(&f.repo, "mine").await != start {
+                moved.push(verb);
+            }
+        }
+        assert!(moved.is_empty(), "{moved:?}");
     }
 
     /// Such a mark is no file then.
@@ -4527,10 +5951,11 @@ mod tests {
             let answer = f.remove(&stopped.wt, &token).await.unwrap();
             assert_eq!(answer, RemovalStatus::InUse, "{unknown}");
             if unknown == "the entry's" {
-                // Whether its branch stands still can't be told, which only the removal minds.
+                // Whether its branch stands still can't be told.
                 let change = json!({"status": "done"});
                 Fixture::rewrite(&f.repo, &stopped.op, Some(change));
-                assert!(f.kept(&stopped.wt).await.is_some(), "shown");
+                let why = f.kept(&stopped.wt).await.expect("shown").unread.unwrap();
+                assert!(why.starts_with(&format!("{USE_UNKNOWN}\n")), "{why}");
                 let answer = f.remove(&stopped.wt, &token).await.unwrap();
                 assert_eq!(answer, RemovalStatus::InUse, "not removed");
             }
@@ -4558,10 +5983,15 @@ mod tests {
             "a commit",
             "an ignored file",
             "the end of git's message",
+            "the end of a squash's message",
             "nothing",
         ] {
             let f = Fixture::new().await;
-            let wt = f.start(Merge).await.wt;
+            let (verb, message) = match change {
+                "the end of a squash's message" => (Squash, "SQUASH_MSG"),
+                _ => (Merge, "MERGE_MSG"),
+            };
+            let wt = f.start(verb).await.wt;
             let at = |file: &str| Path::new(&wt).join(file);
             write(&wt, "new/one.txt", "mine\n");
             if change == "a commit" {
@@ -4578,8 +6008,8 @@ mod tests {
                 "a file staged" => drop(git(&wt, &["add", "a.txt"]).await),
                 "a commit" => drop(git(&wt, &["commit", "-m", "by hand"]).await),
                 "an ignored file" => write(&wt, "x.log", "log\n"),
-                "the end of git's message" => {
-                    let at = f.own_data(&wt).join("MERGE_MSG");
+                _ if change.starts_with("the end of") => {
+                    let at = f.own_data(&wt).join(message);
                     let text = std::fs::read_to_string(&at).unwrap();
                     std::fs::write(&at, format!("{text}mine\n")).unwrap();
                 }
@@ -4601,6 +6031,115 @@ mod tests {
             assert!(at("a.txt").exists() && at("new/one.txt").exists());
             assert!(f.lists(&wt).await, "{change}");
         }
+    }
+
+    /// Size and time can outlast an edit: a copy put in its place brings its own, and a coarse clock
+    /// has one tick for two edits.
+    #[tokio::test]
+    async fn an_edit_that_keeps_size_and_time_is_a_change_and_a_new_time_is_none() {
+        let mut wrong = Vec::new();
+        for file in ["a.txt", "c.txt", "new/one.txt"] {
+            for is_edit in [true, false] {
+                let f = Fixture::new().await;
+                let wt = f.start(Merge).await.wt;
+                write(&wt, "c.txt", "mine\n");
+                write(&wt, "new/one.txt", "mine\n");
+                let token = f.token(&wt).await;
+                let at = Path::new(&wt).join(file);
+                let before = at.metadata().unwrap();
+                let mut text = std::fs::read(&at).unwrap();
+                if is_edit {
+                    text[0] ^= 1;
+                }
+                std::fs::write(&at, &text).unwrap();
+                let time = before.modified().unwrap();
+                let time = match is_edit {
+                    true => time,
+                    false => time + Duration::from_secs(7),
+                };
+                let open = std::fs::File::options().write(true).open(&at).unwrap();
+                open.set_modified(time).unwrap();
+                drop(open);
+                let after = at.metadata().unwrap();
+                assert_eq!(after.len(), before.len());
+                assert_eq!(after.modified().unwrap(), time, "the premise");
+                let answer = f.remove(&wt, &token).await.unwrap();
+                let expected = match is_edit {
+                    true => RemovalStatus::Changed,
+                    false => RemovalStatus::Removed,
+                };
+                if answer != expected {
+                    wrong.push(format!("{file}, {is_edit}: {answer:?}"));
+                }
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Without its content nobody can say whether a file is still the one that the user saw.
+    #[tokio::test]
+    async fn a_file_that_cant_be_read_holds_the_removal() {
+        let f = Fixture::new().await;
+        let wt = f.start(Merge).await.wt;
+        let Some(closed) = Closed::new(Path::new(&wt).join("a.txt")) else {
+            return;
+        };
+        let kept = f.kept(&wt).await.unwrap();
+        let refused = f.remove(&wt, &kept.token).await;
+        drop(closed);
+        let lead = format!("{NOT_ALL_READ} {}\n", by_hand(&kept, true));
+        let why = kept.unread.expect("told");
+        assert!(why.starts_with(&lead) && why.len() > lead.len(), "{why}");
+        assert!(refused.unwrap_err().to_string().contains(&why));
+        assert_eq!(f.kept(&wt).await.unwrap().unread, None, "control");
+    }
+
+    /// What git ignores isn't read, so it keeps no checkout when it can't be. A new file is, and that it
+    /// can't be read is told.
+    #[tokio::test]
+    async fn only_what_keeps_a_checkout_is_read_for_the_token() {
+        let f = Fixture::new().await;
+        let wt = f.leftover("main").await;
+        let at = |file: &str| Path::new(&wt).join(file);
+        write(&wt, "x.log", "made\n");
+        let Some(log) = Closed::new(at("x.log")) else {
+            return;
+        };
+        assert!(f.kept(&wt).await.is_none(), "nothing else there");
+        write(&wt, "mine.txt", "mine\n");
+        let kept = f.kept(&wt).await.unwrap();
+        assert_eq!((kept.edited, kept.unread), (vec!["mine.txt".into()], None));
+        let closed = Closed::new(at("mine.txt")).unwrap();
+        let kept = f.kept(&wt).await.unwrap();
+        drop((closed, log));
+        assert_eq!(kept.edited, ["mine.txt"]);
+        let lead = format!("{NOT_ALL_READ} {}\n", by_hand(&kept, true));
+        assert!(kept.unread.unwrap().starts_with(&lead));
+    }
+
+    /// A pipe that is opened waits for a writer, and a link can lead to another computer.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_is_read_for_the_token() {
+        let top = tempfile::tempdir().unwrap();
+        let entry = |path: &str| Entry {
+            kind: Kind::New,
+            path: path.as_bytes().to_vec(),
+            record: Vec::new(),
+        };
+        let stamp = |path: &str| stamps_of(top.path(), &[entry(path)]).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(top.path().join("pipe"))
+            .status();
+        assert!(made.unwrap().success());
+        assert!(!stamp("pipe").starts_with(b"file "));
+        let link = |to: &str| {
+            let _ = std::fs::remove_file(top.path().join("link"));
+            std::os::unix::fs::symlink(to, top.path().join("link")).unwrap();
+            stamp("link")
+        };
+        assert_eq!(link("one"), b"link of 3 one");
+        assert_eq!(link("two"), b"link of 3 two");
     }
 
     /// Work can start in the checkout while the removal waits for its turn.
@@ -4802,6 +6341,78 @@ mod tests {
             assert!(f.kept(&done).await.is_none(), "{at}: moved out");
             assert!(f.kept(&lost).await.is_none(), "{at}: moved out");
         }
+    }
+
+    /// A bare repository has no `.git`, and git shows its files one by one as new. One that the
+    /// repository has as a fixture is no other repository.
+    #[tokio::test]
+    async fn a_bare_repository_in_the_checkout_holds_its_removal() {
+        let f = Fixture::new().await;
+        git(&f.repo, &["switch", "main"]).await;
+        write(&f.repo, "my docs/one.txt", "v0\n");
+        git(&f.repo, &["init", "--bare", "fixture"]).await;
+        write(&f.repo, "fixture/refs/heads/.keep", "");
+        write(&f.repo, "fixture/objects/.keep", "");
+        commit(&f.repo, "docs").await;
+        git(&f.repo, &["switch", "work"]).await;
+        let ignored = ["HEAD", "config"].map(|name| format!("/new/part.git/{name}\n"));
+        let exclude = Path::new(&f.repo).join(".git/info/exclude");
+        std::fs::write(exclude, ignored.concat()).unwrap();
+        let mut wrong = Vec::new();
+        for (at, told) in [
+            ("new/inside.git", Some("new/inside.git/")),
+            ("new/part.git", Some("new/part.git/")),
+            ("my docs", Some("my docs/")),
+            (".", Some("./")),
+            ("fixture", None),
+        ] {
+            let wt = f.start(Merge).await.wt;
+            match told {
+                Some(_) => drop(git(&wt, &["init", "--bare", at]).await),
+                None => {
+                    assert!(is_bare_repository(&Path::new(&wt).join(at)).unwrap());
+                    write(&wt, "fixture/objects/new", "mine\n");
+                }
+            }
+            let kept = f.kept(&wt).await.unwrap();
+            assert!(!kept.edited.is_empty(), "{at}: the premise");
+            if kept.unread != told.map(other_repository) {
+                wrong.push(format!("{at}: {:?}", kept.unread));
+                continue;
+            }
+            let removal = f.remove(&wt, &kept.token).await;
+            assert_eq!(removal.is_err(), told.is_some(), "{at}");
+            assert_eq!(Path::new(&wt).exists(), told.is_some(), "{at}");
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// Git names each of its files as ignored then, and not the folder.
+    #[tokio::test]
+    async fn a_bare_repository_whose_files_are_all_ignored_keeps_the_checkout() {
+        let f = Fixture::new().await;
+        let exclude = Path::new(&f.repo).join(".git/info/exclude");
+        std::fs::write(exclude, "/all.git/**\n").unwrap();
+        let (whole, lost) = (f.leftover("main").await, f.leftover("main").await);
+        for wt in [&whole, &lost] {
+            git(wt, &["init", "--bare", "all.git"]).await;
+        }
+        std::fs::remove_file(Path::new(&lost).join(".git")).unwrap();
+        let told = other_repository("all.git/");
+        let mut wrong = Vec::new();
+        for (wt, why) in [(&whole, &*told), (&lost, LOST_GIT)] {
+            let unread = f.kept(wt).await.and_then(|kept| kept.unread);
+            if unread.as_deref() != Some(why) {
+                wrong.push(format!("{why}: {unread:?}"));
+            }
+        }
+        sweep(&f).await;
+        for wt in [&whole, &lost] {
+            if !Path::new(wt).join("all.git/HEAD").exists() {
+                wrong.push(format!("the clean-up of {wt}"));
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
     }
 
     /// A submodule's path is one record of git's, whatever is in the folder.

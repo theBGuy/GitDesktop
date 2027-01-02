@@ -266,14 +266,14 @@ describe("the list of kept checkouts", () => {
     useResolvePass.setState({ endedFor: null });
     const { result } = mountList();
     await pause();
-    act(() => useResolvePass.getState().end(OTHER_REPO));
+    act(() => useResolvePass.setState({ endedFor: OTHER_REPO }));
     await pause();
     expect(gitKeptResolves).not.toHaveBeenCalled();
     expect(shown(result)).toBeNull();
-    act(() => useResolvePass.getState().end(REPO));
+    act(() => useResolvePass.setState({ endedFor: REPO }));
     await waitFor(() => expect(shown(result)).toEqual(["000000000001"]));
     // An answer in the cache is no reason to show it either.
-    act(() => useResolvePass.getState().clear());
+    act(() => useResolvePass.setState({ endedFor: null }));
     expect(result.current.list.data).toHaveLength(1);
     expect(shown(result)).toBeNull();
   });
@@ -593,7 +593,7 @@ describe("removing a kept checkout", () => {
       void qc.invalidateQueries({ queryKey: keptResolvesKey(REPO) });
     });
     await waitFor(() => expect(gitKeptResolves).toHaveBeenCalled());
-    act(() => useResolvePass.getState().clear());
+    act(() => useResolvePass.setState({ endedFor: null }));
     const readAt = () => qc.getQueryState(keptResolvesKey(REPO))?.dataUpdatedAt;
     const was = readAt();
     expect(await removeRow(result)).toBe("removed");

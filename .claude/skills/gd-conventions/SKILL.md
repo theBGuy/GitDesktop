@@ -2957,39 +2957,45 @@ one grep away on the named symbol. Grows via Conventions-sync.
   one that worked re-reads only the lists under the new key (`readsUnder` in
   `src/lib/git/repo-identity.ts`). The app can still be on the old location then,
   and whatever acts on its list would take the moved records as deleted.
-  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the paused
-  merge of any record and the unfinished update of one that isn't closed or
-  merged, under whatever key (`listEveryLocalPr`), since a refused move leaves the
-  open repository's records under its old key. A missing name is no permission,
-  since the file can be damaged, lost or an older copy, and each half of the hook
-  asks something else. For the sweep, the command takes an unnamed checkout only once
-  `why_kept` (git/ops.rs) answers `Ok(None)`. What counts as unfinished is read
-  there, since the list grows: something in progress, a changed or new file, a
-  commit that no branch, tag or remote has, and cases that git's own status
-  doesn't show, such as files in a submodule's folder, or a submodule's
-  repository in git's own folder for the checkout. Anything found keeps it: a
-  `KeptFor`, which says why, or an `Err`, a read that failed. It is the one
-  judge, which the sweep and the list of what it keeps (`git_kept_resolves`)
-  both read, so a new way for such a checkout to hold unfinished work joins that
-  function. On the page, the sweep, the list and the user's removal build their
-  keep-lists with `keepListsOf` (`src/lib/pulls/named-resolves.ts`), never with
-  a loop of their own. `paused_checkouts` (src-tauri/src/local_prs.rs), which the
-  removal asks again, mirrors `keepListsOf` by hand: a change to what either
-  counts changes both. Which journal entry is a checkout's own, only its
-  `START_MARK` says (git/kept_resolves.rs), which each start writes right after
-  its `worktree add`; branch names and start commits can fit two checkouts, so
-  a new kind of start writes the mark too. On every list,
-  the hook discards the open update of a record that left it only when this
-  window deleted the record that named the update (`takeUpdateDeletedHere` in
-  `src/lib/pulls/local.ts`, marked in the queue once the delete was saved; one
-  delete allows one discard, and none once a list read after it shows the update
-  again) and no record under any key names it now. It goes by a status only when
-  that says `closed` or `merged`, so a record with a missing or unknown one is
-  left alone, and the update that an ended one still carries stays while a record
-  that isn't ended names it, under any key. The automatic fast-forward and the
-  rename dialog ask first whether a move to the repository is still open
-  (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that goes by a missing
-  local pull request does the same.
+  The sweep of resolve worktrees (`useCleanupResolveWorktrees`) keeps the
+  paused merge of any record and the unfinished update of one that isn't closed
+  or merged, under whatever key (`listEveryLocalPr`), since a refused move
+  leaves the open repository's records under its old key. A missing name is no
+  permission, since the file can be damaged, lost or an older copy, and each
+  half of the hook asks something else. For the sweep, the command takes an
+  unnamed checkout only once `may_sweep` (git/kept_resolves.rs) says so: nobody
+  is starting or finishing it, and `look_at` finds nothing in it. That is the
+  one look, which the sweep, the list of what it keeps (`git_kept_resolves`)
+  and the user's removal share, and its predicate `KeptResolve::is_empty` names
+  what keeps a checkout: something in progress, files, commits, and every
+  reason in `unread`, a failed read included. So a new way for such a checkout
+  to hold unfinished work is read in that look, never in a check of the sweep's
+  own, and a new field doesn't compile until `is_empty` says whether it keeps
+  one. What doesn't keep a checkout but should hold the removal of a kept one
+  goes through `note_late`. Ignored files alone never keep one. A checkout that
+  is over goes through `remove_resolve_worktree` (git/ops.rs), which first
+  erases each ref of the checkout's own at the commit that its start was to
+  merge; an abort can still be taken back while the folder is there, so it
+  keeps them. On the page, the sweep, the list and the user's removal build
+  their keep-lists with `keepListsOf` (`src/lib/pulls/named-resolves.ts`),
+  never with a loop of their own. `paused_checkouts`
+  (src-tauri/src/local_prs.rs), which the removal asks again, mirrors
+  `keepListsOf` by hand: a change to what either counts changes both. Which
+  journal entry is a checkout's own, only its `START_MARK` says
+  (git/kept_resolves.rs), which each start writes right after its
+  `worktree add`; branch names and start commits can fit two checkouts, so a
+  new kind of start writes the mark too. On every list, the hook discards the
+  open update of a record that left it only when this window deleted the record
+  that named the update (`takeUpdateDeletedHere` in `src/lib/pulls/local.ts`,
+  marked in the queue once the delete was saved; one delete allows one discard,
+  and none once a list read after it shows the update again) and no record
+  under any key names it now. It goes by a status only when that says `closed`
+  or `merged`, so a record with a missing or unknown one is left alone, and the
+  update that an ended one still carries stays while a record that isn't ended
+  names it, or any record's paused merge does, under any key. The automatic
+  fast-forward and the rename dialog ask first whether a move to the repository
+  is still open (`isMoveOpenTo` in `src/lib/open-moves.ts`); a new act that
+  goes by a missing local pull request does the same.
   `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so
   a list never shows a change whose save can still be refused, and nothing that
   runs in that queue may wait for a list.
