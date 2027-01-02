@@ -35,6 +35,7 @@ const WHITESPACE = /\s/;
 const WHITESPACE_RUNS = /\s+/g;
 const NON_WHITESPACE = /\S/;
 const WORD_CHAR = /^[\p{L}\p{M}\p{N}_]$/u;
+const NO_WORD_CHAR = /[^\p{L}\p{M}\p{N}_]/gu;
 
 /** A letter, combining mark or number of any script, or `_`. */
 export function isWordChar(codePoint: string): boolean {
@@ -172,6 +173,59 @@ function codePointBefore(s: string, at: number): string {
   return s.slice(at - 1, at);
 }
 
+/** A query ready to scan for: folded unless Match case, with whether each end
+ *  must be a word boundary. */
+interface Needle {
+  text: string;
+  testStart: boolean;
+  testEnd: boolean;
+}
+
+function toNeedle(q: string, options: FindOptions): Needle {
+  const text = options.matchCase ? q : fold(q);
+  return {
+    text,
+    testStart: options.wholeWord && isWordChar(firstCodePoint(text)),
+    testEnd: options.wholeWord && isWordChar(lastCodePoint(text)),
+  };
+}
+
+/** Where the word that goes on at `from` ends. */
+function wordEnd(hay: string, from: number): number {
+  NO_WORD_CHAR.lastIndex = from;
+  return NO_WORD_CHAR.exec(hay)?.index ?? hay.length;
+}
+
+/** Hands `hit` each match in one block's prepared text, in order and
+ *  non-overlapping. Every search runs this one scan, so panes can't differ. */
+function scan(
+  hay: string,
+  { text: needle, testStart, testEnd }: Needle,
+  hit: (at: number, end: number) => void,
+) {
+  let from = 0;
+  while (from + needle.length <= hay.length) {
+    const at = hay.indexOf(needle, from);
+    if (at < 0) break;
+    const end = at + needle.length;
+    const startOk =
+      !testStart || at === 0 || !isWordChar(codePointBefore(hay, at));
+    const endOk =
+      !testEnd ||
+      end === hay.length ||
+      !isWordChar(String.fromCodePoint(hay.codePointAt(end) ?? 0));
+    // From letter to letter instead, a long query in one long word is compared anew at each. No
+    // match starts inside a word. Where one runs on into a word, none ends before that word does,
+    // but the next can still start ahead of it.
+    if (!startOk) from = wordEnd(hay, at);
+    else if (!endOk) from = wordEnd(hay, end) - needle.length;
+    else {
+      hit(at, end);
+      from = end;
+    }
+  }
+}
+
 /** Every match of `query` over `pieces`, in document order, non-overlapping
  *  and never across a block. The query is taken as typed: outside `<pre>` its
  *  whitespace runs fold to one space like the text's, inside `<pre>` neither
@@ -184,29 +238,14 @@ export function findMatches(
 ): MatchSpan[] {
   if (!NON_WHITESPACE.test(query)) return [];
   const flatQuery = query.replace(WHITESPACE_RUNS, " ");
-  const prepare = (q: string) => (options.matchCase ? q : fold(q));
-  const needles = { flat: prepare(flatQuery), pre: prepare(query) };
+  const needles = {
+    flat: toNeedle(flatQuery, options),
+    pre: toNeedle(query, options),
+  };
   const spans: MatchSpan[] = [];
   for (const block of buildBlocks(pieces)) {
-    const needle = block.pre ? needles.pre : needles.flat;
     const hay = options.matchCase ? block.text : fold(block.text);
-    const testStart = options.wholeWord && isWordChar(firstCodePoint(needle));
-    const testEnd = options.wholeWord && isWordChar(lastCodePoint(needle));
-    let from = 0;
-    while (from + needle.length <= hay.length) {
-      const at = hay.indexOf(needle, from);
-      if (at < 0) break;
-      const end = at + needle.length;
-      const startOk =
-        !testStart || at === 0 || !isWordChar(codePointBefore(hay, at));
-      const endOk =
-        !testEnd ||
-        end === hay.length ||
-        !isWordChar(String.fromCodePoint(hay.codePointAt(end) ?? 0));
-      if (!startOk || !endOk) {
-        from = at + firstCodePoint(hay.slice(at, at + 2)).length;
-        continue;
-      }
+    scan(hay, block.pre ? needles.pre : needles.flat, (at, end) => {
       spans.push({
         start: { piece: block.startPiece[at], offset: block.startOffset[at] },
         end: {
@@ -214,10 +253,124 @@ export function findMatches(
           offset: block.endOffset[end - 1],
         },
       });
-      from = end;
-    }
+    });
   }
   return spans;
+}
+
+/** Every match in `lines`, in order. Each is `length` UTF-16 units long:
+ *  whitespace is exact and folding keeps length. */
+export interface LineMatches {
+  readonly count: number;
+  /** The query's length. */
+  readonly length: number;
+  /** Per match, ascending: its line's index. `lines.length === count`. */
+  readonly lines: Int32Array;
+  /** Per match: where it starts in its whole line, in UTF-16 units. */
+  readonly starts: Int32Array;
+}
+
+/** Each searched array's folded lines, filled as they are first scanned. */
+const foldedLines = new WeakMap<readonly string[], string[]>();
+
+const NON_ASCII = /\P{ASCII}/u;
+/** Bounded outside ASCII: Chromium runs out of stack in one match of 8.4 million there. */
+const ASCII_RUNS = /\p{ASCII}+|\P{ASCII}{1,100}/gu;
+
+/** `fold`, by the native lower-casing wherever the characters are ASCII: no
+ *  SIMPLE_FOLDS row is ASCII and no length changes there. `fold` looks at no
+ *  context, and no run splits a surrogate pair. */
+function foldLine(line: string): string {
+  if (!NON_ASCII.test(line)) return line.toLowerCase();
+  return line.replace(ASCII_RUNS, (run) =>
+    NON_ASCII.test(run) ? fold(run) : run.toLowerCase(),
+  );
+}
+
+const FIRST_CAPACITY = 1024;
+
+function doubled(from: Int32Array) {
+  const to = new Int32Array(from.length * 2);
+  to.set(from);
+  return to;
+}
+
+/**
+ * `findMatches` over one `<pre>` block per line, without building pieces. Hand
+ * it one array per text and never change that array: its folded lines are
+ * cached on it.
+ *
+ * Measured over 20 MB in 506,804 lines (Node 24, Windows): `findMatches` took
+ * 2.1 to 5.5 s a search and 1.2 to 2.3 GB of heap. Folding every line on every
+ * search took 148 to 392 ms; with the cache and typed arrays it is 24 to 68 ms
+ * (102 to 334 ms at 1.5 million matches) in 119 MB. Filling the cache takes 0.1
+ * to 0.3 s where nearly every character is ASCII, 1.1 to 1.3 s where none is or
+ * the two kinds alternate, and up to 3.1 s for one line without any.
+ */
+export function findInLines(
+  lines: readonly string[],
+  query: string,
+  options: FindOptions,
+): LineMatches {
+  let count = 0;
+  let lineOf = new Int32Array(FIRST_CAPACITY);
+  let starts = new Int32Array(FIRST_CAPACITY);
+  if (NON_WHITESPACE.test(query)) {
+    const needle = toNeedle(query, options);
+    let folded: string[] | null = null;
+    if (!options.matchCase) {
+      folded = foldedLines.get(lines) ?? [];
+      foldedLines.set(lines, folded);
+    }
+    let line = 0;
+    const hit = (start: number) => {
+      if (count === lineOf.length) {
+        lineOf = doubled(lineOf);
+        starts = doubled(starts);
+      }
+      lineOf[count] = line;
+      starts[count] = start;
+      count++;
+    };
+    for (; line < lines.length; line++) {
+      let hay = lines[line];
+      if (folded) {
+        folded[line] ??= foldLine(hay);
+        hay = folded[line];
+      }
+      scan(hay, needle, hit);
+    }
+  }
+  return {
+    count,
+    length: query.length,
+    lines: lineOf.subarray(0, count),
+    starts: starts.subarray(0, count),
+  };
+}
+
+/** The first index in `sorted` holding `value` or more; its length when none. */
+function lowerBound(sorted: Int32Array, value: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (sorted[mid] < value) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/** The matches on one line as indexes `[first, end)` into `matches`;
+ *  `first === end` when it has none. */
+export function lineMatchRange(
+  matches: LineMatches,
+  line: number,
+): { first: number; end: number } {
+  return {
+    first: lowerBound(matches.lines, line),
+    end: lowerBound(matches.lines, line + 1),
+  };
 }
 
 /** The next or previous index, wrapping at both ends; from no current match

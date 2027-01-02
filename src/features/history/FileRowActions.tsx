@@ -11,6 +11,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import type { ViewOffer } from "@/features/files/view-offer";
 import {
   notInWorkingTree,
   openWorkingFileAction,
@@ -24,26 +25,41 @@ import { workingPathKindOptions } from "@/lib/git/queries";
 import { isWindows } from "@/lib/hotkeys/binding";
 import { useSettings } from "@/lib/settings/queries";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
-import { BlameDialog } from "./BlameDialog";
-import { FileHistoryDialog } from "./FileHistoryDialog";
+import type { FileRowDialog } from "./use-file-row-dialogs";
+
+/** Why a held View file has no version yet: a disabled menu item can't carry a
+ *  tooltip, so the reason rides its label. */
+const VIEW_HELD_HINT: Record<
+  Extract<ViewOffer, { kind: "held" }>["why"],
+  string
+> = {
+  loading: " (still loading)",
+  offline: " (you're offline)",
+  unknown: " (version not known)",
+};
 
 /**
- * Wraps a file-row list with a right-click menu offering **View file history…**,
- * **Blame…**, the two copy items and, for a diff of the checked-out branch, the
- * items that act on today's file, plus the two dialogs the first two open. One
- * shared component so the commit drill-ins, PR Files pane, and Compare list don't
- * each duplicate the menu + dialog wiring.
+ * Wraps a file-row list with a right-click menu offering **View file**, **View
+ * file history…**, **Blame…**, the two copy items and, for a diff of the
+ * checked-out branch, the items that act on today's file. One shared component so
+ * the commit drill-ins, PR Files pane, and Compare list don't each duplicate the
+ * menu wiring. The first three open their dialog through `openDialog`, in the
+ * view, since the rail this list sits in can go while the dialog is open.
  *
  * The rows must carry `data-path={file.path}`; the capture-phase handler resolves
  * which one was hit before the menu opens. Right-clicking blank space (no
  * `data-path` under the cursor) opens no menu — same as ChangesPanel falling back
  * to its global target, but here there's simply nothing to show.
  *
- * `blameRev` pins Blame at that revision (a commit sha or a branch name): the
- * dialog blames the file *as of* that rev and titles it `@ <rev>`. The one at the
- * right-click counts; when there is none then, the Blame item is hidden — a
- * worktree blame on these historical surfaces would show the wrong (current)
- * content.
+ * `blameRev` pins Blame at that revision (a commit id or a branch's full ref): the
+ * dialog blames the file *as of* that rev and its title shows the rev's short name.
+ * The one at the right-click counts; when there is none then, the Blame item is
+ * hidden — a worktree blame on these historical surfaces would show the wrong
+ * (current) content.
+ *
+ * `view` is the version **View file** opens. A ready one counts as of the
+ * right-click; a held one shows the item disabled with its reason, and gives way
+ * to the list's current offer while the rows are still the clicked diff's.
  *
  * Composition: the list's existing scroll-inner container is re-created here via
  * the `render` prop of `ContextMenuTrigger`, so callers hand over the container's
@@ -52,6 +68,8 @@ import { FileHistoryDialog } from "./FileHistoryDialog";
  */
 export function FileRowActions({
   repoPath,
+  openDialog,
+  view,
   blameRev,
   workingTree = false,
   rowsOf,
@@ -60,7 +78,11 @@ export function FileRowActions({
   children,
 }: {
   repoPath: string;
-  /** Revision to pin Blame at (commit sha or branch). Omit to hide Blame. */
+  /** `open` of the view's `useFileRowDialogs`. */
+  openDialog: (dialog: FileRowDialog) => void;
+  /** The version View file opens, or why it is held. Omit to hide the item. */
+  view?: ViewOffer;
+  /** Revision to pin Blame at (a commit id or a branch's full ref). Omit to hide Blame. */
   blameRev?: string;
   /** The diff's branch is the one checked out here, so today's file at this
    *  path is that branch's file. True shows the working-tree group; false or
@@ -82,43 +104,39 @@ export function FileRowActions({
   // The row under the cursor when the menu opened, or null for blank space.
   const [menuTarget, setMenuTarget] = useState<{
     path: string;
+    row: Element;
     rowsOf: string | undefined;
     workingTree: boolean;
     /** The revision Blame opens at; without one the item is hidden. A later one
      *  waits for the next menu, as `workingTree` does. */
     blameRev: string | undefined;
+    /** What View file was offered; one that appears later waits for the next menu. */
+    view: ViewOffer | undefined;
   } | null>(null);
-  const [historyPath, setHistoryPath] = useState<string | null>(null);
-  const [blame, setBlame] = useState<{ path: string; rev: string } | null>(
-    null,
-  );
   const visitKey = useRepoVisitKey(repoPath);
-  useRepoVisitReset(repoPath, () => {
-    setMenuTarget(null);
-    setHistoryPath(null);
-    setBlame(null);
-  });
+  useRepoVisitReset(repoPath, () => setMenuTarget(null));
 
   // Capture phase, so it runs before the menu opens and records the hit row.
   function handleContextMenu(e: MouseEvent) {
-    const path = (e.target as HTMLElement)
-      .closest("[data-path]")
-      ?.getAttribute("data-path");
-    if (!path) {
+    const row = (e.target as HTMLElement).closest("[data-path]");
+    const path = row?.getAttribute("data-path");
+    if (!row || !path) {
       setMenuTarget(null);
       suppressContextMenu(e);
       return;
     }
-    setMenuTarget({ path, rowsOf, workingTree, blameRev });
+    setMenuTarget({ path, row, rowsOf, workingTree, blameRev, view });
   }
 
   const menuPath = menuTarget?.path;
+  const at = menuTarget && { path: menuTarget.path, row: menuTarget.row };
   const menuRev = menuTarget?.blameRev;
+  const sameRows = rowsOf !== undefined && menuTarget?.rowsOf === rowsOf;
   const showWorkingTree =
-    workingTree &&
-    menuTarget?.workingTree === true &&
-    rowsOf !== undefined &&
-    menuTarget.rowsOf === rowsOf;
+    workingTree && menuTarget?.workingTree === true && sameRows;
+  const clickedOffer = menuTarget?.view;
+  const offer =
+    clickedOffer?.kind === "held" && sameRows && view ? view : clickedOffer;
 
   return (
     <>
@@ -136,14 +154,31 @@ export function FileRowActions({
         >
           {children}
         </ContextMenuTrigger>
-        {menuPath && (
+        {at && menuPath && (
           <ContextMenuContent className="min-w-56">
-            <ContextMenuItem onClick={() => setHistoryPath(menuPath)}>
+            {offer && (
+              <ContextMenuItem
+                className={MENU_HELD_ROW_CLASS}
+                disabled={offer.kind === "held"}
+                onClick={() => {
+                  if (offer.kind === "ready")
+                    openDialog({ ...at, kind: "view", version: offer.version });
+                }}
+              >
+                View file
+                {offer.kind === "held" ? VIEW_HELD_HINT[offer.why] : ""}
+              </ContextMenuItem>
+            )}
+            <ContextMenuItem
+              onClick={() => openDialog({ ...at, kind: "history" })}
+            >
               View file history…
             </ContextMenuItem>
             {menuRev && (
               <ContextMenuItem
-                onClick={() => setBlame({ path: menuPath, rev: menuRev })}
+                onClick={() =>
+                  openDialog({ ...at, kind: "blame", rev: menuRev })
+                }
               >
                 Blame…
               </ContextMenuItem>
@@ -173,28 +208,6 @@ export function FileRowActions({
           </ContextMenuContent>
         )}
       </ContextMenu>
-
-      {historyPath && (
-        <FileHistoryDialog
-          repoPath={repoPath}
-          path={historyPath}
-          open
-          onOpenChange={(o) => {
-            if (!o) setHistoryPath(null);
-          }}
-        />
-      )}
-      {blame && (
-        <BlameDialog
-          repoPath={repoPath}
-          path={blame.path}
-          rev={blame.rev}
-          open
-          onOpenChange={(o) => {
-            if (!o) setBlame(null);
-          }}
-        />
-      )}
     </>
   );
 }

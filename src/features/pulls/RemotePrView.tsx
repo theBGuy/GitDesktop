@@ -6189,7 +6189,7 @@ export function RemotePrView({
                 mentions={mentions}
                 // Pin the file-row Blame at the forge-reported tip: GitHub's capped
                 // commits list can end short of it.
-                blameRev={prHeadSha(pr)}
+                blameRev={diffTarget?.head ?? undefined}
               />
             </ThreadReplyHoldContext>
           )}

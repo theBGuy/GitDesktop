@@ -386,6 +386,7 @@ const SHORTCUT_ROUTES = {
 // In-UI controls (a press is the surface acting), plus the rule itself.
 const RAW_DISPATCHES = {
   "src/features/compare/ComparePanel.tsx": 2,
+  "src/features/files/FileToolbar.tsx": 1,
   "src/features/history/CommitDetailView.tsx": 1,
   "src/features/repository/BranchSwitcher.tsx": 1,
   "src/features/repository/ConflictBanner.tsx": 1,

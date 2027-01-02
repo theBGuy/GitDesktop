@@ -2,12 +2,14 @@
 // Group 1: the pure engine in find-text.ts, its matching rules under Match
 // case and Match whole word, case folding (the SIMPLE_FOLDS table included),
 // the whitespace rule (folded per block, never inside `<pre>`), and the index
-// and scroll helpers; each option rule runs beside the other value of the
+// and scroll helpers, with the line search a text source runs held equal to
+// findMatches; each option rule runs beside the other value of the
 // option as its control, and the folds have in-memory mutation controls (the
 // module re-loaded with a fold changed or removed).
 // Group 3: the names shared across files: the two highlight names in
 // highlight-registry.ts and their `::highlight()` rules in App.css, the ones
-// for a textarea's mirror included, keyed on find-dom.ts's attribute.
+// for a textarea's mirror included, keyed on find-dom.ts's attribute, and
+// the mark classes a text source draws with.
 // Group 4: the Windows find-key guard in hotkeys.tsx.
 // Group 2: the adopters: outside src/features/find/ and src/test/, only the
 // PANE_HOSTS and FILTER_INPUTS roster files import or call the find hooks, and every
@@ -295,7 +297,7 @@ test("whole word: a block edge is a boundary, an inline edge is not", () => {
   assert.deepEqual(find(split, "foo", WORD), ["foo"]);
 });
 
-test("whole word: a rejected candidate advances one code point", () => {
+test("whole word: a rejected candidate ends at its word, not at its end", () => {
   assert.deepEqual(
     engine
       .findMatches(doc(block("xfoo foo")), "foo", WORD)
@@ -314,16 +316,100 @@ test("whole word: a rejected candidate advances one code point", () => {
 
 test("control: skipping a whole rejected candidate misses the overlap", async () => {
   const skipping = await mutatedEngine((source) =>
-    replaceOnce(
-      source,
-      "from = at + firstCodePoint(hay.slice(at, at + 2)).length;",
-      "from = end;",
-    ),
+    replaceOnce(source, "from = wordEnd(hay, at);", "from = end;"),
   );
   assert.equal(
     skipping.findMatches(doc(block("xa-a-a")), "a-a", WORD).length,
     0,
   );
+});
+
+test("whole word: a candidate cut off by a word leaves the next one that starts in it", () => {
+  const starts = (text, query) =>
+    engine
+      .findMatches(doc(block(text)), query, WORD)
+      .map((s) => s.start.offset);
+  assert.deepEqual(starts("ab ab a", "ab a"), [3]);
+  assert.deepEqual(starts("a-a-ab a-a", "a-a"), [0, 7]);
+  assert.deepEqual(starts("#a#ab #a", "#a"), [0, 6]);
+});
+
+/** The engine as it is, but that a rejected candidate advances by one code
+ *  point: slow over a long word, and right by its simplicity. */
+const letterByLetter = (source) => {
+  const step = "from = at + firstCodePoint(hay.slice(at, at + 2)).length;";
+  const plain = replaceOnce(source, "from = wordEnd(hay, at);", step);
+  return replaceOnce(plain, "from = wordEnd(hay, end) - needle.length;", step);
+};
+
+/** Texts and queries by a fixed seed: letters, digits, `_`, a mark, pairs and
+ *  their halves. Half the queries are cut from their text. */
+function* randomSearches(count) {
+  let state = 20261231;
+  const below = (n) => {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 8) % n;
+  };
+  const half = String.fromCharCode(0xd801);
+  const alphabets = [
+    ["a", "b", " "],
+    ["a", "-"],
+    ["a", "A", "_", "1", " ", "."],
+    ["a", cps(0x301), "e", " "],
+    [cps(0x10400), cps(0x10428), cps(0x1f600), "a", " "],
+    [half, String.fromCharCode(0xdc28), "a", " "],
+  ];
+  for (let i = 0; i < count; i++) {
+    const letters = alphabets[below(alphabets.length)];
+    const text = (n) =>
+      Array.from({ length: n }, () => letters[below(letters.length)]).join("");
+    const line = text(below(40));
+    const at = below(line.length + 1);
+    const query = below(2)
+      ? line.slice(at, at + 1 + below(9))
+      : text(1 + below(5));
+    yield { line, query, options: below(2) ? WORD : BOTH };
+  }
+}
+
+/** The first of the searches that the two engines answer apart. */
+function firstDifference(one, other) {
+  let hits = 0;
+  for (const search of randomSearches(20_000)) {
+    const { line, query, options } = search;
+    const a = one.findInLines([line], query, options).starts;
+    const b = other.findInLines([line], query, options).starts;
+    hits += a.length;
+    if (a.join() !== b.join()) return search;
+  }
+  assert.ok(hits > 10_000, `${hits} matches`);
+  return null;
+}
+
+test("whole word: skipping a word finds what going letter by letter finds", async () => {
+  const slow = await mutatedEngine(letterByLetter);
+  assert.equal(firstDifference(engine, slow), null);
+  // Behind the word a candidate runs on into, one that starts ahead of it is missed.
+  const rash = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "from = wordEnd(hay, end) - needle.length;",
+      "from = wordEnd(hay, end);",
+    ),
+  );
+  assert.notEqual(firstDifference(rash, slow), null);
+});
+
+test("whole word: a long query in one long word is compared once", () => {
+  const line = "a".repeat(2_000_000);
+  // The best of three, so that one pause of the machine isn't taken for the search.
+  const took = [1, 2, 3].map(() => {
+    const start = performance.now();
+    const found = engine.findInLines([line], line.slice(0, 4_000), BOTH);
+    assert.equal(found.count, 0);
+    return performance.now() - start;
+  });
+  assert.ok(Math.min(...took) < 400, `${took} ms`);
 });
 
 // Greek sigma: per-code-point lower-casing keeps final sigma apart.
@@ -535,6 +621,199 @@ test("isWordChar: letters, marks and numbers of any script, and _", () => {
   assert.equal(engine.isWordChar(String.fromCodePoint(0x1d400)), true);
 });
 
+/** `lines` as findMatches reads a file: one `<pre>` block per line. */
+const linePieces = (lines) =>
+  lines.map((text) => ({ text, pre: true, breakBefore: true }));
+
+/** What findInLines found, spelled as findMatches spells it. */
+function lineSpans(found) {
+  return Array.from(found.lines, (piece, i) => ({
+    start: { piece, offset: found.starts[i] },
+    end: { piece, offset: found.starts[i] + found.length },
+  }));
+}
+
+const DOTTED_I = cps(0x130);
+const ASTRAL_LETTER = cps(0x1d400);
+
+// [name, lines, query, matches with both options off]
+const LINE_CASES = [
+  ["no lines", [], "foo", 0],
+  ["empty lines", ["", "foo", "", ""], "foo", 1],
+  ["a query equal to a whole line", ["foo bar", "foo"], "foo bar", 1],
+  ["a query longer than its line", ["fo", "o", "foo"], "foo", 1],
+  ["overlapping candidates", ["aaa", "aaaa"], "aa", 3],
+  [
+    "final and capital sigma",
+    [`${CAP_LOGO}${CAP_SIGMA}`, `x ${LOGO}${FINAL}`],
+    `${LOGO}${SMALL_SIGMA}`,
+    2,
+  ],
+  ["the micro sign", [cps(0x31, 0xb5, 0x6d), "1m"], cps(0x3bc, 0x6d), 1],
+  ["U+0130 before a match", [`${DOTTED_I}${DOTTED_I} Foo`], "foo", 1],
+  ["a query holding U+0130", [`a${DOTTED_I}b`, "aib"], `A${DOTTED_I}`, 1],
+  [
+    "an astral letter beside a match",
+    [`${ASTRAL_LETTER}foo`, `foo${ASTRAL_LETTER} foo`],
+    "foo",
+    3,
+  ],
+  ["whole words at both ends", ["foo x foo", "xfoo foox", "foo"], "foo", 5],
+  ["a leading space in the query", ["foo", " foo", "x  foo"], " foo", 2],
+  ["a trailing space in the query", ["foo ", "foo", "foo  x"], "foo ", 2],
+  ["a whitespace run and a tab", ["a  b", "a b", "a\tb"], "a  b", 1],
+  ["capitals in the query and the text", ["Foo foo", "FOO"], "FOO", 3],
+  ["a rejected candidate's own text", ["xa-a-a"], "a-a", 1],
+  ["a blank query", ["a b", "  "], "  ", 0],
+  ["an empty query", ["a b"], "", 0],
+  ["1,025 matches", ["x".repeat(1000), "", "x".repeat(25)], "x", 1025],
+  ["2,049 matches", ["x".repeat(1024), "x".repeat(1025)], "x", 2049],
+];
+
+for (const [name, lines, query, count] of LINE_CASES) {
+  test(`findInLines equals findMatches over <pre> lines: ${name}`, () => {
+    for (const options of [OFF, CASE, WORD, BOTH]) {
+      const found = engine.findInLines(lines, query, options);
+      const spans = engine.findMatches(linePieces(lines), query, options);
+      assert.deepEqual(lineSpans(found), spans, JSON.stringify(options));
+      assert.ok(found.lines instanceof Int32Array);
+      assert.ok(found.starts instanceof Int32Array);
+      assert.equal(found.count, spans.length);
+      assert.equal(found.lines.length, found.count);
+      assert.equal(found.starts.length, found.count);
+      assert.equal(found.length, query.length);
+      assert.ok(found.lines.every((l, i, all) => i === 0 || all[i - 1] <= l));
+    }
+    assert.equal(engine.findInLines(lines, query, OFF).count, count);
+  });
+}
+
+test("findInLines: one array searched with Match case off, on, then off", () => {
+  const lines = ["Foo foo", "FOO", `${CAP_SIGMA}foo`];
+  const count = (query, options) =>
+    engine.findInLines(lines, query, options).count;
+  for (let i = 0; i < 2; i++) {
+    assert.equal(count("foo", OFF), 4);
+    assert.equal(count("foo", CASE), 2);
+    assert.equal(count("Foo", CASE), 1);
+    assert.equal(count(SMALL_SIGMA, CASE), 0);
+    assert.equal(count(SMALL_SIGMA, OFF), 1);
+  }
+  // Another array of the same length reads none of the first one's lines.
+  assert.equal(engine.findInLines(["bar", "bar", "bar"], "foo", OFF).count, 0);
+});
+
+/** ASCII runs, empty ones too, between characters whose fold isn't the plain lower case of a run. */
+function mixedLines(count) {
+  let seed = 1;
+  const next = (below) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % below;
+  };
+  const ODD = [
+    DOTTED_I,
+    CAP_SIGMA,
+    FINAL,
+    SMALL_SIGMA,
+    cps(0xb5), // micro sign
+    cps(0x1e9b), // long s with dot above
+    cps(0x307), // combining dot above
+    cps(0x10400), // an astral capital
+    cps(0x212a), // Kelvin sign
+    cps(0xdf), // sharp s
+  ];
+  return Array.from({ length: count }, () => {
+    let line = "";
+    for (let part = next(8); part >= 0; part--) {
+      line += "aAkKsS I".slice(next(8), next(9));
+      for (let odd = next(3); odd > 0; odd--) line += ODD[next(ODD.length)];
+    }
+    return line;
+  });
+}
+
+/** Where findInLines and findMatches differ over `lines`, each searched for pieces of itself. */
+function differences(impl, lines) {
+  const wrong = [];
+  for (const line of lines) {
+    const points = [...line];
+    for (let at = 0; at < points.length; at += 2) {
+      const query = points.slice(at, at + 2).join("");
+      const inLines = lineSpans(impl.findInLines([line], query, OFF));
+      const spans = impl.findMatches(linePieces([line]), query, OFF);
+      if (JSON.stringify(inLines) !== JSON.stringify(spans))
+        wrong.push([line, query]);
+    }
+  }
+  return wrong;
+}
+
+test("findInLines folds a line of ASCII and other runs as findMatches does", () => {
+  assert.deepEqual(differences(engine, mixedLines(3_000)), []);
+});
+
+test("control: an engine lower-casing every run natively differs", async () => {
+  const native = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "NON_ASCII.test(run) ? fold(run) : run.toLowerCase()",
+      "run.toLowerCase()",
+    ),
+  );
+  assert.notEqual(differences(native, mixedLines(300)).length, 0);
+});
+
+test("one accent in a very long line costs its first search little", () => {
+  const line = `${"Ab".repeat(2_000_000)}${cps(0xe9)}`;
+  // The best of three, so that one pause of the machine isn't taken for the search. A new array
+  // each time: a searched one keeps its folded line.
+  const took = [1, 2, 3].map(() => {
+    const start = performance.now();
+    const found = engine.findInLines([line], `B${cps(0xc9)}`, OFF);
+    assert.equal(found.count, 1);
+    return performance.now() - start;
+  });
+  assert.ok(Math.min(...took) < 150, `${took} ms`);
+});
+
+test("a very long line without an ASCII character is searched too", () => {
+  const line = cps(0x416).repeat(9_000_000);
+  const found = engine.findInLines([line], `${cps(0x436)}x`, OFF);
+  assert.equal(found.count, 0);
+});
+
+test("control: an engine reading folded lines under Match case overcounts", async () => {
+  const folding = await mutatedEngine((source) =>
+    replaceOnce(source, "if (!options.matchCase) {", "{"),
+  );
+  assert.equal(folding.findInLines(["Foo foo"], "foo", CASE).count, 2);
+});
+
+test("control: findInLines and findMatches run one scan", async () => {
+  const skipping = await mutatedEngine((source) =>
+    replaceOnce(source, "from = wordEnd(hay, at);", "from = end;"),
+  );
+  assert.equal(engine.findInLines(["xa-a-a"], "a-a", WORD).count, 1);
+  assert.equal(skipping.findInLines(["xa-a-a"], "a-a", WORD).count, 0);
+});
+
+test("lineMatchRange: first, last, between, none and past the end", () => {
+  const found = engine.findInLines(
+    ["foo foo", "none", "foo", "none", "foo foo foo"],
+    "foo",
+    OFF,
+  );
+  const range = (line) => engine.lineMatchRange(found, line);
+  assert.deepEqual(range(0), { first: 0, end: 2 });
+  assert.deepEqual(range(1), { first: 2, end: 2 });
+  assert.deepEqual(range(2), { first: 2, end: 3 });
+  assert.deepEqual(range(3), { first: 3, end: 3 });
+  assert.deepEqual(range(4), { first: 3, end: 6 });
+  assert.deepEqual(range(5), { first: 6, end: 6 });
+  const empty = engine.findInLines(["foo"], "bar", OFF);
+  assert.deepEqual(engine.lineMatchRange(empty, 0), { first: 0, end: 0 });
+});
+
 test("stepIndex wraps at both ends", () => {
   assert.equal(engine.stepIndex(0, 3, -1), 2);
   assert.equal(engine.stepIndex(2, 3, 1), 0);
@@ -700,6 +979,86 @@ test("control: a highlight rule without its underline fails the pin", () => {
       message,
       name,
     );
+  }
+});
+
+/** The declaration each utility in a mark's class string compiles to. */
+const MARK_DECLARATIONS = {
+  "bg-accent": "background-color: var(--accent)",
+  "bg-primary": "background-color: var(--primary)",
+  "text-accent-foreground": "color: var(--accent-foreground)",
+  "text-primary-foreground": "color: var(--primary-foreground)",
+  underline: "text-decoration: underline",
+  "decoration-1": "text-decoration-thickness: 1px",
+  "decoration-2": "text-decoration-thickness: 2px",
+  "decoration-primary": "text-decoration-color: var(--primary)",
+};
+
+/** A source's own marks look as the base `::highlight()` rules paint: each
+ *  class string's utilities are exactly its rule's declarations. */
+function pinMarkClasses(registry, css) {
+  const plainCss = lf(css).replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const [constant, name] of [
+    ["FIND_MARK_CLASS", "gd-find"],
+    ["FIND_MARK_CURRENT_CLASS", "gd-find-current"],
+  ]) {
+    const value = new RegExp(
+      `export const ${constant} =\\s*"([^"\\n]+)";`,
+    ).exec(registry)?.[1];
+    assert.ok(value, `${REGISTRY_FILE}: no ${constant}`);
+    const rule = `::highlight(${name})`;
+    const body = plainCss.split(`\n${rule} {`)[1]?.split("}")[0];
+    assert.ok(body, `${CSS_FILE}: no ${rule}`);
+    const declared = body
+      .split(";")
+      .map((d) => d.trim().replace(/\s+/g, " "))
+      .filter(Boolean);
+    const worn = value.split(" ").map((token) => {
+      assert.ok(
+        Object.hasOwn(MARK_DECLARATIONS, token),
+        `${constant}: ${token} isn't in the table`,
+      );
+      return MARK_DECLARATIONS[token];
+    });
+    assert.deepEqual(
+      worn.sort(),
+      declared.sort(),
+      `${constant} differs from ${rule}`,
+    );
+  }
+}
+
+test("a source's mark classes match the highlight rules", () => {
+  pinMarkClasses(readSource(REGISTRY_FILE), readSource(CSS_FILE));
+});
+
+test("control: a mark class with a token dropped or swapped fails the pin", () => {
+  const registry = readSource(REGISTRY_FILE);
+  const css = readSource(CSS_FILE);
+  for (const [from, to, message] of [
+    [
+      " decoration-1 decoration-primary",
+      " decoration-1",
+      /^FIND_MARK_CLASS differs from ::highlight\(gd-find\)/,
+    ],
+    [
+      "bg-accent text-accent-foreground",
+      "bg-primary text-accent-foreground",
+      /^FIND_MARK_CLASS differs from ::highlight\(gd-find\)/,
+    ],
+    [
+      "underline decoration-2",
+      "underline decoration-1",
+      /^FIND_MARK_CURRENT_CLASS differs from ::highlight\(gd-find-current\)/,
+    ],
+    [
+      "text-primary-foreground underline",
+      "text-primary-foreground",
+      /^FIND_MARK_CURRENT_CLASS differs from ::highlight\(gd-find-current\)/,
+    ],
+  ]) {
+    const mutated = replaceOnce(registry, from, to);
+    assert.throws(() => pinMarkClasses(mutated, css), { message }, to);
   }
 });
 
@@ -928,6 +1287,7 @@ const PANE_HOSTS = [
   "src/features/diff/DiffSurface.tsx",
   "src/features/diff/DiffViewer.tsx",
   "src/features/agent/conversation/Timeline.tsx",
+  "src/features/files/FileTextPane.tsx",
 ];
 const FILTER_INPUTS = [
   "src/features/conversations/ConversationListPanel.tsx",
@@ -1499,6 +1859,7 @@ const HOOK_FILE = "src/features/find/use-find-scope.tsx";
 const HOOK_MODULE_ALLOWED = new Set([
   "FindScope",
   "FindScopeOptions",
+  "FindSource",
   "FIND_PROSE_SELECTOR",
 ]);
 /** Which roster each hook's users belong to. */

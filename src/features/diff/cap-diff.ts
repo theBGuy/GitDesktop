@@ -49,9 +49,10 @@ export function realLineCount(text: string): number {
   return text.length > 0 && text.charCodeAt(text.length - 1) !== 10 ? n + 1 : n;
 }
 
-/** Per-line display cap: a longer line is cut in a diff, in Blame and in the code
- *  TODO excerpt. Markdown code blocks and `HighlightedCode` keep it whole, without
- *  colors, and a diff never lays a file holding one around its hunks. */
+/** Per-line display cap: a longer line is cut in a diff, in Blame, in the code
+ *  TODO excerpt and in the file viewer. Markdown code blocks and
+ *  `HighlightedCode` keep it whole, without colors, and a diff never lays a file
+ *  holding one around its hunks. */
 export const DIFF_MAX_LINE_CHARS = 4_000;
 /** Longest-line threshold past which a diff is treated as generated/minified. */
 export const DIFF_MEGA_LINE_CHARS = 20_000;
@@ -103,6 +104,11 @@ export function shortenLine(
   const code = line.charCodeAt(maxChars - 1);
   const cut = code >= 0xd800 && code <= 0xdbff ? maxChars - 1 : maxChars;
   return { text: line.slice(0, cut), hidden: line.length - cut };
+}
+
+/** What the end of a line cut by {@link shortenLine} says. */
+export function hiddenNote(hidden: number): string {
+  return `… ${hidden.toLocaleString()} more ${hidden === 1 ? "character" : "characters"} not shown`;
 }
 
 /** A line of a diff at the cap, and what {@link shortenLongLines} cut off it. */

@@ -1,7 +1,18 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useState } from "react";
+import { type ComponentProps, type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FILE_FILTER_SURFACES,
@@ -10,6 +21,7 @@ import {
 } from "@/components/use-file-list-filter";
 import { useFoldHidden } from "@/components/use-file-list-tree";
 import type { DiffLineAnchor } from "@/features/diff/DiffSurface";
+import type { FileVersion } from "@/features/files/view-offer";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
 import { PrFilesPane, prFilesEntity } from "@/features/pulls/RemotePrViewParts";
 import {
@@ -45,6 +57,20 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+}));
+// Prints what it was opened with.
+vi.mock("@/features/files/FileViewerDialog", () => ({
+  FileViewerDialog: ({
+    path,
+    version,
+  }: {
+    path: string;
+    version: FileVersion;
+  }) => (
+    <div role="dialog" aria-label={`View ${path}`}>
+      {JSON.stringify(version)}
+    </div>
+  ),
 }));
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, 900],
@@ -131,6 +157,13 @@ const BINARY =
  *  promise, or a rejection. */
 let presence: (oids: string[]) => Promise<boolean>;
 const never = () => new Promise<boolean>(() => undefined);
+function deferred() {
+  let resolve!: (v: boolean) => void;
+  const promise = new Promise<boolean>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -167,6 +200,19 @@ interface FilesProps {
   onSelectPath?: (path: string) => void;
   /** The open file's diff is binary. */
   binary?: boolean;
+  /** The state of the diff read, and of the read of the pair. */
+  reads?: Partial<
+    Pick<
+      ComponentProps<typeof PrFilesPane>,
+      | "blameRev"
+      | "dataIsPlaceholder"
+      | "isError"
+      | "isFetching"
+      | "isPaused"
+      | "revsPaused"
+      | "revsUnavailable"
+    >
+  >;
 }
 
 function FilesHarness({
@@ -175,6 +221,7 @@ function FilesHarness({
   contentRevs,
   onSelectPath = () => undefined,
   binary = false,
+  reads,
 }: FilesProps) {
   const [picked, setPicked] = useState<string | null>(null);
   const files = Object.keys(sections).map((path) => ({
@@ -217,6 +264,7 @@ function FilesHarness({
       number={7}
       blameRev={HEAD}
       contentRevs={contentRevs}
+      {...reads}
     />
   );
 }
@@ -535,7 +583,7 @@ const comment = (over: Partial<CommitCommentOut>): CommitCommentOut => ({
   ...over,
 });
 
-function renderCommit(patch: string) {
+function renderCommit(patch: string, oid = OID) {
   vi.mocked(forgePrCommitDiff).mockResolvedValue(patch);
   return render(
     <QueryClientProvider client={client()}>
@@ -543,7 +591,7 @@ function renderCommit(patch: string) {
         repoPath={REPO}
         number={7}
         commit={{
-          oid: OID,
+          oid,
           headline: "headline",
           date: "2026-11-01T10:00:00Z",
           author: "Ada",
@@ -746,4 +794,213 @@ describe("PR commit drill-in: whole-file reads at the first parent", () => {
     renderCommit(BINARY);
     expect(await screen.findByText("on the binary")).toBeInTheDocument();
   });
+});
+
+// ------------------------------------------------------- View file's version
+
+const settle = () => act(() => new Promise((r) => setTimeout(r, 10)));
+async function openMenu() {
+  const row = await waitFor(() => {
+    const el = document.querySelector('[data-path="a.ts"]');
+    if (!el) throw new Error("no row a.ts");
+    return el;
+  });
+  await settle();
+  fireEvent.contextMenu(row);
+  await screen.findByRole("menuitem", { name: "Copy file path" });
+}
+/** The item's label; undefined when there is none. */
+const viewLabel = () =>
+  screen.queryByRole("menuitem", { name: /^View file(?: [(].*[)])?$/ })
+    ?.textContent;
+/** What View file opens the row at, or the label it is held with. A held item
+ *  follows the list, so reads still landing get a moment to settle it. */
+async function viewed() {
+  await openMenu();
+  for (let i = 0; i < 10 && viewLabel() === LOADING; i++) await settle();
+  if (viewLabel() !== "View file") return viewLabel();
+  fireEvent.click(screen.getByRole("menuitem", { name: "View file" }));
+  const dialog = await screen.findByRole("dialog", { name: "View a.ts" });
+  return JSON.parse(dialog.textContent ?? "") as FileVersion;
+}
+const FORGE = { lens: "origin" } as const;
+const LOADING = "View file (still loading)";
+const OFFLINE = "View file (you're offline)";
+const UNKNOWN = "View file (version not known)";
+const failing = () => Promise.reject(new Error("probe failed"));
+/** A forge answer that a retry can't change, so the read settles at once. */
+const refused = () =>
+  Promise.reject({ kind: "invalidArgument", message: "refused" });
+
+describe("PR Files: View file opens the head", () => {
+  const sections = { "a.ts": edit("a.ts") };
+  const files = (over: Partial<FilesProps> = {}) => {
+    renderFiles({ sections, ...over });
+    return viewed();
+  };
+  const at = (
+    source: FileVersion["source"],
+    olderRev: string | null,
+  ): FileVersion => ({ rev: HEAD, olderRev, source, deletedIn: "changes" });
+  const pairAbsent = { revsUnavailable: true };
+
+  it("over the merge base, from this clone or from the forge", async () => {
+    presence = async () => true;
+    expect(await files({ contentRevs: REVS })).toEqual(at("local", BASE));
+    cleanup();
+    presence = async () => false;
+    expect(await files({ contentRevs: REVS })).toEqual(at(FORGE, BASE));
+  });
+
+  it("alone from this clone when it holds the head and the pair can't come, or waits offline", async () => {
+    presence = async () => true;
+    expect(await files({ reads: pairAbsent })).toEqual(at("local", null));
+    cleanup();
+    expect(await files({ reads: { revsPaused: true } })).toEqual(
+      at("local", null),
+    );
+    cleanup();
+    // The pair is named, but whether this clone holds it can't be read.
+    presence = (oids) =>
+      oids.length === 2 ? failing() : Promise.resolve(true);
+    expect(await files({ contentRevs: REVS })).toEqual(at("local", null));
+  });
+
+  it("is held offline while the pair waits for a connection", async () => {
+    expect(await files({ reads: { revsPaused: true } })).toBe(OFFLINE);
+  });
+
+  it("alone from the forge by its full id when this clone lacks it", async () => {
+    expect(await files({ reads: pairAbsent })).toEqual(at(FORGE, null));
+  });
+
+  it("is held when nothing names the version for sure", async () => {
+    const short = HEAD.slice(0, 12);
+    expect(await files({ reads: { ...pairAbsent, blameRev: short } })).toBe(
+      UNKNOWN,
+    );
+    cleanup();
+    presence = failing;
+    expect(await files({ reads: pairAbsent })).toBe(UNKNOWN);
+  });
+
+  it("is held while a read is still out", async () => {
+    expect(await files()).toBe(LOADING);
+    cleanup();
+    presence = never;
+    expect(await files({ reads: pairAbsent })).toBe(LOADING);
+  });
+
+  it("is not offered over another pull request's rows, and is held without a head", async () => {
+    presence = async () => true;
+    expect(await files({ contentRevs: REVS, settled: false })).toBeUndefined();
+    cleanup();
+    expect(await files({ reads: { ...pairAbsent, blameRev: undefined } })).toBe(
+      UNKNOWN,
+    );
+  });
+
+  describe("while the diff drawn is another head's", () => {
+    const older = { dataIsPlaceholder: true };
+
+    it("offline: the head from this clone, else held", async () => {
+      const reads = { ...older, isPaused: true };
+      expect(await files({ reads })).toBe(OFFLINE);
+      cleanup();
+      presence = async () => true;
+      expect(await files({ reads })).toEqual(at("local", null));
+    });
+
+    it("failed: the head, from this clone or from the forge", async () => {
+      const reads = { ...older, isError: true };
+      expect(await files({ reads })).toEqual(at(FORGE, null));
+      cleanup();
+      presence = async () => true;
+      expect(await files({ reads })).toEqual(at("local", null));
+    });
+
+    it("still fetching: held", async () => {
+      presence = async () => true;
+      expect(await files({ reads: { ...older, isFetching: true } })).toBe(
+        LOADING,
+      );
+      cleanup();
+      expect(
+        await files({ reads: { ...older, isError: true, isFetching: true } }),
+      ).toBe(LOADING);
+    });
+  });
+});
+
+describe("PR commit drill-in: View file opens the commit", () => {
+  const commit = (oid?: string) => {
+    renderCommit(edit("a.ts"), oid);
+    return viewed();
+  };
+  const at = (
+    source: FileVersion["source"],
+    olderRev: string | null,
+  ): FileVersion => ({ rev: OID, olderRev, source, deletedIn: "commit" });
+  afterEach(() => onlineManager.setOnline(true));
+
+  it("over its first parent, from this clone or from the forge", async () => {
+    presence = async () => true;
+    expect(await commit()).toEqual(at("local", `${OID}~1`));
+    cleanup();
+    presence = async () => false;
+    vi.mocked(forgeCommitFirstParent).mockResolvedValue(PARENT);
+    expect(await commit()).toEqual(at(FORGE, PARENT));
+    cleanup();
+    vi.mocked(forgeCommitFirstParent).mockResolvedValue(null);
+    expect(await commit()).toEqual(at(FORGE, null));
+  });
+
+  it("alone when the forge can't name the parent", async () => {
+    vi.mocked(forgeCommitFirstParent).mockImplementation(refused);
+    expect(await commit()).toEqual(at(FORGE, null));
+    cleanup();
+    // A shallow clone's boundary: the commit is here, its parent isn't.
+    presence = async () => true;
+    vi.mocked(gitCommitParents).mockResolvedValue([]);
+    expect(await commit()).toEqual(at("local", null));
+  });
+
+  it("is held when nothing names the version for sure", async () => {
+    vi.mocked(forgeCommitFirstParent).mockImplementation(refused);
+    expect(await commit(OID.slice(0, 12))).toBe(UNKNOWN);
+    cleanup();
+    presence = failing;
+    expect(await commit()).toBe(UNKNOWN);
+  });
+
+  it("is held while a read is still out", async () => {
+    presence = never;
+    expect(await commit()).toBe(LOADING);
+    cleanup();
+    presence = async () => false;
+    vi.mocked(forgeCommitFirstParent).mockImplementation(
+      () => new Promise(() => undefined),
+    );
+    expect(await commit()).toBe(LOADING);
+  });
+
+  it.each([
+    ["is held", false, OFFLINE],
+    ["still opens a commit this clone holds", true, "View file"],
+  ])(
+    "with the forge's parent waiting offline, it %s",
+    async (_name, here, label) => {
+      // The diff comes in first; the parent is asked for once the clone answers.
+      const held = deferred();
+      presence = () => held.promise;
+      vi.mocked(gitCommitParents).mockResolvedValue([]);
+      renderCommit(edit("a.ts"));
+      await openMenu();
+      expect(viewLabel()).toBe(LOADING);
+      act(() => onlineManager.setOnline(false));
+      await act(async () => held.resolve(here));
+      await waitFor(() => expect(viewLabel()).toBe(label));
+      expect(forgeCommitFirstParent).not.toHaveBeenCalled();
+    },
+  );
 });

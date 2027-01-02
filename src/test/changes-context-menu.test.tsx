@@ -93,6 +93,7 @@ const ACTION_KEYS: (keyof ChangesMenuActions)[] = [
   "resolveWithAi",
   "discardFile",
   "stashFile",
+  "viewFile",
   "viewHistory",
   "blame",
   "ignore",
@@ -253,6 +254,7 @@ describe("single-file menu", () => {
       "Stage file",
       "Discard changes…",
       "Stash change…",
+      "View file",
       "View file history…",
       "Blame…",
       "Ignore file (add to .gitignore)",
@@ -386,6 +388,59 @@ describe("single-file menu", () => {
     expect(labels(add.menu)).not.toContain("Untrack file (keep on disk)");
     expect(labels(add.menu)).not.toContain("View file history…");
   });
+
+  it.each<[string, FileEntry, boolean, boolean]>([
+    ["a modified", modified, false, true],
+    [
+      "a staged",
+      { path: "app.ts", staged: "modified", unstaged: null },
+      true,
+      true,
+    ],
+    [
+      "an untracked",
+      { path: "new.ts", staged: null, unstaged: "untracked" },
+      false,
+      false,
+    ],
+    [
+      "a staged-added",
+      { path: "new.ts", staged: "added", unstaged: null },
+      true,
+      false,
+    ],
+    [
+      "a deleted",
+      { path: "gone.ts", staged: null, unstaged: "deleted" },
+      false,
+      true,
+    ],
+    [
+      "a staged-deleted",
+      { path: "gone.ts", staged: "deleted", unstaged: null },
+      true,
+      true,
+    ],
+    [
+      "a conflicted",
+      { path: "both.ts", staged: "conflicted", unstaged: "conflicted" },
+      false,
+      true,
+    ],
+  ])(
+    "%s row opens View file, first in its group, saying whether it has a history",
+    async (_name, entry, staged, hasHistory) => {
+      const { user, menu } = await openMenu({ target: row(entry, staged) });
+      const view = item(menu, "View file");
+      expect(view.previousElementSibling).toHaveAttribute("role", "separator");
+      expect(view.nextElementSibling?.textContent).toBe(
+        hasHistory ? "View file history…" : "",
+      );
+      await user.click(view);
+      expectOnly("viewFile");
+      expect(actions.viewFile).toHaveBeenCalledWith(entry.path, hasHistory);
+    },
+  );
 
   it("F7: an ordinary file's Stash waits while anything is conflicted", async () => {
     const { user, menu } = await openMenu({
@@ -1451,6 +1506,25 @@ describe("file menu: submodule rows", () => {
       user,
       item(menu, "Stash change… (an embedded repository can't be stashed)"),
     );
+  });
+
+  it.each([
+    ["a submodule", subRow("modified"), false],
+    ["a removed submodule", subRow("deleted"), false],
+    [
+      "a file that became a submodule",
+      subRow("typechange", false, true),
+      false,
+    ],
+    [
+      "an untracked folder",
+      row({ path: "sub/", staged: null, unstaged: "untracked" }),
+      false,
+    ],
+    ["a submodule replaced by a file", subRow("typechange"), true],
+  ])("View file on %s row", async (_name, target, offered) => {
+    const { menu } = await openMenu({ target });
+    expect(labels(menu).includes("View file")).toBe(offered);
   });
 
   it("SM8: a submodule swapped for a file offers the file opens and Stash, never Open submodule", async () => {

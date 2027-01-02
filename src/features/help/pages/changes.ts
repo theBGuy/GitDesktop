@@ -24,7 +24,7 @@ the last list up, with a line above it saying it couldn't refresh.
   move between files, and the next {{key:tab}} reaches that row's stage button.
   **Stage all** and **Unstage all** do the whole list.
 
-### Open a file in your editor
+### Open or read a file
 
 - Double-click a file to open it in your external editor (set in **Settings**), or in
   its default program when none is set. A file your system would run rather than open
@@ -34,7 +34,8 @@ the last list up, with a line above it saying it couldn't refresh.
   **Open changed file** opens the file you're viewing. A file's {{secondaryclick}} menu
   marks the item a double-click runs, and leaves its Open items out for a deletion you
   haven't staged yet. A submodule opens as its own repository instead, and an untracked
-  folder shows in your file manager.
+  folder shows in your file manager. To read a file here in the app, choose **View file**
+  in the same menu (see *Exploring a file's past* in *History & git operations*).
 
 ### Submodule rows
 

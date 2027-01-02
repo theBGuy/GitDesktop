@@ -647,6 +647,76 @@ describe("a file with a wrong type in it", () => {
     },
   );
 
+  /** NIP as text, `depth` levels deep, itself the first. */
+  const nested = (depth: number) =>
+    `${JSON.stringify(NIP).slice(0, -1)},"tmGrammar":${"[".repeat(depth - 1)}${"]".repeat(depth - 1)}}`;
+
+  it("costs only a language nested too deeply to serialize, and holds a save", async () => {
+    const text = `{"syntaxMap":{"nim":"python"},"customLanguages":[${nested(20_000)},${JSON.stringify(right)}]}`;
+    disk["/repo"] = text;
+    const loaded = await loadSharedSyntax("/repo");
+    // By id first: a failure over the deep language itself couldn't be printed.
+    expect(loaded.customLanguages.map(({ id }) => id)).toEqual(["right"]);
+    expect(JSON.parse(JSON.stringify(loaded))).toEqual({
+      syntaxMap: { nim: "python" },
+      customLanguages: [right],
+    });
+    await expect(
+      saveSharedSyntax("/repo", (c) => ({ ...c, syntaxMap: {} })),
+    ).rejects.toThrow(NOT_VALID);
+    expect(writeRepoSyntax).not.toHaveBeenCalled();
+    expect(disk["/repo"]).toBe(text);
+  });
+
+  it.each([
+    [100, 1],
+    [101, 0],
+  ])("reads a language of %i levels as %i", async (depth, count) => {
+    disk["/repo"] = `{"customLanguages":[${nested(depth)}]}`;
+    const { customLanguages } = await loadSharedSyntax("/repo");
+    expect(customLanguages).toHaveLength(count);
+  });
+
+  /** What comes of adding `lang`, or else a mapping, to the file. */
+  const add = async (lang?: typeof NIP) => {
+    const saved = saveSharedSyntax("/repo", (c) =>
+      lang
+        ? { ...c, customLanguages: [...c.customLanguages, lang] }
+        : { ...c, syntaxMap: { ...c.syntaxMap, x: "go" } },
+    ).then(
+      () => "saved",
+      (e: Error) => e.message,
+    );
+    // The write starts after the read; then it lands, if there is one.
+    await new Promise((r) => setTimeout(r));
+    await answer("land");
+    return saved;
+  };
+
+  it.each([101, 20_000])(
+    "never writes a language of %i levels, which the next read would leave out",
+    async (depth) => {
+      const text = JSON.stringify({ customLanguages: [right] });
+      disk["/repo"] = text;
+      expect(await add(JSON.parse(nested(depth)))).toBe(
+        "GitDesktop didn't change .gitdesktop/syntax.json: this language's grammar is nested too deeply to use.",
+      );
+      expect(writeRepoSyntax).not.toHaveBeenCalled();
+      expect(disk["/repo"]).toBe(text);
+    },
+  );
+
+  it("writes a language of 100 levels, and still saves after it", async () => {
+    const lang = JSON.parse(nested(100));
+    expect(await add(lang)).toBe("saved");
+    expect((await loadSharedSyntax("/repo")).customLanguages).toEqual([lang]);
+    expect(await add()).toBe("saved");
+    expect(onDisk()).toEqual({
+      syntaxMap: { x: "go" },
+      customLanguages: [lang],
+    });
+  });
+
   it.each([
     ["keywords", nip({ keywords: 5 })],
     ["a comment", nip({ lineComment: 5 })],

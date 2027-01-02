@@ -79,6 +79,7 @@ import {
 } from "./commit-range-copy";
 import { type RangeDiff, rangeFileRevs } from "./commit-range-revs";
 import { FileRowActions } from "./FileRowActions";
+import { useFileRowDialogs } from "./use-file-row-dialogs";
 import { useInHeadHistory, useRepoHead } from "./use-head-history";
 
 /** The read a shown range came from. */
@@ -262,6 +263,8 @@ export function CommitRangeView({
     pane !== "offline" &&
     !files.isPlaceholderData &&
     (pane === "error" || !files.data);
+  // Drawn at the view's root, which outlives the rail its rows are in.
+  const fileDialogs = useFileRowDialogs(repoPath, () => focusHost.current);
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -274,6 +277,7 @@ export function CommitRangeView({
       {/* Outside any aria-busy wrapper, in every arm. */}
       <DetailRailFilterStatus filter={filter.rail} blank={errorArm} />
       {content}
+      {fileDialogs.drawn}
     </div>
   );
 
@@ -365,6 +369,17 @@ export function CommitRangeView({
           <ScrollArea className="min-h-0 flex-1 overflow-hidden">
             <FileRowActions
               repoPath={repoPath}
+              openDialog={fileDialogs.open}
+              view={{
+                kind: "ready",
+                version: {
+                  rev: range.to,
+                  // From the first commit, nothing is older.
+                  olderRev: range.from === "" ? null : range.from,
+                  source: "local",
+                  deletedIn: "changes",
+                },
+              }}
               blameRev={range.to}
               workingTree={inHistory}
               rowsOf={rowsOf}

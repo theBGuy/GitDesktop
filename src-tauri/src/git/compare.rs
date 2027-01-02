@@ -290,9 +290,9 @@ pub struct CompareSides {
     /// The fork point: the old side, rather than `base`'s tip, since the diff is
     /// three-dot and a read of `base` would map onto wrong lines.
     pub merge_base: String,
-    /// `compare` exactly as the diff commands resolve it: a local branch shadowed by
-    /// a same-named tag comes back as its full ref, which a read of the bare name
-    /// would lose to the tag.
+    /// Where the new side is read, now or later: a local branch as its full ref, which a later
+    /// tag can't take. Anything else comes back as given: a name whose branch can't be looked
+    /// up, and a full commit id, even where a branch, and no tag, has it as its name.
     pub compare_rev: String,
 }
 
@@ -312,9 +312,17 @@ pub async fn git_merge_base(
         DEFAULT_TIMEOUT,
     )
     .await?;
+    let merge_base = out.stdout_lossy().trim().to_string();
+    // An id of the other width is only a name here, which a branch could hold.
+    let is_commit_id = is_full_object_id(&compare) && compare.len() == merge_base.len();
+    let compare_ref = if is_commit_id {
+        None
+    } else {
+        crate::git::branches::local_branch_ref(&repo_path, &compare).await
+    };
     Ok(CompareSides {
-        merge_base: out.stdout_lossy().trim().to_string(),
-        compare_rev: compare,
+        merge_base,
+        compare_rev: compare_ref.unwrap_or(compare),
     })
 }
 
@@ -2660,11 +2668,12 @@ fn is_unknown_option(stderr: &str) -> bool {
 mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
+    use base64::Engine;
 
     async fn run(repo: &str, args: &[&str]) -> String {
-        run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+        run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!("git {args:?} in {repo}: {e}"))
             .stdout_lossy()
     }
 
@@ -3123,14 +3132,75 @@ mod tests {
         let sides = git_merge_base(repo.clone(), base_branch, "feature".into())
             .await
             .unwrap();
-        // Unshadowed, the new side reads at the name exactly as given.
-        assert_eq!(sides.compare_rev, "feature");
+        assert_eq!(sides.compare_rev, "refs/heads/feature");
         let merge_base = sides.merge_base;
         assert_eq!(merge_base, fork, "the two branches' fork point");
         assert_ne!(
             merge_base, base_tip,
             "the advanced base tip is NOT the old side of a three-dot diff"
         );
+    }
+
+    /// The new side is asked for BEFORE the tag exists and read after it, as an open dialog
+    /// does: the saved rev stays on the branch, whose bare name the tag has taken by then.
+    #[tokio::test]
+    async fn merge_base_names_a_branch_a_later_tag_cant_take() {
+        let (_base, repo) = seed_repo("merge-base-later-tag").await;
+        run(&repo, &["checkout", "-qb", "main"]).await;
+        let seed = commit_file(&repo, "f.txt", "main", "seed").await;
+        run(&repo, &["checkout", "-qb", "feature"]).await;
+        let tip = commit_file(&repo, "f.txt", "branch", "feature work").await;
+        let sides_of = |compare: &str| git_merge_base(repo.clone(), "main".into(), compare.into());
+        // The viewer's own read of the file.
+        let text_at = |rev: &str| {
+            let (repo, rev) = (repo.clone(), Some(rev.to_string()));
+            async move {
+                let read = crate::git::diff::git_file_base64(repo, rev, "f.txt".into(), None).await;
+                let base64 = read.unwrap().unwrap().base64.unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(base64)
+                    .unwrap();
+                String::from_utf8(bytes).unwrap().trim().to_string()
+            }
+        };
+
+        let saved = sides_of("feature").await.unwrap().compare_rev;
+        run(&repo, &["tag", "feature", &seed]).await;
+        assert_eq!(text_at(&saved).await, "branch");
+        assert_eq!(text_at("feature").await, "main");
+        assert_eq!(saved, "refs/heads/feature");
+
+        // What names no local branch goes through as given.
+        run(&repo, &["update-ref", "refs/remotes/origin/x", &tip]).await;
+        run(&repo, &["tag", "v1", &tip]).await;
+        for given in [
+            "refs/remotes/origin/x",
+            "origin/x",
+            &format!("{tip}^{{commit}}"),
+            &tip,
+            "HEAD",
+            "v1",
+            "refs/heads/feature",
+        ] {
+            let sides = sides_of(given).await.unwrap();
+            assert_eq!(sides.compare_rev, given);
+            assert_eq!(sides.merge_base, seed, "{given}");
+        }
+
+        // A full commit id is that commit, even where a branch has it as its name.
+        run(&repo, &["branch", &seed, &tip]).await;
+        let sides = sides_of(&seed).await.unwrap();
+        assert_eq!(sides.compare_rev, seed);
+        assert_eq!(sides.merge_base, seed);
+        assert_eq!(text_at(&sides.compare_rev).await, "main");
+
+        // One of the other object format's width is only a name here.
+        let name = "a".repeat(64);
+        run(&repo, &["branch", &name, &tip]).await;
+        let rev = sides_of(&name).await.unwrap().compare_rev;
+        assert_eq!(rev.strip_prefix("refs/heads/"), Some(name.as_str()));
+        run(&repo, &["tag", &name, &seed]).await;
+        assert_eq!(text_at(&rev).await, "branch");
     }
 
     /// The fork-point command shares `git_compare_branches`' guard: an option-shaped
@@ -4765,7 +4835,10 @@ mod tests {
                 let full = text(&dunce::canonicalize(&record).unwrap());
                 assert!(!is_long || full.len() > 220, "the premise: {full}");
                 if what.ends_with("a rebase") {
-                    run(&path_s, &["rebase", "-q", "-x", "false", "HEAD~1"]).await;
+                    // It stops at the command that fails.
+                    let rebase = ["rebase", "-q", "-x", "false", "HEAD~1"];
+                    let stopped = run_git_raw(Some(&path_s), &rebase, TEST_GIT_HANG_GUARD).await;
+                    assert_ne!(stopped.unwrap().code, 0, "the premise");
                     assert!(record.join("rebase-merge").is_dir(), "the premise");
                 }
                 if what.ends_with("a bisect") {
@@ -4836,8 +4909,18 @@ mod tests {
                     continue;
                 }
                 let head = run(&checkout, &["log", "-1", "--format=%H %D"]).await;
+                // A bare repository has no status, so git's refusal is its answer.
                 let status = ["status", "--porcelain", "--ignored"];
-                said.push((checkout.clone(), head + &run(&checkout, &status).await));
+                let status = run_git_raw(Some(&checkout), &status, TEST_GIT_HANG_GUARD);
+                let status = status.await.unwrap();
+                let is_bare = run(&checkout, &["rev-parse", "--is-bare-repository"]).await;
+                assert!(
+                    status.code == 0 || is_bare.trim() == "true",
+                    "{kind}, {checkout}: {}",
+                    status.stderr
+                );
+                let status = format!("{head}{} {}", status.code, status.stdout_lossy());
+                said.push((checkout, status));
             }
             for owner in &owners {
                 let listed = run(owner, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
@@ -5195,7 +5278,9 @@ mod tests {
                     .join(PERSISTENT_REVIEW_DIR)
                     .to_string_lossy()
                     .into_owned();
-                run(&repo, &["worktree", "remove", "--force", &kept]).await;
+                if is_there(std::path::Path::new(&kept)) {
+                    run(&repo, &["worktree", "remove", "--force", &kept]).await;
+                }
                 assert!(!is_there(std::path::Path::new(&kept)), "control: {shape}");
                 let made = git_review_worktree_core(&state, repo.clone(), sha.clone()).await;
                 let made = made.unwrap().unwrap();

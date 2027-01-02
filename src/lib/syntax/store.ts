@@ -18,13 +18,31 @@ const isText = (value: unknown) => value == null || typeof value === "string";
 /** Whether the diff gets through a mapping: it takes any falsy one for none. */
 const isMapping = (lang: unknown) => !lang || isText(lang);
 
-/** Whether a mapping can name a language. A wrong type in its other fields, the
- *  keywords say, costs only that language's colors. */
+/** Deepest level of a shared language, which is itself the first. JSON.parse reads
+ *  any depth, but serializing what it read, as the diff does, overflows the stack.
+ *  With the deepest grammar that Shiki ships, a language has 20. */
+const MAX_LANGUAGE_DEPTH = 100;
+
+const isObject = (value: unknown): value is object =>
+  typeof value === "object" && value !== null;
+
+/** Without recursion, since the language can be deeper than the stack. */
+function isTooDeep(lang: object): boolean {
+  let level = [lang];
+  for (let depth = 1; level.length > 0; depth++) {
+    if (depth > MAX_LANGUAGE_DEPTH) return true;
+    level = level.flatMap((node) => Object.values(node).filter(isObject));
+  }
+  return false;
+}
+
+/** Whether a mapping can name a language, and the diff can serialize it. A wrong type
+ *  in its other fields, the keywords say, costs only that language's colors. */
 const isLanguage = (lang: unknown): lang is CustomLanguage =>
-  typeof lang === "object" &&
-  lang !== null &&
+  isObject(lang) &&
   !Array.isArray(lang) &&
-  isText((lang as Partial<CustomLanguage>).id);
+  isText((lang as Partial<CustomLanguage>).id) &&
+  !isTooDeep(lang);
 
 /** The language without a name that isn't text: the diff needs none, and its picker
  *  falls back to the label for the id. */
@@ -74,8 +92,8 @@ const refusal = (why: string) =>
 
 /** The config in the file's text; no file and a blank one hold none. Any other text
  *  throws the sentence that a save it refuses shows. `config` leaves out a mapping, a
- *  language or a name of a wrong type, and `whole` says that nothing was. `file` is all
- *  that the text holds. */
+ *  language or a name of a wrong type, and a language nested too deeply; `whole` says
+ *  that nothing was. `file` is all that the text holds. */
 function parseSyntax(raw: string | null): {
   config: SyntaxConfig;
   whole: boolean;
@@ -146,6 +164,11 @@ export async function saveSharedSyntax(
   const { config, whole, file } = parseSyntax(await readRepoSyntax(repo));
   if (!whole) throw refusal("a mapping or a language in it isn't valid");
   const next = change(config);
+  // Once written, the next read would leave it out and every later save be refused.
+  if (next.customLanguages.some(isTooDeep))
+    throw new Error(
+      "GitDesktop didn't change .gitdesktop/syntax.json: this language's grammar is nested too deeply to use.",
+    );
   if (JSON.stringify(next) === JSON.stringify(config)) return;
   const json = JSON.stringify({ ...file, ...next }, null, 2);
   await writeRepoSyntax(repo, `${json}\n`);

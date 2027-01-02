@@ -63,6 +63,39 @@ describe("BlameDialog rev label", () => {
     },
   );
 
+  it("titles a branch's full ref by its short name", async () => {
+    blame.mockResolvedValue([]);
+    renderDialog("refs/heads/feat/x");
+    expect(await screen.findByText("Empty file.")).toBeTruthy();
+    expect(screen.getByRole("heading").textContent).toBe(
+      "Blame: a.txt @ feat/x",
+    );
+  });
+
+  it.each([
+    [
+      "unknown-revision",
+      {
+        kind: "invalidArgument",
+        message: "invalid argument: unknown revision: refs/heads/feat/x",
+      },
+      "Couldn't blame this file at feat/x — that revision isn't available locally.",
+    ],
+    [
+      "generic",
+      { kind: "git", message: "git blame failed", stderr: "fatal: bad object" },
+      "Couldn't blame this file at feat/x.",
+    ],
+  ])(
+    "names a branch's full ref by its short name in the %s lead",
+    async (_, error, lead) => {
+      blame.mockRejectedValue(error);
+      renderDialog("refs/heads/feat/x");
+      const line = await screen.findByText(/^Couldn't blame this file/);
+      expect(line.textContent).toBe(lead);
+    },
+  );
+
   it("titles the working-tree blame without a rev", async () => {
     blame.mockResolvedValue([]);
     renderDialog();

@@ -32,6 +32,42 @@ export type CloseReason = "escape" | "button" | "forced";
 /** Takes focus onto the match a close leaves current; false lands as usual. */
 export type LandOnMatch = (match: Range) => boolean;
 
+/**
+ * Searches text that may not be in the DOM. While a scope has one, the store
+ * never walks its DOM. Each call goes to the object the latest committed render
+ * passed, so `show` and `clear` can reach one that was never searched: neither
+ * may throw.
+ */
+export interface FindSource {
+  /** Finds every match in the whole text, in order, and returns how many. Draws
+   *  nothing: `show` follows in the same task with the index the store chose.
+   *  `query` is as typed; a blank one counts as no match whatever returns. */
+  search(query: string, options: FindOptions): number;
+  /** The index, among the matches the last `search` found, to make current in
+   *  the direction `dir`. Asked between a `search` that found some and its
+   *  `show`, never for a re-count, where `carry` is. One out of range means
+   *  none that way, and the search wraps: to the first match forward, to the
+   *  last backward. Left out: always those two. */
+  start?(dir: 1 | -1): number;
+  /** The index, among the matches the last `search` found, of the match that
+   *  was `current` before the text changed. Asked between a re-count's
+   *  `search` that found some and its `show`, unless no match was current, and
+   *  perhaps again for the same text. One past the end is held to the last
+   *  match. Left out: the current match keeps its number. */
+  carry?(current: number): number;
+  /** Draws the marks, `current` as the current one (-1: none), and scrolls to
+   *  it when `reveal`, which comes only with a current match and once the bar's
+   *  row is mounted, perhaps in a layout effect. May repeat an index: the last
+   *  call wins, and one without `reveal` never undoes a scroll. A call without
+   *  `reveal` that is not the first since a `search` is a step. Never moves
+   *  focus; draws nothing on an object that was never searched. */
+  show(current: number, reveal: boolean): void;
+  /** Removes every mark this host published, by an earlier source object too:
+   *  the bar closed or the scope went away. Comes once per open, perhaps while
+   *  the host unmounts; no `show` follows until the next `search`. */
+  clear(): void;
+}
+
 /** A pane that can host the bar. Its nodes are written by the hook's ref
  *  callbacks; deferred work reads them here, never through a React ref. */
 interface Scope {
@@ -56,6 +92,8 @@ interface Scope {
   half: () => HTMLElement | null;
   /** The host's own landing on the current match; null means it has none. */
   landOnMatch: () => LandOnMatch | null;
+  /** The host's own search and marks; null searches the DOM under `root`. */
+  source: () => FindSource | null;
 }
 
 export interface FindSnapshot {
@@ -84,6 +122,7 @@ let snapshot: FindSnapshot = {
 };
 const listeners = new Set<() => void>();
 const scopes = new Map<string, Scope>();
+/** The matches of an open DOM scope; empty for a scope with a source. */
 let ranges: Range[] = [];
 let opener: Element | null = null;
 let observer: MutationObserver | null = null;
@@ -157,6 +196,7 @@ function ensureScope(id: string): Scope {
       landing: nowhere,
       half: nowhere,
       landOnMatch: nowhere,
+      source: nowhere,
     };
     scopes.set(id, scope);
   }
@@ -174,13 +214,19 @@ export function registerScope(
   landing: () => HTMLElement | null,
   half: () => HTMLElement | null = nowhere,
   landOnMatch: () => LandOnMatch | null = nowhere,
+  source: () => FindSource | null = nowhere,
 ) {
   const scope = ensureScope(id);
   scope.modal = modal;
   scope.landing = landing;
   scope.half = half;
   scope.landOnMatch = landOnMatch;
+  scope.source = source;
 }
+
+/** Whether the scope draws its own marks, and so opens without the Highlight
+ *  API. */
+export const hasSource = (id: string): boolean => !!scopes.get(id)?.source();
 
 /** Whether `at` is in the scope's half. */
 export const isInHalf = (id: string, at: Element | null): boolean =>
@@ -223,7 +269,7 @@ export function setScopeRoot(id: string, node: HTMLElement | null) {
   const scope = node ? ensureScope(id) : scopes.get(id);
   if (!scope) return;
   scope.root = node;
-  if (snapshot.openOn === id) {
+  if (snapshot.openOn === id && !scope.source()) {
     observe(node);
     queueRecount();
   }
@@ -231,13 +277,15 @@ export function setScopeRoot(id: string, node: HTMLElement | null) {
 
 /** A scope can OPEN find only while its host says so, its root isn't inert
  *  and the collector would walk a body under it right now (`hasSearchableProse`),
- *  so a host's arm with no searchable prose falls through as no scope does. */
+ *  so a host's arm with no searchable prose falls through as no scope does. One
+ *  with a source needs a drawn pane instead, or the key would be taken and no
+ *  bar shown. */
 function usable(scope: Scope | undefined, alreadyOpen = false): boolean {
   if (!scope || (scope.root ?? scope.pane)?.closest("[inert]")) return false;
-  return (
-    alreadyOpen ||
-    (scope.available && !!scope.root && hasSearchableProse(scope.root))
-  );
+  if (alreadyOpen) return true;
+  if (!scope.available) return false;
+  if (scope.source()) return !!scope.pane && isRendered(scope.pane);
+  return !!scope.root && hasSearchableProse(scope.root);
 }
 
 /** The modal level whose scopes answer keys, the rule `dispatchShortcut`
@@ -350,13 +398,25 @@ export function steppingScope(focus: Element | null): string | null {
   return answeringScope(focus);
 }
 
-function search(scope: Scope | undefined): Range[] {
-  if (!scope?.root || snapshot.query.trim() === "") return [];
-  return searchProse(scope.root, snapshot.query, snapshot.options);
+/** Runs the search and returns how many matches it found; a DOM scope's are
+ *  kept in `ranges`, a source keeps its own. */
+function search(scope: Scope | undefined): number {
+  const { query, options } = snapshot;
+  const blank = query.trim() === "";
+  const source = scope?.source();
+  if (source) {
+    ranges = [];
+    const found = source.search(query, options);
+    return blank ? 0 : found;
+  }
+  ranges = !scope?.root || blank ? [] : searchProse(scope.root, query, options);
+  return ranges.length;
 }
 
-function paint(current: number) {
-  painter()?.paint(ranges, current >= 0 ? ranges[current] : null);
+function paint(scope: Scope | undefined, current: number) {
+  const source = scope?.source();
+  if (source) source.show(current, false);
+  else painter()?.paint(ranges, current >= 0 ? ranges[current] : null);
 }
 
 /** `from`: the bar is opening, or the user pressed one of its own controls
@@ -377,6 +437,11 @@ function reveal(id: string, current: number, from?: "opening" | "bar") {
   // With no match to give way to, a row in use comes back into view too.
   if (inUse && (from === "opening" || current < 0)) revealElement(row, stop);
   if (current < 0) return;
+  const source = scope.source();
+  if (source) {
+    source.show(current, true);
+    return;
+  }
   revealRange(ranges[current], stop);
   if (inUse && !wholeInView(row)) revealRangeBeside(ranges[current], row, stop);
   scrollTextareaToMatch(ranges[current]);
@@ -396,12 +461,19 @@ export function revealPending(id: string, refocus = false) {
   if (focusSeq !== snapshot.focusSeq) set({ focusSeq });
 }
 
-/** Search again and make the first (or, for -1, the last) match current. */
+/** Search again and make the first (or, for -1, the last) match current,
+ *  counted from where a source says its reader is. */
 function rerun(id: string, dir: 1 | -1, from?: "bar") {
-  ranges = search(scopes.get(id));
-  const current = ranges.length === 0 ? -1 : dir === 1 ? 0 : ranges.length - 1;
-  paint(current);
-  set({ count: ranges.length, current });
+  const scope = scopes.get(id);
+  const count = search(scope);
+  let current = -1;
+  if (count > 0) {
+    const at = scope?.source()?.start?.(dir) ?? -1;
+    const inRange = Number.isInteger(at) && at >= 0 && at < count;
+    current = inRange ? at : dir === 1 ? 0 : count - 1;
+  }
+  paint(scope, current);
+  set({ count, current });
   reveal(id, current, from);
 }
 
@@ -529,6 +601,12 @@ function queueRecount() {
   });
 }
 
+/** Queues a re-count for a host whose source's text changed; nothing else
+ *  re-counts one. Does nothing unless the bar is open on this scope. */
+export function recountScope(id: string) {
+  if (snapshot.openOn === id) queueRecount();
+}
+
 /** Runs a re-count still waiting for its frame: until it does, the change that
  *  queued it may have moved or collapsed every range. */
 function settleRecount() {
@@ -537,7 +615,7 @@ function settleRecount() {
 
 /**
  * Opens the bar on `id` (or re-focuses it when already open there) on the last
- * query: the first match (the last, for `dir` -1) is current and, once the row
+ * query: the match `rerun` picks for `dir` is current and, once the row
  * has mounted, revealed as the bar's Next reveals one: a match in view moves
  * only where showing the row moves it.
  */
@@ -564,7 +642,8 @@ export function open(id: string, dir?: 1 | -1) {
     count: 0,
     current: -1,
   });
-  observe(scopes.get(id)?.root ?? null);
+  const scope = scopes.get(id);
+  observe(scope?.source() ? null : (scope?.root ?? null));
   rerun(id, dir ?? 1);
 }
 
@@ -573,12 +652,16 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   if (id === null) return;
   const scope = scopes.get(id);
   const pane = scope?.pane ?? null;
+  const source = scope?.source();
   const bar = pane?.querySelector(`[${FIND_BAR_ATTR}]`);
   // A host arm that renders no row has already removed the bar, and the
   // focus it held with it: lost focus then counts as the bar's.
   const heldFocus = bar ? bar.contains(document.activeElement) : focusIsLost();
+  // A landing on the match needs a range, which a source has none of.
   const landOnMatch =
-    land && reason !== "forced" ? (scope?.landOnMatch() ?? null) : null;
+    land && reason !== "forced" && !source
+      ? (scope?.landOnMatch() ?? null)
+      : null;
   if (landOnMatch) settleRecount();
   const shown = land && pane?.isConnected && isRendered(pane) ? pane : null;
   // Escape pressed in the pane but not in the bar leaves focus and caret where
@@ -598,6 +681,7 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   if (landed) reveal(id, snapshot.current);
   disconnect();
   painter()?.clear();
+  source?.clear();
   ranges = [];
   pendingReveal = null;
   const back = opener;
@@ -693,12 +777,12 @@ export function step(dir: 1 | -1, from?: "bar") {
   const id = snapshot.openOn;
   if (id === null || !scopeAnswers(id)) return;
   settleRecount();
-  if (ranges.length === 0) {
+  if (snapshot.count === 0) {
     reveal(id, -1, from);
     return;
   }
-  const current = stepIndex(snapshot.current, ranges.length, dir);
-  paint(current);
+  const current = stepIndex(snapshot.current, snapshot.count, dir);
+  paint(scopes.get(id), current);
   set({ current });
   reveal(id, current, from);
 }
@@ -712,16 +796,21 @@ export function revealCurrent(id: string) {
   if (snapshot.current >= 0) reveal(id, snapshot.current, "bar");
 }
 
-/** Re-runs the search over changed content: keeps the ordinal, never scrolls.
+/** Re-runs the search over changed content: keeps the current match where
+ *  a source can tell which it is, else the ordinal, and never scrolls.
  *  Content with no body left keeps the bar open on no matches, so a body that
  *  returns a frame later is counted again. */
 export function recount() {
   const id = snapshot.openOn;
   if (id === null) return;
-  ranges = search(scopes.get(id));
-  const current = carryIndex(snapshot.current, ranges.length);
-  paint(current);
-  set({ count: ranges.length, current });
+  const scope = scopes.get(id);
+  const count = search(scope);
+  const was = snapshot.current;
+  const asked = count > 0 && was >= 0;
+  const now = asked ? scope?.source()?.carry?.(was) : undefined;
+  const current = carryIndex(now ?? was, count);
+  paint(scope, current);
+  set({ count, current });
 }
 
 /** Test seam: forget every scope and reset the remembered state. */

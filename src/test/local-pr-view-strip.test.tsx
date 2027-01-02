@@ -1953,7 +1953,7 @@ describe("LocalPrView approval for one commit", () => {
       });
       vi.mocked(gitMergeBase).mockResolvedValue({
         mergeBase: BASE_TIP,
-        compareRev: "feature",
+        compareRev: "refs/heads/feature",
       });
     });
     afterEach(() => {
@@ -2211,7 +2211,7 @@ describe("LocalPrView approval for one commit", () => {
       });
       const texts: Record<string, string> = {
         [BASE_TIP]: "base\n",
-        feature: "base\nfirst\n",
+        "refs/heads/feature": "base\nfirst\n",
       };
       vi.mocked(gitFileBase64).mockImplementation(async (_repo, rev) => ({
         base64: btoa(texts[rev ?? ""]),
@@ -2224,7 +2224,7 @@ describe("LocalPrView approval for one commit", () => {
       const readsOfHead = () =>
         vi
           .mocked(gitFileBase64)
-          .mock.calls.filter(([, rev]) => rev === "feature").length;
+          .mock.calls.filter(([, rev]) => rev === "refs/heads/feature").length;
       const drawn = () =>
         document.querySelector(".diff-tailwindcss-wrapper")?.textContent;
       // The diff's chunk loads on first use.
@@ -2232,7 +2232,7 @@ describe("LocalPrView approval for one commit", () => {
       await waitFor(() => expect(drawn()).toContain("first"), cold);
       const before = readsOfHead();
       tipIs(2);
-      texts.feature = "base\nsecond\n";
+      texts["refs/heads/feature"] = "base\nsecond\n";
       vi.mocked(gitBranchFileDiff).mockResolvedValue(adding("second"));
       await nextReread();
       await waitFor(() => expect(drawn()).toContain("second"), cold);

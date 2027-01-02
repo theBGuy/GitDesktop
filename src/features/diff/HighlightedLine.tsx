@@ -1,7 +1,7 @@
 import hljs from "highlight.js/lib/common";
 import { useMemo } from "react";
 import { cn } from "@/lib/utils";
-import { DIFF_MAX_LINE_CHARS, shortenLine } from "./cap-diff";
+import { DIFF_MAX_LINE_CHARS, hiddenNote, shortenLine } from "./cap-diff";
 import "./code-highlight.css";
 import { HIGHLIGHT_LINE_MAX_CHARS } from "./highlight-budget";
 
@@ -42,7 +42,7 @@ export function HighlightedLine({
       <span className={cn(base, "wrap-anywhere", className)}>
         {text}
         <span className="text-foreground/70 select-none">
-          {`… ${hidden.toLocaleString()} more ${hidden === 1 ? "character" : "characters"} not shown`}
+          {hiddenNote(hidden)}
         </span>
       </span>
     );

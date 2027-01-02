@@ -182,6 +182,14 @@ loaded list.
   discarding them, whether you press {{key:escape}}, click outside it, or use its close
   button or **Cancel**.
 
+> History-rewriting actions (Edit history, squash, and Edit dates on any commit but the
+> latest) are offered only for **unpushed** commits: the ones your branch is ahead of its
+> upstream by, or, with no upstream (or one that's gone), the ones on no remote. In a
+> repository with no remote, that's the commits your branch adds on top of \`main\` or
+> \`master\`, or every commit while you're on that branch or when neither exists. A push
+> of rewritten history becomes a safe **force-with-lease --force-if-includes** push
+> (the second flag needs Git 2.30+; see *Syncing & conflicts*).
+
 ### Branch, tag or check out
 
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
@@ -229,12 +237,69 @@ whether the commit is on the remote, it says so and offers **Retry**.
   Enter to jump straight to that commit in **History**. A line longer than 1,000
   characters has no colors. One longer than 4,000 is cut, and its end says how many
   more characters aren't shown.
+- **View file** — read the whole file, as it is now or as it was in a commit.
 
-{{Secondaryclick}} any file row to reach both: in the **Changes** list, in the file list
-of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as one
-diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
+The **Blame file…** command (from the command palette) opens a fuzzy picker of every
+tracked file and blames the one you choose as it is now.
+
+Blame keeps its lines up if a background refresh fails, with a line saying it couldn't
+refresh and a **Retry**. A file that fails to blame says why and offers **Retry**. File
+history and the **Blame file…** picker work the same way: a failed refresh keeps what's
+shown, and a list that can't load says why and offers **Retry**.
+
+### Read a whole file
+
+**View file** opens a file in a large dialog, with line numbers and syntax colors. The
+title names the version you're reading after an **@**: *working tree*, a commit's short
+id, a branch or *HEAD* (the last commit).
+
+- In **Changes**, the file in your working tree, whichever side its row is on. It follows
+  your edits: a file under 1 MB is read again every few seconds, a larger one when you
+  come back to GitDesktop.
+- In a commit, the file as it was in that commit; in several commits read as one diff, as
+  it was in the newest of them.
+- In **Compare** or a local pull request, the file on the branch being compared; on a
+  pull request's **Files** tab, at its latest commit.
+
+A deleted file opens at the version from before that commit or those changes (in
+**Changes**, the last committed version, if there is one), and a line above it says so.
+When a pull request's earlier version can't be found, the dialog says **Nothing at this
+path** instead. In **Changes**, a file deleted while you're reading it stays on screen,
+with a line saying it was deleted. While the app can't tell which version to open (it's
+still loading, you're offline, or the version isn't known), the menu item is held and says
+why.
+
+Press {{kbd:focus-filter}} or {{kbd:find-in-page}} to search the file, type a number into
+**Line** and press {{key:enter}} to go to that line, or click a line's number to mark it;
+click it again, or empty **Line** and press {{key:enter}}, to remove the mark. A search
+starts at the line you're reading and, past the end of the file, goes on from the top.
+Drag to select text, or use {{key:shift+up}} and {{key:shift+down}} to select whole
+lines, from the marked one if it's on screen and otherwise from the top one, and
+{{key:mod+a}} for all of it. Then copy as usual: the copy is the file's text, without the
+line numbers. A line longer than 4,000 characters is cut on screen, and its end says how
+many more characters aren't shown; a search and a copy still take all of it. **Blame…**
+and **File history…** open on top, so closing them brings you back to the same line.
+**More actions** copies the whole file or its path.
+
+An SVG opens on **Preview**, its picture, and **Raw** shows its source, where find, go to
+line and copying work. Most other picture files show as the picture. A link shows where it
+points. Where Git checks links out as plain files, as it often does on Windows, a link in
+**Changes** is shown as text. So is a link in a pull request whose commits aren't in your
+clone (on Bitbucket, it can't be shown). A binary file, a submodule, or a file over 19 MB
+or 1,500,000 lines (fewer when zoomed in or on a high-resolution screen) has no text here,
+and the dialog says so. **View file** is for reading only: to change a file from
+**Changes**, use **Open in _your editor_** (once you've set one in **Settings**), or
+**Open with default program** under **More actions**.
+
+### Use a file's menu
+
+{{Secondaryclick}} any file row to reach all three: in the **Changes** list, in the file
+list of a commit (in **History**, or a PR's **Commits** tab) or of several commits read as
+one diff, in a PR's **Files** tab, or in a **Compare** / local-PR file list. On those
 historical surfaces **Blame** is pinned at that commit or branch (the newest commit, when
-there are several) — you see the file *as of* that revision, not your working copy.
+there are several) — you see the file *as of* that revision, not your working copy. In
+**Changes**, a new file has no history or blame yet, and a submodule can't be opened with
+**View file**.
 
 In **History**, **Compare** or a pull request, the same menu copies the file's path, as
 **Copy file path** (the full path in the folder you have open) or **Copy relative file
@@ -250,21 +315,5 @@ that path now, and it isn't inside a linked folder, the group reads **Not in you
 tree** and its items are held. For a folder, such as a submodule, or a link, it has only
 **Show in Explorer**. Choosing an item checks the path again first: if the file has gone,
 a short message says so, and if the check fails, or the path is inside a linked folder,
-nothing opens and the error is shown.
-
-The **Blame file…** command (from the command palette) opens a fuzzy picker of every
-tracked file and blames the one you choose as it is now.
-
-Blame keeps its lines up if a background refresh fails, with a line saying it couldn't
-refresh and a **Retry**. A file that fails to blame says why and offers **Retry**. File
-history and the **Blame file…** picker work the same way: a failed refresh keeps what's
-shown, and a list that can't load says why and offers **Retry**.
-
-> History-rewriting actions (Edit history, squash, and Edit dates on any commit but the
-> latest) are offered only for **unpushed** commits: the ones your branch is ahead of its
-> upstream by, or, with no upstream (or one that's gone), the ones on no remote. In a
-> repository with no remote, that's the commits your branch adds on top of \`main\` or
-> \`master\`, or every commit while you're on that branch or when neither exists. A push
-> of rewritten history becomes a safe **force-with-lease --force-if-includes** push
-> (the second flag needs Git 2.30+; see *Syncing & conflicts*).`,
+nothing opens and the error is shown.`,
 };

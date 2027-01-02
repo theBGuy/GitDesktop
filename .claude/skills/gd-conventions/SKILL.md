@@ -2077,17 +2077,82 @@ one grep away on the named symbol. Grows via Conventions-sync.
   branch can share a fork head's name), and `rowsOf`, the name of the diff
   the rows list, undefined while they are still another's (a placeholder). A
   commit and a comparison leave `blameRev` undefined then too; a pull request
-  always passes it, since its rows and head come from one read, and so do several
-  commits, whose view never draws another range's rows. For those, both
-  `workingTree` and `blameRev` go by the newest commit. The path comes from
-  someone's commit, so every click checks it on disk again with
-  `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
-  reached through a linked folder), and a failed check opens nothing: both
+  passes it whenever its head is known, since its rows and head come from one
+  read, and several commits always do, since their view never draws another
+  range's rows. For those, both `workingTree` and `blameRev` go by the newest
+  commit. The path comes from someone's commit, so every click checks it on disk
+  again with `committed_path_kind` (fsops.rs; it follows no link, and errs for a
+  place reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
   through it. For a folder, such as a submodule, or a link, the group has only
   **Show in Explorer**; a link's shows the folder it is in (`openNearestFolder`),
   since `revealInExplorer` follows links.
   The Changes list keeps `path_kind`, whose failure still opens.
+  **View file** opens the version its host names in `view` (a `ViewOffer`,
+  `src/features/files/view-offer.ts`): the pair of revisions the rows' own diff
+  reads, never a branch's bare name, and undefined while the rows are another
+  diff's. A host that has rows but no version yet passes a held offer with its
+  reason (`loading`, `offline`, `unknown`). The offer of the right-click counts;
+  only a held one follows the list, and only while `rowsOf` still names the
+  clicked diff. A pull request and a comparison are named by number and by
+  branches, so a held offer there opens at the head the list has by then. Both
+  pull request hosts decide theirs in `prViewOffer`
+  (`src/features/pulls/RemotePrViewParts.tsx`): once the pair can't come, the
+  commit alone opens, from this clone when it is here (offline too), else from
+  the forge by its full id. Changes always opens the working tree over `HEAD`.
+  The dialogs of its first three items belong to the view: a host calls
+  `useFileRowDialogs` (`src/features/history/use-file-row-dialogs.tsx`), hands
+  its `open` to the menu and draws its `drawn` at the view's root in every arm,
+  since `DetailRail` drops its children in a narrow row, an open dialog with
+  them.
+- **File viewer** — `FileViewerDialog` (`src/features/files/`) shows a whole file
+  at one version, read-only. A viewer's whole-file read goes through
+  `useViewedFile`, and "what sits at this path" through `gitPathAtRev`: null
+  means nothing is there, and only a read that answered so gives it. A whole
+  file's colors come from `useFileColors`, which asks a highlight worker made for
+  that file alone (`requestFileTokens`), for highlight.js as well as Shiki:
+  ending the worker is the only way to stop a pass, and it ends at the answer, a
+  cancel, an error or the time limit. The one that all diffs share stays. A list
+  whose browser selection must outlive its rows keeps the rows of both ends
+  mounted, reads the ends before a repaint and puts them back after it, and
+  copies from the text, never from the DOM. After a change of the text the
+  selection is carried over only where its text still stands as it was
+  (`movedBlock`), a Select all always. An element taller than 33,554,428 px
+  can't be scrolled to its end (measured, Chromium 161 and WebKit 27.2), and
+  zoom, in Chromium the screen's scale too, lowers that, so a list of
+  fixed-height rows caps its count by measuring (`useDrawnLineLimit`).
+- **Limits on text that is drawn or colored** — text of unknown length goes
+  through the shared limits first. `hasLineLongerThan` tests for a long line and
+  `shortenLine` cuts one line, at `DIFF_MAX_LINE_CHARS` where it is drawn (all in
+  `src/features/diff/cap-diff.ts`); the cut never splits a surrogate pair, and
+  `hidden` counts what it left out. How much may be colored at once is a constant
+  in `src/features/diff/highlight-budget.ts`, one per kind of caller (the
+  ceilings for Shiki in a worker, a diff's and a whole file's, sit in
+  `use-worker-highlight.ts`, with a whole file's time limit). It goes by size
+  alone: highlight.js can take time that grows with the square of its input, and
+  no rule about the text's shape bounds that. New code that colors text takes
+  its limit from there, or adds one there. A diff's long lines are cut by
+  `shortenLongLines`, which can draw one from near its change, so a drawn line
+  isn't always the start of its full line; where the limits allow it, the engines
+  read what was cut along with it, its long runs shortened (`withLineRests` in
+  `src/features/diff/line-rests.ts`). The viewer colors a long line whole
+  and cuts its colors. Only these are passed cut: a Shiki line over
+  `SHIKI_LINE_MAX_CHARS`, and all the long lines of a Shiki file where they pass
+  `SHIKI_LONG_LINES_MAX_CHARS` together, or of any text over its budget
+  (highlight.js gets an empty line for each, and its drawn start is colored
+  alone). There a cut line has no say in the lines after it, since a string it
+  leaves open would color them. In a text that is over its budget even so, each
+  drawn line is colored alone.
+- **Custom languages on the shared engine** — the window has one highlight.js
+  engine for its diffs and the file viewer, and `ensureCustomLanguages`
+  (`src/features/diff/syntax.ts`) is the one way a custom keyword language gets
+  on it. It takes the whole list in force, an empty one too: an id that is no
+  longer in the list goes back to the built-in that had it, or off the engine,
+  and the diff library's color cache is emptied, since that knows a text by its
+  language id alone. So never skip the call for an empty list, and never register
+  on that engine elsewhere, except the patched grammars that go on before it.
+  TextMate grammars are out of its reach: Shiki keeps a loaded one under its id
+  until the app restarts.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -3133,8 +3198,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   gitrevisions resolves a same-named tag first. Resolve it via
   `git::branches::branch_first_rev` (once per side for a pair; inside
   compare.rs, `local_branch_revs`) or read the tip sha via
-  `git::branches::branch_tip_sha`. A caller holding a FULL commit id passes
-  `<id>^{commit}` (on the frontend, `commitRev` in
+  `git::branches::branch_tip_sha`. That answer holds for one read: a rev that is
+  kept and read again later (`compareRev`, which an open dialog holds) takes the
+  full ref from `git::branches::local_branch_ref`, so a tag made meanwhile can't
+  take the name (`None` when the branch can't be looked up: the caller then keeps
+  the name as given), and the page shows it through `versionLabel`
+  (`src/features/files/version-label.ts`). A caller holding a FULL commit id
+  passes `<id>^{commit}` (on the frontend, `commitRev` in
   `src/lib/git/ref-name.ts`): no ref name can match it, so it passes through
   as that commit, while a short id can still read a same-named tag. Frontend
   composes pass `refs/heads/…` / `refs/remotes/…` as the rev and keep the
@@ -3634,6 +3704,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+
+  A pane whose text is not all in the DOM passes `source`, a `FindSource` over
+  the text it holds: the store then never walks or observes its DOM, opens
+  where the CSS Custom Highlight API is missing, and tells the source which
+  match is current: after a search the first one (backward, the last), or, where
+  the source has `start`, the one it answers (in the file viewer the next one
+  that way from where the reader is); and, where the source has `carry`, a
+  re-count asks it which match the current one is now (the file viewer follows
+  its line); without it the current match keeps its number. The host searches
+  with `findInLines` (`find-text.ts`, the scan `findMatches` runs), draws its
+  own marks in `FIND_MARK_CLASS` / `FIND_MARK_CURRENT_CLASS`
+  (`highlight-registry.ts`), and calls the hook's `recount` when its text
+  changes. `watchProse` and `landOnMatch` do nothing beside a source.
 
   Text being written is searched only through `SearchableTextarea`
   (`src/features/find/SearchableTextarea.tsx`): a mirror marked

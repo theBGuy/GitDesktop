@@ -37,13 +37,16 @@ import {
   close,
   closeIfOpenOn,
   FIND_BAR_ATTR,
+  type FindSource,
   floatingLayerOpen,
   getSnapshot,
+  hasSource,
   highlightsSupported,
   isInHalf,
   type LandOnMatch,
   open,
   proseMayMove,
+  recountScope,
   registerScope,
   revealCurrent,
   revealPending,
@@ -60,6 +63,7 @@ import {
 
 // Defined in find-dom.ts, where the engine reads it.
 export { FIND_PROSE_SELECTOR } from "./find-dom";
+export type { FindSource } from "./find-store";
 
 export interface FindScopeOptions {
   /** Identity of what the pane shows; any change closes the bar. */
@@ -89,12 +93,18 @@ export interface FindScopeOptions {
   landing?: () => HTMLElement | null;
   /** Lands Escape in the bar and the close button on the current match, ahead
    *  of the opener, read at close time; answering false lands as without it.
-   *  Escape elsewhere in the pane then keeps focus where it is. */
+   *  Escape elsewhere in the pane then keeps focus where it is. Does nothing
+   *  beside a `source`. */
   landOnMatch?: LandOnMatch;
   /** Also require searchable prose under the root while `available`, re-read
    *  on each DOM change that can move it: for hosts whose drawn arms may hold
-   *  none (a folded thread, an image-only document). An open bar keeps it. */
+   *  none (a folded thread, an image-only document). An open bar keeps it. Does
+   *  nothing beside a `source`. */
   watchProse?: boolean;
+  /** Searches and marks a text the pane holds in place of the prose under the
+   *  root, for one not all in the DOM. A new object alone re-searches nothing
+   *  (`recount` does); one that comes or goes closes the bar. */
+  source?: FindSource | null;
 }
 
 export interface FindScope {
@@ -113,6 +123,10 @@ export interface FindScope {
   /** Brings the open bar's current match back into view after the host changed
    *  its own layout; does nothing with no match or no bar open here. */
   revealCurrent: () => void;
+  /** Searches the `source` again in the next frame and scrolls nothing: for a
+   *  text that changed. The source's `carry` says which match is current then;
+   *  without one it keeps its number. Does nothing with no bar open here. */
+  recount: () => void;
 }
 
 type ChordEvent = KeyboardEvent | ReactKeyboardEvent<HTMLElement>;
@@ -154,7 +168,7 @@ function targetElement(e: ChordEvent): Element | null {
 
 function openOrNotice(id: string | null, dir?: 1 | -1) {
   if (id === null || !scopeAnswers(id)) return;
-  if (highlightsSupported()) open(id, dir);
+  if (hasSource(id) || highlightsSupported()) open(id, dir);
   else showUnsupportedNotice();
 }
 
@@ -213,12 +227,14 @@ export function useFindScope({
   landing,
   landOnMatch,
   watchProse = false,
+  source = null,
 }: FindScopeOptions): FindScope {
   const id = useId();
   const modal = useModalScope();
   const landingRef = useRef(landing);
   const halfRef = useRef(half);
   const landOnMatchRef = useRef(landOnMatch);
+  const sourceRef = useRef(source);
   useLayoutEffect(() => {
     landingRef.current = landing;
     halfRef.current = half;
@@ -236,10 +252,11 @@ export function useFindScope({
 
   const [root, setRoot] = useState<HTMLElement | null>(null);
   const [proseDrawn, setProseDrawn] = useState(false);
+  const needsProse = watchProse && source === null;
   // Reads the DOM when the watch starts, on a toggle and on a mutation that
   // can move prose, never on an ordinary render.
   useLayoutEffect(() => {
-    if (!watchProse || !available || root === null) return;
+    if (!needsProse || !available || root === null) return;
     const read = () => setProseDrawn(hasSearchableProse(root));
     read();
     const observer = new MutationObserver((records) => {
@@ -252,8 +269,8 @@ export function useFindScope({
       root.removeEventListener("toggle", read, true);
       setProseDrawn(false);
     };
-  }, [watchProse, available, root]);
-  const answerable = available && (!watchProse || proseDrawn || isOpen);
+  }, [needsProse, available, root]);
+  const answerable = available && (!needsProse || proseDrawn || isOpen);
 
   // Whichever scope's registration the dispatch picked, the resolver decides
   // which pane opens.
@@ -270,6 +287,7 @@ export function useFindScope({
       () => landingRef.current?.() ?? null,
       () => halfRef.current?.() ?? null,
       () => landOnMatchRef.current ?? null,
+      () => sourceRef.current,
     );
     return () => unregisterScope(id);
   }, [id, modal]);
@@ -306,6 +324,16 @@ export function useFindScope({
     keyRef.current = scopeKey;
     closeIfOpenOn(id);
   }, [id, scopeKey]);
+
+  // Last of the layout effects: a close above, from the commit that also brings
+  // a new source, must still clear the one that drew. One that comes or goes
+  // closes the bar itself, whose count would otherwise change kind.
+  useLayoutEffect(() => {
+    const was = sourceRef.current;
+    if (was === source) return;
+    if (was === null || source === null) closeIfOpenOn(id);
+    sourceRef.current = source;
+  }, [id, source]);
 
   // Each arm decides the key is its own before it asks the pane anything, so
   // ordinary typing never reads the DOM.
@@ -399,6 +427,7 @@ export function useFindScope({
     onPaneKeyDown,
     open: isOpen,
     revealCurrent: useCallback(() => revealCurrent(id), [id]),
+    recount: useCallback(() => recountScope(id), [id]),
     bar: isOpen ? (
       <div className={cn("flex shrink-0 justify-end border-b py-1", rowPad)}>
         <FindBar scopeId={id} />

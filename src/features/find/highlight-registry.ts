@@ -3,6 +3,13 @@
 export const FIND_HIGHLIGHT = "gd-find";
 export const FIND_HIGHLIGHT_CURRENT = "gd-find-current";
 
+/** What a source's own marks wear: the look of the two `::highlight()` rules,
+ *  pinned to them by the same script. Exactly one of the two per mark. */
+export const FIND_MARK_CLASS =
+  "bg-accent text-accent-foreground underline decoration-1 decoration-primary";
+export const FIND_MARK_CURRENT_CLASS =
+  "bg-primary text-primary-foreground underline decoration-2";
+
 export interface HighlightPainter {
   /** Sets the current match on top, and every match unless `all` is the array
    *  painted since the last clear; a painted array is never mutated in place. */

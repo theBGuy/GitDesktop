@@ -218,7 +218,7 @@ export interface BranchComparison {
 export interface CompareSides {
   /** The fork point — the old side (not `base`'s tip). */
   mergeBase: string;
-  /** `compare` as the diff resolved it: a branch shadowed by a same-named tag
-   *  comes back as its full ref. Read the new side here, never at the bare name. */
+  /** Where the new side is read, now or later: a local branch comes back as its full
+   *  ref, so a tag made later can't take the name; one that can't be looked up, as given. */
   compareRev: string;
 }

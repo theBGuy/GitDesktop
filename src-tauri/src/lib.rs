@@ -327,6 +327,7 @@ pub fn run() {
             git::diff::git_apply_patch,
             git::diff::git_apply_partial,
             git::diff::git_file_base64,
+            git::path_at_rev::git_path_at_rev,
             git::blob_sizes::git_blob_sizes,
             github::blob_sizes::github_blob_sizes,
             git::stage::git_stage,

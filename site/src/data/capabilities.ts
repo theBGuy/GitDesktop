@@ -247,6 +247,11 @@ export const capabilities: Capability[] = [
     label:
       "Copy a file's path from a commit, comparison or pull request, or, with that branch checked out, open the file in your editor or its default program, or show it in Explorer",
   },
+  {
+    group: "Branches & history",
+    label:
+      "Read a changed file whole, as it is in your working tree or as it was in a commit, comparison or pull request, with find, go to line and syntax colors",
+  },
   { group: "Branches & history", label: "Commit-author avatars in history" },
   { group: "Branches & history", label: "Unpushed commits flagged in history" },
 
@@ -932,7 +937,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
+      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, files you open whole, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
   },
   {
     group: "Keyboard & Markdown",

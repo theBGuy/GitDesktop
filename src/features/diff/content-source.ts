@@ -74,3 +74,17 @@ export function useFileAtSource(args: {
     enabled: enabled && (source === "local" || sha !== null),
   });
 }
+
+/** The options of a viewer's whole-file read, for a caller that isn't a hook. A local read checks a
+ *  revision's size before reading it; a forge read refuses anything but a full sha. */
+export function wholeFileOptions(args: {
+  repo: string;
+  source: DiffContentSource;
+  rev: string | null;
+  path: string;
+}) {
+  const { repo, source, rev, path } = args;
+  return source === "local"
+    ? fileAtRevOptions(repo, rev, path, { probeSize: true })
+    : forgeFileAtShaOptions(repo, source.lens, rev ?? "", path, null);
+}

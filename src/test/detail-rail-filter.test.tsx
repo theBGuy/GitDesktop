@@ -117,7 +117,7 @@ interface HarnessProps {
   modal?: boolean;
 }
 
-/** A row action owning its dialog's open state, as FileRowActions does. */
+/** A row action that owns the open state of its dialog. */
 function RowDialog() {
   const [open, setOpen] = useState(false);
   return (

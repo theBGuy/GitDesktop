@@ -7,7 +7,11 @@ import { createJavaScriptRegexEngine } from "@shikijs/engine-javascript";
 // `BUILTIN_LANGS` map so it never re-routes `.json` diffs (those stay
 // highlight.js). The heavy grammars (jsx/tsx &c.) load on demand — see below.
 import jsonGrammar from "@shikijs/langs/json";
-import type { LanguageRegistration } from "@shikijs/types";
+import type {
+  GrammarState,
+  LanguageRegistration,
+  ThemedToken,
+} from "@shikijs/types";
 import type { CustomLanguage } from "@/lib/settings/api";
 import {
   gapIsolatedAst,
@@ -201,6 +205,25 @@ export function highlightJson(code: string): CodeToken[][] | null {
   } catch {
     return null;
   }
+}
+
+export type LineTokenState = GrammarState;
+
+/** One chunk of a whole file's lines, continuing from `state`; throws when
+ *  `lang` isn't loaded. Without Shiki's 500 ms per line, which a cold start
+ *  passes on an ordinary line, whose rest then has wrong colors. */
+export function shikiLineTokens(
+  text: string,
+  lang: string,
+  state?: LineTokenState,
+): { lines: ThemedToken[][]; state: LineTokenState | undefined } {
+  const lines = getCore().codeToTokensBase(text, {
+    lang,
+    theme: gdDiff.name,
+    grammarState: state,
+    tokenizeTimeLimit: 0,
+  });
+  return { lines, state: getCore().getLastGrammarState(lines) };
 }
 
 // Shiki FontStyle bitmask: Italic = 1, Bold = 2, Underline = 4.

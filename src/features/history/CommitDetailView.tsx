@@ -156,6 +156,7 @@ import { RESOLVE_CONFLICTS_HINT } from "./edit-dates-route";
 import { headAgrees } from "./editable-set";
 import { FileRowActions } from "./FileRowActions";
 import { MergeParentDialog, type MergePickTarget } from "./HistoryDialogs";
+import { useFileRowDialogs } from "./use-file-row-dialogs";
 import { useInHeadHistory, useRepoHead } from "./use-head-history";
 import { useAmendWithConfirm } from "./useAmendCommit";
 
@@ -718,6 +719,8 @@ export function CommitDetailView({
     ...filter.rail,
     settled: filter.rail.settled && contentArm,
   };
+  // Drawn at the view's root, which outlives the rail its rows are in.
+  const fileDialogs = useFileRowDialogs(repoPath, () => focusHost.current);
   const shell = (content: ReactNode) => (
     <div
       ref={(node) => {
@@ -733,6 +736,7 @@ export function CommitDetailView({
       {/* Outside the content's aria-busy wrapper, in every arm. */}
       <DetailRailFilterStatus filter={statusFilter} blank={errorArm} />
       {content}
+      {fileDialogs.drawn}
     </div>
   );
 
@@ -1182,6 +1186,20 @@ export function CommitDetailView({
               <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                 <FileRowActions
                   repoPath={repoPath}
+                  openDialog={fileDialogs.open}
+                  view={
+                    rowsOf === undefined
+                      ? undefined
+                      : {
+                          kind: "ready",
+                          version: {
+                            rev: rowsOf,
+                            olderRev: `${rowsOf}~1`,
+                            source: "local",
+                            deletedIn: "commit",
+                          },
+                        }
+                  }
                   blameRev={rowsOf}
                   workingTree={headIsCurrent && inHistory}
                   rowsOf={rowsOf}

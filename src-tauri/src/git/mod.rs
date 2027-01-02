@@ -20,6 +20,7 @@ pub(crate) mod junctions;
 pub(crate) mod nested_git;
 pub(crate) mod nested_worktree;
 pub mod ops;
+pub mod path_at_rev;
 pub mod pathspec;
 pub mod pr_checkout;
 pub mod promote_marker;

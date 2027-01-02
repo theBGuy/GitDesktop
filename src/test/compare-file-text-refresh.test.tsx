@@ -48,6 +48,7 @@ const cold = { timeout: 15_000 };
 
 const REPO = "C:/repo";
 const FORK = "b".repeat(40);
+const BRANCH_REV = "refs/heads/feature";
 const REMOTE_REV = "refs/remotes/origin/feature";
 const FAMILY = ["repo", REPO, "compare"];
 
@@ -98,10 +99,10 @@ beforeEach(() => {
   vi.mocked(gitBranchDiffFiles).mockResolvedValue([
     { path: "a.txt", added: 1, deleted: 0, isBinary: false, binaryKind: null },
   ]);
-  // As the command answers an unshadowed name: as given, wherever the branch is.
+  // As the command answers: a local branch by its full ref, anything else as given.
   vi.mocked(gitMergeBase).mockImplementation(async (_repo, _base, compare) => ({
     mergeBase: FORK,
-    compareRev: compare,
+    compareRev: compare === "feature" ? BRANCH_REV : compare,
   }));
   vi.mocked(gitFileBase64).mockImplementation(async (_repo, rev) =>
     bytesOf(rev === FORK ? "base\n" : `base\n${line}\n`),
@@ -202,13 +203,13 @@ it("a move seen by the refs stamp brings the open file's new text", async () => 
       });
     });
   await readStamp();
-  const before = headReads("feature");
+  const before = headReads(BRANCH_REV);
   commitLine("second");
   vi.mocked(gitRefsStamp).mockResolvedValue("1:b");
   await readStamp();
   await waitFor(() => expect(drawn()).toContain("second"), cold);
   expect(drawn()).not.toContain("first");
-  expect(headReads("feature")).toBe(before + 1);
+  expect(headReads(BRANCH_REV)).toBe(before + 1);
 });
 
 it("a fetch of the compared remote brings the open file's new text", async () => {

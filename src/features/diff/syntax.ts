@@ -1,16 +1,18 @@
-import { highlighter } from "@git-diff-view/react";
+// Import from core, never the react entry: both re-export the same singleton,
+// but react would pull React into the highlight worker, which imports this.
+import { _cacheMap, highlighter } from "@git-diff-view/core";
+import type { Language } from "highlight.js";
 import type { CustomLanguage } from "@/lib/settings/api";
 import { builtinShikiLangs } from "./shiki-highlighter";
 
 /**
  * Diff syntax-highlighting support. The diff renderer (@git-diff-view) uses a
  * shared lowlight/highlight.js engine registered with every bundled language;
- * we read its language list for pickers and register the user's custom grammars
- * on the same engine so `fileLang` lookups resolve them.
+ * we read its language list for pickers and register the custom keyword grammars
+ * of one list at a time on the same engine so `fileLang` lookups resolve them.
  */
 
-// Minimal highlight.js grammar shape. Built as plain data so we don't take a
-// type dependency on highlight.js (a transitive dep of the diff renderer).
+// The parts of a highlight.js grammar that a custom language can have.
 type GrammarMode = {
   scope?: string;
   begin?: string;
@@ -151,6 +153,10 @@ function escapeRegex(s: string): string {
   return s.replace(RX_SPECIAL, "\\$&");
 }
 
+/** How many different string marks of a language count. The engine tries the rule of
+ *  each at every place in the text, and a shared language can be somebody else's. */
+const MAX_STRING_MARKS = 16;
+
 function buildGrammar(lang: CustomLanguage): () => Grammar {
   const keywords = lang.keywords
     .split(/[\s,]+/)
@@ -172,8 +178,10 @@ function buildGrammar(lang: CustomLanguage): () => Grammar {
         end: escapeRegex(lang.blockCommentEnd),
       });
     }
-    for (const quote of new Set(lang.stringDelimiters.split(""))) {
-      if (!quote.trim()) continue;
+    const quotes = [...new Set(lang.stringDelimiters.split(""))]
+      .filter((quote) => quote.trim())
+      .slice(0, MAX_STRING_MARKS);
+    for (const quote of quotes) {
       contains.push({
         scope: "string",
         begin: escapeRegex(quote),
@@ -195,37 +203,65 @@ function buildGrammar(lang: CustomLanguage): () => Grammar {
   };
 }
 
-let registeredSig = "";
+let registeredSig = "[]";
+/** Gives an id that a custom language took back to its owner. One of a built-in's stays
+ *  for good; one without an owner goes once the id is off the engine. */
+const restores = new Map<string, () => void>();
 
 /**
- * Register (or refresh) the user's custom grammars on the shared diff
- * highlighter. Idempotent — a no-op while the set is unchanged. A bad grammar
- * is isolated so it can't break the others (that diff falls back to plain).
+ * Makes the keyword grammars of `langs`, and no others, the custom ones on the
+ * shared diff highlighter: an id that only an earlier list took goes back to its
+ * owner. A no-op while the list is unchanged. A bad grammar is isolated so it
+ * can't break the others (that diff falls back to plain).
  */
 export function ensureCustomLanguages(langs: readonly CustomLanguage[]): void {
   const sig = JSON.stringify(langs);
   if (sig === registeredSig) return;
   registeredSig = sig;
-  let register: (name: string, grammar: unknown) => void;
+  // Its first answer is kept for good, and a custom id must not be in that one.
+  supportedLanguages();
+  let engine: ReturnType<typeof highlighter.getHighlighterEngine>;
   try {
-    // The lowlight register expects a highlight.js LanguageFn; our plain-data
-    // factory is structurally compatible, so cast past the precise type.
-    register = highlighter.getHighlighterEngine().register as (
-      name: string,
-      grammar: unknown,
-    ) => void;
+    engine = highlighter.getHighlighterEngine();
   } catch {
     return;
   }
+  for (const restore of restores.values()) restore();
+  // Ids alone, since getLanguage answers for an alias too.
+  const ownIds = new Set(engine.listLanguages());
   for (const lang of langs) {
+    const { id } = lang;
     // Languages with a full TextMate grammar are rendered by Shiki, not here.
-    if (!lang.id || lang.tmGrammar) continue;
+    if (!id || lang.tmGrammar) continue;
     try {
-      register(lang.id, buildGrammar(lang));
+      const grammar = buildGrammar(lang);
+      engine.register(id, (hljs) => {
+        if (!restores.has(id)) {
+          const own = ownIds.has(id)
+            ? hljs.getLanguage(id)?.rawDefinition
+            : undefined;
+          // Without its aliases, which it never lost: two languages can list the same
+          // one, and registering it again would take it from the other.
+          restores.set(id, () => {
+            if (own) {
+              engine.register(id, () => Object.assign(own(), { aliases: [] }));
+            } else {
+              hljs.unregisterLanguage(id);
+              restores.delete(id);
+            }
+          });
+        }
+        return grammar() as Language;
+      });
     } catch {
       // skip a malformed grammar; keep registering the rest
     }
   }
+  // The diff library keeps a text's colors by text, theme and language id alone, so
+  // without this it would show those of another list.
+  const { maxLength } = _cacheMap;
+  _cacheMap.setMaxLength(0);
+  _cacheMap.setMaxLength(maxLength);
 }
 
 /** Slugify a name into a safe custom-language id (lowercase, hyphenated). */

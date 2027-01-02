@@ -12,6 +12,7 @@ import { type ReactNode, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HeldFrame } from "@/components/held-frame";
 import { useFileFilterStore } from "@/components/use-file-list-filter";
+import type { FileVersion } from "@/features/files/view-offer";
 import { CommitRangeView } from "@/features/history/CommitRangeView";
 import {
   rangeCountLabel,
@@ -79,6 +80,20 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 // A wide row, so the rail is expanded and its field rendered.
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, 900],
+}));
+// Prints what it was opened with.
+vi.mock("@/features/files/FileViewerDialog", () => ({
+  FileViewerDialog: ({
+    path,
+    version,
+  }: {
+    path: string;
+    version: FileVersion;
+  }) => (
+    <div role="dialog" aria-label={`View ${path}`}>
+      {JSON.stringify(version)}
+    </div>
+  ),
 }));
 vi.mock("@/features/history/BlameDialog", () => ({
   BlameDialog: ({ path, rev }: { path: string; rev?: string }) => (
@@ -826,6 +841,32 @@ describe("the file menu", () => {
       await screen.findByRole("dialog", { name: "Blame src/a.ts" }),
     ).toHaveTextContent(NEWEST.hash);
   });
+
+  it.each([
+    ["the first commit's parent", BASE, BASE],
+    ["nothing, from the repository's first commit", "", null],
+  ])(
+    "views a file at the newest commit, over %s",
+    async (_name, from, olderRev) => {
+      mount(rangeOf({ from }));
+      await expectOpen("src/a.ts");
+      fireEvent.contextMenu(
+        document.querySelector('[data-path="src/a.ts"]') as Element,
+      );
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "View file" }),
+      );
+      const dialog = await screen.findByRole("dialog", {
+        name: "View src/a.ts",
+      });
+      expect(JSON.parse(dialog.textContent ?? "")).toEqual({
+        rev: NEWEST.hash,
+        olderRev,
+        source: "local",
+        deletedIn: "changes",
+      });
+    },
+  );
 });
 
 describe("the file rail", () => {

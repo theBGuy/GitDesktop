@@ -792,7 +792,7 @@ highlighter.setMaxLineToIgnoreSyntax(SYNTAX_LINE_CAP);
 installHljsGapIsolation();
 // Before any tokenize, and before ensureCustomLanguages (createDiffFile) so a
 // user grammar registered under `typescript`/`tsx`/`javascript`/`markdown`
-// still wins.
+// still wins, and gives the id back to these when it goes.
 installPatchedJsGrammars(highlighter.getHighlighterEngine());
 
 /** Stands between the parts of a cache key. Half of a surrogate pair is in no
@@ -821,10 +821,10 @@ export function createDiffFile(
 ): DiffFile | null {
   if (!text.trim()) return null;
   try {
-    // Register any custom grammars referenced by the user's map before we look
-    // up the language (idempotent; cheap when unchanged).
+    // Before the language is looked up. An empty list goes too: it gives back the
+    // ids that another list took. Cheap when unchanged.
     const customLanguages = prefs?.customLanguages;
-    if (customLanguages?.length) {
+    if (customLanguages) {
       ensureCustomLanguages(customLanguages);
     }
     const lang = diffLang(filePath, prefs?.syntaxMap);

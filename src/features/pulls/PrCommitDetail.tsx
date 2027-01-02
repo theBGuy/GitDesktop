@@ -61,6 +61,7 @@ import {
   useForgeWhitespaceDiff,
 } from "@/features/diff/use-forge-whitespace-diff";
 import { FileRowActions } from "@/features/history/FileRowActions";
+import { useFileRowDialogs } from "@/features/history/use-file-row-dialogs";
 import { copyText } from "@/lib/clipboard";
 import {
   DETAIL_BODY_MIN_CLASS,
@@ -100,6 +101,7 @@ import {
   useCommentPins,
   useCommitLineAnchors,
 } from "./CommitComments";
+import { prViewOffer } from "./RemotePrViewParts";
 
 type DiffProps = ComponentProps<typeof DiffContent>;
 
@@ -246,6 +248,20 @@ export function PrCommitDetail({
     takesForgeParent &&
     forgeParent.isPaused &&
     forgeParent.data === undefined;
+  const view = prViewOffer({
+    version: content && {
+      rev: commit.oid,
+      olderRev: content.revs.oldRev ?? null,
+      source: content.source,
+      deletedIn: "commit",
+    },
+    oid: commit.oid,
+    present: commitPresent,
+    pairUnavailable: contentUnavailable,
+    pairPaused: contentPaused,
+    lens,
+    deletedIn: "commit",
+  });
 
   const sections = useMemo(
     () => splitUnifiedDiff(diff.data ?? "", { joinTypechanges: true }),
@@ -417,6 +433,9 @@ export function PrCommitDetail({
     pickPath(path);
   };
 
+  // Drawn at the view's root, which outlives the rail its rows are in.
+  const fileDialogs = useFileRowDialogs(repoPath, () => focusHost.current);
+
   return (
     <div
       ref={(node) => {
@@ -565,6 +584,8 @@ export function PrCommitDetail({
                         <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                           <FileRowActions
                             repoPath={repoPath}
+                            openDialog={fileDialogs.open}
+                            view={view}
                             blameRev={commit.oid}
                             workingTree={workingTree}
                             rowsOf={commit.oid}
@@ -672,6 +693,7 @@ export function PrCommitDetail({
           }
         })()}
       </div>
+      {fileDialogs.drawn}
     </div>
   );
 }

@@ -859,10 +859,10 @@ and **Bitbucket** commit comments anchor to a single line, and the composer says
 line you expanded into view isn't in the commit's diff, so it can't take a comment; on
 **GitLab**, both ends of a range have to be in that diff.
 
-{{Secondaryclick}} a file here or on the **Files** tab to see its history or blame, to
-copy its path and, while the pull request's branch is checked out here, to show the file
-in your file manager or open it in your editor or its default program (see *Exploring a
-file's past* in *History & git operations*).
+{{Secondaryclick}} a file here or on the **Files** tab to read all of it, to see its
+history or blame, to copy its path and, while the pull request's branch is checked out
+here, to show the file in your file manager or open it in your editor or its default
+program (see *Exploring a file's past* in *History & git operations*).
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so

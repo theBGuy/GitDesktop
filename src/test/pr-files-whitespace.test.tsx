@@ -1617,7 +1617,7 @@ describe("Pull request Files tab: the real review composer over a -w view", () =
 });
 
 describe("Pull request Files tab: a GitHub record naming no head", () => {
-  it("draws the by-number patch under the incomparable note while Request changes holds as unconfirmed", async () => {
+  beforeEach(() => {
     vi.mocked(forgeStatus).mockResolvedValue(GITHUB);
     lists[7] = ["f.txt"];
     // An empty headRefOid over a capped oldest-first list: its tail is an
@@ -1640,6 +1640,9 @@ describe("Pull request Files tab: a GitHub record naming no head", () => {
           commitsTruncated: true,
         }) as unknown as PrDetails,
     );
+  });
+
+  it("draws the by-number patch under the incomparable note while Request changes holds as unconfirmed", async () => {
     const user = userEvent.setup();
     mount();
     const requestChanges = await screen.findByRole(
@@ -1661,5 +1664,26 @@ describe("Pull request Files tab: a GitHub record naming no head", () => {
     expect(forgePrDiff).toHaveBeenCalled();
     expect(calls("forge_pr_content_revs")).toBe(0);
     expect(calls("git_diff_bytes_ignoring_whitespace")).toBe(0);
+  }, 30_000);
+
+  it("holds View file and offers no Blame, never the newest commit it lists", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openFilesTab(user);
+    await waitFor(() => expect(newLine(2)).not.toBeNull(), {
+      timeout: 10_000,
+    });
+    fireEvent.contextMenu(
+      rail().querySelector('[data-path="f.txt"]') as HTMLElement,
+    );
+    const view = await screen.findByRole("menuitem", {
+      name: /^View file [(]/,
+    });
+    expect(view).toHaveTextContent("View file (version not known)");
+    expect(view).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("menuitem", { name: "View file history…" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Blame…" })).toBeNull();
   }, 30_000);
 });
