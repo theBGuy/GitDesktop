@@ -140,13 +140,27 @@ const COMMANDS: [string, Record<string, unknown>, () => unknown][] = [
     "agent_session_keep",
     {
       id: "s1",
-      how: { branch: "fix/upload", join: { title: "T", description: "D" } },
+      how: {
+        branch: "fix/upload",
+        join: {
+          title: "T",
+          description: "D",
+          of: { tip: "t", from: "f", staged: null },
+        },
+      },
       told: { names: ["draft.local"], key: "k" },
     },
     () =>
       api.keepSessionAs(
         "s1",
-        { branch: "fix/upload", join: { title: "T", description: "D" } },
+        {
+          branch: "fix/upload",
+          join: {
+            title: "T",
+            description: "D",
+            of: { tip: "t", from: "f", staged: null },
+          },
+        },
         { names: ["draft.local"], key: "k" },
       ),
   ],

@@ -17,7 +17,9 @@ import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import type { SessionSummary } from "@/features/agent/contract";
 import { Header } from "@/features/agent/conversation/Header";
 import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
+import { AgentSidebar } from "@/features/agent/list/AgentSidebar";
 import { useAgentStore } from "@/features/agent/store";
+import { createPull } from "@/features/agent/store/branch-press";
 import { useAgentDialogs } from "@/features/agent/store/dialogs";
 import { useGoneFolders } from "@/features/agent/store/folders";
 import { createAiClient } from "@/lib/ai/client";
@@ -34,7 +36,9 @@ import {
 } from "@/lib/git/api";
 import { branchesOptions } from "@/lib/git/queries";
 import type { ForgeStatus } from "@/lib/git/types";
+import { hasEligibleHandler } from "@/lib/hotkeys/handler-registry";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import type { ActionId } from "@/lib/hotkeys/registry";
 import type { PrAudit } from "@/lib/pulls/audit";
 import { queryClient } from "@/lib/query-client";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -46,7 +50,9 @@ import {
   fake,
   freshFake,
   commitsAre as harnessCommitsAre,
+  OF,
   settle,
+  settledAs,
 } from "./fixtures/agent/store-harness";
 import {
   OTHER_REPO,
@@ -206,6 +212,8 @@ beforeEach(() => {
   queryClient.clear();
   Object.assign(fake, freshFake());
   fake.answers = {};
+  // What commits what is left over is a write like the others here.
+  fake.settles = undefined;
   commitsAre({ words: WORDS, only: WORDS });
   useUiStore.setState({
     repoPath: REPO,
@@ -462,6 +470,33 @@ describe("the ways it offers", () => {
   });
 });
 
+describe("its menu when a hold comes while it is open", () => {
+  it.each<[string, () => void, string]>([
+    [
+      "a press on the session runs",
+      () => useAgentStore.setState({ busy: { a: "keep" } }),
+      "keeping",
+    ],
+    [
+      "another window has it",
+      () => upsert(named({ heldElsewhere: true })),
+      "open in another window",
+    ],
+  ])("creates nothing once %s", async (_, holds, why) => {
+    const user = await draw(named());
+    await user.click(trigger());
+    expect(await items()).toEqual([GITHUB, LOCAL]);
+    act(holds);
+    expect(await items()).toEqual([`${GITHUB} (${why})`, `${LOCAL} (${why})`]);
+    for (const item of screen.getAllByRole("menuitem")) {
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      await user.click(item);
+    }
+    await wait();
+    expect([namings(), localSeed(), forgeSeed()]).toEqual([[], null, null]);
+  });
+});
+
 describe("its key", () => {
   const press = () => act(async () => void dispatchAction("agent-create-pr"));
 
@@ -660,6 +695,7 @@ describe("a branch that has its name", () => {
     expect(forgeSeed()).toStrictEqual({
       head: NAMED,
       base: undefined,
+      parentBase: undefined,
       title: "Retry uploads",
       body: "Three times.",
       creates: true,
@@ -835,6 +871,47 @@ describe("a branch that has its name", () => {
     },
   );
 
+  const UNKNOWN = { tip: "", all: 0, count: 0, words: null, only: null };
+  const NO_ROWS = new Error("no list");
+  it.each<[string, object | null, object[] | Error]>([
+    ["the engine can't call its own, without a list", UNKNOWN, NO_ROWS],
+    ["the engine can't call its own, and that isn't listed", UNKNOWN, []],
+    ["neither the engine nor a list tells of", null, NO_ROWS],
+    ["isn't listed, while the engine doesn't answer", null, []],
+  ])(
+    "opens nothing for a kept session on a branch that %s",
+    async (_, commits, rows) => {
+      const user = await draw(named({ kept: true }));
+      commitsAre(commits);
+      if (rows instanceof Error) vi.mocked(gitBranches).mockRejectedValue(rows);
+      else branchesAre(...rows);
+      await pick(user, GITHUB);
+      await waitFor(() =>
+        expect(vi.mocked(toast.error).mock.calls).toEqual([[UNSURE]]),
+      );
+      await wait();
+      expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+    },
+  );
+
+  it.each<[string, object | null]>([
+    ["finds nothing more", UNKNOWN],
+    ["doesn't answer again", null],
+  ])(
+    "opens on the name the engine gave in the same press, when it %s",
+    async (_, commits) => {
+      const user = await draw(named());
+      await pick(user, GITHUB);
+      await waitFor(() => expect(namings()).toHaveLength(1));
+      commitsAre(commits);
+      vi.mocked(gitBranches).mockRejectedValue(NO_ROWS);
+      await answer(0, "resolve", done(NAMED));
+      await opened(forgeSeed);
+      expect(forgeSeed()).toMatchObject({ head: NAMED, creates: true });
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["wide", false, GITHUB],
     ["narrow", true, "Create GitHub pull request"],
@@ -856,6 +933,39 @@ describe("a branch that has its name", () => {
     },
   );
 
+  it("doesn't act on the list from before when another press stops its read", async () => {
+    branchesAre({ name: NAMED, session: "a", upstream: null });
+    const user = await draw(named({ kept: true }));
+    await wait();
+    commitsAre(UNKNOWN);
+    const reads: ((rows: unknown) => void)[] = [];
+    vi.mocked(gitBranches).mockImplementation(
+      () => new Promise((resolve) => reads.push(resolve as never)),
+    );
+    await pick(user, GITHUB);
+    await waitFor(() => expect(reads).toHaveLength(1));
+    await act(async () => void dispatchAction("agent-rename-branch"));
+    await waitFor(() => expect(reads).toHaveLength(2));
+    await wait();
+    expect([forgeSeed(), localSeed()]).toEqual([null, null]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual([[UNSURE]]);
+    // The second press still gets its answer, and so does everybody else who reads the list.
+    const rows = [...LOCALS, { name: "x", session: "a", upstream: null }];
+    await act(async () => {
+      reads[1](rows);
+      await settle();
+    });
+    await waitFor(() =>
+      expect(useAgentDialogs.getState().dialog).toMatchObject({
+        kind: "rename",
+        branch: "x",
+      }),
+    );
+    expect(queryClient.getQueryData(branchesOptions(REPO).queryKey)).toEqual(
+      rows,
+    );
+  });
+
   it("opens one dialog for two presses", async () => {
     const reads: ((rows: unknown) => void)[] = [];
     const user = await draw(named({ kept: true }));
@@ -872,6 +982,41 @@ describe("a branch that has its name", () => {
     await opened(forgeSeed);
     await wait();
     expect(localSeed()).toBeNull();
+  });
+
+  it("opens one in another repository while the first one's still reads", async () => {
+    const user = await draw(named({ kept: true }));
+    let read = () => undefined as undefined;
+    const there = { name: "fix/there", session: "b", upstream: null };
+    vi.mocked(gitBranches).mockImplementation((path) =>
+      path === REPO
+        ? new Promise((resolve) => {
+            read = () =>
+              void resolve([...LOCALS, { name: NAMED }] as never) as undefined;
+          })
+        : Promise.resolve([...LOCALS, there] as never),
+    );
+    await pick(user, GITHUB);
+    await wait();
+    expect(forgeSeed()).toBeNull();
+    commitsAre({ branch: there.name });
+    act(() => {
+      upsert(
+        summary("b", {
+          kept: true,
+          repoPath: OTHER_REPO,
+          workspace: { ...worktree("b"), branch: there.name },
+        }),
+      );
+      useUiStore.setState({ repoPath: OTHER_REPO });
+    });
+    await act(() => createPull("b", "forge"));
+    const shown = forgeSeed();
+    expect(shown?.head).toBe(there.name);
+    await act(async () => void read());
+    await wait();
+    expect([forgeSeed(), localSeed()]).toEqual([shown, null]);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 
@@ -965,6 +1110,40 @@ describe("what the create dialog starts with", () => {
     );
   });
 
+  it.each<[string, string | undefined, string?, string?]>([
+    ["a branch that origin doesn't have", "develop", undefined, "develop"],
+    ["one that origin has", "main", "main", "main"],
+    ["one of the parent, not here", "upstream/release", undefined, "release"],
+    ["one of a remote with a slash", "team/fork/a/b", undefined, "a/b"],
+    ["one here with a slash", "upstream/own", undefined, "upstream/own"],
+    ["one that isn't here any more", "old", undefined, "old"],
+    ["another session's own branch", "gd/session/b"],
+    ["a commit", undefined],
+  ])(
+    "hands the bare name for the parent of a fork beside origin's base: %s",
+    async (_, startedFrom, base, parentBase) => {
+      vi.mocked(gitRemotes).mockResolvedValue([
+        "origin",
+        "team",
+        "team/fork",
+        "upstream",
+      ]);
+      vi.mocked(gitRemoteBranches).mockResolvedValue([
+        { remote: "origin", name: "main" },
+        { remote: "upstream", name: "release" },
+      ] as never);
+      branchesAre(row(null), { ...row(null), name: "upstream/own" });
+      const workspace = { ...named().workspace, startedFrom };
+      const user = await draw(named({ kept: true, workspace }));
+      await pick(user, GITHUB);
+      await opened(forgeSeed);
+      expect([forgeSeed()?.base, forgeSeed()?.parentBase]).toEqual([
+        base,
+        parentBase,
+      ]);
+    },
+  );
+
   it("has no words where several commits are sent", async () => {
     commitsAre({ all: 2, count: 2, words: null, only: null });
     const seed = await seeds();
@@ -1035,7 +1214,7 @@ describe("the dialog that names the branch", () => {
   });
 
   it("says that staged files go into the one commit", async () => {
-    commitsAre({ count: 3, all: 3, words: null, staged: true });
+    commitsAre({ count: 3, all: 3, words: null, staged: "s1" });
     const user = await openName(session());
     const staged =
       "Files that are staged in this session's folder go into this commit too.";
@@ -1076,6 +1255,7 @@ describe("the dialog that names the branch", () => {
     expect(forgeSeed()).toStrictEqual({
       head: "fix/my-upload",
       base: undefined,
+      parentBase: undefined,
       title: "Retry uploads",
       body: "Three times.",
       creates: true,
@@ -1090,13 +1270,13 @@ describe("the dialog that names the branch", () => {
       "one beside uncommitted work, joined",
       { notCommitted: "It can't commit." },
       {},
-      { join: WORDS },
+      { join: { ...WORDS, of: OF } },
     ],
     [
       "several as one, untouched",
       {},
       { count: 3, all: 3, words: null, subject: "Retry the uploads" },
-      { join: { title: "Retry the uploads", description: "" } },
+      { join: { title: "Retry the uploads", description: "", of: OF } },
     ],
     ["nothing of them for a kept one", { kept: true }, { count: 3 }, {}],
   ])("sends %s", async (_, change, commits, join) => {
@@ -1195,7 +1375,11 @@ describe("the dialog that names the branch", () => {
     await goOn(user, 2);
     expect(namings()[1][1]).toMatchObject({
       branch: "retry-failed-uploads-2",
-      join: { title: "Retry uploads again", description: "Three times." },
+      join: {
+        title: "Retry uploads again",
+        description: "Three times.",
+        of: OF,
+      },
     });
   });
 
@@ -1228,6 +1412,72 @@ describe("the dialog that names the branch", () => {
     await answer(0, "reject", error);
     expect((await screen.findByRole("alert")).textContent).toBe(text);
     expect(nameField()).toHaveValue("retry-failed-uploads");
+  });
+
+  it("names nothing where its work isn't what it showed, until it shows that", async () => {
+    commitsAre({ count: 2, all: 2, words: null, subject: "Retry" });
+    const user = await openName();
+    await user.type(nameField(), "-2");
+    await user.type(await title(), " uploads");
+    await goOn(user);
+    const branch = "retry-failed-uploads-2";
+    const join = { title: "Retry uploads", description: "" };
+    expect(namings()).toEqual([["a", { branch, join: { ...join, of: OF } }]]);
+    const now = { tip: "d".repeat(40), staged: "s1" };
+    commitsAre({ count: 3, all: 3, words: null, ...now });
+    const message =
+      "This session's work changed since you opened this. Look at it, then try again.";
+    await answer(0, "reject", {
+      kind: "agentSession",
+      code: "changedSince",
+      message,
+    });
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(forgeSeed()).toBeNull();
+    await screen.findByRole("radio", { name: "All 3 commits" });
+    expect(nameField()).toHaveValue(branch);
+    expect(await title()).toHaveValue("Retry uploads");
+    await goOn(user, 2);
+    expect(namings()[1]).toEqual([
+      "a",
+      { branch, join: { ...join, of: { ...OF, ...now } } },
+    ]);
+    await answer(1, "resolve", done(branch));
+    await opened(forgeSeed);
+  });
+
+  it("can't be pressed on the old commits while the session still shows as busy", async () => {
+    const user = await openName();
+    await user.type(await title(), " again");
+    fake.showPhase = (phase) => upsert(session({ phase }));
+    await goOn(user);
+    fake.answers = {};
+    const before = callsOf("sessionCommits").length;
+    await answer(0, "reject", {
+      kind: "agentSession",
+      code: "changedSince",
+      message: "It changed.",
+    });
+    await wait();
+    const isHeld = () =>
+      screen
+        .getByRole("button", { name: /Continue$/ })
+        .getAttribute("aria-disabled") === "true";
+    expect(isHeld()).toBe(true);
+    const tip = "d".repeat(40);
+    commitsAre({ count: 2, all: 2, words: null, tip });
+    const two = fake.answers.sessionCommits;
+    fake.answers = {};
+    await act(async () => {
+      for (const one of callsOf("sessionCommits").slice(before))
+        await one.resolve(two);
+      await settle();
+    });
+    await screen.findByRole("alert");
+    expect(isHeld()).toBe(true);
+    act(() => fake.showPhase?.("idle"));
+    await goOn(user, 2);
+    expect(namings()[1]).toMatchObject(["a", { join: { of: { ...OF, tip } } }]);
   });
 
   it("says so without the dialog, too", async () => {
@@ -1703,6 +1953,7 @@ describe("the header while the session is being kept", () => {
     await waitFor(() =>
       expect(press).not.toHaveAttribute("aria-disabled", "true"),
     );
+    fake.settles = async () => settledAs("gd/session/a");
     await user.click(press);
     await waitFor(() => expect(callsOf("keepSessionAs")).toHaveLength(1));
     await act(async () => {
@@ -1793,6 +2044,71 @@ describe("a kept session whose branch is gone", () => {
     await draw(named({ kept: true }));
     await wait();
     expect(offers()).toEqual(["Create PR", "Rename branch"]);
+  });
+});
+
+describe("a session whose name another session has by now", () => {
+  const theirs = { upstream: null, upstreamGone: false, session: "b" };
+  const PULL = {
+    state: "open",
+    label: "#128",
+    pull: { kind: "remote", number: 128, lens: "origin", headSha: TIP },
+  };
+  const isLive = (id: ActionId) =>
+    hasEligibleHandler(id, ({ enabled }) => enabled);
+
+  it.each([false, true])(
+    "shows nothing of that one's pull request, kept: %s",
+    async (kept) => {
+      audits.set(NAMED, PULL);
+      branchesAre({ ...theirs, name: NAMED });
+      await draw(named({ kept }));
+      await wait();
+      expect(screen.queryByText("#128 open")).toBeNull();
+      expect(isLive("agent-open-pr")).toBe(false);
+      // A kept one has no branch left to create one for.
+      if (kept) noTrigger();
+      else trigger();
+      branchesAre({ ...theirs, name: NAMED, session: "a" });
+      await act(() => queryClient.invalidateQueries());
+      await wait();
+      screen.getByText("#128 open");
+      expect(isLive("agent-open-pr")).toBe(true);
+      noTrigger();
+    },
+  );
+
+  it("still shows the one of a name that is nobody else's", async () => {
+    audits.set(NAMED, PULL);
+    // Two copies have its mark, so none of them is known to be its branch.
+    branchesAre(
+      { ...theirs, name: NAMED, session: null },
+      { ...theirs, name: "x", session: "a" },
+      { ...theirs, name: "y", session: "a" },
+    );
+    await draw(named({ kept: true }));
+    await wait();
+    screen.getByText("#128 open");
+    expect(isLive("agent-open-pr")).toBe(false);
+  });
+
+  it("says nothing of it in the list of sessions either", async () => {
+    audits.set(NAMED, PULL);
+    branchesAre({ ...theirs, name: NAMED });
+    useAgentStore.setState({ listState: "ready" });
+    upsert(named({ kept: true }));
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentSidebar repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    await wait();
+    screen.getByText("Retry failed uploads");
+    expect(screen.queryByText(/#128/)).toBeNull();
+    branchesAre({ ...theirs, name: NAMED, session: "a" });
+    await act(() => queryClient.invalidateQueries());
+    await wait();
+    screen.getByText(/#128/);
   });
 });
 

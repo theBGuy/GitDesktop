@@ -30,9 +30,11 @@ import {
   fake,
   loadList,
   loadPage,
+  OF,
   openOn,
   type Page,
   settle,
+  settledAs,
   unloadPage,
 } from "./fixtures/agent/store-harness";
 import {
@@ -45,8 +47,9 @@ import {
   worktree,
 } from "./fixtures/agent/summaries";
 
-const { shells, refusal, nested, toasts, gitStatus, gitOpState } = vi.hoisted(
-  () => ({
+const { shells, refusal, nested, commits, toasts, gitStatus, gitOpState } =
+  vi.hoisted(() => ({
+    commits: vi.fn(),
     gitStatus: vi.fn(),
     gitOpState: vi.fn(),
     shells: { releaseFolder: vi.fn(), endSessionShell: vi.fn() },
@@ -59,11 +62,11 @@ const { shells, refusal, nested, toasts, gitStatus, gitOpState } = vi.hoisted(
       success: vi.fn(),
       info: vi.fn(),
     },
-  }),
-);
+  }));
 vi.mock("@/features/agent/api", async () => ({
   ...(await import("./fixtures/agent/store-harness")).fakeApi,
   sessionNestedRefusal: nested,
+  sessionCommits: commits,
 }));
 vi.mock("@/features/agent/agentNumber", () => ({
   useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
@@ -115,6 +118,8 @@ beforeEach(async () => {
   refusal.mockResolvedValue(null);
   nested.mockReset();
   nested.mockResolvedValue(null);
+  commits.mockReset();
+  commits.mockResolvedValue({ ...OF, whyNot: null });
   gitStatus.mockImplementation(async (folder: string) => ({
     branch: { name: `gd/session/${folder.split("/").at(-1)}` },
     entries: [],
@@ -1414,7 +1419,7 @@ const KEPT = {
   joined: false,
   warning: null,
 };
-const JOIN = { title: "T", description: "D" };
+const JOIN = { title: "T", description: "D", of: OF };
 /** The engine has the Keep. */
 const isAsked = () =>
   vi.waitFor(() => expect(callsOf("keepSessionAs")).toHaveLength(1));
@@ -1429,7 +1434,7 @@ const wordsOf = (ask: KeepAsk, id: string, discardOthers: boolean) =>
           `${discardOthersLabel(ask.others.length)}.`,
           othersGo({
             count: ask.others.length,
-            hasNamed: false,
+            named: [],
             beside: ask.beside,
             aside: ask.aside,
             ignored: {
@@ -1620,6 +1625,179 @@ describe("keep", () => {
       expect(order()).toEqual([]);
     },
   );
+
+  describe("once the engine has settled the branch", () => {
+    const ALL = { squash: false };
+    const DIRTY = {
+      locked: false,
+      lockReason: null,
+      submodules: false,
+      dirty: true,
+    };
+
+    it("goes by the name that a terminal gave it", async () => {
+      const page = await loadList();
+      const moves = vi.fn();
+      page.useUiStore.setState({ migrateCommitDraft: moves });
+      gitStatus.mockResolvedValue({ branch: { name: "fix/new" }, entries: [] });
+      fake.settles = async () => settledAs("fix/new");
+      fake.answers = { keepSessionAs: { ...KEPT, branch: "fix/new" } };
+      expect(await press(page, "a", ALL)).toBe(true);
+      expect(toasts.error).not.toHaveBeenCalled();
+      expect(moves.mock.calls).toEqual([[REPO, "gd/session/a", "fix/new"]]);
+    });
+
+    it.each([
+      [
+        "what a join that was cut off left staged",
+        { path: "a", staged: "modified", unstaged: null },
+      ],
+      [
+        "edits that it commits first",
+        { path: "a", staged: null, unstaged: "modified" },
+      ],
+    ])("doesn't count %s as lost", async (_, entry) => {
+      const page = await loadList();
+      const edits = (entries: object[]) => {
+        gitStatus.mockResolvedValue({
+          branch: { name: "gd/session/a" },
+          entries,
+        });
+        refusal.mockResolvedValue(
+          entries.length > 0 ? worktreeRemoveRefusalError(FOLDER, DIRTY) : null,
+        );
+      };
+      edits([entry]);
+      fake.settles = async (id) => {
+        edits([]);
+        return settledAs(`gd/session/${id}`);
+      };
+      fake.answers = { keepSessionAs: KEPT };
+      expect(await press(page, "a", ALL)).toBe(true);
+      expect(toasts.error).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "can't be read",
+        () => void commits.mockRejectedValue(new Error("no answer")),
+      ],
+      [
+        "aren't known",
+        () =>
+          void commits.mockResolvedValue({ ...OF, tip: "", whyNot: "unknown" }),
+      ],
+      [
+        "have nothing staged any more",
+        () => void commits.mockResolvedValue({ ...OF, whyNot: null }),
+      ],
+    ])("leaves commits that %s to the engine", async (_, set) => {
+      const page = await loadList();
+      set();
+      fake.answers = { keepSessionAs: KEPT };
+      const join = { ...JOIN, of: { ...OF, staged: "s1" } };
+      const look = await page.actions.lookToKeep("a");
+      const how = { wish: { join }, discardOthers: false };
+      expect(await page.actions.keep("a", how, look)).toMatchObject({
+        type: "kept",
+      });
+    });
+
+    const ENGINE = {
+      kind: "command",
+      message: "Its branch stays as it is. Look at it, then try again.",
+    };
+    const LOST = [{ path: "a", staged: null, unstaged: "modified" }];
+    it.each<[string, string, object, object[], string | null]>([
+      [
+        "a merge",
+        "gd/session/a",
+        { merging: true },
+        [],
+        "is in the middle of a merge, so it can't be kept yet. Ask the agent to finish or cancel the merge, or do it yourself, then keep it.",
+      ],
+      [
+        "conflicts",
+        "gd/session/a",
+        { merging: true },
+        [{ path: "a", staged: null, unstaged: "conflicted" }],
+        "has conflicts in 1 file, so it can't be kept yet. Ask the agent to finish, or resolve them yourself, then keep it.",
+      ],
+      [
+        "another branch",
+        "main",
+        {},
+        [],
+        "is on the branch main, not on gd/session/a. Switch it back, then keep it.",
+      ],
+      ["a healthy folder", "gd/session/a", {}, [], null],
+      ["files that aren't committed", "gd/session/a", {}, LOST, null],
+    ])(
+      "says it in Keep's own words where the engine refuses over %s",
+      async (_, name, operation, entries, why) => {
+        const page = await loadList();
+        gitStatus.mockResolvedValue({ branch: { name }, entries });
+        gitOpState.mockResolvedValue({ ...NO_OPERATION, ...operation });
+        refusal.mockResolvedValue(worktreeRemoveRefusalError(FOLDER, DIRTY));
+        fake.settles = () => Promise.reject(ENGINE);
+        expect(await press(page, "a", ALL)).toBe(false);
+        expect(toasts.error.mock.calls).toEqual([
+          [
+            why === null
+              ? ENGINE
+              : { kind: "command", message: `This session's folder ${why}` },
+          ],
+        ]);
+        expect(order()).toEqual([]);
+      },
+    );
+
+    it("goes by a new name that the engine noted before it refused", async () => {
+      const page = await loadList();
+      gitStatus.mockResolvedValue({ branch: { name: "fix/new" }, entries: [] });
+      fake.settles = async () => {
+        emit({
+          kind: "upserted",
+          summary: summary("a", {
+            workspace: { ...worktree("a"), branch: "fix/new" },
+          }),
+        });
+        throw ENGINE;
+      };
+      expect(await press(page, "a", ALL)).toBe(false);
+      expect(toasts.error.mock.calls).toEqual([[ENGINE]]);
+    });
+
+    it("says why that failed, and stops nothing", async () => {
+      const page = await loadList();
+      const why = { kind: "command", message: "It is in a merge." };
+      fake.settles = () => Promise.reject(why);
+      expect(await press(page, "a", ALL)).toBe(false);
+      expect(toasts.error.mock.calls).toEqual([[why]]);
+      expect(order()).toEqual([]);
+      expect(page.get().busy).toEqual({});
+    });
+
+    it("keeps nothing that went back to work meanwhile", async () => {
+      const page = await loadList();
+      fake.settles = async (id) => {
+        emit({ kind: "upserted", summary: working(id) });
+        return settledAs(`gd/session/${id}`);
+      };
+      expect(await press(page, "a", ALL)).toBe(false);
+      expect(order()).toEqual([]);
+    });
+
+    it("leaves the branch alone in a folder that is only partly there", async () => {
+      const page = await loadList([
+        summary("a", { removingSince: 1, removingBy: "halfGone" }),
+      ]);
+      fake.settles = vi.fn();
+      fake.answers = { keepSessionAs: KEPT };
+      expect(await press(page, "a", ALL)).toBe(true);
+      expect(fake.settles).not.toHaveBeenCalled();
+    });
+  });
 
   it("leaves a cherry-pick on the session's own branch to the engine", async () => {
     gitOpState.mockResolvedValue({ ...NO_OPERATION, cherryPicking: true });
@@ -2375,6 +2553,7 @@ describe("the press on Keep", () => {
   const load = async (...sessions: SessionSummary[]) => {
     const page = await loadList(sessions);
     const { useAgentDialogs } = await import("@/features/agent/store/dialogs");
+    fake.settles = async () => settledAs(sessions[0].workspace.branch);
     gitStatus.mockResolvedValue({
       branch: { name: sessions[0].workspace.branch },
       entries: [],
@@ -3290,6 +3469,24 @@ describe("discard, resume and remove", () => {
       expect(one).toContain(
         "GitDesktop couldn't check whether the agent left a repository of its own in this session's folder.",
       );
+  });
+
+  it("reads the branches again once a kept session is deleted", async () => {
+    const page = await loadList([summary("a", { kept: true })]);
+    const [{ queryClient }, { branchesOptions }] = await Promise.all([
+      import("@/lib/query-client"),
+      import("@/lib/git/queries"),
+    ]);
+    const { queryKey } = branchesOptions(REPO);
+    queryClient.setQueryData(queryKey, []);
+    answerPrompts(page, true);
+    const removed = page.actions.remove("a");
+    await vi.waitFor(() => expect(callsOf("removeSession")).toHaveLength(1));
+    const isOld = () => queryClient.getQueryState(queryKey)?.isInvalidated;
+    expect(isOld()).toBe(false);
+    await callsOf("removeSession")[0].resolve();
+    expect(await removed).toBe(true);
+    expect(isOld()).toBe(true);
   });
 
   it("asks nothing of the kind for a session on this computer", async () => {

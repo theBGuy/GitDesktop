@@ -18,6 +18,7 @@ import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { SelectControl } from "@/components/form/fields";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
 import {
@@ -173,11 +174,13 @@ import {
   useLeaveWhenSpent,
 } from "./create-mounts";
 import {
+  type BaseProposal,
+  type CreatePrIdentity,
   createPrBaseRef,
   createPrIdentity,
   createPrParentBranchesOptions,
   isSameBranchRef,
-  parentDefaultBase,
+  parentSideOf,
   presetBaseFor,
   sameCreatePrIdentity,
 } from "./create-pr-parent";
@@ -251,12 +254,18 @@ const FELL_BACK_COPY: Record<RemoteLens, string> = {
   origin: "The fork's changes couldn't be read in time. Press Generate again.",
 };
 
+/** A run ended because the base moved by itself, such as a host's late answer. */
+const BASE_MOVED_COPY =
+  "The base branch changed in the meantime. Press Generate again.";
+
 /** The dialog state a generation's identity reads that no cache holds. */
 interface IdentityState {
+  repoPath: string;
   target: RemoteLens;
   forkNames: readonly string[];
   defaultBase: string | undefined;
   defaultBranch: string | null | undefined;
+  wantedOnParent: string | undefined;
   preset: CreatePrPreset | undefined;
 }
 
@@ -333,8 +342,9 @@ export function CreatePrDialog({
   preset?: CreatePrPreset;
   /** What a fresh draft starts with. With it, a kept draft stays whole.
    *  `creates`: refuse the push when the remote has a branch named
-   *  `defaultHead` at another commit. */
-  seed?: { title?: string; body?: string; creates?: boolean };
+   *  `defaultHead` at another commit. `parentBase`: the base on the parent,
+   *  where it has that branch; `defaultBase` is the fork's. */
+  seed?: Pick<ForgePrSeed, "title" | "body" | "creates" | "parentBase">;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** A new mount ends the staged images an earlier instance of this same host
@@ -548,7 +558,19 @@ export function CreatePrDialog({
   const parentNames = parentBranches.data?.names ?? [];
   const parentItems = Object.fromEntries(parentNames.map((n) => [n, n]));
   const parentFetchError = parentBranches.data?.fetchError ?? null;
-  const parentBase = parentDefaultBase(parentBranches.data);
+  const wantedOnParent = seed?.parentBase;
+  const { base: parentBase, wanted: wantedRead } = parentSideOf(
+    parentBranches.data,
+    parentBranches.isPending,
+    wantedOnParent,
+  );
+  // The proposal Base holds, for an opener that hands in one for each target;
+  // null while it is the user's pick, which a switch keeps where it fits.
+  const proposal = useRef<BaseProposal | null>(null);
+  // A create was sent with the base that stands, or a draft written for it.
+  const isBaseUsed = useRef(false);
+  // The user's latest pick of a base: a new object each time.
+  const lastPick = useRef<{ base: string } | null>(null);
 
   const targetItems = targetIsParent ? parentItems : items;
   const baseItems = presetBase
@@ -761,6 +783,7 @@ export function CreatePrDialog({
           // Begun after every early return, so a refusal leaves the chips as they were.
           const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
           let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
+          isBaseUsed.current = true;
           try {
             createdRef = await createPr.mutateAsync({
               base: value.base,
@@ -1126,9 +1149,11 @@ export function CreatePrDialog({
   const seedPair = () => {
     const parentTarget =
       lensGate && (preset?.target ?? "upstream") === "upstream";
+    // Empty until the parent's branches say whether it has the wanted one.
+    const asksParent = parentTarget && wantedOnParent !== undefined;
     const seeded = defaultPrPair({
       handedHead: defaultHead,
-      handedBase: preset?.base ?? defaultBase,
+      handedBase: preset?.base ?? (asksParent ? "" : defaultBase),
       current: currentName,
       defaultBranch: defaultBranch.data,
       parentTarget,
@@ -1244,6 +1269,12 @@ export function CreatePrDialog({
     // prior fork/parent choice doesn't leak into the next PR.
     setAppliedPreset(preset);
     setTarget(preset?.target ?? "upstream");
+    const seededFor: RemoteLens = parentTarget ? "upstream" : "origin";
+    proposal.current =
+      wantedOnParent === undefined
+        ? null
+        : { lens: seededFor, isFallback: false };
+    isBaseUsed.current = false;
     endDraftAttachments(attachDraftKey);
     notesOwnedRef.current = false;
     const text = { title: seed?.title ?? "", body: seed?.body ?? "" };
@@ -1430,7 +1461,10 @@ export function CreatePrDialog({
         pending: parentBranches.isPending,
         names: parentNames,
         base: parentBase,
+        wanted: wantedRead,
       },
+      proposal: proposal.current,
+      isBaseHeld: generating || isBaseUsed.current,
       forkNames: names,
       forkBase: () => defaultBase ?? forkFallbackBase(),
       // The rule reads only the selected preset's ref.
@@ -1439,18 +1473,27 @@ export function CreatePrDialog({
     });
     // Set whenever the rule fires, an equal value included: the set re-runs
     // the form validator, which clears a stale fork-side error.
-    if (reseed !== null) form.setFieldValue("base", reseed);
+    if (reseed === null) return;
+    form.setFieldValue("base", reseed);
+    if (wantedOnParent !== undefined)
+      proposal.current = {
+        lens: createLens,
+        isFallback: createLens === "upstream" && wantedRead === "missed",
+      };
   }, [
     open,
     isSubmitting,
     createLens,
     parentBranches.isPending,
     parentBase,
+    wantedRead,
+    generating,
     base,
     parentNames,
     names,
     activeBaseRef,
     defaultBase,
+    wantedOnParent,
     form,
   ]);
   // The refs to compare, both spelled in full: a bare name resolves to a same-named
@@ -1687,21 +1730,33 @@ export function CreatePrDialog({
   // The dialog side of a delivery's live identity, read by a run that settles
   // long after the render that started it.
   const identityStateRef = useRef<IdentityState>({
+    repoPath,
     target,
     forkNames: names,
     defaultBase,
     defaultBranch: defaultBranch.data,
+    wantedOnParent,
     preset: appliedPreset,
   });
   useLayoutEffect(() => {
     identityStateRef.current = {
+      repoPath,
       target,
       forkNames: names,
       defaultBase,
       defaultBranch: defaultBranch.data,
+      wantedOnParent,
       preset: appliedPreset,
     };
-  }, [target, names, defaultBase, defaultBranch.data, appliedPreset]);
+  }, [
+    repoPath,
+    target,
+    names,
+    defaultBase,
+    defaultBranch.data,
+    wantedOnParent,
+    appliedPreset,
+  ]);
 
   function toggleLabel(name: string, on: boolean) {
     setLabelEdits((prev) =>
@@ -1753,8 +1808,11 @@ export function CreatePrDialog({
       forkNames: s.forkNames,
       forkBase: () =>
         s.defaultBase ?? defaultBaseFor(values.head, s.defaultBranch),
+      wantedOnParent: s.wantedOnParent,
+      proposal: proposal.current,
       preset: s.preset,
     });
+    const pressed = { draft: seedGenRef.current, pick: lastPick.current };
     const run = createPrRunInputs(
       queryClient,
       {
@@ -1762,10 +1820,12 @@ export function CreatePrDialog({
         state: stateOf(
           { base, head },
           {
+            repoPath,
             target,
             forkNames: names,
             defaultBase,
             defaultBranch: defaultBranch.data,
+            wantedOnParent,
             preset: appliedPreset,
           },
         ),
@@ -1785,20 +1845,39 @@ export function CreatePrDialog({
     // A result lands only while the dialog's identity equals the run's. The
     // dialog's is read over the caches its reconcile settles on, so a gate or
     // parent read the run already saw counts before the dialog renders it.
-    // Any other identity cancels the run and writes nothing; one on the target
-    // whose range the run couldn't read in time says so, once.
-    let toldFellBack = false;
+    // Any other identity cancels the run and writes nothing, and says why, once,
+    // unless the user's own change moved it.
+    let isTold = false;
+    const movedByUser = (live: CreatePrIdentity, liveBase: string) => {
+      const now = identityStateRef.current;
+      if (
+        now.repoPath !== repoPath ||
+        now.target !== target ||
+        live.head !== head ||
+        live.draft !== pressed.draft
+      )
+        return true;
+      const pick = lastPick.current;
+      return (
+        live.lens === run.identity().lens &&
+        pick !== pressed.pick &&
+        pick?.base === liveBase
+      );
+    };
     const identityMoved = () => {
-      const live = cachedCreatePrIdentity(
+      const { identity: live, base: liveBase } = cachedCreatePrIdentity(
         queryClient,
         repoPath,
         stateOf(form.state.values, identityStateRef.current),
-      ).identity;
+      );
       if (sameCreatePrIdentity(live, run.identity())) return false;
       cancel();
-      if (!toldFellBack && run.fellBackFrom() === live.lens) {
-        toldFellBack = true;
-        toast.error(FELL_BACK_COPY[live.lens]);
+      const hasFallenBack = run.fellBackFrom() === live.lens;
+      if (!isTold && (hasFallenBack || !movedByUser(live, liveBase))) {
+        isTold = true;
+        toast.error(
+          hasFallenBack ? FELL_BACK_COPY[live.lens] : BASE_MOVED_COPY,
+        );
       }
       return true;
     };
@@ -1810,6 +1889,7 @@ export function CreatePrDialog({
       ahead.map((c) => c.subject),
       (d) => {
         if (identityMoved()) return;
+        isBaseUsed.current = true;
         form.setFieldValue("title", d.title);
         form.setFieldValue("body", d.body);
         // Flagged on delivery, not on start: a run that writes nothing (bailed,
@@ -2061,8 +2141,14 @@ export function CreatePrDialog({
               <div className={BRANCH_PICKER_CLASS} ref={attachBasePicker}>
                 <form.AppField name="base">
                   {(field) => (
-                    <field.SelectField
+                    <SelectControl
                       label="Base"
+                      value={field.state.value}
+                      onValueChange={(picked) => {
+                        proposal.current = null;
+                        lastPick.current = { base: picked };
+                        field.handleChange(picked);
+                      }}
                       items={baseLoading || baseUnreadable ? {} : baseItems}
                       annotations={baseAnnotations}
                       disabled={baseLoading || baseUnreadable}

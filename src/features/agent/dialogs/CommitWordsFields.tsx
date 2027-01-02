@@ -101,6 +101,7 @@ export function CommitWordsFields({
               onChange={(e) => onChange({ title: e.target.value })}
               readOnly={readOnly}
               autoComplete="off"
+              aria-required
               aria-invalid={isMissing || undefined}
               aria-describedby={notes.join(" ") || undefined}
             />

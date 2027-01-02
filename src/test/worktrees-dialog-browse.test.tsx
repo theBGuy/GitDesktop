@@ -404,6 +404,7 @@ describe("Delete worktree over a cleanup that dropped the row", () => {
     branchTip: null,
     branchKeptLocal: null,
     branchUpstream: null,
+    branchSession: null,
     tipMoved: null,
   };
   const forces = () =>

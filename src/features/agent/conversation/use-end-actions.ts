@@ -38,7 +38,7 @@ import {
   branchHold,
   createPull,
 } from "@/features/agent/store/branch-press";
-import { useBranchRow } from "@/features/agent/store/branch-row";
+import { useBranchRow, useNamesTaken } from "@/features/agent/store/branch-row";
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { holdsWork, needsResume } from "@/features/agent/store/groups";
 import { useCommits } from "@/features/agent/store/use-commits";
@@ -187,6 +187,8 @@ export function useEndActions(
     summary,
     isNamed || kept,
   );
+  const isPullOfAnother =
+    useNamesTaken(repoPath, [summary], isNamed || kept).length > 0;
   // A branch renamed here alone: its pull request still goes by the name on origin. Any other
   // upstream can be the branch this one was started from, whose requests aren't this one's.
   const onOrigin =
@@ -208,7 +210,10 @@ export function useEndActions(
   const isOthers =
     ofOther?.pull?.kind === "remote" &&
     (!ofOwn || PR_RANK[ofOther.state] > PR_RANK[ofOwn.state]);
-  const audit = isOthers ? ofOther : ofOwn;
+  const audit = (() => {
+    if (isPullOfAnother) return undefined;
+    return isOthers ? ofOther : ofOwn;
+  })();
   const creates = usePrCreates(repoPath);
   const openAudited = useOpenAuditedPr(repoPath);
   const pushes = usePushBranch(repoPath);

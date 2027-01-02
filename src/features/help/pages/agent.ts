@@ -404,8 +404,9 @@ Once you name a session's branch, it is in the branch menu like any other (see *
   the branch the session started from, or for the default branch where the repository it
   goes to has no branch of that name. When there is one commit, it begins with that
   commit's title and description. You stay on the session's page.
-- **The name** starts from the session's title. **Generate from changes** suggests one
-  from the session's commits, and writes the title and description of a commit too.
+- **The name** starts from the session's title. **Generate from changes** under it
+  suggests one from the session's commits. A commit's title and description have a
+  **Generate from changes** of their own.
 - **The commits** are in the same dialog while the session is open. With several, **One
   commit** joins them under your title and description, and **All … commits** leaves them
   as they are. One commit also takes the files that are staged in the session's worktree.
@@ -430,14 +431,15 @@ Once you name a session's branch, it is in the branch menu like any other (see *
   local settings, it names them, and the button reads **Keep and delete**, because no
   commit has them. For a task you gave to several agents, you can tick **Discard the …
   other sessions on this task**. The button then reads **Keep and discard**. One that is
-  still working stays, and so does one that changes in the meantime. When there is
-  nothing to ask about, **Keep** goes ahead at once.
-- **Discard** deletes the session, its worktree and its branch, unless you named the
-  branch or it gained commits from somewhere else. It names the ignored files that go too.
-  A session in your current checkout leaves its changes in your files, and has no
-  **Keep**. In a session's own worktree, **Keep** and **Discard** both stop when another
-  worktree is in that folder, or has its Git data there, and say what to do with that one
-  first.
+  still working stays, and so does one that had another turn in the meantime. When one is
+  discarded, edits you made in its worktree yourself go with it. When there is nothing to
+  ask about, **Keep** goes ahead at once.
+- **Discard** deletes the session, its worktree and its branch, with every commit on it.
+  Only a branch you named stays. Edits in the worktree that aren't committed go too. It
+  names the ignored files that go as well. A session in your current checkout leaves its
+  changes in your files, and has no **Keep**. In a session's own worktree, **Keep** and
+  **Discard** both stop when another worktree is in that folder, or has its Git data
+  there, and say what to do with that one first.
 - A kept session offers **Create PR** and **Delete**, which removes the conversation and
   leaves the branch. **Resume** builds the worktree again so you can go on. If the branch
   is open in another folder, **Resume** names that folder: switch it to another branch

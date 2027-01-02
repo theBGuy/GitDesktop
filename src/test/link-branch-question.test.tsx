@@ -352,6 +352,11 @@ const gone = (dialog: typeof question) =>
 const expectOpen = (dialog: typeof question) =>
   expect(dialog()).toHaveAttribute("data-open");
 const button = (name: string) => screen.getByRole("button", { name });
+/** The app holds a button by `aria-disabled`, which `toBeEnabled` doesn't look at. */
+const expectFree = (name: string) => {
+  expect(button(name)).toBeEnabled();
+  expect(button(name)).not.toHaveAttribute("aria-disabled");
+};
 const statusLine = () => within(question() as HTMLElement).getByRole("status");
 const pressNow = async (name: string) => {
   await userEvent.click(button(name));
@@ -529,7 +534,7 @@ describe("the question", () => {
       `A link asked for this branch of acme/widgets. ${here} GitDesktop fetches the branch first if it isn't here yet.`,
     );
     expect(button(stayLabel)).toBeInTheDocument();
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(statusLine()).toHaveTextContent(/^$/);
     expect(spoken()).toEqual(["Opened widgets."]);
   });
@@ -755,8 +760,7 @@ describe("a press that comes too soon", () => {
     expect(ran("git_branches")).toEqual([]);
     expectOpen(question);
     // Nothing shows for it either.
-    expect(button("Switch")).toBeEnabled();
-    expect(button("Switch")).not.toHaveAttribute("aria-disabled");
+    expectFree("Switch");
     expect(statusLine()).toHaveTextContent(/^$/);
     later(1);
     await pressIt("Switch");
@@ -998,7 +1002,7 @@ describe("Switch", () => {
     await press("Switch");
     expect(said(info)).toEqual(["This worktree is being removed."]);
     expectOpen(question);
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(st().repoPath).toBe(WIDGETS);
   });
 
@@ -1107,7 +1111,7 @@ describe("Switch", () => {
     failures.set(cmd, refusal("fatal: broken"));
     await press("Switch");
     expect(statusLine()).toHaveTextContent(/broken/);
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(head.name).toBe("main");
     failures.clear();
     await press("Switch");
@@ -1186,7 +1190,7 @@ describe("Switch", () => {
     await press("Switch");
     expect(ran("git_branches")).toEqual([]);
     act(() => useUiStore.setState({ amendingHash: null }));
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
   });
 
   it.each<[string, string[], string | null]>([
@@ -1207,7 +1211,7 @@ describe("Switch", () => {
       expect(said(info)).toEqual([
         "A worktree is being promoted to your main workspace. Try again once it finishes.",
       ]);
-      expect(button("Switch")).toBeEnabled();
+      expectFree("Switch");
     },
   );
 });

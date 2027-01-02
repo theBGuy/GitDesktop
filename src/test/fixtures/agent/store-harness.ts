@@ -4,7 +4,10 @@
 //     (await import("./fixtures/agent/store-harness")).fakeApi);
 import { vi } from "vitest";
 import type {
+  BranchDone,
+  BranchWish,
   PageEvent,
+  Phase,
   SessionCommits,
   Snapshot,
   SummaryEvent,
@@ -51,6 +54,13 @@ interface Fake {
   ignored: (
     id: string,
   ) => Promise<{ names: string[]; more: number; key?: string }>;
+  /** What a `setSessionBranch` without a wish answers, which a Keep asks ahead of itself: the
+   *  session's branch, with nothing left over. Not in `calls` or `log`; undefined = it is a call
+   *  like any other. */
+  settles?: (id: string) => Promise<BranchDone>;
+  /** Shows the page a session's phase. With it a `setSessionBranch` leaves the session
+   *  `committing`, as the engine does, until the test shows it as `idle`. */
+  showPhase?: (phase: Phase) => void;
   /** Makes the next watch fail before it returns a promise. */
   refuseWatch?: Error;
 }
@@ -58,12 +68,25 @@ interface Fake {
 // `vi.resetModules` gives the store a new copy of this module, so what a test looks at
 // can't live in it.
 const NONE_IGNORED = async () => ({ names: [], more: 0, key: "" });
+const TIP = "c".repeat(40);
+const FROM = "a".repeat(40);
+/** What a join says it was written for, over `commitsAre` as it is. */
+export const OF = { tip: TIP, from: FROM, staged: null };
+/** The engine's answer about a branch that it left as it was. */
+export const settledAs = (branch: string): BranchDone => ({
+  branch,
+  head: TIP,
+  joined: false,
+  warning: null,
+});
 /** What every fresh page, list and screen starts with. */
 export const freshFake = () => ({
   log: [],
   calls: [],
   channels: [],
   ignored: NONE_IGNORED,
+  settles: async (id: string) => settledAs(`gd/session/${id}`),
+  showPhase: undefined,
 });
 const holder = globalThis as unknown as { agentFake?: Fake };
 holder.agentFake ??= {
@@ -79,12 +102,12 @@ export function commitsAre(change: Partial<SessionCommits> | null) {
   const words = { title: "Work", description: "" };
   const commits: SessionCommits = {
     branch: "gd/session/a",
-    tip: "c".repeat(40),
-    from: "a".repeat(40),
+    tip: TIP,
+    from: FROM,
     count: 1,
     canJoin: true,
     whyNot: null,
-    staged: false,
+    staged: null,
     words,
     all: 1,
     only: words,
@@ -168,6 +191,12 @@ export const fakeApi: Record<string, unknown> = {
   ...Object.fromEntries(
     COMMANDS.map((name) => [name, (...args: unknown[]) => call(name, args)]),
   ),
+  setSessionBranch: (id: string, how: BranchWish) => {
+    fake.showPhase?.("committing");
+    return fake.settles && Object.keys(how).length === 0
+      ? fake.settles(id)
+      : call("setSessionBranch", [id, how]);
+  },
   sessionIgnored: (id: string) =>
     fake
       .ignored(id)

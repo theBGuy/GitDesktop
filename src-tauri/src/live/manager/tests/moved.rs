@@ -2,6 +2,7 @@
 //! with git and put something else there.
 
 use super::*;
+use crate::git::branches::tests::is_aliased;
 use crate::git::worktree::BranchCleanup;
 use crate::live::manager::DiscardOutcome;
 
@@ -95,6 +96,29 @@ async fn a_discard_leaves_a_folder_that_took_the_worktrees_place() {
         rig.page.gone(&id).await;
         assert!(!rig.dir(&id).exists());
         assert_eq!(git(&rig.repo, &["for-each-ref", &hidden]).await, "");
+    }
+}
+
+/// Where the disk folds letter case another spelling is the same branch, in the worktree that moved
+/// or in the user's. Elsewhere it is one of its own, and there is nothing to tell.
+#[tokio::test]
+async fn a_worktree_of_the_users_stays_beside_another_spelling() {
+    let rig = Rig::new().await.watched().await;
+    for is_theirs in [false, true] {
+        let (id, _) = rig.finished(json!({}), "b.txt").await;
+        let folder = own_folder(&rig, &id).await;
+        let twin = folder.branch.to_uppercase();
+        if !is_aliased(&rig.repo, &twin).await {
+            return;
+        }
+        let to = moved(&rig, &folder).await;
+        let mine = makes(&rig, There::WorktreeOfTheirs, &folder, &to).await;
+        let other = if is_theirs { &folder.path } else { &to };
+        git(other, &["switch", &twin]).await;
+        let outcome = rig.manager.discard(&id, None, None).await.unwrap();
+        let expected = stayed(&folder, BranchCleanup::SparedUnreadable);
+        assert_eq!(outcome, expected, "{is_theirs}");
+        assert!(mine.exists() && Path::new(&to).join("b.txt").exists());
     }
 }
 

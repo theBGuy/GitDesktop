@@ -1842,9 +1842,6 @@ export function CleanupBranchesDialog({
       listed.relist(name, actual);
       toast.info(SKIPPED_TOAST.moved(name));
     };
-    const marks = new Map(
-      candidates.map((c) => [c.branch.name, c.branch.session]),
-    );
     const restorable: DeletedBranchEntry[] = [];
     // Entries whose record write failed; the rest were recorded, in order.
     const failedIds = new Set<string>();
@@ -1934,12 +1931,7 @@ export function CleanupBranchesDialog({
             if (out.movedTo !== undefined) keepMoved(name, out.movedTo);
             else fails.set(name, out.reason);
           } else {
-            // The removal's answer names no session: the listed mark does.
-            if (out.deleted !== null)
-              await recordDeleted(name, {
-                ...out.deleted,
-                session: marks.get(name) ?? null,
-              });
+            if (out.deleted !== null) await recordDeleted(name, out.deleted);
             const keptReason = KEPT_BRANCH_REASON[out.branch];
             if (keptReason !== null) {
               fails.set(name, keptReason);

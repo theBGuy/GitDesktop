@@ -28,8 +28,9 @@ use crate::git::runner::{delete_when_free, run_git, TEST_GIT_HANG_GUARD};
 use crate::git::worktree::{add_session_worktree, resume_session_worktree};
 use crate::live::actor::Answer;
 use crate::live::contract::{
-    BranchWish, Checkpoint, CommitWords, ContextBlock, Item, NewSession, Outcome, Phase, Request,
-    ResearchStyle, SessionEvent, SessionSummary, Turn, Workspace, WorkspaceMode,
+    BranchWish, Checkpoint, CommitWords, ContextBlock, Item, JoinOf, JoinWish, NewSession, Outcome,
+    Phase, Request, ResearchStyle, SessionCommits, SessionEvent, SessionSummary, Turn, Workspace,
+    WorkspaceMode,
 };
 use crate::live::driver::{
     DriverEvent, DriverKind, Launch, ResolvedMcp, TurnSettings, WhenFlagged,
@@ -825,13 +826,22 @@ impl Manager<TestHost> {
         if squash {
             let commits = self.commits(id).await;
             let commits = commits.ok().filter(|commits| commits.can_join);
-            how.join = commits.map(|commits| CommitWords {
-                title: commits.subject,
+            how.join = commits.map(|commits| JoinWish {
+                title: commits.subject.clone(),
                 description: String::new(),
+                of: shown_in(commits),
             });
         }
         self.keep_as(id, how, told).await.map(|_| ())
     }
+}
+
+/// The commits that the page shows, for a join of them.
+fn shown_in(commits: SessionCommits) -> JoinOf {
+    let SessionCommits {
+        tip, from, staged, ..
+    } = commits;
+    JoinOf { tip, from, staged }
 }
 
 async fn appears(file: &Path) {

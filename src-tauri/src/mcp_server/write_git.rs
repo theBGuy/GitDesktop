@@ -1485,8 +1485,6 @@ impl GitDesktopMcp {
         let expected_tip = full_commit_id("expectedTip", args.expected_tip)?;
         let _promote = self.promote_gate().await?;
         let name = args.name;
-        // git deletes the mark with the branch. One that can't be read adds nothing.
-        let marked = crate::git::branches::branch_session(&self.repo, &name).await;
         let outcome = crate::git::branches::git_delete_branch_core(
             &self.state,
             self.repo.clone(),
@@ -1496,12 +1494,12 @@ impl GitDesktopMcp {
         .await
         .map_err(app_err)?;
         match outcome {
-            DeleteBranchOutcome::Deleted { tip, .. } => {
-                let session = match marked {
-                    Ok(Some(_)) => {
+            DeleteBranchOutcome::Deleted { tip, session, .. } => {
+                let session = match session {
+                    Some(_) => {
                         ". An agent session worked on this branch, and can't be resumed without it."
                     }
-                    _ => "",
+                    None => "",
                 };
                 ok_text(format!(
                     "branch deleted: {name} (was {tip}) — create_branch with `from` set to that \
@@ -2845,6 +2843,38 @@ mod tests {
             );
             assert_eq!(content[0]["text"], text);
             assert_eq!(branch_tip(&repo, name).await, None);
+        }
+    }
+
+    /// The mark can come and go while the delete waits for its turn.
+    #[tokio::test]
+    async fn delete_branch_tool_goes_by_the_mark_at_the_delete() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-mark-read-").await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+        let key = "branch.feat.gitdesktopSession";
+        let (sets, unsets) = (["config", key, "s1"], ["config", "--unset", key]);
+        for (is_marked, meanwhile) in [(true, unsets), (false, sets)] {
+            git(&repo, &["branch", "feat", &a]).await;
+            if is_marked {
+                git(&repo, &sets).await;
+            }
+            let hook: DeletePhaseHook = {
+                let repo = repo.clone();
+                std::sync::Arc::new(move |phase| {
+                    let repo = repo.clone();
+                    Box::pin(async move {
+                        if phase == DeletePhase::BeforeDelete {
+                            git(&repo, &meanwhile).await;
+                        }
+                    })
+                })
+            };
+            let delete = h.delete_branch(Parameters(delete_args("feat")));
+            let result = DELETE_PHASE_HOOK.scope(hook, delete).await;
+            let text = result_text(&result.expect("the delete runs"));
+            assert_eq!(text.contains("An agent session"), !is_marked, "{text}");
+            assert_eq!(branch_tip(&repo, "feat").await, None);
         }
     }
 

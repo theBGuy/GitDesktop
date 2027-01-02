@@ -1984,6 +1984,27 @@ pub struct CommitWords {
     pub description: String,
 }
 
+/// What the commits of a session were when somebody was asked about them, as [`SessionCommits`]
+/// has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinOf {
+    pub tip: String,
+    pub from: String,
+    pub staged: Option<String>,
+}
+
+/// The one commit that a session's commits become.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinWish {
+    pub title: String,
+    pub description: String,
+    /// What these words were written for. A join of anything else is refused, as far as
+    /// GitDesktop's own locks reach.
+    pub of: JoinOf,
+}
+
 /// What Keep, Create PR and Push want of a session's branch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1991,9 +2012,9 @@ pub struct BranchWish {
     /// The name it gets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// What the one commit says that its commits become; absent = they stay as they are.
+    /// The one commit that its commits become; absent = they stay as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join: Option<CommitWords>,
+    pub join: Option<JoinWish>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2032,8 +2053,9 @@ pub struct SessionCommits {
     pub can_join: bool,
     /// `None` exactly when they can become one.
     pub why_not: Option<WhyNot>,
-    /// The one commit would also take along something staged that no commit has.
-    pub staged: bool,
+    /// An id of what is staged that no commit has, which the one commit would also take along. Another
+    /// one once anything else is staged; `None` = nothing is.
+    pub staged: Option<String>,
     /// Of the one commit, when `count` is 1 and it can be written anew.
     pub words: Option<CommitWords>,
     /// From the session's base to `tip`.
@@ -2814,7 +2836,11 @@ mod tests {
     fn what_is_asked_and_said_of_a_branch_keeps_its_wire_shape() {
         round_trips::<BranchWish>(&json!({}));
         let words = json!({ "title": "T", "description": "D" });
-        round_trips::<BranchWish>(&json!({ "branch": "feat/x", "join": words }));
+        for staged in [json!(null), json!("i")] {
+            let mut join = words.clone();
+            join["of"] = json!({ "tip": "t", "from": "f", "staged": staged });
+            round_trips::<BranchWish>(&json!({ "branch": "feat/x", "join": join }));
+        }
         let done = BranchDone {
             branch: "feat/x".into(),
             head: "h".into(),
@@ -2834,7 +2860,7 @@ mod tests {
             count: 1,
             can_join: true,
             why_not: None,
-            staged: true,
+            staged: Some("i".into()),
             words: Some(one()),
             all: 2,
             only: None,
@@ -2842,16 +2868,35 @@ mod tests {
         };
         let mut expected = json!({
             "branch": "feat/x", "tip": "t", "from": "f", "count": 1, "canJoin": true,
-            "whyNot": null, "staged": true, "words": words, "all": 2, "only": null,
+            "whyNot": null, "staged": "i", "words": words, "all": 2, "only": null,
             "subject": "S",
         });
         assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
         (commits.can_join, commits.why_not) = (false, Some(WhyNot::Shared));
         (commits.words, commits.only) = (None, Some(one()));
+        commits.staged = None;
+        expected["staged"] = json!(null);
         expected["canJoin"] = json!(false);
         expected["whyNot"] = json!("shared");
         (expected["words"], expected["only"]) = (json!(null), words);
         assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
+    }
+
+    /// Without that nobody could tell whether the work is still what the words are about.
+    #[test]
+    fn a_join_says_which_commits_it_is_for() {
+        let of = json!({ "tip": "t", "from": "f", "staged": null });
+        let wish = |of: &Value| json!({ "join": { "title": "T", "description": "D", "of": of } });
+        let reads = |wish: Value| serde_json::from_value::<BranchWish>(wish).is_ok();
+        assert!(reads(wish(&of)));
+        let mut without = wish(&of);
+        without["join"].as_object_mut().unwrap().remove("of");
+        assert!(!reads(without), "no of");
+        for field in ["tip", "from"] {
+            let mut less = of.clone();
+            less.as_object_mut().unwrap().remove(field);
+            assert!(!reads(wish(&less)), "no {field}");
+        }
     }
 
     /// The page names what it wants, and nothing the engine counts by.

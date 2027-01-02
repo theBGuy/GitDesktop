@@ -2,6 +2,7 @@
 // generation writes in it, and until then shows what the session gives it, as that changes.
 import type {
   CommitWords,
+  JoinWish,
   SessionCommits,
   SessionSummary,
 } from "@/features/agent/contract";
@@ -99,15 +100,17 @@ export function joinOf(
   form: WordsForm,
   commits: SessionCommits | undefined,
   summary: SessionSummary,
-): CommitWords | undefined {
+): JoinWish | undefined {
   if (!commits?.canJoin || commits.count === 0) return undefined;
   if (commits.count > 1 && form.pick === "all") return undefined;
   const words = trimmed(shownWords(form, commits));
-  if (commits.count > 1 || !commits.words || holdsWork(summary)) return words;
+  const { tip, from, staged } = commits;
+  const join = { ...words, of: { tip, from, staged } };
+  if (commits.count > 1 || !commits.words || holdsWork(summary)) return join;
   const was = trimmed(commits.words);
   return words.title === was.title && words.description === was.description
     ? undefined
-    : words;
+    : join;
 }
 
 /** Whether the press makes a commit that takes staged files along. */
@@ -116,7 +119,8 @@ export const takesStaged = (
   commits: SessionCommits | undefined,
   summary: SessionSummary,
 ): boolean =>
-  commits?.staged === true && joinOf(form, commits, summary) !== undefined;
+  typeof commits?.staged === "string" &&
+  joinOf(form, commits, summary) !== undefined;
 
 const differs = (typed: string | null, given: string) =>
   typed !== null && typed.trim() !== given.trim();

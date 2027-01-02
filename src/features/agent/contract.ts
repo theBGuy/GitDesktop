@@ -853,12 +853,22 @@ export interface CommitWords {
   description: string;
 }
 
+/** What the commits of a session were when somebody was asked about them. */
+export type JoinOf = Pick<SessionCommits, "tip" | "from" | "staged">;
+
+/** The one commit that a session's commits become. */
+export interface JoinWish extends CommitWords {
+  /** What these words were written for. The engine refuses a join of anything else with
+   *  `changedSince`, as far as GitDesktop's own locks reach. */
+  of: JoinOf;
+}
+
 /** What Keep, Create PR and Push want of a session's branch. */
 export interface BranchWish {
   /** The name it gets. */
   branch?: string;
-  /** What the one commit says that its commits become; absent = they stay as they are. */
-  join?: CommitWords;
+  /** Absent = its commits stay as they are. */
+  join?: JoinWish;
 }
 
 export interface BranchDone {
@@ -881,8 +891,9 @@ export interface SessionCommits {
   canJoin: boolean;
   /** Null while they can. */
   whyNot: "nothing" | "shared" | "unknown" | null;
-  /** The one commit would also take along something staged that no commit has. */
-  staged: boolean;
+  /** An id of what is staged that no commit has, which the one commit would also take along.
+   *  Another one once anything else is staged; null = nothing is. */
+  staged: string | null;
   /** Of the one commit, when `count` is 1 and `canJoin`. */
   words: CommitWords | null;
   /** From the session's base to `tip`. */

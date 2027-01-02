@@ -34,11 +34,24 @@ pub(crate) async fn set_branch_session(
     name: &str,
     session: &str,
 ) -> AppResult<()> {
+    with_config_write_lock(repo_path, |held| async move {
+        set_branch_session_held(&held, repo_path, name, session).await
+    })
+    .await
+}
+
+/// [`set_branch_session`] for a caller that decides under the config-write mutex whether it may.
+pub(super) async fn set_branch_session_held(
+    held: &ConfigWriteHeld,
+    repo_path: &str,
+    name: &str,
+    session: &str,
+) -> AppResult<()> {
     validate_ref_name(name)?;
     validate_id(session)?;
     // A plain set writes nothing where a hand edit left two values.
     let args = ["config", "--replace-all", &session_key(name), session];
-    let out = run_git_config_write(repo_path, &args, DEFAULT_TIMEOUT).await?;
+    let out = run_git_config_write_held(held, repo_path, &args, DEFAULT_TIMEOUT).await?;
     match out.code {
         0 => Ok(()),
         code => Err(AppError::Git {
@@ -533,11 +546,13 @@ async fn finish_rename(
     Ok(marked.is_ok())
 }
 
-/// Moves a session's branch that no folder has open from `from` to `to`.
+/// Moves a session's branch that no folder has open from `from` to `to`. One that is a symbolic
+/// ref becomes a branch of its own: the one it names is somebody else's, and `worktree list` shows
+/// a folder on that one alone.
 pub(crate) async fn move_session_branch(at: &SessionAt<'_>, from: &str, to: &str) -> AppResult<()> {
     let branch = branch_full_ref(at.branch)?;
     let why = format!("reset: moving to {to}");
-    let args = ["update-ref", "-m", &why, &branch, to, from];
+    let args = ["update-ref", "--no-deref", "-m", &why, &branch, to, from];
     run_git(Some(at.repo_path), &args, DEFAULT_TIMEOUT).await?;
     Ok(())
 }

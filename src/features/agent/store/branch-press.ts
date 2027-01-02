@@ -1,10 +1,12 @@
 // What a press does to a session's branch while the session stays as it is.
 import { toast } from "sonner";
 import * as api from "@/features/agent/api";
+import type { SessionCommits } from "@/features/agent/contract";
 import {
   NAME_LEAD,
   PULL_UNSURE,
   pushCommits,
+  RENAME_UNSURE,
 } from "@/features/agent/words/branch";
 import {
   createsOwnName,
@@ -55,6 +57,31 @@ const pressOn = (id: string, repoPath: string) => () => {
   );
 };
 
+/** Whether what a press wants may open now, asked again once its reads have answered. */
+const canOpen = (id: string, repoPath: string): boolean => {
+  const { repoPath: shown, view } = useUiStore.getState();
+  return (
+    shown === repoPath &&
+    view === "repo" &&
+    sessionAt(id) !== undefined &&
+    promptAhead() === null &&
+    !anyOpenModal()
+  );
+};
+
+/** Waits until no other question is open. False = the press no longer holds. */
+async function pastPrompts(canPress: () => boolean): Promise<boolean> {
+  if (!canPress()) return false;
+  for (let ahead = promptAhead(); ahead; ahead = promptAhead()) {
+    await ahead;
+    if (!canPress()) return false;
+  }
+  return true;
+}
+
+const remotesOf = (repoPath: string) =>
+  queryClient.getQueryData<string[]>(remotesOptions(repoPath).queryKey);
+
 /** The branch here that the session was started from, never its own `branch`, which can carry
  *  that name by now. Undefined = the create dialog proposes what it always does. */
 function baseOf(
@@ -64,9 +91,7 @@ function baseOf(
   rows: Branch[] | undefined,
 ): string | undefined {
   const from = sessionAt(id)?.workspace.startedFrom;
-  const remotes = queryClient.getQueryData<string[]>(
-    remotesOptions(repoPath).queryKey,
-  );
+  const remotes = remotesOf(repoPath);
   const own = rows?.filter(
     ({ name }) => name !== branch && !isSessionBranchName(name),
   );
@@ -79,42 +104,90 @@ function baseOf(
   )?.name;
 }
 
+/** The bare name of the branch that the session was started from, whether or not one of that name
+ *  is here: a fork's parent can have it alone. */
+function startName(
+  id: string,
+  repoPath: string,
+  rows: Branch[] | undefined,
+): string | undefined {
+  const from = sessionAt(id)?.workspace.startedFrom;
+  if (from === undefined) return undefined;
+  // A branch here can have a slash in its name too, and so can a remote.
+  const remote = rows?.some(({ name }) => name === from)
+    ? undefined
+    : remotesOf(repoPath)
+        ?.filter((one) => from.startsWith(`${one}/`))
+        .sort((a, b) => b.length - a.length)[0];
+  const name = remote === undefined ? from : from.slice(remote.length + 1);
+  return isSessionBranchName(name) ? undefined : name;
+}
+
 /** The repository's branches, read from now on: `fetchQuery` alone would join a read that was
- *  begun before. Undefined = they couldn't be read. */
+ *  begun before. Undefined = they couldn't be read, or another press cancelled the read, which
+ *  `fetchQuery` answers with the list from before. */
 export async function readBranchesAnew(
   repoPath: string,
 ): Promise<Branch[] | undefined> {
   const list = branchesOptions(repoPath);
   await queryClient.cancelQueries({ queryKey: list.queryKey, exact: true });
-  return queryClient
-    .fetchQuery({ ...list, staleTime: 0, retry: false })
-    .catch(() => undefined);
+  // Two reads can end in one millisecond, so the count tells them apart and no time does.
+  const reads = () =>
+    queryClient.getQueryState(list.queryKey)?.dataUpdateCount ?? 0;
+  const before = reads();
+  try {
+    await queryClient.fetchQuery({ ...list, staleTime: 0, retry: false });
+  } catch {
+    return undefined;
+  }
+  return reads() > before
+    ? queryClient.getQueryData<Branch[]>(list.queryKey)
+    : undefined;
 }
 
-let isOpening = false;
+interface BranchLook {
+  commits: SessionCommits | undefined;
+  /** Undefined = the list couldn't be read. */
+  rows: Branch[] | undefined;
+  /** The session's own row, by its mark or an unmarked name. */
+  row: Branch | undefined;
+  /** What it goes by where it has no row. */
+  named: string;
+}
+
+/** Looks for the session's branch at a press: the engine reads the folder, and a list read after
+ *  its answer says whose the name is. `branch` = the name on record. */
+async function lookForBranch(
+  id: string,
+  repoPath: string,
+  branch: string,
+): Promise<BranchLook> {
+  const commits = await api.sessionCommits(id).catch(() => undefined);
+  const rows = await readBranchesAnew(repoPath);
+  const named = commits?.branch || branch;
+  const kept = sessionAt(id)?.kept ?? false;
+  const row =
+    rows && branchRowOf(rows, { id, kept, workspace: { branch: named } });
+  return { commits, rows, row, named };
+}
+
+/** The repositories where a press still reads for its create dialog. */
+const opening = new Set<string>();
 
 /** Opens the app's own create dialog on the session's branch, which has its name by now: `branch`,
  *  unless the engine finds it under another. A read that fails costs the dialog only what it
  *  would have filled in. Opens nothing once the user is elsewhere or something else has opened,
- *  and says so where the branch can't be told. */
+ *  and says so where the branch can't be told. `isProved` = the engine gave or confirmed the
+ *  name in this same press; otherwise the list or the engine has to know the branch. */
 export async function openPullCreate(
   id: string,
   repoPath: string,
   place: PullPlace,
   branch: string,
+  isProved = true,
 ): Promise<void> {
-  const canOpen = () => {
-    const { repoPath: shown, view } = useUiStore.getState();
-    return (
-      shown === repoPath &&
-      view === "repo" &&
-      sessionAt(id) !== undefined &&
-      promptAhead() === null &&
-      !anyOpenModal()
-    );
-  };
-  if (isOpening || !canOpen()) return;
-  isOpening = true;
+  if (opening.has(repoPath) || !canOpen(id, repoPath)) return;
+  opening.add(repoPath);
   try {
     const remotesRead =
       place === "forge"
@@ -122,30 +195,25 @@ export async function openPullCreate(
             .fetchQuery({ ...remoteBranchesOptions(repoPath), retry: false })
             .catch(() => undefined)
         : undefined;
-    const commits = await api.sessionCommits(id).catch(() => undefined);
-    // After the engine's answer, so that the list has the name it found.
-    const [rows, remotes] = await Promise.all([
-      readBranchesAnew(repoPath),
+    const [{ commits, rows, row, named }, remotes] = await Promise.all([
+      lookForBranch(id, repoPath, branch),
       remotesRead,
     ]);
-    if (!canOpen()) return;
-    const named = commits?.branch || branch;
-    const { kept } = sessionAt(id);
-    const row =
-      rows && branchRowOf(rows, { id, kept, workspace: { branch: named } });
+    if (!canOpen(id, repoPath)) return;
     const head = row?.name ?? named;
     // Another session's by now, or one of several with the mark.
-    if (!row && rows?.some((one) => one.name === head || one.session === id)) {
+    const isDoubtful = rows?.some(
+      (one) => one.name === head || one.session === id,
+    );
+    // The engine leaves `tip` empty for a branch that it can't call the session's.
+    if (!row && (isDoubtful || (!isProved && !commits?.tip))) {
       toast.error(PULL_UNSURE);
       return;
     }
-    const from = baseOf(
-      id,
-      repoPath,
-      head,
+    const known =
       rows ??
-        queryClient.getQueryData<Branch[]>(branchesOptions(repoPath).queryKey),
-    );
+      queryClient.getQueryData<Branch[]>(branchesOptions(repoPath).queryKey);
+    const from = baseOf(id, repoPath, head, known);
     // The host refuses a base that it doesn't have only after the push of the head.
     const isOnlyHere =
       from !== undefined && remoteHasBranch(remotes, "origin", from) === false;
@@ -166,13 +234,15 @@ export async function openPullCreate(
     ui.openForgePrCreate({
       head,
       base,
+      // The dialog asks the parent itself whether it has that one.
+      parentBase: startName(id, repoPath, known),
       title,
       body,
       // Unknown counts as the first push, which overwrites nothing on the remote.
       creates: row === undefined || createsOwnName(row),
     });
   } finally {
-    isOpening = false;
+    opening.delete(repoPath);
   }
 }
 
@@ -182,11 +252,7 @@ export async function createPull(id: string, place: PullPlace): Promise<void> {
   const { repoPath } = useUiStore.getState();
   if (repoPath === null) return;
   const canPress = pressOn(id, repoPath);
-  if (!canPress()) return;
-  for (let ahead = promptAhead(); ahead; ahead = promptAhead()) {
-    await ahead;
-    if (!canPress()) return;
-  }
+  if (!(await pastPrompts(canPress))) return;
   const { workspace, kept } = sessionAt(id);
   if (isSessionBranchName(workspace.branch)) {
     await openAgentDialog(
@@ -208,7 +274,7 @@ export async function createPull(id: string, place: PullPlace): Promise<void> {
       return;
     }
   }
-  await openPullCreate(id, repoPath, place, branch);
+  await openPullCreate(id, repoPath, place, branch, !kept);
 }
 
 /** Opens the dialog that pushes the `count` commits the remote doesn't have. */
@@ -224,22 +290,37 @@ export async function askPush(id: string, count: number): Promise<void> {
     );
 }
 
-/** Opens the app's rename dialog on the session's branch. `refuse` = `useRenameBranchHold`'s:
- *  a push that began since the button was drawn sends the name that would go. */
+/** The sessions whose branch a press on Rename still looks for. */
+const renaming = new Set<string>();
+
+/** Opens the app's rename dialog on the session's own branch, never on another's that has its
+ *  name by now. `refuse` = `useRenameBranchHold`'s: a push that began since the button was
+ *  drawn sends the name that would go. */
 export async function askRename(
   id: string,
   refuse: (branch: string) => boolean,
 ): Promise<void> {
   const { repoPath } = useUiStore.getState();
-  const branch = sessionAt(id)?.workspace.branch;
-  if (repoPath === null || branch === undefined) return;
-  const isOn = pressOn(id, repoPath);
-  const canPress = () =>
-    isOn() && sessionAt(id)?.workspace.branch === branch && !refuse(branch);
-  if (canPress())
+  const recorded = sessionAt(id)?.workspace.branch;
+  if (repoPath === null || recorded === undefined || renaming.has(id)) return;
+  const canPress = pressOn(id, repoPath);
+  if (!canPress() || refuse(recorded)) return;
+  renaming.add(id);
+  try {
+    if (!(await pastPrompts(canPress))) return;
+    const { row } = await lookForBranch(id, repoPath, recorded);
+    const isShown = useAgentStore.getState().activeId === id;
+    if (!isShown || !canPress() || !canOpen(id, repoPath)) return;
+    if (!row) {
+      toast.error(RENAME_UNSURE);
+      return;
+    }
+    if (refuse(row.name)) return;
     await openAgentDialog(
-      { kind: "rename", id, repoPath, branch },
+      { kind: "rename", id, repoPath, branch: row.name },
       null,
-      canPress,
     );
+  } finally {
+    renaming.delete(id);
+  }
 }

@@ -17,7 +17,12 @@ import type {
   Reply,
   SessionSummary,
 } from "@/features/agent/contract";
-import { DISCARD_NAMED, KEEP_THIS } from "@/features/agent/words/branch";
+import {
+  DISCARD_NAMED,
+  HAS_NAME,
+  JOIN_CHANGED,
+  KEEP_THIS,
+} from "@/features/agent/words/branch";
 import {
   type Beside,
   COMMIT_REFUSED,
@@ -959,38 +964,52 @@ function halfWay(
   return state.reverting ? "revert" : null;
 }
 
-/** The refusal that is certain to answer a Keep, in the order the engine looks. Its own words
- *  where files are in no commit: git's name a flag that would delete them. A squash takes along
- *  what is staged, and only that. Null = the engine decides. */
-async function certainKeepRefusal(
-  summary: SessionSummary,
-  squashes: boolean,
-): Promise<AppError | null> {
-  const {
-    repoPath,
-    workspace: { path, branch },
-  } = summary;
-  const refused = (message: string): AppError => ({ kind: "command", message });
+const refused = (message: string): AppError => ({ kind: "command", message });
+
+/** Why a session can't be kept from a folder in this state, whatever is in no commit there, and
+ *  its files. `branch` = the session's own. */
+async function folderRefusal(
+  path: string,
+  branch: string,
+): Promise<{ refusal: AppError | null; entries: FileEntry[] }> {
   const [status, state] = await Promise.all([
     gitStatus(path).catch(() => null),
     gitOpState(path).catch(() => null),
   ]);
   const entries = status?.entries ?? [];
-  if (status) {
+  const why = (() => {
+    if (!status) return null;
     const conflicts = entries.filter(isConflicted).length;
-    if (conflicts > 0) return refused(KEEP_REFUSED.conflicts(conflicts));
+    if (conflicts > 0) return KEEP_REFUSED.conflicts(conflicts);
     const on = status.branch.name;
     const operation = halfWay(state, on, branch);
-    if (operation) return refused(KEEP_REFUSED.halfWay(operation));
+    if (operation) return KEEP_REFUSED.halfWay(operation);
     // Without the state another reason than the branch may be the engine's.
-    if (state && on !== branch)
-      return refused(KEEP_REFUSED.offBranch(on, branch));
-  }
+    return state && on !== branch ? KEEP_REFUSED.offBranch(on, branch) : null;
+  })();
+  return { refusal: why === null ? null : refused(why), entries };
+}
+
+/** The refusal that is certain to answer a Keep, in the order the engine looks. Its own words
+ *  where files are in no commit: git's name a flag that would delete them. A squash takes along
+ *  what is staged, and only that. `branch` = the session's own, as the engine has just answered
+ *  it. Null = the engine decides. */
+async function certainKeepRefusal(
+  summary: SessionSummary,
+  branch: string,
+  squashes: boolean,
+): Promise<AppError | null> {
+  const {
+    repoPath,
+    workspace: { path },
+  } = summary;
+  const folder = await folderRefusal(path, branch);
+  if (folder.refusal) return folder.refusal;
   const refusal = await certainRemoveRefusal(repoPath, path);
   // Over another worktree, but of a folder that it can't tell from the session's own.
   if (refusal?.kind === "invalidArgument") return refusalOverNested(summary);
   if (!refusal || !isUncommittedRefusal(refusal)) return refusal;
-  const lost = entries.filter(
+  const lost = folder.entries.filter(
     (one) => !isThrownAway(one) && !(squashes && one.unstaged === null),
   );
   // The engine counts both names of a rename.
@@ -1013,6 +1032,37 @@ export type KeepAnswer =
   | { type: "asksAgain"; ask: KeepAsk }
   /** `error` null = nothing to say, or it was said. `underName` = it is about the name. */
   | { type: "refused"; error: unknown | null; underName: boolean };
+
+const CHANGED_SINCE: AppError = {
+  kind: "agentSession",
+  code: "changedSince",
+  message: JOIN_CHANGED,
+};
+
+/** The refusal that is certain to answer what a Keep wants of the branch, by the rules the engine
+ *  goes by. `settled` = the branch's name, as it has just answered it. Null = the engine decides,
+ *  also where the commits can't be read. */
+async function certainWishRefusal(
+  id: string,
+  { branch, join }: BranchWish,
+  settled: string,
+): Promise<AppError | null> {
+  if (
+    branch !== undefined &&
+    branch !== settled &&
+    !isSessionBranchName(settled)
+  )
+    return refused(HAS_NAME(settled));
+  const now = join && (await api.sessionCommits(id).catch(() => undefined));
+  if (!join || !now || now.whyNot === "unknown") return null;
+  const { tip, from, staged } = join.of;
+  return now.tip === tip &&
+    now.from === from &&
+    // Nothing staged any more is no reason.
+    (now.staged === null || now.staged === staged)
+    ? null
+    : CHANGED_SINCE;
+}
 
 const NOT_KEPT: KeepAnswer = { type: "refused", error: null, underName: false };
 
@@ -1077,19 +1127,37 @@ export async function keep(
           told: goneWith(one.summary, false, found),
         }))
       : [];
-    const { workspace } = summary;
+    const { path } = summary.workspace;
+    let { branch } = summary.workspace;
     // A certain refusal answers before anything is stopped for it. In a folder that is only
     // partly there git counts what is missing as edits, so git isn't asked.
-    const refusal =
-      cutOffBy(summary) === null
-        ? await certainKeepRefusal(summary, wish.join !== undefined)
-        : await refusalOverNested(summary);
-    if (!keepable(id)) return NOT_KEPT;
+    let refusal: AppError | null;
+    if (cutOffBy(summary) === null) {
+      // The folder is judged as the Keep will find it: on the branch that is the session's now,
+      // with what is left over committed and a join that was cut off undone.
+      const settled = await nameBranch(id, {}, repoPath).catch(
+        async (error: unknown) => {
+          // The engine speaks of the branch alone then. Edits it couldn't commit aren't said to
+          // be lost: its error tells why they weren't.
+          const own = sessionAt(id)?.workspace.branch ?? branch;
+          throw (await folderRefusal(path, own)).refusal ?? error;
+        },
+      );
+      branch = settled.branch;
+      refusal =
+        (await certainKeepRefusal(summary, branch, wish.join !== undefined)) ??
+        (await certainWishRefusal(id, wish, branch));
+      // The dialog shows them before its next press.
+      if (refusal === CHANGED_SINCE) await rereadCommits(queryClient);
+    } else refusal = await refusalOverNested(summary);
+    // First: the page can hear later than the answer that the session rests again, and "it is
+    // working" would stand in the place of the reason.
     if (refusal) throw refusal;
+    if (!keepable(id)) return NOT_KEPT;
     const answer: { done?: BranchDone } = {};
     try {
       await withFolderReleased(
-        workspace.path,
+        path,
         () => keepable(id) !== null,
         async () => {
           answer.done = await api.keepSessionAs(id, wish, look.told);
@@ -1101,7 +1169,7 @@ export async function keep(
       const isLeft = isRefusedAs(error, "ignoredLeft");
       noteRename(
         repoPath,
-        workspace.branch,
+        branch,
         isLeft ? wish.branch : sessionAt(id)?.workspace.branch,
       );
       void rereadBranches(repoPath);
@@ -1117,7 +1185,7 @@ export async function keep(
     if (!done) return NOT_KEPT;
     toast.success(`Kept on branch ${done.branch}`);
     if (done.warning) toast.info(done.warning);
-    noteRename(repoPath, workspace.branch, done.branch);
+    noteRename(repoPath, branch, done.branch);
     void afterKeep(id, repoPath, others);
     return { type: "kept", branch: done.branch };
   } catch (error) {
@@ -1130,14 +1198,15 @@ export async function keep(
 }
 
 /** Gives the branch its name and its commits their words, as `wish` has them, while the session
- *  stays as it is; an empty one commits what is left over. Takes no busy mark and throws on: its
- *  caller owns the press and shows its outcome. */
+ *  stays as it is; an empty one commits what is left over. `openedIn` as for `keep`. Takes no
+ *  busy mark and throws on: its caller owns the press and shows its outcome. */
 export async function nameBranch(
   id: string,
   wish: BranchWish,
+  openedIn = useUiStore.getState().repoPath,
 ): Promise<BranchDone> {
   const was = sessionAt(id);
-  const repoPath = useUiStore.getState().repoPath ?? was?.repoPath ?? "";
+  const repoPath = openedIn ?? was?.repoPath ?? "";
   const reread = async (now: string | undefined) => {
     if (was) noteRename(repoPath, was.workspace.branch, now);
     void rereadBranches(repoPath);
@@ -1380,7 +1449,7 @@ export const discard = (
   });
 
 /** A branch under a name of the app's goes along; any other name is the user's. */
-const branchThatStays = ({
+export const branchThatStays = ({
   workspace: { mode, branch },
 }: SessionSummary): string | null =>
   mode === "worktree" && !isSessionBranchName(branch) ? branch : null;
@@ -1507,6 +1576,8 @@ async function askToRemove(id: string): Promise<boolean> {
   return whileBusy(id, "remove", async () => {
     if (!isRemovable(id)) return false;
     await api.removeSession(id);
+    // Its branch has lost its mark by that.
+    void rereadBranches(repoPath ?? asked.repoPath);
     await endSessionShell(id).catch(toastError);
     return true;
   });

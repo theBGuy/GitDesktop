@@ -35,6 +35,7 @@ import {
   useAgentStore,
   useSessionGroups,
 } from "@/features/agent/store";
+import { useNamesTaken } from "@/features/agent/store/branch-row";
 import { openNewSession } from "@/features/agent/store/entry";
 import {
   askedBy,
@@ -145,12 +146,11 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
 
   useReconcileLocalPrs(repoPath);
   useBranchFollow(repoPath);
-  const audits = usePrAuditByBranch(
-    repoPath,
-    groups.some(({ rows }) =>
-      rows.some(({ kept, workspace }) => kept && workspace.branch !== ""),
-    ),
+  const audited = groups.flatMap(({ rows }) =>
+    rows.filter(({ kept, workspace }) => kept && workspace.branch !== ""),
   );
+  const audits = usePrAuditByBranch(repoPath, audited.length > 0);
+  const taken = useNamesTaken(repoPath, audited, audited.length > 0);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -327,7 +327,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
                     foundId={inPlace?.id}
                     foundIn={inPlace && whereFound(inPlace)}
                     audit={
-                      summary.kept
+                      summary.kept && !taken.includes(summary.id)
                         ? audits.get(summary.workspace.branch)
                         : undefined
                     }

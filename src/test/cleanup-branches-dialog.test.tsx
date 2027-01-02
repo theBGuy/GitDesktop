@@ -669,6 +669,7 @@ describe("the list is the union of the enabled criteria", () => {
     await setCriteria(user, { merged: true, closed: true, idle: false });
     const thirty = screen.getByRole("button", { name: "30" });
     expect(thirty).toBeEnabled();
+    expect(thirty).not.toHaveAttribute("aria-disabled");
     await user.click(thirty);
     expect(pressed("Idle for")).toBe(true);
     expect(pressed("30")).toBe(true);
@@ -5002,7 +5003,7 @@ describe("Delete pins each branch to the tip this list read", () => {
           branch: "deleted",
           deleted:
             name === "wd-tip"
-              ? { tip, keptLocal: false, upstream: null }
+              ? { tip, keptLocal: false, upstream: null, session: null }
               : null,
         }),
       );
@@ -5286,7 +5287,12 @@ describe("Delete pins each branch to the tip this list read", () => {
       removalCalls[0].resolve({
         ok: true,
         branch: "deleted",
-        deleted: { tip, keptLocal: true, upstream: "origin/wf-1" },
+        deleted: {
+          tip,
+          keptLocal: true,
+          upstream: "origin/wf-1",
+          session: null,
+        },
       }),
     );
     await waitFor(() =>
@@ -5981,14 +5987,20 @@ describe("agent-session branches", () => {
     await waitFor(() => expect(ticks()).toEqual([false, true]));
   });
 
-  it("records each deleted branch's session, and Restore all marks them again", async () => {
+  it("records the session each delete answered with, never the listed one, and Restore all marks them again", async () => {
     listSessions(KEPT);
     const repoPath = "C:/repos/session-undo";
     const marksSet = () =>
       vi
         .mocked(gitSetBranchSession)
         .mock.calls.map(([, name, session]) => [name, session] as const);
-    statusByPath.set("C:/wt/u-tree", "clean");
+    // What each removal answers; the list has another mark for both.
+    const removed: Record<string, string | null> = {
+      "u-tree": "from-the-removal",
+      "u-unmarked": null,
+    };
+    for (const name of Object.keys(removed))
+      statusByPath.set(`C:/wt/${name}`, "clean");
     const tip = "5".repeat(40);
     vi.mocked(gitDeleteBranch).mockImplementation(async (_r, _n, at) => ({
       status: "deleted",
@@ -6000,33 +6012,51 @@ describe("agent-session branches", () => {
     vi.mocked(recordDeletedBranches).mockResolvedValue(true);
     const { user } = renderDialog({
       repoPath,
-      branches: [marked("u-row", OLD, "k1"), marked("u-tree", OLD, "k2")],
-      worktrees: { "u-tree": { path: "C:/wt/u-tree" } },
+      branches: [
+        marked("u-row", OLD, "k1"),
+        marked("u-tree", OLD, "k2"),
+        marked("u-unmarked", OLD, "k2"),
+      ],
+      worktrees: {
+        "u-tree": { path: "C:/wt/u-tree" },
+        "u-unmarked": { path: "C:/wt/u-unmarked" },
+      },
     });
     await showDelete(user);
     await user.click(optIn());
-    await waitFor(() =>
-      expect(boxOf("u-tree")).not.toHaveAttribute("aria-disabled"),
-    );
     await user.click(boxOf("u-row"));
-    await user.click(boxOf("u-tree"));
+    for (const name of Object.keys(removed)) {
+      await waitFor(() =>
+        expect(boxOf(name)).not.toHaveAttribute("aria-disabled"),
+      );
+      await user.click(boxOf(name));
+    }
     const confirm = await openConfirm(user, "Delete branches?");
     await user.click(within(confirm).getByRole("button", { name: /^Delete/ }));
-    await waitFor(() => expect(removalCalls).toHaveLength(1));
-    await act(async () =>
-      removalCalls[0].resolve({
-        ok: true,
-        branch: "deleted",
-        deleted: { tip, keptLocal: false, upstream: null },
-      }),
-    );
-    await waitFor(() => expect(recordDeletedBranches).toHaveBeenCalledTimes(2));
+    for (let i = 0; i < 2; i++) {
+      await waitFor(() => expect(removalCalls).toHaveLength(i + 1));
+      const { args, resolve } = removalCalls[i];
+      await act(async () =>
+        resolve({
+          ok: true,
+          branch: "deleted",
+          deleted: {
+            tip,
+            keptLocal: false,
+            upstream: null,
+            session: removed[args.name],
+          },
+        }),
+      );
+    }
+    await waitFor(() => expect(recordDeletedBranches).toHaveBeenCalledTimes(3));
     const sessions = vi
       .mocked(recordDeletedBranches)
       .mock.calls.map(([, [e]]) => [e.name, e.session]);
     expect(Object.fromEntries(sessions)).toEqual({
       "u-row": "from-the-delete",
-      "u-tree": "k2",
+      "u-tree": "from-the-removal",
+      "u-unmarked": null,
     });
     await waitFor(() => expect(toast.success).toHaveBeenCalled());
     const [, options] = vi.mocked(toast.success).mock.calls[0] as unknown as [
@@ -6043,7 +6073,7 @@ describe("agent-session branches", () => {
       expect(new Map(marksSet())).toEqual(
         new Map([
           ["u-row", "from-the-delete"],
-          ["u-tree", "k2"],
+          ["u-tree", "from-the-removal"],
         ]),
       ),
     );

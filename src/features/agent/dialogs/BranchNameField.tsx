@@ -144,6 +144,7 @@ export function BranchNameField({
           readOnly={readOnly}
           autoComplete="off"
           spellCheck={false}
+          aria-required
           aria-invalid={error !== undefined || undefined}
           aria-describedby={message ? messageId : undefined}
         />

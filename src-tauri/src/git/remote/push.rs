@@ -1267,8 +1267,8 @@ async fn git_push_with_policy(
             Ok(PushGuard::LeaseOnlyNoReflog)
         }
         // The create-only lease refuses only a destination that exists at another commit.
-        // Several `To` blocks (one per push URL) may have created it on another URL first,
-        // so only a one-destination report is named; the rest keeps git's text.
+        // Another push URL may have it by then, created by this push or there already, so only a
+        // one-destination report is named; the rest keeps git's text.
         Err(AppError::Git { stderr, .. })
             if create_lease.is_some()
                 && is_stale_lease_rejection(&stderr)
@@ -1282,14 +1282,12 @@ async fn git_push_with_policy(
             })
         }
         // The update-only lease refuses a destination that moved or is gone, and a
-        // one-destination report says which. A push URL that already has the commit prints no
-        // `To` line, only "Everything up-to-date" (an earlier attempt under other credentials
-        // may have put it there), so git's text stays then: the caller tells the two apart.
+        // one-destination report says which. Git's text stays for the rest: an earlier attempt
+        // under other credentials may have put the commit on one, and the caller tells them apart.
         Err(AppError::Git { code, stderr })
             if update_only
                 && is_stale_lease_rejection(&stderr)
-                && reports_one_destination(&stderr)
-                && !reports_up_to_date(&stderr) =>
+                && reports_one_destination(&stderr) =>
         {
             let (dest, remote) = (
                 remote_branch.unwrap_or_default(),
@@ -1313,13 +1311,11 @@ async fn git_push_with_policy(
     }
 }
 
-/// Whether git's push report covers one destination: it prints a `To` line per push URL.
+/// Whether git's push report covers one destination: it prints a `To` line per push URL, but
+/// for one that has the commit already only "Everything up-to-date".
 fn reports_one_destination(stderr: &str) -> bool {
-    stderr
-        .lines()
-        .filter(|l| l.trim().starts_with("To "))
-        .count()
-        == 1
+    let named = stderr.lines().filter(|l| l.trim().starts_with("To "));
+    named.count() == 1 && !reports_up_to_date(stderr)
 }
 
 /// Whether git's push report says a push URL already has everything sent to it.
@@ -1747,7 +1743,7 @@ fn create_lease_arg(dest: &str) -> String {
 /// [`run_git_mutating_with_creds_for_branch`] for the push ahead of a pull request's create.
 /// `creates`: the caller's own check found no `branch` on the remote, so the push carries
 /// [`create_lease_arg`] and never moves one that somebody made since. Its refusal is named
-/// where one address was pushed to; a second may have taken the branch, so git's text stays.
+/// where one address was pushed to; a second may have the branch, so git's text stays.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn leased_run_git_mutating_with_creds_for_branch(
     state: &AppState,
@@ -5197,7 +5193,7 @@ mod tests {
         made.assert_moved().await;
     }
 
-    /// "wasn't pushed" would be false of the second address, which had no such branch.
+    /// "wasn't pushed" would be false of the second address, which took the branch or has it.
     #[tokio::test]
     async fn a_creates_push_to_two_addresses_keeps_gits_words() {
         let made = super::older_branch::OlderBranch::new("https://forge.invalid/o/r.git").await;
@@ -5209,28 +5205,31 @@ mod tests {
         let also = ["config", "--add", "remote.origin.pushurl", &url];
         run(&made.work, &also).await;
         let spec = publish_refspec("feat");
-        let refused = super::leased_run_git_mutating_with_creds_for_branch(
-            &AppState::default(),
-            &made.work,
-            &[],
-            &["push", "-u", "origin", &spec],
-            NETWORK_TIMEOUT,
-            true,
-            "feat",
-        )
-        .await
-        .map(|out| out.code);
-        let Err(AppError::Git { stderr, .. }) = &refused else {
-            panic!("git's own error, got {refused:?}");
-        };
-        assert!(
-            stderr.contains(" ! [rejected]        feat -> feat (stale info)"),
-            "{stderr}"
-        );
-        assert!(stderr.contains(&format!("To {url}")), "{stderr}");
-        made.assert_stayed("the first address").await;
-        let taken = tip_of(&second, "refs/heads/feat").await;
-        assert_eq!(taken, tip_of(&made.work, "refs/heads/feat").await);
+        // The second push finds there what the first one put.
+        for says in [format!("To {url}"), "Everything up-to-date".to_string()] {
+            let refused = super::leased_run_git_mutating_with_creds_for_branch(
+                &AppState::default(),
+                &made.work,
+                &[],
+                &["push", "-u", "origin", &spec],
+                NETWORK_TIMEOUT,
+                true,
+                "feat",
+            )
+            .await
+            .map(|out| out.code);
+            let Err(AppError::Git { stderr, .. }) = &refused else {
+                panic!("git's own error, got {refused:?}");
+            };
+            assert!(
+                stderr.contains(" ! [rejected]        feat -> feat (stale info)"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(&says), "{says}: {stderr}");
+            made.assert_stayed("the first address").await;
+            let taken = tip_of(&second, "refs/heads/feat").await;
+            assert_eq!(taken, tip_of(&made.work, "refs/heads/feat").await);
+        }
     }
 
     /// Adds a bare `fork` remote beside `seeded_origin`'s origin; returns its path.
@@ -6562,8 +6561,8 @@ mod tests {
     }
 
     /// A remote with two push URLs reports one `To` block per URL, and the first may have
-    /// created the branch: a stale lease on the second keeps git's own text, never
-    /// "nothing was pushed".
+    /// created the branch, or have it already, which takes its block away: a stale lease on the
+    /// second keeps git's own text, never "nothing was pushed".
     #[tokio::test]
     async fn a_two_push_url_publish_keeps_gits_report() {
         let (_guard, base, origin, url) = seeded_origin("two-push-urls").await;
@@ -6583,21 +6582,27 @@ mod tests {
         .await;
         run(&work, &["checkout", "-q", "-b", "feat"]).await;
         run(&work, &["commit", "-qm", "feat", "--allow-empty"]).await;
-        let err = super::git_push_same_name_core(&state, work.clone(), true, None, None)
-            .await
-            .expect_err("the second URL holds the name");
-        match &err {
-            AppError::Git { stderr, .. } => assert_rejection_reason(stderr, STALE_LEASE_REJECTION),
-            other => panic!("{other:?}"),
+        for has_it in [false, true] {
+            // Without this the second publish would carry no create-only lease.
+            let forget = ["update-ref", "-d", "refs/remotes/origin/feat"];
+            run(&work, &forget).await;
+            let err = super::git_push_same_name_core(&state, work.clone(), true, None, None)
+                .await
+                .expect_err("the second URL holds the name");
+            let AppError::Git { stderr, .. } = &err else {
+                panic!("{has_it}: {err:?}");
+            };
+            assert_rejection_reason(stderr, STALE_LEASE_REJECTION);
+            assert_eq!(super::reports_up_to_date(stderr), has_it, "{stderr}");
+            assert_eq!(
+                tip_of(&origin, "refs/heads/feat").await,
+                tip_of(&work, "refs/heads/feat").await
+            );
+            assert_eq!(
+                tip_of(&second, "refs/heads/feat").await.as_deref(),
+                Some(main.as_str())
+            );
         }
-        assert_eq!(
-            tip_of(&origin, "refs/heads/feat").await,
-            tip_of(&work, "refs/heads/feat").await
-        );
-        assert_eq!(
-            tip_of(&second, "refs/heads/feat").await.as_deref(),
-            Some(main.as_str())
-        );
     }
 
     /// A pinned push whose HEAD moved to a branch carrying a refusal of its own (Keep

@@ -213,10 +213,18 @@ impl<H: Host> Actor<H> {
                         return refuse(answer, e);
                     }
                 }
-                if gives_back {
-                    (self.lent, self.borrowed) = (None, None);
+                if !gives_back {
+                    return self.patch(*patch, answer);
                 }
-                self.patch(*patch, answer)
+                (self.lent, self.borrowed) = (None, None);
+                if let Err(e) = self.log_patch(*patch) {
+                    return Err(tell(Some(answer), e));
+                }
+                // As for a look: whoever gave it back goes by the row and the phase right after this.
+                self.show_phase();
+                self.tell_standing();
+                let _ = answer.send(Ok(()));
+                Ok(())
             }
             Command::HookFailed { text, answer } => match self.own().await {
                 Ok(()) => match self.note_hook(&text) {
@@ -242,13 +250,18 @@ impl<H: Host> Actor<H> {
     }
 
     fn patch(&mut self, patch: SessionPatch, answer: Answering<()>) -> AppResult<()> {
-        if patch != SessionPatch::default() {
-            if let Err(e) = self.record(SessionEvent::SessionPatched { patch }) {
-                return Err(tell(Some(answer), e));
-            }
+        if let Err(e) = self.log_patch(patch) {
+            return Err(tell(Some(answer), e));
         }
         let _ = answer.send(Ok(()));
         Ok(())
+    }
+
+    fn log_patch(&mut self, patch: SessionPatch) -> AppResult<()> {
+        if patch == SessionPatch::default() {
+            return Ok(());
+        }
+        self.record(SessionEvent::SessionPatched { patch })
     }
 
     /// On the disk when this returns: after a power cut nothing else would lead to a branch that

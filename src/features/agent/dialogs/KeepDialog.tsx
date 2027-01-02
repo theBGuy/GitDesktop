@@ -23,6 +23,7 @@ import type { SessionSummary } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
   allIgnored,
+  branchThatStays,
   failedText,
   type KeepHow,
   keep,
@@ -462,10 +463,8 @@ function KeepForm({
                 >
                   {othersGo({
                     count: others.length,
-                    hasNamed: others.some(
-                      ({ summary: { workspace: theirs } }) =>
-                        theirs.mode === "worktree" &&
-                        !isSessionBranchName(theirs.branch),
+                    named: others.flatMap(
+                      ({ summary }) => branchThatStays(summary) ?? [],
                     ),
                     beside: ask.beside,
                     aside: ask.aside,

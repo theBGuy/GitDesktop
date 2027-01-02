@@ -13,14 +13,16 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 
-use crate::error::{AppError, AppResult};
+use crate::error::{AgentSessionRefusal, AppError, AppResult};
 use crate::fsops::off_thread;
 use crate::git::branches::{
     checkouts_busy_with, commit_at, delete_branch_ref_at, direct_tracking_target, exact_branch_tip,
-    full_object_id, has_message, join_facts, move_session_branch, restore_upstream,
-    set_branch_session, RefDeleteAt, SessionAt, TrackedBy, UPSTREAM_WRITE_FAILED,
+    full_object_id, has_message, holds_branch_checked, join_facts, move_session_branch,
+    restore_upstream, set_branch_session, JoinFacts, RefDeleteAt, SessionAt, TrackedBy,
+    UPSTREAM_WRITE_FAILED,
 };
 use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::ignored_guard::{check_failed, ignored_files_in_the_way, name_paths};
@@ -35,6 +37,7 @@ use crate::git::runner::{
     try_acquire_repo_lock, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
     WORKTREE_OP_TIMEOUT,
 };
+use crate::live::JoinOf;
 use crate::state::AppState;
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -1384,6 +1387,9 @@ pub struct WorktreeRemoveOutcome {
     /// The deleted branch's upstream, display form (`origin/x`); `None` unless
     /// `branch_cleanup` is `Deleted` and an upstream was read.
     pub branch_upstream: Option<String>,
+    /// The agent session the deleted branch was marked with, read under the delete's lock;
+    /// `None` unless `branch_cleanup` is `Deleted` and a mark was read.
+    pub branch_session: Option<String>,
     /// `Some` only when a pinned branch tip missed BEFORE the removal began: nothing was
     /// removed, and `branch_cleanup` reads `SparedMoved`.
     pub tip_moved: Option<WorktreeTipMoved>,
@@ -1759,6 +1765,7 @@ pub(crate) async fn remove_worktree_after<'a>(
                     branch_tip: None,
                     branch_kept_local: None,
                     branch_upstream: None,
+                    branch_session: None,
                     tip_moved: Some(WorktreeTipMoved {
                         expected: pin,
                         actual: tip.clone(),
@@ -1981,15 +1988,16 @@ pub(crate) async fn remove_worktree_after<'a>(
         (Some(_), TipRead::Unreadable) => (BranchCleanup::SparedUnreadable, None),
         _ => (BranchCleanup::NotRequested, None),
     };
-    let (branch_tip, branch_kept_local, branch_upstream) = match deleted {
-        Some(d) => (Some(d.tip), Some(d.kept_local), d.upstream),
-        None => (None, None, None),
+    let (branch_tip, branch_kept_local, branch_upstream, branch_session) = match deleted {
+        Some(d) => (Some(d.tip), Some(d.kept_local), d.upstream, d.session),
+        None => (None, None, None, None),
     };
     Ok(WorktreeRemoveOutcome {
         branch_cleanup,
         branch_tip,
         branch_kept_local,
         branch_upstream,
+        branch_session,
         tip_moved: None,
     })
 }
@@ -2638,12 +2646,13 @@ async fn gitlink_checkout_resolves(folder: &str) -> bool {
 }
 
 /// What [`delete_branch_if_unmoved`] removed: the tip it deleted at, with the Keep local
-/// mark and upstream the delete read under its lock.
+/// mark, the upstream and the agent session the delete read under its lock.
 #[derive(Debug, PartialEq, Eq)]
 struct DeletedBranch {
     tip: String,
     kept_local: bool,
     upstream: Option<String>,
+    session: Option<String>,
 }
 
 /// A branch-tip read that keeps "gone" apart from "couldn't tell".
@@ -2692,13 +2701,14 @@ async fn delete_branch_if_unmoved(
         Ok(RefDeleteAt::Deleted {
             kept_local,
             upstream,
-            ..
+            session,
         }) => (
             BranchCleanup::Deleted,
             Some(DeletedBranch {
                 tip: expected_tip.to_string(),
                 kept_local,
                 upstream,
+                session,
             }),
         ),
         Ok(RefDeleteAt::Moved { actual: Some(_) }) => (BranchCleanup::SparedMoved, None),
@@ -2887,10 +2897,19 @@ pub(crate) enum Squashed {
     Same(String),
 }
 
-/// Makes one commit of those of a session's that nobody else has ([`join_facts`]), under
-/// `message`, and leaves the branch where it was when that fails. Refuses off `branch`, when that
-/// is named. `noted` gets the new commit before the hold ends, so that no turn is measured from
-/// an old one; when it fails, the commit stays.
+/// What a join makes of a session's commits.
+#[derive(Debug, Clone)]
+pub(crate) struct OneCommit {
+    pub(crate) message: String,
+    /// The commits it was asked for.
+    pub(crate) of: JoinOf,
+}
+
+/// Makes one commit of those of a session's that nobody else has ([`join_facts`]), as `one`
+/// says, and leaves the branch where it was when that fails. Refuses off `branch`, when that is
+/// named, and over other commits than it was asked for ([`refuse_changed`]). `noted` gets the new
+/// commit before the hold ends, so that no turn is measured from an old one; when it fails, the
+/// commit stays.
 ///
 /// No lock covers the agent's own git in a turn its CLI began by itself: a commit it makes
 /// between the reset and the commit here can end up off the branch. Its files don't get lost.
@@ -2900,7 +2919,7 @@ pub(crate) async fn worktree_squash<F, Fut>(
     branch: Option<&str>,
     session: &str,
     base: &str,
-    message: &str,
+    one: &OneCommit,
     noted: F,
 ) -> AppResult<Squashed>
 where
@@ -2938,11 +2957,11 @@ where
     if let Some(why) = facts.why_not {
         return Err(why.refusal());
     }
-    let (tip, from) = (&facts.tip, &facts.from);
-    if facts.count == 1
-        && is_staged(worktree_path, tip).await?
-        && has_message(worktree_path, tip, message).await?
-    {
+    // Under both locks, whose waits have no bound: a commit or a fetch can come meanwhile. And before
+    // any answer, since the first turn's commit can have the words of a join of them all.
+    let staged = refuse_changed(worktree_path, &facts, &one.of).await?;
+    let (tip, from, message) = (&facts.tip, &facts.from, one.message.as_str());
+    if facts.count == 1 && staged.is_none() && has_message(worktree_path, tip, message).await? {
         return Ok(Squashed::Same(facts.tip));
     }
     let [old_tip, stands_on] = joining_refs(session)?;
@@ -3001,6 +3020,86 @@ where
     })
 }
 
+/// [`worktree_squash`] as somebody asks for it who looked right before.
+#[cfg(test)]
+pub(crate) async fn squash_as_it_is<F, Fut>(
+    state: &AppState,
+    worktree_path: &str,
+    branch: Option<&str>,
+    session: &str,
+    base: &str,
+    message: &str,
+    noted: F,
+) -> AppResult<Squashed>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
+    let on = crate::git::branches::current_branch_name(worktree_path).await;
+    let on = on.ok().flatten();
+    let facts = join_facts(&SessionAt {
+        repo_path: worktree_path,
+        path: worktree_path,
+        folder: Some(worktree_path),
+        branch: on.as_deref().unwrap_or_default(),
+        base,
+        session,
+    })
+    .await;
+    let JoinFacts { tip, from, .. } = facts;
+    let staged = staged_beyond(worktree_path, &tip).await.unwrap_or(None);
+    let one = OneCommit {
+        message: message.to_string(),
+        of: JoinOf { tip, from, staged },
+    };
+    worktree_squash(state, worktree_path, branch, session, base, &one, noted).await
+}
+
+/// Refuses a join of other commits than `of`, and one that would take along anything else than was
+/// staged then. Nothing has changed by then. Nothing staged any more is no reason. Gives the id of
+/// what is staged ([`staged_beyond`]).
+///
+/// Our locks don't bind a terminal: what it stages between this look and the commit goes along.
+async fn refuse_changed(
+    worktree_path: &str,
+    facts: &JoinFacts,
+    of: &JoinOf,
+) -> AppResult<Option<String>> {
+    if facts.tip == of.tip && facts.from == of.from {
+        let staged = staged_beyond(worktree_path, &facts.tip).await?;
+        if staged.is_none() || staged == of.staged {
+            return Ok(staged);
+        }
+    }
+    Err(AppError::AgentSession {
+        code: AgentSessionRefusal::ChangedSince,
+        message: "This session's work changed since you opened this. Look at it, then try again."
+            .into(),
+    })
+}
+
+/// An id of what is staged beyond `commit`: of the names, modes and contents there. `None` = nothing.
+/// It writes nothing, which `write-tree` would.
+pub(crate) async fn staged_beyond(worktree_path: &str, commit: &str) -> AppResult<Option<String>> {
+    // Full object ids, whatever `core.abbrev` says (measured, git 2.51.1).
+    let args = [
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        commit,
+        "--",
+    ];
+    let listed = run_git(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
+    if listed.stdout.is_empty() {
+        return Ok(None);
+    }
+    let hash = Sha256::digest(&listed.stdout);
+    Ok(Some(hash.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 /// Whether the index holds exactly the files of `commit`.
 pub(crate) async fn is_staged(worktree_path: &str, commit: &str) -> AppResult<bool> {
     let args = [
@@ -3036,8 +3135,9 @@ pub(crate) enum CutOff {
 }
 
 /// Undoes a join of the session's commits that was cut off between its reset and its commit, by
-/// what the join noted before it began: whatever was staged since stays staged. `logged_head` =
-/// the last commit the session's log knows, `retry`: see [`refuse_off_session_branch`].
+/// what the join noted before it began. Whatever was staged since stays staged, but for what was in
+/// a folder that was made anew: that stays as a file. `logged_head` = the last commit the session's
+/// log knows, `retry`: see [`refuse_off_session_branch`].
 pub(crate) async fn undo_cut_off_squash(
     state: &AppState,
     worktree_path: &str,
@@ -3071,7 +3171,7 @@ pub(crate) async fn undo_cut_off_squash_held(
         return came_past(worktree_path, session, [tip, from], head, logged_head).await;
     }
     let mut is_back = false;
-    if is_staged(worktree_path, &from).await? {
+    if has_none_of(worktree_path, &from, &tip).await? {
         // No join begins with an index like that: the folder was made anew here, or only the index
         // was emptied and the files never left.
         is_back = bring_files(worktree_path, &from, &tip, retry).await?;
@@ -3082,6 +3182,35 @@ pub(crate) async fn undo_cut_off_squash_held(
     }
     forget_cut_off_squash(worktree_path, session, &tip).await?;
     Ok(CutOff::PutBack)
+}
+
+/// Whether the index has nothing of what the commits from `from` to `tip` changed, whatever else is
+/// staged there.
+async fn has_none_of(worktree_path: &str, from: &str, tip: &str) -> AppResult<bool> {
+    let changed = names_that_differ(worktree_path, &[from, tip], &[]).await?;
+    let staged = names_that_differ(worktree_path, &["--cached", from], &[]).await?;
+    Ok(!changed.is_empty() && changed.is_disjoint(&staged))
+}
+
+/// The files that `git diff` lists with `args`, a rename as both of its names.
+async fn names_that_differ(
+    worktree_path: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> AppResult<HashSet<String>> {
+    let names = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+    ];
+    let args = [&names[..], args, &["--"]].concat();
+    let out = run_git_raw_env(Some(worktree_path), &args, env, WORKTREE_OP_TIMEOUT).await?;
+    let listed = out.exit_verdict()?.stdout_lossy();
+    let names = listed.split('\0').filter(|name| !name.is_empty());
+    Ok(names.map(String::from).collect())
 }
 
 /// Moves the branch, the index and the files of a folder from `from` to `tip`. Where it has all the
@@ -3111,7 +3240,8 @@ async fn bring_files(worktree_path: &str, from: &str, tip: &str, retry: &str) ->
                 recurses: true,
             };
             junction_guard::refuse_elsewhere(worktree_path, "Keep", &[files]).await?;
-            // It refuses over an edit in a file that differs.
+            // It refuses over an edit in a file that differs, and what else is staged becomes
+            // unstaged.
             let to = ["reset", "--keep", tip];
             run_git(Some(worktree_path), &to, WORKTREE_OP_TIMEOUT).await
         };
@@ -3124,9 +3254,10 @@ async fn bring_files(worktree_path: &str, from: &str, tip: &str, retry: &str) ->
             return Err(refused);
         }
     }
-    // Cut off after this, the next undo finds the index of a join that was. `-m` keeps what the user
-    // hid from git there, and with `-i` no file is looked at (measured, git 2.51.1).
-    let index = ["read-tree", "-i", "-m", tip];
+    // Cut off after this, the next undo finds the index of a join that was. `-m` with both commits keeps
+    // what else is staged and what the user hid from git there, and with `-i` no file is looked at
+    // (measured, git 2.51.1).
+    let index = ["read-tree", "-i", "-m", from, tip];
     run_git(Some(worktree_path), &index, DEFAULT_TIMEOUT).await?;
     Ok(false)
 }
@@ -3156,25 +3287,10 @@ impl There {
     async fn look_by(index: &Path, worktree_path: &str, from: &str, tip: &str) -> AppResult<Self> {
         let index = index.to_string_lossy();
         let env = [("GIT_INDEX_FILE", &*index)];
-        let ask = async |args: &[&str]| {
-            let folder = Some(worktree_path);
-            let out = run_git_raw_env(folder, args, &env, WORKTREE_OP_TIMEOUT).await?;
-            Ok::<_, AppError>(out.exit_verdict()?.stdout_lossy())
-        };
-        let named = async |args: &[&str]| {
-            let names = [
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-relative",
-                "--ignore-submodules=none",
-            ];
-            let listed = ask(&[&names[..], args, &["--"]].concat()).await?;
-            let names = listed.split('\0').filter(|name| !name.is_empty());
-            Ok::<HashSet<String>, AppError>(names.map(String::from).collect())
-        };
-        ask(&["read-tree", tip]).await?;
+        let named = async |args: &[&str]| names_that_differ(worktree_path, args, &env).await;
+        let fill = ["read-tree", tip];
+        let filled = run_git_raw_env(Some(worktree_path), &fill, &env, WORKTREE_OP_TIMEOUT).await?;
+        filled.exit_verdict()?;
         let (edited, mut moved) = (named(&[]).await?, named(&[from, tip]).await?);
         let deleted = named(&["--diff-filter=D", from, tip]).await?;
         let has_edit = !edited.is_disjoint(&moved);
@@ -3288,23 +3404,27 @@ pub(crate) struct OpenElsewhere {
     pub(crate) is_busy: bool,
 }
 
-/// Also one that is in the middle of a rebase of it, which git lists without the branch. Not one
-/// that git calls prunable: its folder is gone.
+/// Also one that is in the middle of a rebase of it, which git lists without the branch, and one that
+/// has it under another spelling ([`holds_branch_checked`]). Not one that git calls prunable: its
+/// folder is gone.
 pub(crate) async fn open_elsewhere(at: &SessionAt<'_>) -> AppResult<Option<OpenElsewhere>> {
     let own = canonical_wt_path(at.path);
     let records = list_worktree_records(at.repo_path).await?;
     let busy = checkouts_busy_with(at.repo_path, &records, at.branch).await?;
-    let has_it = |one: &WorktreeRecord| {
-        (one.branch_name() == at.branch || busy.contains(&one.path))
-            && one.prunable.is_none()
-            && canonical_wt_path(&one.path) != own
-    };
-    let place = records.iter().position(has_it);
-    Ok(place.map(|place| OpenElsewhere {
-        path: records[place].path.clone(),
-        is_main: place == 0,
-        is_busy: busy.contains(&records[place].path),
-    }))
+    for (place, one) in records.iter().enumerate() {
+        if one.prunable.is_some() || canonical_wt_path(&one.path) == own {
+            continue;
+        }
+        let is_busy = busy.contains(&one.path);
+        if is_busy || holds_branch_checked(at.repo_path, one.branch_name(), at.branch).await? {
+            return Ok(Some(OpenElsewhere {
+                path: one.path.clone(),
+                is_main: place == 0,
+                is_busy,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Re-creates a worktree for a previously *kept* session on its EXISTING branch
@@ -10374,6 +10494,7 @@ detached
                     tip: unmoved_tip.clone(),
                     kept_local: false,
                     upstream: None,
+                    session: None,
                 })
             )
         );
@@ -10429,6 +10550,7 @@ detached
                     tip: tip.clone(),
                     kept_local: false,
                     upstream: None,
+                    session: None,
                 })
             )
         );
@@ -11172,6 +11294,7 @@ detached
                 branch_tip: deleted.map(|(tip, _, _)| tip.clone()),
                 branch_kept_local: deleted.map(|(_, kept, _)| kept),
                 branch_upstream: deleted.map(|(_, _, upstream)| upstream.to_string()),
+                branch_session: deleted.map(|_| "s1".to_string()),
                 tip_moved,
             })
             .unwrap()
@@ -11180,7 +11303,7 @@ detached
             (
                 outcome(BranchCleanup::Deleted, Some((&a, true, "origin/x")), None),
                 format!(
-                    r#"{{"branchCleanup":"deleted","branchTip":"{a}","branchKeptLocal":true,"branchUpstream":"origin/x","tipMoved":null}}"#
+                    r#"{{"branchCleanup":"deleted","branchTip":"{a}","branchKeptLocal":true,"branchUpstream":"origin/x","branchSession":"s1","tipMoved":null}}"#
                 ),
             ),
             (
@@ -11193,7 +11316,7 @@ detached
                     }),
                 ),
                 format!(
-                    r#"{{"branchCleanup":"sparedMoved","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":{{"expected":"{a}","actual":"{b}"}}}}"#
+                    r#"{{"branchCleanup":"sparedMoved","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"branchSession":null,"tipMoved":{{"expected":"{a}","actual":"{b}"}}}}"#
                 ),
             ),
         ];
@@ -11205,7 +11328,7 @@ detached
             wires.push((
                 outcome(branch_cleanup, None, None),
                 format!(
-                    r#"{{"branchCleanup":"{tag}","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":null}}"#
+                    r#"{{"branchCleanup":"{tag}","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"branchSession":null,"tipMoved":null}}"#
                 ),
             ));
         }
@@ -11216,6 +11339,7 @@ detached
                 "branch_tip",
                 "branch_kept_local",
                 "branch_upstream",
+                "branch_session",
                 "tip_moved",
             ] {
                 assert!(!json.contains(snake), "{json}");
@@ -11260,6 +11384,7 @@ detached
                 branch_tip: Some(tip),
                 branch_kept_local: Some(false),
                 branch_upstream: None,
+                branch_session: None,
                 tip_moved: None,
             }
         );
@@ -11295,6 +11420,7 @@ detached
                 branch_tip: None,
                 branch_kept_local: None,
                 branch_upstream: None,
+                branch_session: None,
                 tip_moved: Some(WorktreeTipMoved {
                     expected: tip,
                     actual: actual.clone(),
@@ -11310,6 +11436,47 @@ detached
             validated_branch_tip(&repo_s, "pin-stale").await,
             Some(actual)
         );
+    }
+
+    /// The mark is the one the branch had when it was deleted, and one that stays says none.
+    #[tokio::test]
+    async fn a_removal_answers_with_the_mark_its_delete_read() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let state = AppState::default();
+        let key = "branch.feat.gitdesktopSession";
+        let sets = |id: &'static str| ["config", key, id];
+        let unsets = ["config", "--unset", key];
+        for (before, meanwhile, pinned, expected) in [
+            (Some("s1"), None, None, Some("s1")),
+            (Some("s1"), Some(sets("s2")), None, Some("s2")),
+            (None, Some(sets("s2")), None, Some("s2")),
+            (Some("s1"), Some(unsets), None, None),
+            (Some("s1"), None, Some("a".repeat(40)), None),
+        ] {
+            let case = format!("{before:?} {meanwhile:?} {pinned:?}");
+            let (_dir, repo, wt, _tip) = pinned_removal_fixture("mark-read", "feat").await;
+            if let Some(id) = before {
+                run(&repo, &sets(id)).await;
+            }
+            let hook: DeletePhaseHook = {
+                let repo = repo.clone();
+                std::sync::Arc::new(move |phase| {
+                    let repo = repo.clone();
+                    Box::pin(async move {
+                        if let Some(args) = meanwhile.filter(|_| phase == DeletePhase::BeforeDelete)
+                        {
+                            run(&repo, &args).await;
+                        }
+                    })
+                })
+            };
+            let is_pinned = pinned.is_some();
+            let removal = remove_worktree(&state, &repo, &wt, Some("feat".into()), false, pinned);
+            let outcome = DELETE_PHASE_HOOK.scope(hook, removal).await.unwrap();
+            let is_deleted = outcome.branch_cleanup == BranchCleanup::Deleted;
+            assert_eq!(is_deleted, !is_pinned, "{case}");
+            assert_eq!(outcome.branch_session.as_deref(), expected, "{case}");
+        }
     }
 
     /// `branchKeptLocal` is set exactly when the branch was deleted, on every outcome a
@@ -11392,6 +11559,7 @@ detached
 
         for outcome in &outcomes {
             let deleted = outcome.branch_cleanup == BranchCleanup::Deleted;
+            assert_eq!(outcome.branch_session, None, "{outcome:?}");
             assert_eq!(outcome.branch_kept_local.is_some(), deleted, "{outcome:?}");
             assert_eq!(outcome.branch_tip.is_some(), deleted, "{outcome:?}");
             if !deleted {
@@ -14439,7 +14607,7 @@ detached
         }
         let head = head_in(&wt).await;
         let state = AppState::default();
-        let join = || worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join()).await;
         assert_eq!(head_in(&wt).await, remote, "between the two");
         let noted = [Some(head.clone()), Some(remote.clone())];
@@ -14467,6 +14635,92 @@ detached
         assert_eq!(joining(&wt).await, [None, None]);
     }
 
+    #[tokio::test]
+    async fn the_id_of_what_is_staged_changes_with_that_alone() {
+        let (_dir, _repo, wt, [_, head]) = two_turns("staged-id").await;
+        let id = async || staged_beyond(&wt, &head).await.unwrap();
+        let writes = |name: &str, text: &str| {
+            std::fs::write(Path::new(&wt).join(name), text).unwrap();
+        };
+        assert_eq!(id().await, None);
+        for name in ["one", "new"] {
+            writes(name, "edited\n");
+        }
+        assert_eq!(id().await, None, "only edited");
+        run(&wt, &["add", "one"]).await;
+        let first = id().await.expect("something is staged");
+        assert!(first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()));
+        for same in [
+            &["status"][..],
+            &["config", "core.abbrev", "7"],
+            &["config", "diff.renames", "copies"],
+            &["update-index", "-q", "--refresh"],
+        ] {
+            run(&wt, same).await;
+            assert_eq!(id().await.as_ref(), Some(&first), "{same:?}");
+        }
+        let mut seen = HashSet::from([first]);
+        for more in [
+            &["add", "new"][..],
+            &["update-index", "--chmod=+x", "new"],
+            &["rm", "--cached", "-q", "two"],
+        ] {
+            run(&wt, more).await;
+            assert!(seen.insert(id().await.unwrap()), "{more:?}");
+        }
+        writes("new", "again\n");
+        run(&wt, &["add", "new"]).await;
+        assert!(seen.insert(id().await.unwrap()), "other content");
+        run(&wt, &["reset", "-q"]).await;
+        assert_eq!(id().await, None);
+        assert!(staged_beyond(&wt, &"1".repeat(40)).await.is_err());
+    }
+
+    /// It can wait behind a push for as long as that takes.
+    #[tokio::test]
+    async fn a_join_compares_the_work_once_it_has_both_locks() {
+        for makes_commit in [false, true] {
+            let (_dir, _repo, wt, [base, head]) = two_turns("join-waits").await;
+            let state = AppState::default();
+            let one = OneCommit {
+                message: "all".into(),
+                of: JoinOf {
+                    tip: head.clone(),
+                    from: base.clone(),
+                    staged: None,
+                },
+            };
+            let network = state.network_lock(&wt).await.lock();
+            let held = network.lock().await;
+            let tree = state.working_tree_lock(&wt).await.lock();
+            let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, &one, unnoted);
+            let meanwhile = async {
+                while tree.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                std::fs::write(Path::new(&wt).join("mine"), "x\n").unwrap();
+                run(&wt, &["add", "mine"]).await;
+                if makes_commit {
+                    run(&wt, &["commit", "-qm", "by hand"]).await;
+                }
+                let now = head_in(&wt).await;
+                drop(held);
+                now
+            };
+            let both = async { tokio::join!(join, meanwhile) };
+            let both = tokio::time::timeout(TEST_GIT_HANG_GUARD, both).await;
+            let (joined, now) = both.expect("the join ends once it may");
+            let Err(AppError::AgentSession { code, .. }) = joined else {
+                panic!("{joined:?}");
+            };
+            assert_eq!(code, AgentSessionRefusal::ChangedSince);
+            assert_eq!(head_in(&wt).await, now);
+            assert_eq!(joining(&wt).await, [None, None]);
+            let left = if makes_commit { "" } else { "A  mine\n" };
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, left);
+        }
+    }
+
     /// Without them a join that dies right after its reset would be lost.
     #[tokio::test]
     async fn a_join_notes_the_old_tip_before_the_branch_moves() {
@@ -14483,7 +14737,7 @@ detached
         );
         crate::test_exec::write_executable(&hook, &body);
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         let Squashed::Made(made) = join.await.unwrap() else {
             panic!("nothing was joined");
         };
@@ -14510,7 +14764,7 @@ detached
         let state = AppState::default();
         let domain = state.working_tree_lock(&wt).await;
         let held = acquire_repo_lock_unbounded(&domain, "a test").await;
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         let shared = async {
             // Long enough for a look that didn't wait for the lock.
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -14535,7 +14789,7 @@ detached
         run(&wt, &["branch", "below", &base]).await;
         let state = AppState::default();
         let join = |message: &'static str| {
-            worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, message, unnoted)
+            squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, message, unnoted)
         };
         let before = head_in(&wt).await;
         let reworded = join("all\n\nmore").await.unwrap();
@@ -14569,7 +14823,7 @@ detached
         let message = crate::git::branches::cleaned_message("#7: all ", description).unwrap();
         let state = AppState::default();
         let join = || {
-            worktree_squash(
+            squash_as_it_is(
                 &state,
                 &wt,
                 Some("linked-b"),
@@ -14598,7 +14852,7 @@ detached
             *heard.lock().unwrap() = made;
             async { Err(AppError::Command("no log".into())) }
         };
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
         assert_eq!(join.await.unwrap_err().to_string(), "no log");
         let made = head_in(&wt).await;
         assert_eq!(*heard.lock().unwrap(), made);
@@ -14675,7 +14929,7 @@ detached
         std::fs::write(Path::new(&wt).join("a.txt"), "turn\n").unwrap();
         run(&wt, &["commit", "-qam", "three"]).await;
         let tip = head_in(&wt).await;
-        let join = worktree_squash(state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         delete_when_free(&wt).await;
         run(&repo, &["worktree", "prune"]).await;
@@ -14722,7 +14976,7 @@ detached
         run(&wt, &["commit", "-qm", "three"]).await;
         let tip = head_in(&wt).await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         run(&wt, &["reset", "-q"]).await;
         let at = |name: &str| Path::new(&wt).join(name);
@@ -14761,6 +15015,75 @@ detached
         assert_eq!(std::fs::read_to_string(at("one")).unwrap(), "x\r\n");
     }
 
+    /// Anything staged on top hides neither a folder made anew nor an emptied index.
+    #[tokio::test]
+    async fn an_undo_brings_the_files_back_beside_what_was_staged_since() {
+        for is_anew in [true, false] {
+            for (name, unstaged, staged) in [
+                ("mine", "?? mine\n", "A  mine\n"),
+                ("a.txt", " M a.txt\n", "M  a.txt\n"),
+            ] {
+                let case = format!("{is_anew} {name}");
+                let (dir, repo, wt, [base, tip]) = two_turns("undo-beside").await;
+                let state = AppState::default();
+                let branch = Some("linked-b");
+                let join = squash_as_it_is(&state, &wt, branch, "s1", &base, "all", unnoted);
+                cut_off(&dir, &repo, join).await;
+                if is_anew {
+                    delete_when_free(&wt).await;
+                    run(&repo, &["worktree", "prune"]).await;
+                    run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+                } else {
+                    run(&wt, &["reset", "-q"]).await;
+                }
+                std::fs::write(Path::new(&wt).join(name), "mine\n").unwrap();
+                run(&wt, &["add", name]).await;
+
+                let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+                assert_eq!(undone.await.unwrap(), CutOff::PutBack, "{case}");
+                assert_eq!(head_in(&wt).await, tip, "{case}");
+                assert_eq!(joining(&wt).await, [None, None], "{case}");
+                let left = if is_anew { unstaged } else { staged };
+                assert_eq!(run(&wt, &["status", "--porcelain"]).await, left, "{case}");
+                let has_all = || {
+                    for (file, text) in [("one", "x\n"), ("two", "x\n"), (name, "mine\n")] {
+                        let read = std::fs::read_to_string(Path::new(&wt).join(file));
+                        assert_eq!(read.unwrap(), text, "{case}: {file}");
+                    }
+                };
+                has_all();
+
+                // As the next turn does, and then a join.
+                run(&wt, &["add", "-A"]).await;
+                run(&wt, &["commit", "-qm", "three"]).await;
+                let join = squash_as_it_is(&state, &wt, branch, "s1", &base, "all", unnoted);
+                assert!(matches!(join.await.unwrap(), Squashed::Made(_)), "{case}");
+                has_all();
+                let taken = ["show", "--format=", "--name-only", "HEAD"];
+                let mut expected = [name, "one", "two"];
+                expected.sort_unstable();
+                let taken = run(&wt, &taken).await;
+                assert_eq!(taken.lines().collect::<Vec<_>>(), expected, "{case}");
+                assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            }
+        }
+    }
+
+    /// What the user took off the index of a join that was stays off it.
+    #[tokio::test]
+    async fn an_undo_stages_nothing_again_where_a_part_still_is() {
+        let (dir, repo, wt, [base, tip]) = two_turns("undo-partly").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        run(&wt, &["reset", "-q", "--", "one"]).await;
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        let status = run(&wt, &["status", "--porcelain"]).await;
+        assert_eq!(status, "D  one\n?? one\n");
+    }
+
     const HIDDEN: &str = "secret.txt";
 
     /// A join that was cut off, of a commit that has a file which git ignores.
@@ -14774,7 +15097,7 @@ detached
         run(&wt, &["commit", "-qm", "three"]).await;
         let tip = head_in(&wt).await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         (dir, repo, wt, [base, tip])
     }
@@ -14852,7 +15175,7 @@ detached
         run(&wt, &["commit", "-qm", "four"]).await;
         let tip = head_in(&wt).await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         run(&wt, &["reset", "-q"]).await;
         let outside = dir.path().join("outside");
@@ -14886,7 +15209,7 @@ detached
             };
             let base = puts("none", before).await;
             let tip = puts(before, after).await;
-            let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
             cut_off(&dir, &repo, join).await;
             run(&wt, &["reset", "-q"]).await;
             let at = Path::new(&wt).join(after);
@@ -14912,7 +15235,7 @@ detached
         run(&wt, &["commit", "-qam", "three"]).await;
         let tip = head_in(&wt).await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         run(&wt, &["reset", "-q"]).await;
         for hides in ["--skip-worktree", "--assume-unchanged"] {
@@ -14948,7 +15271,7 @@ detached
         for case in ["whole", "deleted", "deleted and pruned"] {
             let (dir, repo, wt, [base, head]) = two_turns("undo-away").await;
             let state = AppState::default();
-            let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
             cut_off(&dir, &repo, join).await;
             if case != "whole" {
                 delete_when_free(&wt).await;
@@ -14973,7 +15296,7 @@ detached
     async fn a_branch_that_cant_be_put_back_keeps_what_leads_to_its_commits() {
         let (dir, repo, wt, [base, head]) = two_turns("undo-elsewhere").await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         let moved = format!("{wt}-moved");
         run(&repo, &["worktree", "move", &wt, &moved]).await;
@@ -15003,13 +15326,77 @@ detached
         assert_eq!(joining(&repo).await, noted, "nothing else leads to them");
     }
 
+    /// Where the disk folds letter case such a folder's HEAD names another ref than the branch has.
+    /// Elsewhere that is a branch of its own, and nobody has the session's.
+    #[tokio::test]
+    async fn a_branch_that_another_folder_has_under_another_spelling_isnt_moved() {
+        use crate::git::branches::tests::is_aliased;
+        let (dir, repo, wt, [base, head]) = two_turns("undo-spelling").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        delete_when_free(&wt).await;
+        let main = run(&repo, &["branch", "--show-current"]).await;
+        let twin = "LINKED-B";
+        let folds = is_aliased(&repo, twin).await;
+        if !folds {
+            run(&repo, &["branch", twin]).await;
+        }
+        run(&repo, &["switch", "-q", twin]).await;
+        let at = away(&repo, &wt, &base);
+        let undo = || undo_cut_off_squash_without_folder(&state, &at, &head);
+        let has_it = undo().await.unwrap();
+        let (left, tip, noted) = match folds {
+            true => (
+                CutOff::Left,
+                &base,
+                [Some(head.clone()), Some(base.clone())],
+            ),
+            false => (CutOff::PutBack, &head, [None, None]),
+        };
+        assert_eq!(has_it, left);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), tip);
+        assert_eq!(head_in(&repo).await, base);
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await, "");
+        assert_eq!(joining(&repo).await, noted);
+        let open = open_elsewhere(&at).await.unwrap();
+        assert_eq!(open.map(|open| open.is_main), folds.then_some(true));
+
+        run(&repo, &["switch", "-q", main.trim()]).await;
+        let again = match folds {
+            true => CutOff::PutBack,
+            false => CutOff::Nothing,
+        };
+        assert_eq!(undo().await.unwrap(), again);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), head);
+    }
+
+    #[tokio::test]
+    async fn a_symbolic_ref_in_the_branchs_place_moves_no_other_branch() {
+        let (dir, repo, wt, [base, head]) = two_turns("undo-symbolic").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        delete_when_free(&wt).await;
+        let branch = "refs/heads/linked-b";
+        let main = run(&repo, &["symbolic-ref", "HEAD"]).await;
+        run(&repo, &["symbolic-ref", branch, main.trim()]).await;
+        let at = away(&repo, &wt, &base);
+        let undone = undo_cut_off_squash_without_folder(&state, &at, &head).await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&repo).await, base);
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await, "");
+        let listed = ["for-each-ref", "--format=%(objectname) %(symref)", branch];
+        assert_eq!(run(&repo, &listed).await.trim(), head);
+    }
+
     /// Git lists such a worktree without its branch, and ends the rebase only where that is still
     /// at the commit it began with.
     #[tokio::test]
     async fn a_branch_that_another_folder_rebases_isnt_moved() {
         let (dir, repo, wt, [base, head]) = two_turns("undo-rebased").await;
         let state = AppState::default();
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
         cut_off(&dir, &repo, join).await;
         let rebases = |admin: &str| {
             let stands = Path::new(&repo).join(".git/worktrees").join(admin);
@@ -15045,7 +15432,7 @@ detached
         let (_dir, repo, wt, [base, head]) = two_turns("undo-landed").await;
         let state = AppState::default();
         let failing = |_| async { Err(AppError::Command("no log".into())) };
-        let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
         assert!(join.await.is_err());
         let made = head_in(&wt).await;
         std::fs::remove_dir_all(&wt).unwrap();
@@ -15082,7 +15469,7 @@ detached
         let (_base, repo, wt, [from, head]) = two_turns("squash").await;
         let state = AppState::default();
         let hook = pre_commit(&repo, "echo 'not today'\nexit 1");
-        let join = || worktree_squash(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
         let error = join().await.unwrap_err();
         assert!(error.to_string().contains("not today"), "{error}");
         assert_eq!(run(&wt, &["rev-parse", "linked-b"]).await.trim(), head);
@@ -15095,7 +15482,7 @@ detached
         assert_eq!(made, Squashed::Made(tip.trim().to_string()));
         let log = run(&wt, &["log", "--format=%s", &format!("{from}..HEAD")]).await;
         assert_eq!(log, "all\n");
-        let again = worktree_squash(&state, &wt, None, "s1", tip.trim(), "all", unnoted).await;
+        let again = squash_as_it_is(&state, &wt, None, "s1", tip.trim(), "all", unnoted).await;
         assert_eq!(
             again.unwrap_err().to_string(),
             "This session has no commits of its own to make one of."
@@ -15122,7 +15509,7 @@ detached
             };
             let state = AppState::default();
             let (branch, message) = (Some("linked-b"), "all\n\nmore");
-            let squash = worktree_squash(&state, &wt, branch, "s1", &from, message, unnoted);
+            let squash = squash_as_it_is(&state, &wt, branch, "s1", &from, message, unnoted);
             let result = GIT_RUN_EXPIRY.scope(expiry, squash).await;
             let tip = run(&wt, &["rev-parse", "linked-b"]).await;
             if case == "landed" {
@@ -15155,7 +15542,7 @@ detached
             }
             let index = run(&wt, &["ls-files", "-s"]).await;
             let branch = Some("linked-b");
-            let squash = worktree_squash(&state, &wt, branch, "s1", &from, "all", unnoted);
+            let squash = squash_as_it_is(&state, &wt, branch, "s1", &from, "all", unnoted);
             let error = squash.await.unwrap_err().to_string();
             assert!(
                 error.contains(&format!("is on {place}, not on linked-b")),
@@ -15179,7 +15566,7 @@ detached
             &repo,
             &format!("echo 'not today'\ntouch '{spelled}'\nexit 1"),
         );
-        let join = || worktree_squash(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
         let error = join().await.unwrap_err();
         let error = error.to_string();
         let way = format!("git reset --soft {head}");

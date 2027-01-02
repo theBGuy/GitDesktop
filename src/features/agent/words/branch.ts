@@ -43,18 +43,33 @@ export const discardOthersLabel = (count: number) =>
     ? "Discard the other session on this task"
     : `Discard the ${count} other sessions on this task`;
 
+function othersDeleted(count: number, named: string[]): string {
+  switch (true) {
+    case named.length === 0:
+      return count === 1
+        ? "Deletes its worktree, branch and conversation, throwing away its work."
+        : "Deletes their worktrees, branches and conversations, throwing away their work.";
+    case count === 1:
+      return `Deletes its worktree and conversation. Its branch ${named[0]} stays, with everything that is committed.`;
+    case named.length === count:
+      return "Deletes their worktrees and conversations. Their branches stay, with everything that is committed.";
+    default:
+      return "Deletes their worktrees and conversations, and each branch you haven't named, with the work on it. A branch you named stays, with everything that is committed.";
+  }
+}
+
 /** What that choice deletes. `ignored` is of their worktrees alone. */
 export const othersGo = ({
   count,
-  hasNamed,
+  named,
   beside,
   aside,
   ignored,
   isNews,
 }: {
   count: number;
-  /** One of them has a branch with a name of the user's. */
-  hasNamed: boolean;
+  /** Their branches that have a name of the user's. */
+  named: string[];
   beside: Beside;
   aside: SetAside;
   ignored: Ignored;
@@ -63,10 +78,7 @@ export const othersGo = ({
 }): string =>
   inWords(
     isNews ? IGNORED_CHANGED : "",
-    count === 1
-      ? "Deletes its worktree, branch and conversation, throwing away its work."
-      : "Deletes their worktrees, branches and conversations, throwing away their work.",
-    hasNamed ? "A branch you named stays." : "",
+    othersDeleted(count, named),
     besideGoes(beside, count === 1 ? "Its" : "Their"),
     setAsideGoes(aside, count === 1 ? "Other" : "Their"),
     ignored.names.length > 0
@@ -168,7 +180,14 @@ export const pushedText = (count: number, branch: string) =>
 export const PUSH_REFUSED = "Nothing was pushed: Git refused the commit.";
 export const PUSH_FAILED_AFTER_JOIN =
   "The commit has its new words, but the push didn't work.";
-/** Said under the fields when the one commit would take along what they don't tell of. */
+// Two refusals of the engine, in its own sentences, for where they are certain before it is asked.
+/** The commits aren't those that the words were written for. */
+export const JOIN_CHANGED =
+  "This session's work changed since you opened this. Look at it, then try again.";
+/** The branch isn't the app's to name any more. */
+export const HAS_NAME = (branch: string) =>
+  `This session's branch already has a name, ${branch}. Rename it from the branch menu.`;
+/** The same in the Push dialog. */
 export const PUSH_CHANGED =
   "This session's work changed since you opened this. Look at it, then push again.";
 export const PUSH_UNREAD =
@@ -176,6 +195,9 @@ export const PUSH_UNREAD =
 /** Said in place of the create dialog. */
 export const PULL_UNSURE =
   "GitDesktop couldn't tell which branch is this session's, so no pull request was started.";
+/** Said in place of the rename dialog. */
+export const RENAME_UNSURE =
+  "GitDesktop couldn't tell which branch is this session's, so nothing was renamed.";
 /** Why Push waits on a branch whose open pull request is on the host, but which has no upstream
  *  there any more. */
 export const PUSH_NOT_LINKED =

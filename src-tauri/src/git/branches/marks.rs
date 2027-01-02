@@ -254,7 +254,8 @@ pub(crate) async fn set_branch_keep_local_core(
 }
 
 /// Marks `name` as the branch of `session` again, after a restore made it anew. Another
-/// session's mark stays, and a branch that is gone again gets none.
+/// session's mark stays, and a branch that is gone again gets none. Both are read under the mutex
+/// that the write holds, so no mark set in this process meanwhile is lost.
 #[tauri::command]
 pub async fn git_set_branch_session(
     repo_path: String,
@@ -264,15 +265,19 @@ pub async fn git_set_branch_session(
     validate_branch_name(&name)?;
     refuse_session_branch_name(&name)?;
     crate::sessions::validate_id(&session)?;
-    if exact_branch_tip(&repo_path, &name).await?.is_none() {
-        return Ok(());
-    }
-    match branch_session(&repo_path, &name).await? {
-        Some(of) if of != session => Err(AppError::InvalidArgument(format!(
-            "{name} belongs to another agent session."
-        ))),
-        _ => set_branch_session(&repo_path, &name, &session).await,
-    }
+    let repo = repo_path.as_str();
+    with_config_write_lock(repo, |held| async move {
+        if exact_branch_tip(repo, &name).await?.is_none() {
+            return Ok(());
+        }
+        match branch_session(repo, &name).await? {
+            Some(of) if of != session => Err(AppError::InvalidArgument(format!(
+                "{name} belongs to another agent session."
+            ))),
+            _ => set_branch_session_held(&held, repo, &name, &session).await,
+        }
+    })
+    .await
 }
 
 #[cfg(not(test_half = "1"))]
@@ -524,6 +529,33 @@ mod tests {
             assert_eq!(mark.as_deref(), of, "{name}");
         }
         assert_eq!(branch_section(&repo_s, "gone").await, "");
+    }
+
+    /// A session takes the branch for its own while the restore waits for git's settings.
+    #[tokio::test]
+    async fn a_restored_mark_replaces_none_that_came_while_it_waited() {
+        use super::{branch_session, git_set_branch_session};
+        use crate::git::branches::tests::{hold_config_mutex, on_first_waiting};
+        use crate::git::runner::CONFIG_WRITE_LOCK_EVENTS;
+        let (_guard, _base, repo) = keep_local_repo("session-waits").await;
+        run(&repo, &["branch", "feat"]).await;
+        let (holder, release) = hold_config_mutex(&repo).await;
+        let (events, waiting) = on_first_waiting();
+        let restore = git_set_branch_session(repo.clone(), "feat".into(), "s1".into());
+        let restore = tokio::spawn(CONFIG_WRITE_LOCK_EVENTS.scope(events, restore));
+        waiting.await.expect("the restore reached the mutex");
+        run(&repo, &["config", "branch.feat.gitdesktopSession", "s2"]).await;
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        let answer = tokio::time::timeout(TEST_GIT_HANG_GUARD, restore);
+        let answer = answer.await.expect("the restore ends once it may").unwrap();
+        assert!(
+            matches!(&answer, Err(AppError::InvalidArgument(m))
+                if m == "feat belongs to another agent session."),
+            "{answer:?}"
+        );
+        let mark = branch_session(&repo, "feat").await.unwrap();
+        assert_eq!(mark.as_deref(), Some("s2"));
     }
 
     /// The list says which session a branch belongs to, whatever its name became.

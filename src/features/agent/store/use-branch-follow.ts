@@ -51,9 +51,10 @@ function movedOf(
   });
 }
 
-/** What the engine was asked about, by every view that follows. It can answer the name it knew,
- *  and the list goes on showing the other one. */
-const asked = new Map<string, Marked>();
+/** The names that the engine was last asked about, by session, for every view that follows. It can
+ *  answer the name it knew, as it does between two of them, and the list goes on showing the
+ *  others. Once those are other names it is asked again. */
+const asked = new Map<string, string[]>();
 
 /** When the page began: what ended before is in the first branch list. */
 const BEGAN = Date.now();
@@ -76,15 +77,28 @@ export function useBranchFollow(repoPath: string) {
   );
   useEffect(() => {
     const { summaries } = useAgentStore.getState();
-    for (const [key, { name, session }] of asked)
-      if (summaries[session]?.workspace.branch === name) asked.delete(key);
-    for (const one of JSON.parse(moved) as Marked[]) {
-      const key = JSON.stringify([one.session, one.name]);
-      if (asked.has(key)) continue;
-      asked.set(key, one);
-      void findBranch(one.session).then(
+    for (const [session, names] of asked) {
+      const branch = summaries[session]?.workspace.branch;
+      if (branch && names.includes(branch)) asked.delete(session);
+    }
+    const found = new Map<string, string[]>();
+    for (const { name, session } of JSON.parse(moved) as Marked[])
+      found.set(session, [...(found.get(session) ?? []), name]);
+    for (const [session, names] of found) {
+      names.sort();
+      const before = asked.get(session);
+      if (JSON.stringify(before) === JSON.stringify(names)) continue;
+      asked.set(session, names);
+      const ask = async () => {
+        // Where the question about the earlier names still runs, its answer isn't about these.
+        if (before) await asking.get(session)?.catch(() => undefined);
+        await findBranch(session);
+      };
+      void ask().then(
         () => rereadCommits(queryClient),
-        () => void asked.delete(key),
+        () => {
+          if (asked.get(session) === names) asked.delete(session);
+        },
       );
     }
   }, [moved, queryClient]);

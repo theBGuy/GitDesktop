@@ -25,24 +25,57 @@ export function branchRowOf(
   return marked.length === 1 ? marked[0] : marked.find((row) => row === own);
 }
 
-/** The same, live. `isGone` = a kept session has no branch any more: only a list that was read
- *  says so, never one that failed since. */
+type Session = Pick<SessionSummary, "id" | "workspace" | "kept">;
+
+/** Whether the branch name that a session has on record is another session's by now, and it has
+ *  no branch of its own. A branch that was only deleted isn't that. */
+const isNameTaken = (rows: readonly Branch[], session: Session): boolean =>
+  rows.some(
+    ({ name, session: mark }) =>
+      name === session.workspace.branch && !!mark && mark !== session.id,
+  ) && branchRowOf(rows, session) === undefined;
+
+/** `branchRowOf`, live. `isGone` = the session has no branch any more: only a list that was read
+ *  says so, never one that failed since. That can be behind an open session's folder, so there
+ *  only the mark of another session on the name counts, never a name that isn't listed. */
 export function useBranchRow(
   repoPath: string,
-  session: Pick<SessionSummary, "id" | "workspace" | "kept"> | undefined,
+  session: Session | undefined,
   enabled: boolean,
 ): { row: Branch | undefined; isGone: boolean } {
-  const { data: row, isSuccess } = useQuery({
+  const { data, isSuccess } = useQuery({
     ...branchesOptions(repoPath),
     enabled,
-    select: (rows) => session && branchRowOf(rows, session),
+    select: (rows) => ({
+      row: session && branchRowOf(rows, session),
+      isTaken: session !== undefined && isNameTaken(rows, session),
+    }),
   });
   return {
-    row,
+    row: data?.row,
     isGone:
-      session?.kept === true &&
-      session.workspace.mode === "worktree" &&
+      session?.workspace.mode === "worktree" &&
       isSuccess &&
-      row === undefined,
+      data.row === undefined &&
+      (session.kept || data.isTaken),
   };
+}
+
+const NONE: readonly string[] = [];
+
+/** The ids of those of `sessions` whose name is another session's: what is known by that name, a
+ *  pull request for one, isn't about them. Only a list that was read says so, never one that
+ *  failed since. */
+export function useNamesTaken(
+  repoPath: string,
+  sessions: readonly Session[],
+  enabled: boolean,
+): readonly string[] {
+  const { data, isSuccess } = useQuery({
+    ...branchesOptions(repoPath),
+    enabled,
+    select: (rows) =>
+      sessions.filter((one) => isNameTaken(rows, one)).map(({ id }) => id),
+  });
+  return isSuccess ? data : NONE;
 }

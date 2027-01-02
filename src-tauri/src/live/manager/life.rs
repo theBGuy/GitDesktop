@@ -19,8 +19,8 @@ use crate::git::update_marker::refuse_if_branch_updating;
 use crate::git::worktree::{
     canonical_wt_path, cut_off_squash, delete_session_branch, forget_cut_off_squash,
     is_about_rights, is_staged, let_change, no_access, open_elsewhere, refuse_off_session_branch,
-    remove_worktree_after, undo_cut_off_squash, undo_cut_off_squash_without_folder, Answered,
-    BranchCleanup, CutOff, OpenElsewhere,
+    remove_worktree_after, staged_beyond, undo_cut_off_squash, undo_cut_off_squash_without_folder,
+    Answered, BranchCleanup, CutOff, OneCommit, OpenElsewhere,
 };
 use crate::live::actor::{first_prompt, new_id, not_offered, refusal, use_start_editing, Lent};
 use crate::live::checkpoint::{self, BranchNote};
@@ -105,8 +105,8 @@ impl From<BranchCleanup> for DiscardOutcome {
 /// What a page wants of a session's branch, in words that can be used.
 struct Wish {
     branch: Option<String>,
-    /// Of the one commit that its commits become, cleaned.
-    message: Option<String>,
+    /// The one commit that its commits become, its message cleaned.
+    one: Option<OneCommit>,
 }
 
 impl Wish {
@@ -120,12 +120,16 @@ impl Wish {
                 return Err(refusal(AgentSessionRefusal::BranchName, why));
             }
         }
-        let message = how
-            .join
-            .map(|CommitWords { title, description }| cleaned_message(&title, &description));
+        let one = how.join.map(|join| {
+            let message = cleaned_message(&join.title, &join.description)?;
+            Ok::<_, AppError>(OneCommit {
+                message,
+                of: join.of,
+            })
+        });
         Ok(Self {
             branch: how.branch,
-            message: message.transpose()?,
+            one: one.transpose()?,
         })
     }
 }
@@ -706,7 +710,7 @@ impl<O: Outside> Manager<O> {
         }
         let is_a_rest = self.is_a_rest(record, Act::Keep).await?;
         let has_folder = !is_a_rest && Path::new(path).is_dir();
-        let wants_one = wish.message.is_some();
+        let wants_one = wish.one.is_some();
         if has_folder {
             if record.isolation == Isolation::Container {
                 // It has the folder mounted.
@@ -885,7 +889,7 @@ impl<O: Outside> Manager<O> {
         wish: &Wish,
         are_one: &mut bool,
     ) -> AppResult<()> {
-        let Some(message) = &wish.message else {
+        let Some(one) = &wish.one else {
             return Ok(());
         };
         let at = at_of(record);
@@ -897,10 +901,12 @@ impl<O: Outside> Manager<O> {
         };
         let facts = join_facts(&at).await;
         if let Some(why) = facts.why_not {
-            // Also the one that an earlier press made, and that a remote has by now.
+            // Also the one that an earlier press made, and that a remote has by now. Only for a wish
+            // about that one: the first turn's commit can have the same words.
             let says_it = facts.all == 1
+                && facts.tip == one.of.tip
                 && is_staged(folder, &facts.tip).await?
-                && has_message(folder, &facts.tip, message).await?;
+                && has_message(folder, &facts.tip, &one.message).await?;
             return match says_it {
                 true => Ok(()),
                 false => Err(why.refusal()),
@@ -911,7 +917,7 @@ impl<O: Outside> Manager<O> {
             Box::pin(self.note_head(handle, &record.id, made))
         });
         let host = self.host();
-        let joining = host.squash(folder, at.branch, &record.id, at.base, message, noted);
+        let joining = host.squash(folder, at.branch, &record.id, at.base, one, noted);
         joining.await?;
         Ok(())
     }
@@ -993,10 +999,10 @@ impl<O: Outside> Manager<O> {
         }
         // A read that fails tells of nothing: the join reads the same index first, and refuses then.
         let staged = match at.folder {
-            Some(folder) if facts.can_join => is_staged(folder, &facts.tip)
-                .await
-                .is_ok_and(|is_tip| !is_tip),
-            _ => false,
+            Some(folder) if facts.can_join => {
+                staged_beyond(folder, &facts.tip).await.unwrap_or(None)
+            }
+            _ => None,
         };
         Ok(SessionCommits {
             branch: at.branch.to_string(),

@@ -12,7 +12,7 @@ use super::*;
 use crate::git::runner::acquire_repo_lock_unbounded;
 use crate::git::worktree::BranchCleanup;
 use crate::live::checkpoint::BranchNote;
-use crate::live::contract::{BranchDone, SessionCommits, WhyNot};
+use crate::live::contract::{BranchDone, WhyNot};
 use crate::local_prs::tests::{store_dir_lock, StoreDirOverride};
 
 /// A rename moves the local pull requests too, in a store that is one for the whole process.
@@ -34,6 +34,7 @@ const BOTH_WAYS: [By; 2] = [By::Keep, By::Branch];
 
 impl By {
     async fn asks(self, rig: &Rig, id: &str, how: BranchWish) -> AppResult<BranchDone> {
+        let how = as_shown(rig, id, how).await;
         let manager = &rig.manager;
         let asked = async {
             match self {
@@ -73,12 +74,34 @@ fn words(title: &str, description: &str) -> CommitWords {
     }
 }
 
-/// One commit with `title`.
+/// One commit with `title`, of what the page shows by the time it is asked for.
 fn joined(title: &str) -> BranchWish {
     BranchWish {
         branch: None,
-        join: Some(words(title, "")),
+        join: Some(of_now(title, "")),
     }
+}
+
+fn of_now(title: &str, description: &str) -> JoinWish {
+    JoinWish {
+        title: title.into(),
+        description: description.into(),
+        of: JoinOf {
+            tip: String::new(),
+            from: String::new(),
+            staged: None,
+        },
+    }
+}
+
+/// `how` with the commits as they are now in an [`of_now`].
+async fn as_shown(rig: &Rig, id: &str, mut how: BranchWish) -> BranchWish {
+    if let Some(join) = how.join.as_mut().filter(|join| join.of.tip.is_empty()) {
+        if let Ok(commits) = rig.manager.commits(id).await {
+            join.of = shown_in(commits);
+        }
+    }
+    how
 }
 
 fn plain_done(branch: &str, head: &str) -> BranchDone {
@@ -107,7 +130,7 @@ async fn a_session_gets_a_name_and_one_commit() {
         let name = format!("feat/{id}");
         let how = BranchWish {
             branch: Some(name.clone()),
-            join: Some(words("Add two files", "Because.  \r\n\r\n\r\n# As asked")),
+            join: Some(of_now("Add two files", "Because.  \r\n\r\n\r\n# As asked")),
         };
         let done = by.asks(&rig, &id, how).await.unwrap();
         let made = branch_at(&rig, &name).await;
@@ -295,7 +318,7 @@ async fn commits_that_cant_become_one_say_why() {
     ] {
         let how = BranchWish {
             branch: None,
-            join: Some(words(title, description)),
+            join: Some(of_now(title, description)),
         };
         refuses(&rig, &id, how, says).await;
     }
@@ -643,6 +666,234 @@ async fn a_branch_that_cant_be_marked_keeps_its_name() {
     }
 }
 
+// ------------------------------------------------------------- what the page showed
+
+/// What came to a session's work after the page had shown it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Came {
+    /// A commit made by hand.
+    Commit,
+    /// A remote has the first commit by now.
+    Fetched,
+    /// A file is staged, and none was.
+    Staged,
+    /// Another one is staged beside the first.
+    StagedToo,
+    /// The same one is staged again with other content.
+    StagedAnew,
+    /// The commits were made one by hand, with another file and the first one's words.
+    Amended,
+    /// The first commit is the only one left.
+    TakenBack,
+}
+
+/// `wish` with the words that the session's first commit has.
+async fn in_first_words(folder: &Workspace, wish: BranchWish) -> BranchWish {
+    let read = async |part: &str| {
+        let format = format!("--format={part}");
+        git(&folder.path, &["log", "-1", &format, "HEAD~1"]).await
+    };
+    BranchWish {
+        join: Some(of_now(&read("%s").await, &read("%b").await)),
+        ..wish
+    }
+}
+
+async fn stages(folder: &Workspace, name: &str, text: &str) {
+    std::fs::write(Path::new(&folder.path).join(name), text).unwrap();
+    git(&folder.path, &["add", name]).await;
+}
+
+/// Every ref of the repository, the hidden ones too, and what is staged in the folder.
+async fn stands(rig: &Rig, folder: &Workspace) -> [String; 2] {
+    let staged = ["diff-index", "--cached", "--raw", "HEAD"];
+    [
+        git(&rig.repo, &["for-each-ref"]).await,
+        git(&folder.path, &staged).await,
+    ]
+}
+
+fn refuses_as_changed(refused: AppResult<BranchDone>, case: &str) {
+    let Err(AppError::AgentSession { code, message }) = refused else {
+        panic!("{case}: {refused:?}");
+    };
+    assert_eq!(code, AgentSessionRefusal::ChangedSince, "{case}");
+    let says = "This session's work changed since you opened this. Look at it, then try again.";
+    assert_eq!(message, says, "{case}");
+}
+
+#[tokio::test]
+async fn a_join_of_other_work_than_the_page_showed_changes_nothing() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    git(&rig.repo, &["remote", "add", "origin", &rig.repo]).await;
+    let all = [
+        Came::Commit,
+        Came::Fetched,
+        Came::Staged,
+        Came::StagedToo,
+        Came::StagedAnew,
+        Came::Amended,
+        Came::TakenBack,
+    ];
+    for (by, came) in BOTH_WAYS
+        .into_iter()
+        .flat_map(|by| all.map(|came| (by, came)))
+    {
+        let case = format!("{by:?} {came:?}");
+        // Two sessions with the same work in the same second have the same commit.
+        let (id, _) = rig.finished_twice(json!({}), &format!("{case}.txt")).await;
+        let folder = folder_of(&rig, &id).await;
+        if matches!(came, Came::StagedToo | Came::StagedAnew) {
+            stages(&folder, "mine.txt", "mine\n").await;
+        }
+        let name = format!("feat/{id}");
+        let mut wish = BranchWish {
+            branch: Some(name.clone()),
+            ..joined("One")
+        };
+        // By then one commit says it already.
+        let says_it = matches!(came, Came::Amended | Came::TakenBack);
+        if says_it {
+            wish = in_first_words(&folder, wish).await;
+        }
+        let how = as_shown(&rig, &id, wish.clone()).await;
+        match came {
+            Came::Commit => {
+                stages(&folder, "mine.txt", "mine\n").await;
+                git(&folder.path, &["commit", "-m", "By hand"]).await;
+            }
+            Came::Fetched => {
+                let theirs = format!("refs/remotes/origin/{id}");
+                let first = format!("{}~1", folder.branch);
+                git(&rig.repo, &["update-ref", &theirs, &first]).await;
+                let to = format!("--set-upstream-to=origin/{id}");
+                git(&rig.repo, &["branch", &to, &folder.branch]).await;
+            }
+            Came::Staged | Came::StagedToo => stages(&folder, "other.txt", "x\n").await,
+            Came::StagedAnew => stages(&folder, "mine.txt", "new\n").await,
+            Came::Amended => {
+                git(&folder.path, &["reset", "--soft", "HEAD~1"]).await;
+                stages(&folder, "mine.txt", "mine\n").await;
+                git(&folder.path, &["commit", "--amend", "--no-edit"]).await;
+            }
+            Came::TakenBack => _ = git(&folder.path, &["reset", "--hard", "HEAD~1"]).await,
+        }
+        let before = (stands(&rig, &folder).await, rig.logged(&id).record);
+        refuses_as_changed(by.asks(&rig, &id, how).await, &case);
+        let after = (stands(&rig, &folder).await, rig.logged(&id).record);
+        assert_eq!(after, before, "{case}");
+
+        // Once the page shows that, it is what the words are for.
+        let done = by.asks(&rig, &id, wish).await.unwrap();
+        assert_eq!(done.joined, !says_it, "{case}");
+        let left = if came == Came::Fetched { "2" } else { "1" };
+        assert_eq!(count(&rig, &folder, &name).await, left, "{case}");
+        by.leaves(&rig, &id, &folder, &name).await;
+    }
+}
+
+/// The press of somebody who was shown two is about another one, although it has those words.
+#[tokio::test]
+async fn a_commit_that_a_remote_has_answers_only_a_wish_about_it() {
+    let _store = own_store();
+    let rig = Rig::new().await.watched().await;
+    for by in BOTH_WAYS {
+        let (id, _) = rig.finished_twice(json!({}), &format!("{by:?}.txt")).await;
+        let folder = folder_of(&rig, &id).await;
+        let name = format!("feat/{id}");
+        let wish = in_first_words(&folder, named(&name)).await;
+        let how = as_shown(&rig, &id, wish.clone()).await;
+        git(&folder.path, &["reset", "--hard", "HEAD~1"]).await;
+        let left = tip(&rig, &folder).await;
+        let theirs = format!("refs/remotes/o/{id}");
+        git(&rig.repo, &["update-ref", &theirs, &left]).await;
+
+        let before = (stands(&rig, &folder).await, rig.logged(&id).record);
+        let refused = why(by.asks(&rig, &id, how).await);
+        assert_eq!(refused, "These commits stay as they are, since some of them are on a remote already or came from another branch.");
+        let after = (stands(&rig, &folder).await, rig.logged(&id).record);
+        assert_eq!(after, before, "{by:?}");
+
+        let done = by.asks(&rig, &id, wish).await.unwrap();
+        assert_eq!(done, plain_done(&name, &left), "{by:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_isnt_staged_any_more_stops_no_join() {
+    let rig = Rig::new().await.watched().await;
+    for by in BOTH_WAYS {
+        let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+        let folder = folder_of(&rig, &id).await;
+        stages(&folder, "mine.txt", "mine\n").await;
+        let how = as_shown(&rig, &id, joined("One")).await;
+        git(&folder.path, &["rm", "-f", "mine.txt"]).await;
+        assert!(by.asks(&rig, &id, how).await.unwrap().joined, "{by:?}");
+        let taken = ["show", "--format=", "--name-only", &folder.branch];
+        assert_eq!(git(&rig.repo, &taken).await, "b.txt\nc.txt", "{by:?}");
+    }
+}
+
+/// The press commits it before anything else, and nobody was shown that commit.
+#[tokio::test]
+async fn what_a_turn_left_over_stops_one_press_and_not_the_next() {
+    for by in BOTH_WAYS {
+        let rig = Rig::new().await.watched().await;
+        let (id, script) = rig.finished_twice(json!({}), "b.txt").await;
+        let folder = folder_of(&rig, &id).await;
+        let shown = tip(&rig, &folder).await;
+        rig.send(&id, "And half.txt").await.unwrap();
+        script.called("startTurn", 3).await;
+        std::fs::write(Path::new(&folder.path).join("half.txt"), "half\n").unwrap();
+        rig.shut_down().await;
+
+        let next = rig.another();
+        next.host.world(|world| world.continues = false);
+        next.watch().await;
+        let how = as_shown(&next, &id, joined("One")).await;
+        refuses_as_changed(by.asks(&next, &id, how).await, &format!("{by:?}"));
+        let now = tip(&rig, &folder).await;
+        let changed = ["show", "--format=%P", "--name-status", &now];
+        let changed = git(&rig.repo, &changed).await;
+        assert_eq!(changed, format!("{shown}\n\nA\thalf.txt"), "{by:?}");
+        assert_eq!(last_commit(&next, &id), Some(now), "{by:?}");
+        assert_eq!(joining(&next, &id).await, "", "{by:?}");
+
+        assert!(by.asks(&next, &id, joined("One")).await.unwrap().joined);
+        assert_eq!(count(&rig, &folder, &folder.branch).await, "1", "{by:?}");
+    }
+}
+
+/// The page hears of the commits as if it was undone, and the press undoes it first.
+#[tokio::test]
+async fn a_join_that_was_cut_off_is_made_by_the_first_press() {
+    let rig = Rig::new().await.watched().await;
+    for (by, has_more) in BOTH_WAYS
+        .into_iter()
+        .flat_map(|by| [false, true].map(|has_more| (by, has_more)))
+    {
+        let case = format!("{by:?}, more staged since: {has_more}");
+        let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+        let folder = folder_of(&rig, &id).await;
+        let logged = joins_half_way(&rig, &id, &folder).await;
+        if has_more {
+            stages(&folder, "mine.txt", "mine\n").await;
+        }
+        let how = as_shown(&rig, &id, joined("One")).await;
+        let of = &how.join.as_ref().unwrap().of;
+        assert_eq!((&of.tip, &of.from), (&logged, &folder.base), "{case}");
+        assert_eq!(of.staged.is_some(), has_more, "{case}");
+        assert!(by.asks(&rig, &id, how).await.unwrap().joined, "{case}");
+        assert_eq!(count(&rig, &folder, &folder.branch).await, "1", "{case}");
+        assert_eq!(joining(&rig, &id).await, "", "{case}");
+        let taken = ["show", "--format=", "--name-only", &folder.branch];
+        let mine = if has_more { "\nmine.txt" } else { "" };
+        let expected = format!("b.txt\nc.txt{mine}");
+        assert_eq!(git(&rig.repo, &taken).await, expected, "{case}");
+    }
+}
+
 // ------------------------------------------------------------- without a folder
 
 #[tokio::test]
@@ -750,9 +1001,10 @@ async fn a_session_goes_on_after_a_command_that_was_dropped() {
     let folder = folder_of(&rig, &id).await;
     let logged = last_commit(&rig, &id).unwrap();
     let (there, _) = slow_commits(&rig);
+    let how = as_shown(&rig, &id, joined("One")).await;
     let task = tokio::spawn({
         let (manager, id) = (rig.manager.clone(), id.clone());
-        async move { manager.branch(&id, joined("One")).await }
+        async move { manager.branch(&id, how).await }
     });
     appears(&there).await;
     let sent = rig.send(&id, "Me too").await;
@@ -789,7 +1041,7 @@ async fn the_page_hears_which_commits_there_are() {
         count: 2,
         can_join: true,
         why_not: None,
-        staged: false,
+        staged: None,
         words: None,
         all: 2,
         only: None,
@@ -823,7 +1075,7 @@ async fn the_page_hears_the_words_of_a_single_commit() {
         count: 1,
         can_join: true,
         why_not: None,
-        staged: false,
+        staged: None,
         words: Some(words("T", "D")),
         all: 1,
         only: Some(words("T", "D")),
@@ -858,7 +1110,7 @@ async fn the_page_hears_what_is_staged_beside_the_commits() {
     let folder = folder_of(&rig, &id).await;
     let is_told = async || {
         let seen = rig.manager.commits(&id).await.unwrap();
-        (seen.can_join, seen.staged)
+        (seen.can_join, seen.staged.is_some())
     };
     assert_eq!(is_told().await, (true, false), "after finished turns");
     for name in ["b.txt", "mine.txt"] {
@@ -1279,6 +1531,32 @@ async fn going_back_behind_a_join_that_landed_unseen_lasts() {
     }
     assert_eq!(joining(&next, &id).await, "");
     assert_eq!(stays_as(&next, &id).await, as_joined(&logged));
+}
+
+/// The turn it went back to keeps its own commit, without what the join took along.
+#[tokio::test]
+async fn going_back_behind_a_join_that_landed_unseen_notes_nothing_of_it() {
+    let rig = Rig::new().await.watched().await;
+    let (id, script) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    rig.send(&id, "Only look").await.unwrap();
+    script.called("startTurn", 3).await;
+    ends(&rig, &id, &script).await;
+    let logged = joins_half_way(&rig, &id, &folder).await;
+    stages(&folder, "mine.txt", "mine\n").await;
+    git(&folder.path, &["commit", "-m", "All of it"]).await;
+    rig.shut_down().await;
+
+    let next = rig.another().watched().await;
+    let second = next.logged(&id).turns[1].id.clone();
+    for time in ["once", "once more"] {
+        let back = next.manager.rewind(&id, Some(second.clone()), true).await;
+        assert!(back.is_ok(), "{time}: {back:?}");
+        assert_eq!(tip(&next, &folder).await, logged, "{time}");
+        assert_eq!(last_commit(&next, &id).as_ref(), Some(&logged), "{time}");
+        let has = |file: &str| Path::new(&folder.path).join(file).exists();
+        assert!(has("b.txt") && has("c.txt") && !has("mine.txt"), "{time}");
+    }
 }
 
 /// A turn the CLI began by itself before the join ends while that runs, and waits for the folder
@@ -1798,7 +2076,7 @@ async fn what_fails_after_a_rename_tells_of_the_pull_requests_too() {
         let name = format!("feat/{id}");
         let how = BranchWish {
             branch: Some(name.clone()),
-            join: joins.then(|| words("One", "")),
+            join: joins.then(|| of_now("One", "")),
         };
         let refused = why(By::Keep.asks(&rig, &id, how).await);
         assert!(refused.contains("locked"), "{refused}");

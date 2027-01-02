@@ -812,7 +812,11 @@ export interface LocalPrSeed {
 /** What an opener of the hoisted forge create dialog hands in. */
 export interface ForgePrSeed {
   head: string;
+  /** For a pull request on origin. */
   base?: string;
+  /** For one on the parent of a fork, taken where the parent has that branch. With it, a
+   *  switch between the two moves a Base that the user didn't pick. */
+  parentBase?: string;
   title?: string;
   body?: string;
   /** Refuse the push when the remote has a branch of this name at another commit. */

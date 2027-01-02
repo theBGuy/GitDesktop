@@ -342,6 +342,7 @@ describe("DeleteWorktreeDialog names each task the removal stops", () => {
           branchTip: null,
           branchKeptLocal: null,
           branchUpstream: null,
+          branchSession: null,
           tipMoved: null,
         };
       },

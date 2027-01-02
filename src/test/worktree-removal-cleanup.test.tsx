@@ -170,6 +170,7 @@ const outcome = (
   branchTip: null,
   branchKeptLocal: null,
   branchUpstream: null,
+  branchSession: null,
   tipMoved: null,
 });
 
@@ -1527,6 +1528,7 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
         branchTip: TIP,
         branchKeptLocal: false,
         branchUpstream: null,
+        branchSession: null,
         tipMoved: null,
       });
     expect(
@@ -1538,7 +1540,7 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
     ).toEqual({
       ok: true,
       branch: "deleted",
-      deleted: { tip: TIP, keptLocal: false, upstream: null },
+      deleted: { tip: TIP, keptLocal: false, upstream: null, session: null },
     });
     expect(vi.mocked(removeWorktree).mock.calls).toEqual([
       sentTry(path, BRANCH, "first", { tip: TIP }),
@@ -1560,13 +1562,14 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
     ]);
   });
 
-  it("carries a deleted branch's Keep local mark and upstream from the removal", async () => {
+  it("carries a deleted branch's Keep local mark, upstream and session from the removal", async () => {
     const path = "C:/repos/wt/pinned-facts";
     vi.mocked(removeWorktree).mockResolvedValueOnce({
       branchCleanup: "deleted",
       branchTip: TIP,
       branchKeptLocal: true,
       branchUpstream: "origin/x",
+      branchSession: "s1",
       tipMoved: null,
     });
     expect(
@@ -1578,7 +1581,12 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
     ).toEqual({
       ok: true,
       branch: "deleted",
-      deleted: { tip: TIP, keptLocal: true, upstream: "origin/x" },
+      deleted: {
+        tip: TIP,
+        keptLocal: true,
+        upstream: "origin/x",
+        session: "s1",
+      },
     });
   });
 
@@ -1590,6 +1598,7 @@ describe("removeWorktreeForCleanup's pinned delete", () => {
       branchTip: null,
       branchKeptLocal: null,
       branchUpstream: null,
+      branchSession: null,
       tipMoved: { expected: TIP, actual: MOVED },
     });
     expect(
@@ -1860,6 +1869,7 @@ describe("a removal releases its folder first and forgets it only once deleted",
       branchTip: null,
       branchKeptLocal: null,
       branchUpstream: null,
+      branchSession: null,
       tipMoved: { expected: "1".repeat(40), actual: "2".repeat(40) },
     });
     const out = await removeWorktreeForCleanup(qc, {
@@ -2614,7 +2624,7 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       expect(await pinned(path)).toEqual({
         ok: true,
         branch: "deleted",
-        deleted: { tip: TIP, keptLocal: false, upstream: null },
+        deleted: { tip: TIP, keptLocal: false, upstream: null, session: null },
       });
       expect(log).toEqual([`release:${path}`, "remove", `forget:${path}`]);
     });

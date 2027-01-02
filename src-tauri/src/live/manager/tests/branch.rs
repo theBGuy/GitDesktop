@@ -5,6 +5,7 @@ use super::cut_off::marked;
 use super::end::{folder_of, fork_beside};
 use super::*;
 use crate::git::branches::exact_branch_tip;
+use crate::git::branches::tests::is_aliased;
 use crate::git::worktree::{list_worktree_records, BranchCleanup};
 use crate::live::checkpoint::BranchNote;
 use crate::live::contract::{RemovingBy, WhyNot};
@@ -236,6 +237,32 @@ async fn a_resume_names_the_folder_that_has_the_branch_open() {
     assert!(record.kept && record.removing_since.is_none());
     git(&rig.repo, &["switch", "main"]).await;
     rig.manager.resume(&id).await.unwrap();
+}
+
+/// Where the disk folds letter case git lets a second folder have the branch then. Elsewhere that
+/// is a branch of its own.
+#[tokio::test]
+async fn a_resume_makes_no_second_folder_beside_another_spelling() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    rig.manager.keep(&id, false, None).await.unwrap();
+    let twin = folder.branch.to_uppercase();
+    let folds = is_aliased(&rig.repo, &twin).await;
+    if !folds {
+        git(&rig.repo, &["branch", &twin]).await;
+    }
+    git(&rig.repo, &["switch", &twin]).await;
+    let resumed = rig.manager.resume(&id).await;
+    assert_eq!(Path::new(&folder.path).exists(), !folds);
+    if folds {
+        let branch = &folder.branch;
+        assert_eq!(why(resumed), format!("{branch} is open in this repository's folder. Switch that folder to another branch, then resume."));
+        assert!(rig.logged(&id).record.kept);
+        git(&rig.repo, &["switch", "main"]).await;
+        rig.manager.resume(&id).await.unwrap();
+    }
+    assert_eq!(is_on(&folder).await, folder.branch);
 }
 
 /// Git lets nobody switch there until that is over.

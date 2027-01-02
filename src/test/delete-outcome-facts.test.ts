@@ -91,6 +91,7 @@ describe("removeWorktree's outcome facts", () => {
       branchTip: TIP,
       branchKeptLocal: true,
       branchUpstream: null,
+      branchSession: null,
       tipMoved: null,
     });
   });
@@ -101,6 +102,7 @@ describe("removeWorktree's outcome facts", () => {
       branchTip: TIP,
       branchKeptLocal: false,
       branchUpstream: "origin/feat",
+      branchSession: "s1",
       tipMoved: null,
     });
     expect(await removeWorktree(REPO, "C:/wt", "feat", false, TIP)).toEqual({
@@ -108,8 +110,27 @@ describe("removeWorktree's outcome facts", () => {
       branchTip: TIP,
       branchKeptLocal: false,
       branchUpstream: "origin/feat",
+      branchSession: "s1",
       tipMoved: null,
     });
+  });
+
+  it.each([
+    ["s1", "s1"],
+    [null, null],
+    [undefined, null],
+    [7, null],
+  ])("reads the deleted branch's session %j as %j", async (session, read) => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      branchCleanup: "deleted",
+      branchTip: TIP,
+      branchKeptLocal: false,
+      branchUpstream: null,
+      branchSession: session,
+      tipMoved: null,
+    });
+    const out = await removeWorktree(REPO, "C:/wt", "feat", false, TIP);
+    expect(out.branchSession).toBe(read);
   });
 
   it("sends the turn only when it is given, beside what the user was shown", async () => {

@@ -11,8 +11,7 @@ import { writeWithRollback } from "@/lib/plugin-store-rollback";
 // (git-common-dir), so every linked worktree shares one list. Only the commit
 // the branch pointed at restores its work; the Keep local mark, the upstream and
 // the agent session's mark come from the delete's own outcome, read before it
-// removed the branch's config (the mark from the listed row where a worktree went
-// along).
+// removed the branch's config.
 // A list stored under a raw checkout path (a relocate whose identity didn't
 // resolve) is read beside the identity's, and every write from that path folds it
 // into the identity's list and deletes the raw key.

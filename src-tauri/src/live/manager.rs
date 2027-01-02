@@ -43,7 +43,7 @@ use super::lock::DriverLock;
 use super::log::{load, reread, LoadedSession, SessionLog};
 use super::schedule::Zone;
 use crate::error::{AgentSessionRefusal, AppError, AppResult};
-use crate::git::worktree::{worktree_squash, Squashed};
+use crate::git::worktree::{worktree_squash, OneCommit, Squashed};
 use asks::Asks;
 pub(crate) use files::Source;
 pub(crate) use host::{store_prefix, LiveHost};
@@ -93,19 +93,20 @@ pub(crate) trait Outside: Host {
 
     fn import(&self, today: Today, arrived: Arrived) -> impl Future<Output = ImportReport> + Send;
 
-    /// Makes one commit of a session's own. Refuses off `branch`. After an error the branch is
-    /// where it was, or the error says that it isn't, or it is `noted`'s and the commit stays.
+    /// Makes one commit of a session's own. Refuses off `branch`, and over other commits than `one`
+    /// was asked for. After an error the branch is where it was, or the error says that it isn't, or
+    /// it is `noted`'s and the commit stays.
     fn squash(
         &self,
         worktree: &str,
         branch: &str,
         session: &str,
         base: &str,
-        message: &str,
+        one: &OneCommit,
         noted: Noted<'_>,
     ) -> impl Future<Output = AppResult<Squashed>> + Send {
         let state = self.state();
-        worktree_squash(state, worktree, Some(branch), session, base, message, noted)
+        worktree_squash(state, worktree, Some(branch), session, base, one, noted)
     }
 
     /// A worktree at `path` again, on the branch it had. `isolation` and the answer: see

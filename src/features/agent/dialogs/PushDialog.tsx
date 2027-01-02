@@ -12,10 +12,15 @@ import {
 } from "@/components/ui/dialog";
 import { useDiscardGuard } from "@/components/use-discard-guard";
 import * as api from "@/features/agent/api";
-import type { CommitWords, SessionSummary } from "@/features/agent/contract";
+import type {
+  CommitWords,
+  JoinWish,
+  SessionSummary,
+} from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
   failedText,
+  isRefusedAs,
   nameBranch,
   ownBusy,
   setBusy,
@@ -61,8 +66,6 @@ import type { Branch } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
-import { cancelledConfirmNotice } from "@/lib/stores/confirm-scope";
-import { landedIn } from "@/lib/stores/notifications";
 import { cn } from "@/lib/utils";
 import type { AgentDialogProps } from "./AgentDialogs";
 import { landOnField } from "./BranchNameField";
@@ -95,8 +98,6 @@ import { useDialogGenerate } from "./use-dialog-generate";
 async function send({
   id,
   repoPath,
-  tip,
-  toldStaged,
   join,
   push,
   isHere,
@@ -104,25 +105,24 @@ async function send({
 }: {
   id: string;
   repoPath: string;
-  /** The newest commit that the dialog tells of. */
-  tip: string | undefined;
-  /** It tells of staged files. */
-  toldStaged: boolean;
-  join: CommitWords | undefined;
+  join: JoinWish | undefined;
   push: ReturnType<typeof usePushBranch>["push"];
   isHere: () => boolean;
-  onJoined: (join: CommitWords) => void;
+  onJoined: (words: CommitWords) => void;
 }): Promise<string | null> {
-  // What was changed in the folder since would go along in the one commit, and be sent at once.
-  if (join) await nameBranch(id, {});
   // Only the engine can tell a rename from a branch that was begun anew under the old name.
-  const now = await api.sessionCommits(id).catch(() => undefined);
-  if (join && !isHere()) return "";
-  if (!now) return PUSH_UNREAD;
-  let name = now.branch;
+  let name: string;
+  try {
+    name = join
+      ? (await nameBranch(id, { join })).branch
+      : (await api.sessionCommits(id)).branch;
+  } catch (error) {
+    if (!join) return PUSH_UNREAD;
+    // The commits are read again by now, for the next press.
+    if (isRefusedAs(error, "changedSince")) return PUSH_CHANGED;
+    throw error;
+  }
   if (join) {
-    if (now.tip !== tip || (now.staged && !toldStaged)) return PUSH_CHANGED;
-    name = (await nameBranch(id, { join })).branch;
     onJoined(join);
     setBusy(id, "push");
   }
@@ -291,23 +291,25 @@ function PushForm({
       send({
         id,
         repoPath,
-        tip: commits?.tip,
-        toldStaged: commits?.staged ?? false,
         join,
         push,
         isHere,
-        onJoined: (words) => {
+        onJoined: ({ title, description }) => {
           hasJoined = true;
           if (commits)
             setSettled({
               type: "words",
-              commits: { ...commits, count: 1, words },
+              commits: {
+                ...commits,
+                count: 1,
+                words: { title, description },
+              },
             });
         },
       }),
     ).catch((failure: unknown) => ({ failure }));
     isPressing.current = false;
-    const reread = rereadCommits(queryClient);
+    void rereadCommits(queryClient);
     if (outcome === null) {
       // The button goes once the branch list is read again, after this has closed.
       leaveOpener();
@@ -315,16 +317,10 @@ function PushForm({
       return;
     }
     if (typeof outcome === "string") {
-      // They come before the next press, which compares with them.
-      if (outcome === PUSH_CHANGED) await reread;
       const said = inWords(hasJoined ? PUSH_FAILED_AFTER_JOIN : "", outcome);
       if (isHere())
         failure.show(said, said === "" ? null : () => void toast.error(said));
       else if (said) toast.error(said);
-      else if (join && !hasJoined) {
-        const { away, closed } = landedIn(repoPath);
-        toast.info(cancelledConfirmNotice(title, away, closed));
-      }
     } else if (outcome) {
       const wish = { join };
       const say = () => toastFailed(PUSH_REFUSED, wish, outcome.failure);

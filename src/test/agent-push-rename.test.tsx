@@ -4,6 +4,7 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -21,7 +22,7 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
-import type { SessionSummary } from "@/features/agent/contract";
+import type { BranchWish, SessionSummary } from "@/features/agent/contract";
 import { Header } from "@/features/agent/conversation/Header";
 import { fits } from "@/features/agent/conversation/whole";
 import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
@@ -57,7 +58,9 @@ import {
   fake,
   freshFake,
   commitsAre as harnessCommitsAre,
+  OF,
   settle,
+  settledAs,
 } from "./fixtures/agent/store-harness";
 import {
   OTHER_REPO,
@@ -66,10 +69,8 @@ import {
   worktree,
 } from "./fixtures/agent/summaries";
 
-const { audits, pushSpy, renameHost, leftOver } = vi.hoisted(() => ({
+const { audits, pushSpy, renameHost } = vi.hoisted(() => ({
   audits: new Map<string, unknown>(),
-  /** What a write without a wish does, which commits what is left over. */
-  leftOver: { commit: vi.fn(async () => undefined as unknown) },
   pushSpy: vi.fn(),
   renameHost: {
     props: undefined as
@@ -77,22 +78,10 @@ const { audits, pushSpy, renameHost, leftOver } = vi.hoisted(() => ({
       | undefined,
   },
 }));
-// Only those with a wish are answered by a test.
-vi.mock("@/features/agent/api", async () => {
-  const { fakeApi } = await import("./fixtures/agent/store-harness");
-  const setSessionBranch = fakeApi.setSessionBranch as (
-    id: string,
-    how: object,
-  ) => Promise<unknown>;
-  return {
-    ...fakeApi,
-    setSessionBranch: async (id: string, how: object) => {
-      if (Object.keys(how).length > 0) return setSessionBranch(id, how);
-      await leftOver.commit();
-      return { branch: "fix/upload", head: "", joined: false, warning: null };
-    },
-  };
-});
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
 vi.mock("@/features/terminal/session-shells", () => ({}));
 vi.mock("@/features/repository/RenameBranchHost", async (original) => ({
   ...(await original<
@@ -259,7 +248,7 @@ beforeEach(() => {
   useGoneFolders.setState({ paths: new Set() });
   branchesAre(row(1));
   pushSpy.mockResolvedValue(undefined);
-  leftOver.commit.mockResolvedValue(undefined);
+  fake.settles = async () => settledAs(NAMED);
   usePrCreateStore.setState({ byRepo: {} });
   vi.mocked(forgeStatus).mockResolvedValue(status());
   vi.mocked(gitRemotes).mockResolvedValue(["origin", "fork"]);
@@ -717,7 +706,7 @@ describe("a press on Push", () => {
     });
     await send(user);
     expect(writes()).toEqual([
-      ["a", { join: { title: "Retry uploads", description: "" } }],
+      ["a", { join: { title: "Retry uploads", description: "", of: OF } }],
     ]);
     expect(pushSpy).not.toHaveBeenCalled();
     const running = button(/Push$/);
@@ -742,7 +731,7 @@ describe("a press on Push", () => {
   it("joins one commit beside uncommitted work, and none for all of several", async () => {
     const user = await openPush(session({ notCommitted: "It can't." }));
     await send(user);
-    expect(writes()).toEqual([["a", { join: WORDS }]]);
+    expect(writes()).toEqual([["a", { join: { ...WORDS, of: OF } }]]);
     await answer(0, "resolve", done());
     await isOver();
     branchesAre(row(2));
@@ -848,67 +837,75 @@ describe("a press on Push", () => {
 
   const MORE =
     "This session's work changed since you opened this. Look at it, then push again.";
-  it("joins and sends nothing where its folder had more than it showed", async () => {
+  const CHANGED = {
+    kind: "agentSession",
+    code: "changedSince",
+    message:
+      "This session's work changed since you opened this. Look at it, then try again.",
+  };
+  it("sends nothing where its work isn't what it showed, until it shows that", async () => {
     branchesAre(row(3));
     commitsAre({ count: 3, all: 3, words: null, subject: "Retry" });
     const user = await openPush();
     await user.type(await titleField(), " uploads");
-    leftOver.commit.mockImplementation(async () => {
-      branchesAre(row(4));
-      commitsAre({ count: 4, all: 4, words: null, tip: "d".repeat(40) });
-    });
     await send(user);
-    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
-    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
+    const join = { title: "Retry uploads", description: "" };
+    expect(writes()).toEqual([["a", { join: { ...join, of: OF } }]]);
+    branchesAre(row(4));
+    const tip = "d".repeat(40);
+    commitsAre({ count: 4, all: 4, words: null, tip });
+    await answer(0, "reject", CHANGED);
+    expect((await screen.findByRole("alert")).textContent).toBe(MORE);
+    expect(pushSpy).not.toHaveBeenCalled();
     await screen.findByRole("radio", { name: "All 4 commits" });
     expect(await titleField()).toHaveValue("Retry uploads");
-    await user.type(await titleField(), "!");
-    expect(screen.queryByRole("alert")).toBeNull();
-    leftOver.commit.mockResolvedValue(undefined);
+    expect(await titleField()).not.toHaveAttribute("readonly");
     await ready();
     await send(user);
-    await waitFor(() => expect(writes()).toHaveLength(1));
-    await answer(0, "resolve", done());
+    expect(writes().slice(1)).toEqual([
+      ["a", { join: { ...join, of: { ...OF, tip } } }],
+    ]);
+    await answer(1, "resolve", done());
     await isOver();
     expect(pushSpy).toHaveBeenCalledOnce();
   });
 
   const STAGED =
     "Files that are staged in this session's folder go into this commit too.";
-  it("sends at one press where it told of the staged files", async () => {
-    commitsAre({ words: WORDS, only: WORDS, staged: true });
-    const user = await openPush();
-    await titleField();
-    expect(screen.queryByText(STAGED)).toBeNull();
-    await user.type(await titleField(), " again");
-    expect(await titleField()).toHaveAccessibleDescription(STAGED);
-    await send(user);
-    await waitFor(() => expect(writes()).toHaveLength(1));
-    await answer(0, "resolve", done());
-    await isOver();
-    expect(pushSpy).toHaveBeenCalledOnce();
-  });
-
-  it("joins and sends nothing where a file was staged since, until it told of it", async () => {
-    const user = await openPush();
-    await user.type(await titleField(), " again");
-    commitsAre({ words: WORDS, only: WORDS, staged: true });
-    expect(screen.queryByText(STAGED)).toBeNull();
-    await send(user);
-    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
-    expect(screen.getByText(STAGED)).toBeVisible();
-    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
-    await ready();
-    await send(user);
-    await waitFor(() => expect(writes()).toHaveLength(1));
-    await answer(0, "resolve", done());
-    await isOver();
-    expect(pushSpy).toHaveBeenCalledOnce();
-  });
+  it.each<[string, string | null]>([
+    ["nothing", null],
+    ["another file", "s1"],
+  ])(
+    "says which staged files it told of, and tells of new ones beside %s",
+    async (_, staged) => {
+      commitsAre({ words: WORDS, only: WORDS, staged });
+      const user = await openPush();
+      await titleField();
+      expect(screen.queryByText(STAGED)).toBeNull();
+      await user.type(await titleField(), " again");
+      if (staged)
+        expect(await titleField()).toHaveAccessibleDescription(STAGED);
+      else expect(screen.queryByText(STAGED)).toBeNull();
+      const sent = () =>
+        writes().map(([, how]) => (how as BranchWish).join?.of.staged);
+      await send(user);
+      expect(sent()).toEqual([staged]);
+      commitsAre({ words: WORDS, only: WORDS, staged: "s2" });
+      await answer(0, "reject", CHANGED);
+      expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
+      expect(screen.getByText(STAGED)).toBeVisible();
+      await ready();
+      await send(user);
+      expect(sent()).toEqual([staged, "s2"]);
+      await answer(1, "resolve", done());
+      await isOver();
+      expect(pushSpy).toHaveBeenCalledOnce();
+    },
+  );
 
   it("says nothing of staged files once the commit is made", async () => {
     pushSpy.mockRejectedValueOnce(new Error("remote rejected"));
-    commitsAre({ words: WORDS, only: WORDS, staged: true });
+    commitsAre({ words: WORDS, only: WORDS, staged: "s1" });
     // Beside uncommitted work the same words would be written again.
     const user = await openPush(session({ notCommitted: "It can't." }));
     expect(await titleField()).toHaveAccessibleDescription(STAGED);
@@ -919,9 +916,10 @@ describe("a press on Push", () => {
     expect(screen.queryByText(STAGED)).toBeNull();
   });
 
-  it("doesn't look for more where the commits go as they are", async () => {
+  it("commits nothing first where the commits go as they are", async () => {
     branchesAre(row(2));
     commitsAre({ count: 2, all: 2, words: null });
+    fake.settles = undefined;
     const user = await openPush();
     await user.click(
       await screen.findByRole("radio", { name: "All 2 commits" }),
@@ -929,30 +927,8 @@ describe("a press on Push", () => {
     await ready();
     await send(user);
     await isOver();
-    expect(leftOver.commit).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
     expect(pushSpy).toHaveBeenCalledOnce();
-  });
-
-  it("joins nothing once its repository was left, and says so", async () => {
-    const user = await openPush();
-    await user.type(await titleField(), " again");
-    let go = () => undefined as undefined;
-    leftOver.commit.mockReturnValue(
-      new Promise((resolve) => {
-        go = () => void resolve(undefined) as undefined;
-      }),
-    );
-    await send(user);
-    await act(async () => {
-      useUiStore.setState({ repoPath: OTHER_REPO });
-      await settle();
-      go();
-      await settle();
-    });
-    await wait();
-    expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
-    expect(told()).toHaveLength(1);
-    expect(told()[0][0]).toMatch(/^Didn't push 1 commit in shop/);
   });
 
   const moved = (ahead: number) =>
@@ -1040,7 +1016,6 @@ describe("a press on Push", () => {
     "sends nothing while the engine can't tell the branch: %s",
     async (pick) => {
       const user = pick === "all" ? await openAll() : await openPush();
-      if (pick === "one") await user.type(await titleField(), " again");
       commitsAre(null);
       await send(user);
       expect(await screen.findByRole("alert")).toHaveTextContent(UNREAD);
@@ -1051,12 +1026,10 @@ describe("a press on Push", () => {
   it("counts the new commits again before the next press", async () => {
     const user = await openPush();
     await user.type(await titleField(), " again");
+    await send(user);
     const TWO = { count: 2, all: 2, words: null, tip: "d".repeat(40) };
-    let asked = 0;
-    leftOver.commit.mockImplementation(async () => {
-      fake.answers = {};
-      asked = callsOf("sessionCommits").length;
-    });
+    fake.answers = {};
+    let asked = callsOf("sessionCommits").length;
     const answerAsked = () =>
       act(async () => {
         const calls = callsOf("sessionCommits").slice(asked);
@@ -1067,20 +1040,43 @@ describe("a press on Push", () => {
         for (const call of calls) void call.resolve(two);
         await settle();
       });
-    await send(user);
-    await wait();
-    await answerAsked();
+    await answer(0, "reject", CHANGED);
     await wait();
     expect(callsOf("sessionCommits").length).toBeGreaterThan(asked);
     expect(useAgentDialogs.getState().isSubmitting).toBe(true);
-    for (const held of [button(/Push$/), button("Cancel")])
-      expect(held).toHaveAccessibleDescription(
-        "Counting the session's commits.",
-      );
     expect(screen.queryByRole("alert")).toBeNull();
     await answerAsked();
     expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
     expect(useAgentDialogs.getState().isSubmitting).toBe(false);
+  });
+
+  it("can't be pressed on the old commits while the session still shows as busy", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    fake.showPhase = (phase) => upsert(session({ phase }));
+    await send(user);
+    fake.answers = {};
+    const asked = callsOf("sessionCommits").length;
+    await answer(0, "reject", CHANGED);
+    await wait();
+    const isHeld = () =>
+      button(/Push$/).getAttribute("aria-disabled") === "true";
+    expect(isHeld()).toBe(true);
+    const tip = "d".repeat(40);
+    commitsAre({ count: 2, all: 2, words: null, tip });
+    const two = fake.answers.sessionCommits;
+    fake.answers = {};
+    await act(async () => {
+      for (const one of callsOf("sessionCommits").slice(asked))
+        await one.resolve(two);
+      await settle();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(MORE);
+    expect(isHeld()).toBe(true);
+    act(() => fake.showPhase?.("idle"));
+    await ready();
+    await send(user);
+    expect(writes()[1]).toMatchObject(["a", { join: { of: { ...OF, tip } } }]);
   });
 
   it("says why it sent nothing when another window then keeps it", async () => {
@@ -1364,6 +1360,167 @@ describe("the rename", () => {
     expect(callsOf("findSessionBranch")).toHaveLength(1);
   });
 
+  const UNSURE =
+    "GitDesktop couldn't tell which branch is this session's, so nothing was renamed.";
+  const failed = () => vi.mocked(toast.error).mock.calls;
+  const openings = () => {
+    const seen = new Set<object>();
+    const stop = useAgentDialogs.subscribe(({ dialog: one }) => {
+      if (one) seen.add(one);
+    });
+    return { count: () => seen.size, stop };
+  };
+
+  it("isn't offered on a branch that is another session's by now, nor is its pull request", async () => {
+    branchesAre(row(0, { session: "b" }));
+    audits.set(NAMED, pull());
+    await draw();
+    noButton(PENCIL);
+    noButton("#128 open");
+    expect(isLive("agent-rename-branch")).toBe(false);
+    expect(isLive("agent-open-pr")).toBe(false);
+  });
+
+  it.each<[string, Branch[]]>([
+    ["isn't listed", []],
+    ["has no mark", [row(0, { session: null })]],
+    [
+      "was renamed elsewhere",
+      [row(0, { name: "moved" }), row(0, { session: "b" })],
+    ],
+  ])("stays for an open session whose branch %s", async (_, rows) => {
+    branchesAre(...rows);
+    await draw();
+    button(PENCIL);
+    expect(isLive("agent-rename-branch")).toBe(true);
+  });
+
+  it.each<[string, Branch[] | Error]>([
+    ["is another session's", [row(0, { session: "b" })]],
+    ["isn't there", []],
+    ["can't be read", new Error("no list")],
+  ])(
+    "opens nothing and says so once when the branch %s at the press",
+    async (_, rows) => {
+      for (const how of ["button", "key"]) {
+        branchesAre(row(0));
+        const user = how === "button" ? await draw() : null;
+        await act(() => queryClient.invalidateQueries());
+        await wait();
+        vi.mocked(toast.error).mockClear();
+        if (rows instanceof Error)
+          vi.mocked(gitBranches).mockRejectedValue(rows);
+        else branchesAre(...rows);
+        if (user) await user.click(button(PENCIL));
+        else await key("agent-rename-branch");
+        await wait();
+        expect(failed()).toEqual([[UNSURE]]);
+        expect(shown()).toBeNull();
+      }
+    },
+  );
+
+  it("opens on the name that the engine and the list have for it now", async () => {
+    const user = await draw();
+    commitsAre({ branch: "moved" });
+    branchesAre(row(0, { name: "moved" }), row(0, { session: "b" }));
+    await user.click(button(PENCIL));
+    await waitFor(() => expect(renameHost.props?.branch).toBe("moved"));
+    expect(failed()).toEqual([]);
+  });
+
+  it("asks the hook about the name it found too", async () => {
+    const user = await draw();
+    commitsAre({ branch: "moved" });
+    branchesAre(row(0, { name: "moved" }));
+    let token = {};
+    await act(async () => {
+      token = beginHeaderDetection(REPO, "moved");
+    });
+    await user.click(button(PENCIL));
+    await wait();
+    await act(async () => endHeaderDetection(token));
+    expect(told()).toHaveLength(1);
+    expect(shown()).toBeNull();
+  });
+
+  /** A press whose look at the branch waits for the returned answer. */
+  async function pressOnce() {
+    branchesAre(row(0));
+    const user = await draw();
+    await wait();
+    fake.answers = {};
+    const asks = callsOf("sessionCommits").length;
+    await user.click(button(PENCIL));
+    expect(callsOf("sessionCommits")).toHaveLength(asks + 1);
+    return async () => {
+      commitsAre({});
+      const answers = fake.answers.sessionCommits;
+      await act(() => callsOf("sessionCommits")[asks].resolve(answers));
+      await wait();
+    };
+  }
+
+  /** More presses, while the engine still looks for the first. */
+  async function pressTwice() {
+    const land = await pressOnce();
+    const asks = callsOf("sessionCommits").length;
+    await act(async () => fireEvent.click(button(PENCIL)));
+    await key("agent-rename-branch");
+    expect(callsOf("sessionCommits")).toHaveLength(asks);
+    return land;
+  }
+
+  it("opens one dialog for several presses", async () => {
+    const seen = openings();
+    const land = await pressTwice();
+    await land();
+    seen.stop();
+    expect(seen.count()).toBe(1);
+    expect(renameHost.props?.branch).toBe(NAMED);
+  });
+
+  it("says once that it can't tell, and looks again at the next press", async () => {
+    const land = await pressTwice();
+    branchesAre();
+    await land();
+    expect(failed()).toEqual([[UNSURE]]);
+    branchesAre(row(0));
+    await key("agent-rename-branch");
+    await waitFor(() => expect(renameHost.props?.branch).toBe(NAMED));
+  });
+
+  it.each<[string, () => void]>([
+    [
+      "another session is on screen",
+      () => useAgentStore.setState({ activeId: "b" }),
+    ],
+    [
+      "another repository is open",
+      () => useUiStore.setState({ repoPath: OTHER_REPO }),
+    ],
+    ["another view shows", () => useUiStore.setState({ view: "settings" })],
+    [
+      "the session is being kept",
+      () => useAgentStore.setState({ busy: { a: "keep" } }),
+    ],
+    ["the session is gone", () => useAgentStore.setState({ summaries: {} })],
+  ])("opens nothing once %s", async (_, move) => {
+    for (const rows of [[row(0)], []]) {
+      useAgentStore.setState({ activeId: "a", busy: {} });
+      useUiStore.setState({ repoPath: REPO, view: "repo" });
+      const seen = openings();
+      upsert(session());
+      const land = await pressOnce();
+      act(move);
+      branchesAre(...rows);
+      await land();
+      seen.stop();
+      expect([seen.count(), failed()]).toEqual([0, []]);
+      cleanup();
+    }
+  });
+
   it("leaves the focus on the screen when the pencil takes none back", async () => {
     const user = await draw();
     await user.click(button(PENCIL));
@@ -1623,6 +1780,48 @@ describe("a branch that was renamed elsewhere", () => {
     await reread(mine("d", "two"));
     await reread(mine("d", "three"));
     expect(asked()).toEqual(["d", "d"]);
+  });
+
+  it("asks again for a name that a rename of ours took away in between", async () => {
+    branchesAre(mine("h", "one"));
+    await follow(there("h"));
+    await act(() => callsOf("findSessionBranch")[0].resolve("one"));
+    act(() => upsert(there("h", "one")));
+    act(() => useAgentStore.setState({ busy: { h: "name" } }));
+    act(() => upsert(there("h", "ours")));
+    await reread(mine("h", "ours"));
+    act(() => useAgentStore.setState({ busy: {} }));
+    await wait();
+    expect(asked()).toEqual(["h"]);
+    await reread(mine("h", "one"));
+    expect(asked()).toEqual(["h", "h"]);
+  });
+
+  it("asks once more when one of two names goes, and not for the same list again", async () => {
+    branchesAre(mine("two", "one"), mine("two", "other"));
+    await follow(there("two"));
+    expect(asked()).toEqual(["two"]);
+    // It can't tell between the two, so it answers the name that it knew.
+    await act(() => callsOf("findSessionBranch")[0].resolve(NAMED));
+    await reread(mine("two", "other"), mine("two", "one"));
+    expect(asked()).toEqual(["two"]);
+    await reread(mine("two", "one"));
+    expect(asked()).toEqual(["two", "two"]);
+    await act(() => callsOf("findSessionBranch")[1].resolve(NAMED));
+    await reread(mine("two", "one"));
+    act(() => upsert(there("two")));
+    await wait();
+    expect(asked()).toEqual(["two", "two"]);
+  });
+
+  it("asks about the name that is left though the first question still runs", async () => {
+    branchesAre(mine("slow", "one"), mine("slow", "other"));
+    await follow(there("slow"));
+    await reread(mine("slow", "one"));
+    expect(asked()).toEqual(["slow"]);
+    await act(() => callsOf("findSessionBranch")[0].resolve(NAMED));
+    await wait();
+    expect(asked()).toEqual(["slow", "slow"]);
   });
 
   it("doesn't ask while a write of ours is at that branch", async () => {

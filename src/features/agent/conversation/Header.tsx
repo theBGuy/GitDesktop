@@ -272,12 +272,14 @@ function ActionButton({
 } & Pick<Landing, "onLanded">) {
   const { label, icon: ActionIcon, variant, hold, run, choices } = action;
   const held = { disabled: hold !== null, reason: hold?.long };
-  if (choices)
+  if (choices) {
+    // A menu can be open when the hold comes.
+    const items = asItems(choices, hold);
     return (
       <ActionMenu
-        landOn={isAsked ? firstFree(asItems(choices)) : null}
+        landOn={isAsked ? firstFree(items) : null}
         onLanded={onLanded}
-        items={asItems(choices)}
+        items={items}
         trigger={
           <DropdownMenuTrigger
             render={
@@ -290,6 +292,7 @@ function ActionButton({
         }
       />
     );
+  }
   return (
     <DisabledReasonButton size="sm" variant={variant} {...held} onClick={run}>
       {label === "Copy" && <ActionIcon aria-hidden />}

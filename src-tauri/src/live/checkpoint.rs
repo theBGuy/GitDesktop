@@ -801,8 +801,10 @@ pub(crate) async fn restore_worktree(
     crate::sessions::validate_id(session)?;
     let domain = state.working_tree_lock(worktree).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "going back in an agent session").await;
-    let (noted, is_back) = look_at_branch(state, of, "put back").await;
+    let (mut noted, is_back) = look_at_branch(state, of, "put back").await;
     is_back?;
+    // A join that landed unseen is gone back behind: its commit is no turn's that stays.
+    noted.head = None;
     let branch = noted.branch.as_deref().unwrap_or(of.at.branch);
     refuse_half_way(worktree, branch, "its files stay as they are", "go back").await?;
     if current_branch_name(worktree).await?.as_deref() != Some(branch) {
@@ -1636,7 +1638,7 @@ pub(crate) async fn delete_session_refs_but(
 mod tests {
     use super::*;
     use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
-    use crate::git::worktree::{refuse_off_session_branch, worktree_squash, Squashed};
+    use crate::git::worktree::{refuse_off_session_branch, squash_as_it_is, Squashed};
     use crate::test_exec::write_executable;
 
     const BRANCH: &str = "gd/session/s1";
@@ -1656,7 +1658,7 @@ mod tests {
     /// A join of all of the session's commits since `base`.
     async fn squash(state: &AppState, folder: &str, base: &str) -> AppResult<Squashed> {
         let noted = |_| async { Ok(()) };
-        worktree_squash(state, folder, Some(BRANCH), "s1", base, "all", noted).await
+        squash_as_it_is(state, folder, Some(BRANCH), "s1", base, "all", noted).await
     }
 
     async fn git(folder: &str, args: &[&str]) -> String {

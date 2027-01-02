@@ -36,6 +36,8 @@ mod schedule;
 mod shown;
 mod stamps;
 
+pub(crate) use contract::JoinOf;
+
 /// Commits a turn's work as the engine does, on whichever branch the folder is, for the tests of
 /// the git layer. `None` = there was nothing to commit.
 #[cfg(test)]

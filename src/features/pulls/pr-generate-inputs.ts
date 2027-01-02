@@ -14,11 +14,12 @@ import type { JiraLink } from "@/lib/jira/store";
 import { lensFromReads } from "@/lib/repo-lens/queries";
 import { reviewNoteOptions } from "@/lib/review-notes/queries";
 import {
+  type BaseProposal,
   type CreatePrIdentity,
   createPrIdentity,
   createPrParentBranchesOptions,
   isSameBranchRef,
-  parentDefaultBase,
+  parentSideOf,
   presetBaseFor,
   sameCreatePrIdentity,
 } from "./create-pr-parent";
@@ -113,6 +114,10 @@ export interface CreatePrDialogState {
   draft: number;
   forkNames: readonly string[];
   forkBase: () => string;
+  /** The base the opener wants where the parent has it. */
+  wantedOnParent: string | undefined;
+  /** The dialog's own proposal that `base` is; null for the user's pick. */
+  proposal: BaseProposal | null;
   /** The preset the dialog applied. */
   preset: { target: RemoteLens; base: string; baseRef?: string } | undefined;
 }
@@ -151,11 +156,10 @@ export function cachedCreatePrIdentity(
     base: state.base,
     head: state.head,
     draft: state.draft,
-    parent: {
-      pending: !answered(parent),
-      names: parent?.data?.names ?? [],
-      base: parentDefaultBase(parent?.data),
-    },
+    parent: parentSideOf(parent?.data, !answered(parent), state.wantedOnParent),
+    proposal: state.proposal,
+    // Read only for a run, and the dialog holds the base while one goes on.
+    isBaseHeld: true,
     forkNames: state.forkNames,
     forkBase: state.forkBase,
     presetBase: presetBaseFor(

@@ -866,13 +866,14 @@ export type CleanupRemovalOutcome =
         | "keptMoved"
         | "keptUnreadable"
         | "keptInUse";
-      /** The deleted branch's tip, Keep local mark and upstream; null unless
-       *  `branch` is "deleted" and the backend reported a tip (a branch that
-       *  was already gone reports none). */
+      /** The deleted branch's tip, Keep local mark, upstream and agent
+       *  session's mark; null unless `branch` is "deleted" and the backend
+       *  reported a tip (a branch that was already gone reports none). */
       deleted: {
         tip: string;
         keptLocal: boolean;
         upstream: string | null;
+        session: string | null;
       } | null;
     }
   | {
@@ -1220,6 +1221,7 @@ export async function removeWorktreeForCleanup(
                 tip: removal.branchTip,
                 keptLocal: removal.branchKeptLocal ?? true,
                 upstream: removal.branchUpstream,
+                session: removal.branchSession,
               }
             : null,
       };

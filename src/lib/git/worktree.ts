@@ -113,6 +113,9 @@ export interface WorktreeRemoveOutcome {
   branchKeptLocal: boolean | null;
   /** The deleted branch's upstream; null unless it was deleted with one. */
   branchUpstream: string | null;
+  /** The agent session the deleted branch was marked with (its id), read under the
+   *  delete's own lock; null unless it was deleted with one. */
+  branchSession: string | null;
   /** Non-null only when `expectedBranchTip` was sent and the branch pointed elsewhere
    *  before the removal began: nothing was removed, the worktree is still there. */
   tipMoved: { expected: string; actual: string } | null;
@@ -167,6 +170,8 @@ export const removeWorktree = async (
     ...out,
     branchKeptLocal: out.branchCleanup === "deleted" ? facts.keptLocal : null,
     branchUpstream: facts.upstream,
+    branchSession:
+      typeof out.branchSession === "string" ? out.branchSession : null,
   };
 };
 

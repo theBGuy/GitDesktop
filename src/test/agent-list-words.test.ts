@@ -594,7 +594,7 @@ describe("other words", () => {
       count = 2,
       names = [] as string[],
       isUnsure = false,
-      hasNamed = false,
+      named = [] as string[],
       sideChats = 0,
       folders = [] as string[],
       isNews = false,
@@ -602,7 +602,7 @@ describe("other words", () => {
     } = {}) =>
       othersGo({
         count,
-        hasNamed,
+        named,
         beside: { sideChats, asked: 0 },
         aside: { folders, isUnsure: isAsideUnsure },
         ignored: { names, more: 0, isUnsure },
@@ -624,10 +624,8 @@ describe("other words", () => {
     expect(text({ names: [".env", "a"], isUnsure: true })).toBe(
       `${START} ${NAMED} ${UNSURE} ${END}`,
     );
-    expect(
-      text({ hasNamed: true, sideChats: 2, folders: ["C:/x"], isNews: true }),
-    ).toBe(
-      `Files that Git ignores changed after you were asked, so nothing was deleted yet. ${START} A branch you named stays. Their 2 side chats go too. The repository one of the agents made in its folder, set aside at C:/x, goes too. ${END}`,
+    expect(text({ sideChats: 2, folders: ["C:/x"], isNews: true })).toBe(
+      `Files that Git ignores changed after you were asked, so nothing was deleted yet. ${START} Their 2 side chats go too. The repository one of the agents made in its folder, set aside at C:/x, goes too. ${END}`,
     );
     const ONE =
       "Deletes its worktree, branch and conversation, throwing away its work.";
@@ -642,6 +640,52 @@ describe("other words", () => {
     );
     expect(text({ count: 1, isAsideUnsure: true })).toBe(
       `${ONE} GitDesktop couldn't check whether the other session's agent left a repository of its own in its folder. ${END}`,
+    );
+  });
+
+  it.each<[string, number, string[], string]>([
+    [
+      "one without a name",
+      1,
+      [],
+      "Deletes its worktree, branch and conversation, throwing away its work. Its",
+    ],
+    [
+      "one with a name",
+      1,
+      ["fix/c"],
+      "Deletes its worktree and conversation. Its branch fix/c stays, with everything that is committed. Its",
+    ],
+    [
+      "several without one",
+      2,
+      [],
+      "Deletes their worktrees, branches and conversations, throwing away their work. Their",
+    ],
+    [
+      "several, all with one",
+      2,
+      ["fix/b", "fix/c"],
+      "Deletes their worktrees and conversations. Their branches stay, with everything that is committed. Their",
+    ],
+    [
+      "several, some with one",
+      3,
+      ["fix/c"],
+      "Deletes their worktrees and conversations, and each branch you haven't named, with the work on it. A branch you named stays, with everything that is committed. Their",
+    ],
+  ])("says which of the others' branches stay: %s", (_, count, named, text) => {
+    expect(
+      othersGo({
+        count,
+        named,
+        beside: { sideChats: 1, asked: 0 },
+        aside: { folders: [], isUnsure: false },
+        ignored: { names: [], more: 0, isUnsure: false },
+        isNews: false,
+      }),
+    ).toBe(
+      `${text} side chat goes too. A session that still works stays. This can't be undone.`,
     );
   });
 

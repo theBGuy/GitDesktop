@@ -14,7 +14,7 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
-import type { SessionSummary } from "@/features/agent/contract";
+import type { SessionCommits, SessionSummary } from "@/features/agent/contract";
 import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
 import { useAgentStore } from "@/features/agent/store";
 import { askKeep } from "@/features/agent/store/actions";
@@ -43,7 +43,9 @@ import {
   commitsAre,
   fake,
   freshFake,
+  OF,
   settle,
+  settledAs,
 } from "./fixtures/agent/store-harness";
 import {
   NO_WORKSPACE,
@@ -175,6 +177,8 @@ beforeEach(() => {
   queryClient.clear();
   Object.assign(fake, freshFake());
   fake.answers = {};
+  fake.settles = async (id) =>
+    settledAs(useAgentStore.getState().summaries[id].workspace.branch);
   commitsAre({ words: WORDS, only: WORDS });
   refusal.mockResolvedValue(null);
   useUiStore.setState({
@@ -305,13 +309,13 @@ describe("what it sends", () => {
       "one commit beside uncommitted work, joined",
       { notCommitted: "It can't commit." },
       undefined,
-      { join: WORDS },
+      { join: { ...WORDS, of: OF } },
     ],
     [
       "several as one, untouched",
       {},
       { count: 3, all: 3, words: null, subject: "Retry the uploads" },
-      { join: { title: "Retry the uploads", description: "" } },
+      { join: { title: "Retry the uploads", description: "", of: OF } },
     ],
   ])("%s", async (_, change, counted, join) => {
     if (counted) commitsAre(counted);
@@ -345,7 +349,7 @@ describe("what it sends", () => {
         "a",
         {
           branch: "fix/my-upload",
-          join: { title: "Other", description: "Three times." },
+          join: { title: "Other", description: "Three times.", of: OF },
         },
         NONE,
       ],
@@ -421,7 +425,7 @@ describe("what it shows", () => {
   });
 
   it("says that staged files go into the one commit", async () => {
-    commitsAre({ count: 3, all: 3, words: null, staged: true });
+    commitsAre({ count: 3, all: 3, words: null, staged: "s1" });
     const user = await open(session());
     const staged =
       "Files that are staged in this session's folder go into this commit too.";
@@ -434,6 +438,7 @@ describe("what it shows", () => {
     const user = await open(session({ title: "🚀" }));
     await title();
     expect(nameField()).toHaveValue("");
+    expect(nameField()).toBeRequired();
     await waitFor(() =>
       expect(button("Keep")).toHaveAccessibleDescription("Required"),
     );
@@ -506,6 +511,20 @@ describe("the others on the task", () => {
     scrolls.mockRestore();
   });
 
+  it("says that the other one's branch stays where it has a name", async () => {
+    await open(
+      session(arm),
+      summary("c", {
+        ...arm,
+        workspace: { ...worktree("c"), branch: "fix/c" },
+      }),
+    );
+    await ready();
+    expect(box()).toHaveAccessibleDescription(
+      "Deletes its worktree and conversation. Its branch fix/c stays, with everything that is committed. A session that still works stays. This can't be undone.",
+    );
+  });
+
   it("closes as soon as it is kept, and then discards those that were ticked", async () => {
     const user = await open(
       session(arm),
@@ -525,7 +544,7 @@ describe("the others on the task", () => {
       "Discard the 2 other sessions on this task",
     );
     expect(box()).toHaveAccessibleDescription(
-      "Deletes their worktrees, branches and conversations, throwing away their work. A branch you named stays. Their side chat goes too. A session that still works stays. This can't be undone.",
+      "Deletes their worktrees and conversations, and each branch you haven't named, with the work on it. A branch you named stays, with everything that is committed. Their side chat goes too. A session that still works stays. This can't be undone.",
     );
     await user.click(box());
     await press(user, "Keep and discard");
@@ -819,6 +838,175 @@ describe("a press that kept nothing", () => {
   });
 });
 
+describe("a press over work that isn't what the dialog showed", () => {
+  const arm = { groupId: "g" };
+  const CHANGED =
+    "This session's work changed since you opened this. Look at it, then try again.";
+  const now = { tip: "d".repeat(40), staged: "s1" };
+  const join = { title: "Retry uploads", description: "" };
+  const branch = "retry-failed-uploads";
+  const released = () => fake.log.filter((line) => line.startsWith("release"));
+  /** What the user typed, and the tick on the other one. */
+  async function typed() {
+    commitsAre({ count: 2, all: 2, words: null, subject: "Retry" });
+    const user = await open(session(arm), summary("b", arm));
+    await user.type(await title(), " uploads");
+    await ready();
+    await user.click(box());
+    return user;
+  }
+  /** What the engine answers of the branch from here on. */
+  const changes = () => {
+    commitsAre({ count: 3, all: 3, words: null, subject: "Retry", ...now });
+    fake.settles = async () => settled;
+  };
+  const settled = { ...settledAs("gd/session/a"), head: now.tip };
+  /** Nothing else is said, and the next press is for what is shown by then. */
+  async function goesOn(user: ReturnType<typeof userEvent.setup>) {
+    expect((await screen.findByRole("alert")).textContent).toBe(CHANGED);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    await screen.findByRole("radio", { name: "All 3 commits" });
+    expect(await title()).toHaveValue("Retry uploads");
+    expect(nameField()).toHaveValue(branch);
+    expect(nameField()).not.toHaveAttribute("readonly");
+    expect(box()).toBeChecked();
+    const before = keeps().length;
+    await press(user, "Keep and discard", before + 1);
+    const { tip, from, staged } = fake.answers.sessionCommits as SessionCommits;
+    expect(keeps()[before][1]).toEqual({
+      branch,
+      join: { ...join, of: { tip, from, staged } },
+    });
+    await answer(before, "resolve", KEPT);
+    await isOver();
+    await waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    expect(toast.info).not.toHaveBeenCalled();
+  }
+
+  it("keeps nothing when the engine says so", async () => {
+    const user = await typed();
+    await press(user, "Keep and discard");
+    expect(keeps()[0][1]).toEqual({ branch, join: { ...join, of: OF } });
+    changes();
+    await answer(0, "reject", {
+      kind: "agentSession",
+      code: "changedSince",
+      message: CHANGED,
+    });
+    expect(callsOf("discardSession")).toEqual([]);
+    await goesOn(user);
+  });
+
+  it.each<[string, Partial<SessionCommits>]>([
+    ["what was left over makes a commit more", { tip: "d".repeat(40) }],
+    ["a remote has some of the commits by now", { from: "e".repeat(40) }],
+    ["a file was staged", { staged: "s1" }],
+  ])("stops nothing where %s", async (_, moved) => {
+    const user = await typed();
+    fake.settles = async () => {
+      commitsAre({ count: 3, all: 3, words: null, subject: "Retry", ...moved });
+      return settledAs("gd/session/a");
+    };
+    await user.click(button("Keep and discard"));
+    await screen.findByRole("alert");
+    expect([keeps(), released()]).toEqual([[], []]);
+    await goesOn(user);
+  });
+
+  it("stops nothing where a terminal gave the branch a name", async () => {
+    const user = await typed();
+    fake.settles = async () => {
+      upsert(named(arm));
+      return settledAs("fix/upload");
+    };
+    await user.click(button("Keep and discard"));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This session's branch already has a name, fix/upload. Rename it from the branch menu.",
+    );
+    expect([keeps(), released()]).toEqual([[], []]);
+    expect(screen.queryByLabelText("Branch name")).toBeNull();
+    expect(await title()).toHaveValue("Retry uploads");
+    await press(user, "Keep and discard");
+    expect(keeps()[0][1]).toEqual({ join: { ...join, of: OF } });
+  });
+
+  describe("while the page hasn't heard that the session rests again", () => {
+    const shows = () => {
+      fake.showPhase = (phase) => upsert(session({ ...arm, phase }));
+      return () => act(() => fake.showPhase?.("idle"));
+    };
+
+    it("says why all the same, and waits for the new commits", async () => {
+      const user = await typed();
+      const rests = shows();
+      fake.settles = async () => {
+        changes();
+        return settled;
+      };
+      await user.click(button("Keep and discard"));
+      expect((await screen.findByRole("alert")).textContent).toBe(CHANGED);
+      expect(toast.info).not.toHaveBeenCalled();
+      expect(button("Keep and discard")).toHaveAccessibleDescription(
+        "The agent is still working.",
+      );
+      rests();
+      fake.showPhase = undefined;
+      await goesOn(user);
+    });
+
+    it("keeps it once that came", async () => {
+      const user = await typed();
+      const rests = shows();
+      let look = () => undefined as undefined;
+      const status = { branch: { name: "gd/session/a" }, entries: [] };
+      vi.mocked(gitStatus).mockReturnValue(
+        new Promise((resolve) => {
+          look = () => void resolve(status as never) as undefined;
+        }),
+      );
+      await user.click(button("Keep and discard"));
+      await waitFor(() => expect(gitStatus).toHaveBeenCalled());
+      expect(useAgentStore.getState().summaries.a.phase).toBe("committing");
+      rests();
+      await act(async () => void look());
+      await waitFor(() => expect(keeps()).toHaveLength(1));
+      await answer(0, "resolve", KEPT);
+      await isOver();
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("a press over commits that are read again", () => {
+  it("ends once they are there", async () => {
+    commitsAre({ count: 2, all: 2, words: null });
+    const user = await open(session());
+    await title();
+    await ready();
+    commitsAre({ count: 3, all: 3, words: null, tip: "d".repeat(40) });
+    const now = fake.answers.sessionCommits;
+    fake.answers = {};
+    await user.click(button("Keep"));
+    const wait = () =>
+      act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    await wait();
+    const before = callsOf("sessionCommits");
+    await act(async () => {
+      for (const one of before) await one.resolve(now);
+    });
+    await wait();
+    expect(callsOf("sessionCommits").length).toBeGreaterThan(before.length);
+    expect(useAgentDialogs.getState().isSubmitting).toBe(true);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => {
+      for (const one of callsOf("sessionCommits")) await one.reject();
+    });
+    await screen.findByRole("alert");
+    expect(useAgentDialogs.getState().isSubmitting).toBe(false);
+    expect(keeps()).toEqual([]);
+  });
+});
+
 describe("a file that a hook left, once the branch has its name", () => {
   const arm = { groupId: "g" };
   async function leavesOne(ticked: boolean) {
@@ -1102,7 +1290,11 @@ describe("a branch that gets its name under the open dialog", () => {
     expect(await title()).toHaveValue("Other");
     await press(user);
     expect(keeps()).toEqual([
-      ["a", { join: { title: "Other", description: "Three times." } }, NONE],
+      [
+        "a",
+        { join: { title: "Other", description: "Three times.", of: OF } },
+        NONE,
+      ],
     ]);
   });
 });

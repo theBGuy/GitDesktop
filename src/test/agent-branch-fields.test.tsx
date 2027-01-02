@@ -143,7 +143,7 @@ const commits = (change: Partial<SessionCommits> = {}): SessionCommits => ({
   count: 1,
   canJoin: true,
   whyNot: null,
-  staged: false,
+  staged: null,
   words: { title: "Retry uploads", description: "Three times." },
   all: 1,
   only: { title: "Retry uploads", description: "Three times." },
@@ -361,6 +361,13 @@ describe("the join rule", () => {
       CommitWords | undefined,
     ]
   >([
+    [
+      "one of several with a file staged",
+      {},
+      { ...THREE, staged: "s1" },
+      CLEAN,
+      WORDS,
+    ],
     ["one of several, untouched", {}, THREE, CLEAN, WORDS],
     [
       "one of several, typed",
@@ -408,13 +415,20 @@ describe("the join rule", () => {
     ],
     ["nothing said of commits", { title: "T" }, undefined, DIRTY, undefined],
   ])("%s", (_, typed, given, session, join) => {
-    expect(joinOf(form(typed), given, session)).toEqual(join);
+    const of = given && {
+      tip: given.tip,
+      from: given.from,
+      staged: given.staged,
+    };
+    expect(joinOf(form(typed), given, session)).toEqual(
+      join && { ...join, of },
+    );
   });
 });
 
 describe("whether the press takes staged files along", () => {
-  const ONE = commits({ staged: true });
-  const SEVERAL = { ...THREE, staged: true };
+  const ONE = commits({ staged: "s1" });
+  const SEVERAL = { ...THREE, staged: "s1" };
   it.each<
     [
       string,
@@ -634,6 +648,7 @@ describe("the commit words", () => {
 
   it("asks for a title, and lands on it", async () => {
     show();
+    expect(await titleField()).toBeRequired();
     await userEvent.clear(await titleField());
     expect(await titleField()).toHaveAccessibleDescription("Required");
     await go();
@@ -644,7 +659,7 @@ describe("the commit words", () => {
   const STAGED =
     "Files that are staged in this session's folder go into this commit too.";
   it("says under the one commit's words that staged files go along", async () => {
-    vi.mocked(sessionCommits).mockResolvedValue({ ...THREE, staged: true });
+    vi.mocked(sessionCommits).mockResolvedValue({ ...THREE, staged: "s1" });
     show();
     expect(await titleField()).toHaveAccessibleDescription(STAGED);
     expect(screen.getByText(STAGED)).toBeVisible();
@@ -659,7 +674,7 @@ describe("the commit words", () => {
   });
 
   it("says it of one commit only while that gets other words", async () => {
-    vi.mocked(sessionCommits).mockResolvedValue(commits({ staged: true }));
+    vi.mocked(sessionCommits).mockResolvedValue(commits({ staged: "s1" }));
     show();
     await userEvent.type(await titleField(), "!");
     expect(await titleField()).toHaveAccessibleDescription(STAGED);

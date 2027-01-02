@@ -41,11 +41,16 @@ import {
   gitBranchDiff,
   gitBranches,
   gitDefaultBranch,
+  gitFetchRemote,
   gitRemoteBranches,
   gitRemotes,
   gitStatus,
 } from "@/lib/git/api";
-import { branchesOptions } from "@/lib/git/queries";
+import {
+  branchesOptions,
+  forgeStatusOptions,
+  remotesOptions,
+} from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -276,6 +281,15 @@ const titleBox = () => screen.getByLabelText("Title") as HTMLInputElement;
 const bodyBox = () =>
   inDialog().getByRole("textbox", { name: "Description", hidden: true });
 const createButton = () => inDialog().getByRole("button", { name: /^Create / });
+/** The app holds a button by `aria-disabled` as well, which `toBeEnabled` doesn't look at. */
+function expectFree(button: HTMLElement) {
+  expect(button).toBeEnabled();
+  expect(button).not.toHaveAttribute("aria-disabled", "true");
+}
+const canCreate = () => waitFor(() => expectFree(createButton()));
+const generateButton = () =>
+  inDialog().getByRole("button", { name: "Generate" });
+const canGenerate = () => waitFor(() => expectFree(generateButton()));
 const prompt = () => screen.queryByRole("dialog", { name: /^Discard/ });
 
 async function open(how: () => void) {
@@ -294,7 +308,7 @@ async function pickHead(user: User, name: string) {
   await user.click(await screen.findByRole("option", { name }));
 }
 async function create(user: User) {
-  await waitFor(() => expect(createButton()).toBeEnabled());
+  await canCreate();
   await user.click(createButton());
 }
 const sentCreates = (call = 0) => forgePrCreate.mock.calls[call][11];
@@ -326,9 +340,7 @@ function heldDraft() {
 /** Starts a generation, closes over it and lets it land: the draft waits. */
 async function draftWaits(user: User) {
   const finish = heldDraft();
-  await waitFor(() =>
-    expect(inDialog().getByRole("button", { name: "Generate" })).toBeEnabled(),
-  );
+  await canGenerate();
   await user.click(inDialog().getByRole("button", { name: "Generate" }));
   await waitFor(() =>
     expect(inDialog().getAllByRole("button", { name: "Cancel" })).toHaveLength(
@@ -700,13 +712,13 @@ describe("the forge dialog over a running create", () => {
     await close(user);
     await openForge(DEV);
     expect(titleBox()).toHaveValue("Dev words");
-    await waitFor(() => expect(createButton()).toBeEnabled());
+    await canCreate();
     await user.type(titleBox(), " more");
     await act(async () => first.resolve(PR));
     await settle();
     expect(ui().forgePrCreate).toEqual(DEV);
     expect(titleBox()).toHaveValue("Dev words more");
-    expect(createButton()).toBeEnabled();
+    expectFree(createButton());
   });
 
   it("counts a written description for the draft it sent, not the one that took the form", async () => {
@@ -845,7 +857,7 @@ describe.each(["forge", "local"] as const)(
       await user.type(titleBox(), " TYPED");
       const first = await sendAndClose(user);
       await ask(DEV);
-      await waitFor(() => expect(createButton()).toBeEnabled());
+      await canCreate();
       await close(user);
       await ask(FEAT);
       expect(titleBox()).toHaveValue("Parse dates TYPED");
@@ -856,7 +868,11 @@ describe.each(["forge", "local"] as const)(
       );
       await first.fail();
       expect(titleBox()).toHaveValue("Parse dates TYPED");
-      await waitFor(() => expect(createButton()).toBeEnabled());
+      await create(user);
+      await waitFor(() => expect(sent()).toHaveBeenCalledTimes(2));
+      expect(JSON.stringify(sent().mock.calls[1])).toContain(
+        "Parse dates TYPED",
+      );
     });
 
     it("a create that went leaves the other's dialog open, and its own next one fresh", async () => {
@@ -881,11 +897,7 @@ describe.each(["forge", "local"] as const)(
       const { user } = await mount();
       await ask(FEAT);
       const finish = heldDraft();
-      await waitFor(() =>
-        expect(
-          inDialog().getByRole("button", { name: "Generate" }),
-        ).toBeEnabled(),
-      );
+      await canGenerate();
       await user.click(inDialog().getByRole("button", { name: "Generate" }));
       await waitFor(() =>
         expect(
@@ -922,7 +934,7 @@ describe.each(["forge", "local"] as const)(
       const first = await sendAndClose(user);
       await first.fail();
       await ask(DEV);
-      await waitFor(() => expect(createButton()).toBeEnabled());
+      await canCreate();
       await user.click(titleBox());
       await user.keyboard("{Control>}{Enter}{/Control}");
       await waitFor(() => expect(sent()).toHaveBeenCalledTimes(2));
@@ -1275,6 +1287,272 @@ describe("the forge dialog across repositories and forks", () => {
     await user.click(await screen.findByRole("option", { name: "release" }));
     await user.click(screen.getByRole("button", { name: "Fork" }));
     await waitFor(() => expect(base()).toHaveTextContent("dev"));
+  });
+});
+
+describe("the forge dialog's base on a fork, by the branch a session started from", () => {
+  const onParent = (...names: string[]) => {
+    vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+    vi.mocked(gitRemoteBranches).mockResolvedValue(
+      names.map((name) => ({ name, remote: "upstream", lastCommitDate: "" })),
+    );
+  };
+  /** As the session's header leaves them: the host and the remotes are read by then. */
+  const mountRead = async () => {
+    const mounted = await mount();
+    mounted.client.setQueryData(forgeStatusOptions(REPO).queryKey, GITHUB);
+    mounted.client.setQueryData(remotesOptions(REPO).queryKey, [
+      "origin",
+      "upstream",
+    ]);
+    return mounted;
+  };
+  const base = () => screen.getByRole("combobox", { name: "Base" });
+  /** Without the field's arrow. */
+  const shownBase = () =>
+    base().querySelector('[data-slot="select-value"]')?.textContent;
+  const onFork = { ...FEAT, base: undefined, parentBase: "release" };
+  const press = async (user: User, name: "Parent" | "Fork") => {
+    await user.click(screen.getByRole("button", { name }));
+    return shownBase();
+  };
+  const pickBase = async (user: User, name: string) => {
+    await user.click(base());
+    await user.click(await screen.findByRole("option", { name }));
+  };
+
+  it.each<[string, string[], ForgePrSeed, string, string]>([
+    [
+      "the parent has it, though no branch here or on the fork does",
+      ["main", "release"],
+      onFork,
+      "release",
+      "main",
+    ],
+    [
+      "the parent has it, and the fork another",
+      ["dev", "main", "release"],
+      { ...onFork, base: "dev" },
+      "release",
+      "dev",
+    ],
+    [
+      "the parent doesn't have it, and its default fits the fork too",
+      ["dev", "main"],
+      { ...onFork, base: "dev", parentBase: "gone" },
+      "main",
+      "dev",
+    ],
+  ])(
+    "goes by where it is created, back and forth: %s",
+    async (_, names, seed, parent, fork) => {
+      onParent(...names);
+      const { user } = await mountRead();
+      await openForge(seed);
+      await waitFor(() => expect(base()).toHaveTextContent(parent));
+      // Each at once, with no base of the other in between.
+      const shown = [
+        await press(user, "Fork"),
+        await press(user, "Parent"),
+        await press(user, "Fork"),
+        await press(user, "Parent"),
+      ];
+      expect(shown).toEqual([fork, parent, fork, parent]);
+      await settle();
+      expect(base()).toHaveTextContent(parent);
+    },
+  );
+
+  it("names none until the parent's branches are read", async () => {
+    onParent("main", "release");
+    const gate = deferred<undefined>();
+    vi.mocked(gitFetchRemote).mockReturnValueOnce(gate.promise);
+    const { user } = await mountRead();
+    await openForge({ ...onFork, base: "dev" });
+    expect(screen.getByText("Fetching upstream branches…")).toBeVisible();
+    expect(base()).toBeDisabled();
+    expect(shownBase()).toBe("");
+    expect(await press(user, "Fork")).toBe("dev");
+    expect(await press(user, "Parent")).toBe("");
+    await act(async () => gate.resolve(undefined));
+    await waitFor(() => expect(base()).toHaveTextContent("release"));
+  });
+
+  it("takes it when the host answers only once the dialog is open", async () => {
+    onParent("main", "release");
+    const gate = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(gate.promise);
+    await mount();
+    await openForge(onFork);
+    expect(base()).toHaveTextContent("main");
+    await act(async () => gate.resolve(GITHUB));
+    await waitFor(() => expect(base()).toHaveTextContent("release"));
+  });
+
+  it.each<[string, string]>([
+    ["another", "main"],
+    ["the proposed one itself", "dev"],
+  ])(
+    "stays what the user picked through a later read and a switch: %s",
+    async (_, picked) => {
+      onParent("dev", "main", "release");
+      const { client, user } = await mountRead();
+      const seed = { ...onFork, parentBase: "dev" };
+      await openForge(picked === "dev" ? seed : { ...seed, base: "dev" });
+      await waitFor(() => expect(base()).toHaveTextContent("dev"));
+      await pickBase(user, picked);
+      onParent("dev", "main");
+      await act(() =>
+        client.invalidateQueries({
+          queryKey: ["repo", REPO, "create-pr-parent-branches"],
+        }),
+      );
+      await settle();
+      expect(base()).toHaveTextContent(picked);
+      expect(await press(user, "Fork")).toBe(picked);
+      expect(await press(user, "Parent")).toBe(picked);
+    },
+  );
+
+  const generate = async (user: User) => {
+    await canGenerate();
+    await user.click(generateButton());
+    await settle();
+  };
+  const diffedAgainst = () =>
+    vi.mocked(gitBranchDiff).mock.calls.map((call) => call[1]);
+  const MOVED =
+    "The base branch changed in the meantime. Press Generate again.";
+
+  it("is what a draft describes when the host answers only after Generate", async () => {
+    onParent("main", "release");
+    const gate = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(gate.promise);
+    const finish = heldDraft();
+    const { user } = await mount();
+    await openForge(onFork);
+    await generate(user);
+    await act(async () => gate.resolve(GITHUB));
+    await waitFor(() => expect(base()).toHaveTextContent("release"));
+    await finish();
+    await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+    expect(diffedAgainst()).toEqual(["refs/remotes/upstream/release"]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["by itself, and that is said", false],
+    ["by the user's hand, without a word", true],
+  ])("drops a draft whose base moved %s", async (_, byHand) => {
+    const finish = heldDraft();
+    const { client, user } = await mount();
+    await openForge(onFork);
+    await generate(user);
+    await waitFor(() => expect(diffedAgainst()).toHaveLength(1));
+    if (byHand) await pickBase(user, "dev");
+    else {
+      onParent("main", "release");
+      act(() => {
+        client.setQueryData(remotesOptions(REPO).queryKey, [
+          "origin",
+          "upstream",
+        ]);
+      });
+      await waitFor(() => expect(base()).toHaveTextContent("release"));
+    }
+    await finish();
+    await settle();
+    expect(titleBox()).toHaveValue("Parse dates");
+    expect(vi.mocked(toast.error).mock.calls).toEqual(byHand ? [] : [[MOVED]]);
+  });
+
+  /** Opened while the parent can't be fetched, and its start branch isn't here yet. */
+  const openUnfetched = async () => {
+    onParent("main", "next");
+    vi.mocked(gitFetchRemote).mockRejectedValueOnce(new Error("no network"));
+    const mounted = await mountRead();
+    await openForge(onFork);
+    await screen.findByText(/Couldn't fetch upstream/);
+    expect(base()).toHaveTextContent("main");
+    return mounted;
+  };
+  const readAgain = async (client: QueryClient) => {
+    onParent("main", "next", "release");
+    await act(() =>
+      client.invalidateQueries({
+        queryKey: ["repo", REPO, "create-pr-parent-branches"],
+      }),
+    );
+    await settle();
+  };
+
+  it("is taken once a later fetch brings it", async () => {
+    const { client } = await openUnfetched();
+    vi.mocked(gitFetchRemote).mockRejectedValueOnce(new Error("no network"));
+    await readAgain(client);
+    expect(base()).toHaveTextContent("main");
+    await readAgain(client);
+    expect(base()).toHaveTextContent("release");
+    expect(screen.queryByText(/Couldn't fetch upstream/)).toBeNull();
+  });
+
+  it.each(["next", "main"])(
+    "is not taken over %s, which the user picked meanwhile",
+    async (picked) => {
+      const { client, user } = await openUnfetched();
+      await pickBase(user, picked);
+      await readAgain(client);
+      expect(base()).toHaveTextContent(picked);
+    },
+  );
+
+  it("leaves the base that a draft was written for", async () => {
+    const finish = heldDraft();
+    const { client, user } = await openUnfetched();
+    await generate(user);
+    await readAgain(client);
+    expect(base()).toHaveTextContent("main");
+    await finish();
+    await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+    await settle();
+    expect(base()).toHaveTextContent("main");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("is taken after a generation that wrote nothing", async () => {
+    const finish = heldDraft();
+    const { client, user } = await openUnfetched();
+    await generate(user);
+    await readAgain(client);
+    expect(base()).toHaveTextContent("main");
+    await user.click(inDialog().getAllByRole("button", { name: "Cancel" })[0]);
+    await finish();
+    await waitFor(() => expect(base()).toHaveTextContent("release"));
+    expect(titleBox()).toHaveValue("Parse dates");
+  });
+
+  it("leaves the base that a create was sent with, a failed one too", async () => {
+    const sent = deferred<never>();
+    forgePrCreate.mockReturnValue(sent.promise);
+    const { client, user } = await openUnfetched();
+    await create(user);
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalled());
+    await readAgain(client);
+    expect(base()).toHaveTextContent("main");
+    await act(async () => sent.reject(new Error("refused")));
+    await settle();
+    expectFree(createButton());
+    expect(base()).toHaveTextContent("main");
+  });
+
+  it("gives way where the other side doesn't have what was picked", async () => {
+    onParent("main", "release", "next");
+    const { user } = await mountRead();
+    await openForge({ ...onFork, base: "dev" });
+    await waitFor(() => expect(base()).toHaveTextContent("release"));
+    await pickBase(user, "next");
+    expect(await press(user, "Fork")).toBe("dev");
+    expect(await press(user, "Parent")).toBe("release");
   });
 });
 
