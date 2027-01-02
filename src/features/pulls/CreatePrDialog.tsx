@@ -18,6 +18,7 @@ import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { SelectControl } from "@/components/form/fields";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
 import {
@@ -48,6 +49,7 @@ import {
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
 import { AssigneesPopover } from "@/features/issues/IssueMetaPickers";
+import { createsOwnName } from "@/features/repository/branch-sync-state";
 import { keptLocalPrReason } from "@/features/repository/keep-local-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
 import { REVIEWER_NOTES_MARKER } from "@/lib/ai/notes-context";
@@ -82,6 +84,7 @@ import { required, useAppForm } from "@/lib/form";
 import * as api from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
 import {
+  branchesOptions,
   forgeFeatureReady,
   repoLabelsOptions,
   useBranchAhead,
@@ -97,6 +100,7 @@ import {
   useRepoWriteAccess,
 } from "@/lib/git/queries";
 import {
+  type Branch,
   type ForgeUserRef,
   type PrInfo,
   providerLabel,
@@ -148,7 +152,7 @@ import {
   usePrCreates,
 } from "@/lib/stores/pr-create";
 import { armPrCreateHandOff } from "@/lib/stores/pr-create-handoff";
-import { useUiStore } from "@/lib/stores/ui";
+import { type ForgePrSeed, useUiStore } from "@/lib/stores/ui";
 import {
   toastComposedError,
   toastError,
@@ -164,11 +168,19 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { AddUpstreamOfferCard, useAddUpstreamOffer } from "./AddUpstreamOffer";
 import {
+  type CreateMount,
+  isAskedNow,
+  useCreateMounts,
+  useLeaveWhenSpent,
+} from "./create-mounts";
+import {
+  type BaseProposal,
+  type CreatePrIdentity,
   createPrBaseRef,
   createPrIdentity,
   createPrParentBranchesOptions,
   isSameBranchRef,
-  parentDefaultBase,
+  parentSideOf,
   presetBaseFor,
   sameCreatePrIdentity,
 } from "./create-pr-parent";
@@ -203,6 +215,7 @@ import {
 } from "./pr-label-selection";
 import { ReviewerNotesField } from "./ReviewerNotesField";
 import { ReviewersPopover } from "./ReviewersPopover";
+import { useCreatePrReturn } from "./use-create-pr-return";
 import { useLandStrandedFocus } from "./use-land-stranded-focus";
 import {
   BRANCH_PICKER_CLASS,
@@ -241,12 +254,18 @@ const FELL_BACK_COPY: Record<RemoteLens, string> = {
   origin: "The fork's changes couldn't be read in time. Press Generate again.",
 };
 
+/** A run ended because the base moved by itself, such as a host's late answer. */
+const BASE_MOVED_COPY =
+  "The base branch changed in the meantime. Press Generate again.";
+
 /** The dialog state a generation's identity reads that no cache holds. */
 interface IdentityState {
+  repoPath: string;
   target: RemoteLens;
   forkNames: readonly string[];
   defaultBase: string | undefined;
   defaultBranch: string | null | undefined;
+  wantedOnParent: string | undefined;
   preset: CreatePrPreset | undefined;
 }
 
@@ -285,8 +304,8 @@ export function duplicateOf(
   );
 }
 
-/** Which panel hosts a dialog instance; both can be mounted at once. */
-export type CreatePrHost = "compare" | "pull-requests";
+/** Which mount a dialog instance is; all can be mounted at once. */
+export type CreatePrHost = "compare" | "pull-requests" | "agent";
 
 /** An opener's fixed target and base, applied on every open (a kept draft
  *  included, which keeps only its other fields). */
@@ -306,9 +325,12 @@ export function CreatePrDialog({
   defaultBase,
   defaultHead,
   preset,
+  seed,
   open,
   onOpenChange,
   host,
+  replaced = false,
+  mount,
 }: {
   repoPath: string;
   /** Seeds the base ("into") branch; defaults to the repo's default branch. */
@@ -318,11 +340,22 @@ export function CreatePrDialog({
    *  when no base is handed in either. */
   defaultHead?: string;
   preset?: CreatePrPreset;
+  /** What a fresh draft starts with. With it, a kept draft stays whole.
+   *  `creates`: refuse the push when the remote has a branch named
+   *  `defaultHead` at another commit. `parentBase`: the base on the parent,
+   *  where it has that branch; `defaultBase` is the fork's. */
+  seed?: Pick<ForgePrSeed, "title" | "body" | "creates" | "parentBase">;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** A new mount ends the staged images an earlier instance of this same host
-   *  left behind (its draft text went with it), never the other host's. */
+   *  left behind (its draft text went with it), never another host's. */
   host: CreatePrHost;
+  /** Another dialog of the same host took this one's place: a close that the user
+   *  didn't ask for, so the typed text waits for the next open. */
+  replaced?: boolean;
+  /** Given by a host that keeps one dialog per branch; the others keep one
+   *  dialog for good. */
+  mount?: CreateMount;
 }) {
   const status = useRepoStatus(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
@@ -446,8 +479,7 @@ export function CreatePrDialog({
   const aiEnabled = useAiEnabled();
   // Closing mid-generation never cancels the run (a confirmed discard does):
   // it finishes into the retained form state, and this surfaces the result
-  // while the dialog is away. Both hosts pass a plain open setter, so
-  // `onOpenChange(true)` reopens.
+  // while the dialog is away. Every host's `onOpenChange(true)` reopens.
   const surface = useFinishAndSurface(repoPath, open, {
     cancel,
     generating,
@@ -479,16 +511,29 @@ export function CreatePrDialog({
   useLayoutEffect(() => {
     openRef.current = open;
   }, [open]);
-  // This mount's own submit, both mount-local: the draft generation whose PR
-  // the forge created (its follow-ups may still run), and a submit that ended
-  // without creating while the dialog was closed, which the next seed spends.
+  // The draft generation of this mount's own submit whose PR the forge created;
+  // its follow-ups may still run.
   const createdGenRef = useRef<number | null>(null);
-  const endedSendRef = useRef(false);
+  // The next seed keeps the draft, and spends this: a submit of this mount ended
+  // without creating while the dialog was closed, or typed text was taken off the
+  // screen by another dialog of the host or, in a branch's own dialog, by a switch
+  // of repository.
+  const keepNextRef = useRef(false);
+  // A generation was running as the dialog closed. It latches whenever it ends,
+  // so this stands for the latch, which only a seed may spend.
+  const ranAtCloseRef = useRef(false);
   // The text the open seeded; a user close asks only when it changed.
   const baseline = useTextBaseline<"title" | "body">();
   // ReviewerNotesField's answer to whether the user owns the notes' value;
   // reset with the draft's notes.
   const notesOwnedRef = useRef(false);
+
+  // The repository of the latest opening, held through the fade: a switch closes the
+  // dialog only after one render over the new one, whose reviewer note would go into a
+  // draft that waits.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) setWasOpen(open);
+  const openedIn = useRetained(repoPath, open && !wasOpen);
 
   const currentName = status.data?.branch?.name ?? null;
   // The picker's own list read (one shared query): the create catch asks it
@@ -513,12 +558,29 @@ export function CreatePrDialog({
   const parentNames = parentBranches.data?.names ?? [];
   const parentItems = Object.fromEntries(parentNames.map((n) => [n, n]));
   const parentFetchError = parentBranches.data?.fetchError ?? null;
-  const parentBase = parentDefaultBase(parentBranches.data);
+  const wantedOnParent = seed?.parentBase;
+  const { base: parentBase, wanted: wantedRead } = parentSideOf(
+    parentBranches.data,
+    parentBranches.isPending,
+    wantedOnParent,
+  );
+  // The proposal Base holds, for an opener that hands in one for each target;
+  // null while it is the user's pick, which a switch keeps where it fits.
+  const proposal = useRef<BaseProposal | null>(null);
+  // A create was sent with the base that stands, or a draft written for it.
+  const isBaseUsed = useRef(false);
+  // The user's latest pick of a base: a new object each time.
+  const lastPick = useRef<{ base: string } | null>(null);
 
   const targetItems = targetIsParent ? parentItems : items;
-  const baseItems = presetBase
-    ? { ...targetItems, [presetBase.name]: presetBase.name }
-    : targetItems;
+  // A seed can name a base that origin has and no branch here does.
+  const addedBase =
+    presetBase?.name ??
+    (seed !== undefined && !targetIsParent ? defaultBase : undefined);
+  const baseItems =
+    addedBase === undefined
+      ? targetItems
+      : { ...targetItems, [addedBase]: addedBase };
   // The preset's row reads the remote ref, so a same-named local branch's
   // worktree or archived chip there would describe a different branch.
   const baseAnnotations = (() => {
@@ -541,6 +603,19 @@ export function CreatePrDialog({
   const parentReadLine = parentBranches.isFetching
     ? PARENT_FETCHING_COPY
     : parentReadFailedCopy(parentReadSummary);
+
+  // Whether a create of `h` may say that it makes the branch on the remote. Only
+  // the seeded head carries the opener's word, and only until the branch has an
+  // upstream of its own name: a retry after its push and a newer commit would be
+  // refused by its own claim. A row or a list that isn't there counts as
+  // unpublished, which costs a refusal at most.
+  const claimsNewBranch = (h: string) => {
+    if (seed?.creates !== true || h !== defaultHead) return false;
+    const row = queryClient
+      .getQueryData<Branch[]>(branchesOptions(repoPath).queryKey)
+      ?.find((b) => b.name === h);
+    return row === undefined || createsOwnName(row);
+  };
 
   const form = useAppForm({
     defaultValues: {
@@ -576,6 +651,8 @@ export function CreatePrDialog({
         // write to GLOBAL state past an await asks this first.
         const stillHere = () => useUiStore.getState().repoPath === repoPath;
         const submitGen = seedGenRef.current;
+        // Read now: another draft can take the form before this create settles.
+        const hasAiDescription = aiDescriptionRef.current;
         // An end without a create can land with the dialog closed, a close this
         // running submit kept silent: while the form still holds its draft, the
         // next open of this repo keeps it.
@@ -587,7 +664,7 @@ export function CreatePrDialog({
             seedGenRef.current === submitGen &&
             createdGenRef.current !== submitGen
           )
-            endedSendRef.current = true;
+            keepNextRef.current = true;
         };
         // Decided before the first await, so a read landing or evicted mid-create
         // can't change whether the create consumes the head's note.
@@ -711,6 +788,7 @@ export function CreatePrDialog({
           // Begun after every early return, so a refusal leaves the chips as they were.
           const ticket = beginAttachmentPost(attachDraftKey, finalBody, false);
           let createdRef: Awaited<ReturnType<typeof createPr.mutateAsync>>;
+          isBaseUsed.current = true;
           try {
             createdRef = await createPr.mutateAsync({
               base: value.base,
@@ -744,6 +822,7 @@ export function CreatePrDialog({
                 ? { assignees: assignees.map((a) => a.id) }
                 : {}),
               ...(ticket ? { attachments: ticket.refs } : {}),
+              ...(claimsNewBranch(value.head) ? { creates: true } : {}),
             });
           } catch (e) {
             // Rust keeps every staged file on any Err, so the chips still hold.
@@ -791,7 +870,7 @@ export function CreatePrDialog({
             name: "pull_request_created",
             properties: {
               is_draft: value.draft,
-              has_ai_description: aiDescriptionRef.current,
+              has_ai_description: hasAiDescription,
               has_review_notes: notes.length > 0,
             },
           });
@@ -1075,9 +1154,11 @@ export function CreatePrDialog({
   const seedPair = () => {
     const parentTarget =
       lensGate && (preset?.target ?? "upstream") === "upstream";
+    // Empty until the parent's branches say whether it has the wanted one.
+    const asksParent = parentTarget && wantedOnParent !== undefined;
     const seeded = defaultPrPair({
       handedHead: defaultHead,
-      handedBase: preset?.base ?? defaultBase,
+      handedBase: preset?.base ?? (asksParent ? "" : defaultBase),
       current: currentName,
       defaultBranch: defaultBranch.data,
       parentTarget,
@@ -1098,7 +1179,7 @@ export function CreatePrDialog({
   // the close passes `generating` and `hasLastFailed`, which spend nothing.
   //
   // A generation still streaming (or settled while closed), this repo's own
-  // send (`ownSendKeeps`), one that ended without creating while closed, a
+  // send (`ownSendKeeps`), the mark for the next open (`keepNextRef`), a
   // create on the retained head in the background, or a failed create's latch
   // (whichever mount set it) all keep. A `created` lane does not: the PR
   // shipped. The lane arms read the retained head, not this open's default,
@@ -1111,22 +1192,23 @@ export function CreatePrDialog({
   const keepsDraft = (
     generation: boolean,
     failed: (repo: string, head: string) => boolean,
-    endedSend: boolean,
+    keepNext: boolean,
+    repo: string | null = repoPath,
   ) => {
     if (generation) return true;
-    if (draftRepoRef.current !== repoPath) return false;
+    if (repo === null || draftRepoRef.current !== repo) return false;
     const retained = retainedHead();
     return (
       ownSendKeeps() ||
-      endedSend ||
-      prCreatePhase(repoPath, retained) === "creating" ||
-      failed(repoPath, retained)
+      keepNext ||
+      prCreatePhase(repo, retained) === "creating" ||
+      failed(repo, retained)
     );
   };
   const seedOnOpen = useEffectEvent(() => {
     // Spent by this seed whatever it decides.
-    const endedSend = endedSendRef.current;
-    endedSendRef.current = false;
+    const keepNext = keepNextRef.current;
+    keepNextRef.current = false;
     const discarded = discardedRef.current;
     discardedRef.current = false;
     const { parentTarget, seeded } = seedPair();
@@ -1139,15 +1221,16 @@ export function CreatePrDialog({
         keepsDraft(
           surface.shouldSkipSeed(generating),
           consumeLastFailed,
-          endedSend,
+          keepNext,
         )
       ) {
         // A kept draft still takes the opener's target and base, which its
         // label promised, as a fresh open seeds them; everything else stays the
         // draft's. This mount's own running create keeps its pair: its identity
         // controls are frozen. An opener with neither a preset nor a default
-        // base (the pull requests list) leaves the draft's pair alone.
-        if (!createHold.isRunning()) {
+        // base (the pull requests list) leaves the draft's pair alone, and so
+        // does one with a seed, whose draft was its own to begin with.
+        if (seed === undefined && !createHold.isRunning()) {
           setAppliedPreset(preset);
           if (preset) {
             setTarget(preset.target);
@@ -1191,8 +1274,15 @@ export function CreatePrDialog({
     // prior fork/parent choice doesn't leak into the next PR.
     setAppliedPreset(preset);
     setTarget(preset?.target ?? "upstream");
+    const seededFor: RemoteLens = parentTarget ? "upstream" : "origin";
+    proposal.current =
+      wantedOnParent === undefined
+        ? null
+        : { lens: seededFor, isFallback: false };
+    isBaseUsed.current = false;
     endDraftAttachments(attachDraftKey);
     notesOwnedRef.current = false;
+    const text = { title: seed?.title ?? "", body: seed?.body ?? "" };
     form.reset(
       {
         head: h,
@@ -1202,8 +1292,7 @@ export function CreatePrDialog({
         // a local branch, so it only applies to the fork target; a preset's base
         // is already its own target's.
         base: seeded.base,
-        title: "",
-        body: "",
+        ...text,
         // Seed each open from the setting so the draft default reflects the current
         // preference, not a prior open's toggle.
         draft: settings.data?.createPrsAsDraft ?? false,
@@ -1213,7 +1302,7 @@ export function CreatePrDialog({
       },
       { keepDefaultValues: true },
     );
-    baseline.mark({ title: "", body: "" });
+    baseline.mark(text);
     // On the parent target an empty Base is the reconcile's transient, filled
     // once the parent's branches load, so only Merge takes focus there.
     const side = unchosenSide(seeded.head, seeded.base);
@@ -1229,7 +1318,7 @@ export function CreatePrDialog({
   const notesTyped = (notes: string, notesHead: string) => {
     const deposit = notesHead
       ? queryClient.getQueryData(
-          reviewNoteOptions(repoPath, notesHead).queryKey,
+          reviewNoteOptions(openedIn, notesHead).queryKey,
         )
       : undefined;
     return notes.trim() !== (deposit?.body ?? "").trim();
@@ -1241,7 +1330,15 @@ export function CreatePrDialog({
   // `<Activity>` re-show's replay ends nothing.
   const wasOpenRef = useRef(open);
   const endDiscardedAttachments = useEffectEvent(() => {
-    if (!discardedRef.current && keepsDraft(generating, hasLastFailed, false))
+    if (
+      !discardedRef.current &&
+      keepsDraft(
+        generating,
+        hasLastFailed,
+        keepNextRef.current,
+        draftRepoRef.current,
+      )
+    )
       return;
     endDraftAttachments(attachDraftKey);
   });
@@ -1249,6 +1346,30 @@ export function CreatePrDialog({
     const closed = wasOpenRef.current && !open;
     wasOpenRef.current = open;
     if (closed) endDiscardedAttachments();
+  }, [open]);
+  // Whether the draft holds typed text that a close would lose.
+  const isDirty = () => {
+    if (createHold.isRunning()) return false;
+    const v = form.state.values;
+    return (
+      baseline.changed({ title: v.title, body: v.body }) ||
+      (notesOwnedRef.current && notesTyped(v.notes, v.head))
+    );
+  };
+  // Both marks of a close, on its edge only and ahead of the passive clean-up
+  // above, which reads them.
+  const wasShownRef = useRef(open);
+  const markClose = useEffectEvent(() => {
+    if (discardedRef.current) return;
+    const wasLeft = mount !== undefined && openedIn !== repoPath;
+    if ((replaced || wasLeft) && isDirty()) keepNextRef.current = true;
+    ranAtCloseRef.current = generating && draftRepoRef.current === repoPath;
+  });
+  useLayoutEffect(() => {
+    const closed = wasShownRef.current && !open;
+    wasShownRef.current = open;
+    if (open) ranAtCloseRef.current = false;
+    else if (closed) markClose();
   }, [open]);
 
   // Live head/base drive the "N commits" hint, AI generation, and submit gate.
@@ -1259,7 +1380,7 @@ export function CreatePrDialog({
   const notes = useSelector(form.store, (s) => s.values.notes);
   const isSubmitting = createHold.running;
   const shownSubmitting = useRetained(isSubmitting, open);
-  const attachOwner = useAttachmentOwner("pr-create", true, host);
+  const attachOwner = useAttachmentOwner("pr-create", true, host, mount);
   const createAccess = useRepoWriteAccess(repoPath, createLens, open);
   const descHostedImages = hostedImagesFor(repoPath, useForgeGhHost(repoPath));
   const attachGate = useAttachmentSupport({
@@ -1345,7 +1466,10 @@ export function CreatePrDialog({
         pending: parentBranches.isPending,
         names: parentNames,
         base: parentBase,
+        wanted: wantedRead,
       },
+      proposal: proposal.current,
+      isBaseHeld: generating || isBaseUsed.current,
       forkNames: names,
       forkBase: () => defaultBase ?? forkFallbackBase(),
       // The rule reads only the selected preset's ref.
@@ -1354,24 +1478,34 @@ export function CreatePrDialog({
     });
     // Set whenever the rule fires, an equal value included: the set re-runs
     // the form validator, which clears a stale fork-side error.
-    if (reseed !== null) form.setFieldValue("base", reseed);
+    if (reseed === null) return;
+    form.setFieldValue("base", reseed);
+    if (wantedOnParent !== undefined)
+      proposal.current = {
+        lens: createLens,
+        isFallback: createLens === "upstream" && wantedRead === "missed",
+      };
   }, [
     open,
     isSubmitting,
     createLens,
     parentBranches.isPending,
     parentBase,
+    wantedRead,
+    generating,
     base,
     parentNames,
     names,
     activeBaseRef,
     defaultBase,
+    wantedOnParent,
     form,
   ]);
   // The refs to compare, both spelled in full: a bare name resolves to a same-named
   // tag first. On the parent target the picked base is an upstream branch name, so
   // it is `refs/remotes/upstream/<base>` — a local `main` would be a stale proxy for
-  // the parent's branch; on the fork target both pickers offer only local branches.
+  // the parent's branch; on the fork target both pickers offer local branches, and
+  // Base also a seeded one that only origin has.
   // While the parent fetch is in flight `base` is still the fork-seeded local name
   // and the upstream ref may not exist yet → yield null so the compare query stays
   // idle rather than erroring. A selected preset base reads its own ref instead.
@@ -1602,21 +1736,33 @@ export function CreatePrDialog({
   // The dialog side of a delivery's live identity, read by a run that settles
   // long after the render that started it.
   const identityStateRef = useRef<IdentityState>({
+    repoPath,
     target,
     forkNames: names,
     defaultBase,
     defaultBranch: defaultBranch.data,
+    wantedOnParent,
     preset: appliedPreset,
   });
   useLayoutEffect(() => {
     identityStateRef.current = {
+      repoPath,
       target,
       forkNames: names,
       defaultBase,
       defaultBranch: defaultBranch.data,
+      wantedOnParent,
       preset: appliedPreset,
     };
-  }, [target, names, defaultBase, defaultBranch.data, appliedPreset]);
+  }, [
+    repoPath,
+    target,
+    names,
+    defaultBase,
+    defaultBranch.data,
+    wantedOnParent,
+    appliedPreset,
+  ]);
 
   function toggleLabel(name: string, on: boolean) {
     setLabelEdits((prev) =>
@@ -1668,8 +1814,11 @@ export function CreatePrDialog({
       forkNames: s.forkNames,
       forkBase: () =>
         s.defaultBase ?? defaultBaseFor(values.head, s.defaultBranch),
+      wantedOnParent: s.wantedOnParent,
+      proposal: proposal.current,
       preset: s.preset,
     });
+    const pressed = { draft: seedGenRef.current, pick: lastPick.current };
     const run = createPrRunInputs(
       queryClient,
       {
@@ -1677,10 +1826,12 @@ export function CreatePrDialog({
         state: stateOf(
           { base, head },
           {
+            repoPath,
             target,
             forkNames: names,
             defaultBase,
             defaultBranch: defaultBranch.data,
+            wantedOnParent,
             preset: appliedPreset,
           },
         ),
@@ -1700,20 +1851,39 @@ export function CreatePrDialog({
     // A result lands only while the dialog's identity equals the run's. The
     // dialog's is read over the caches its reconcile settles on, so a gate or
     // parent read the run already saw counts before the dialog renders it.
-    // Any other identity cancels the run and writes nothing; one on the target
-    // whose range the run couldn't read in time says so, once.
-    let toldFellBack = false;
+    // Any other identity cancels the run and writes nothing, and says why, once,
+    // unless the user's own change moved it.
+    let isTold = false;
+    const movedByUser = (live: CreatePrIdentity, liveBase: string) => {
+      const now = identityStateRef.current;
+      if (
+        now.repoPath !== repoPath ||
+        now.target !== target ||
+        live.head !== head ||
+        live.draft !== pressed.draft
+      )
+        return true;
+      const pick = lastPick.current;
+      return (
+        live.lens === run.identity().lens &&
+        pick !== pressed.pick &&
+        pick?.base === liveBase
+      );
+    };
     const identityMoved = () => {
-      const live = cachedCreatePrIdentity(
+      const { identity: live, base: liveBase } = cachedCreatePrIdentity(
         queryClient,
         repoPath,
         stateOf(form.state.values, identityStateRef.current),
-      ).identity;
+      );
       if (sameCreatePrIdentity(live, run.identity())) return false;
       cancel();
-      if (!toldFellBack && run.fellBackFrom() === live.lens) {
-        toldFellBack = true;
-        toast.error(FELL_BACK_COPY[live.lens]);
+      const hasFallenBack = run.fellBackFrom() === live.lens;
+      if (!isTold && (hasFallenBack || !movedByUser(live, liveBase))) {
+        isTold = true;
+        toast.error(
+          hasFallenBack ? FELL_BACK_COPY[live.lens] : BASE_MOVED_COPY,
+        );
       }
       return true;
     };
@@ -1725,6 +1895,7 @@ export function CreatePrDialog({
       ahead.map((c) => c.subject),
       (d) => {
         if (identityMoved()) return;
+        isBaseUsed.current = true;
         form.setFieldValue("title", d.title);
         form.setFieldValue("body", d.body);
         // Flagged on delivery, not on start: a run that writes nothing (bailed,
@@ -1797,19 +1968,14 @@ export function CreatePrDialog({
   const generateHint = generateChord.hint;
 
   const expand = useExpandableEditor(open);
+  const popupRef = useRef<HTMLDivElement>(null);
+  const finalFocus = useCreatePrReturn(popupRef, open, host === "agent");
   // Only this mount's own send skips the prompt: its title, body and reviewer
   // notes are read-only while it runs, and the next open keeps its draft until
   // the PR exists.
   const guard = useDiscardGuard({
     open,
-    isDirty: () => {
-      if (createHold.isRunning()) return false;
-      const v = form.state.values;
-      return (
-        baseline.changed({ title: v.title, body: v.body }) ||
-        (notesOwnedRef.current && notesTyped(v.notes, v.head))
-      );
-    },
+    isDirty,
     prompt: { kind: "draft" },
     onOpenChange,
     // The draft goes for good: the run, its latch, the failed-create latch on
@@ -1821,9 +1987,30 @@ export function CreatePrDialog({
       consumeLastFailed(draftRepoRef.current ?? repoPath, retainedHead());
     },
   });
+  // Asked of the draft's own repository, which needn't be the one on screen.
+  const onCloseComplete = useLeaveWhenSpent({
+    mount,
+    open,
+    popupRef,
+    isSending: isSubmitting,
+    isSpent: () =>
+      !createHold.isRunning() &&
+      !keepsDraft(
+        ranAtCloseRef.current,
+        hasLastFailed,
+        keepNextRef.current,
+        draftRepoRef.current,
+      ),
+  });
   return (
-    <Dialog open={open} onOpenChange={guard.onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={guard.onOpenChange}
+      onOpenChangeComplete={onCloseComplete}
+    >
       <DialogContent
+        ref={popupRef}
+        finalFocus={finalFocus}
         className={cn(
           "flex max-h-[85vh] flex-col sm:max-w-2xl",
           expand.contentClass,
@@ -1960,8 +2147,14 @@ export function CreatePrDialog({
               <div className={BRANCH_PICKER_CLASS} ref={attachBasePicker}>
                 <form.AppField name="base">
                   {(field) => (
-                    <field.SelectField
+                    <SelectControl
                       label="Base"
+                      value={field.state.value}
+                      onValueChange={(picked) => {
+                        proposal.current = null;
+                        lastPick.current = { base: picked };
+                        field.handleChange(picked);
+                      }}
                       items={baseLoading || baseUnreadable ? {} : baseItems}
                       annotations={baseAnnotations}
                       disabled={baseLoading || baseUnreadable}
@@ -2305,7 +2498,7 @@ export function CreatePrDialog({
               <form.AppField name="notes">
                 {(field) => (
                   <ReviewerNotesField
-                    repoPath={repoPath}
+                    repoPath={openedIn}
                     head={head || null}
                     field={field}
                     ownedRef={notesOwnedRef}
@@ -2380,4 +2573,37 @@ export function CreatePrDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+/** The create dialogs that `forgePrCreate` opens, one per branch asked for.
+ *  Mounted once in RepositoryView outside the tab panels, so they open over
+ *  whichever tab asked. */
+export function ForgePrCreateHost({ repoPath }: { repoPath: string }) {
+  const asked = useUiStore((s) => s.forgePrCreate);
+  const openForgePrCreate = useUiStore((s) => s.openForgePrCreate);
+  const closeForgePrCreate = useUiStore((s) => s.closeForgePrCreate);
+  const mounts = useCreateMounts(
+    repoPath,
+    asked,
+    (seed: ForgePrSeed) => seed.head,
+  );
+  return mounts.map(({ key, isOpen, last, seed, replaced, mount }) => (
+    <CreatePrDialog
+      key={key}
+      repoPath={repoPath}
+      defaultHead={seed?.head}
+      defaultBase={seed?.base}
+      seed={seed}
+      open={isOpen}
+      onOpenChange={(open) => {
+        const now = useUiStore.getState();
+        if (open) openForgePrCreate(last);
+        else if (isAskedNow(key, now.forgePrCreate?.head, now.repoPath))
+          closeForgePrCreate();
+      }}
+      host="agent"
+      replaced={replaced}
+      mount={mount}
+    />
+  ));
 }

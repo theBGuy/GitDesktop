@@ -38,6 +38,7 @@
         "branch": "gd/session/s1",
         "base": "aaa111"
       },
+      "renamingTo": "feat/cart-total",
       "agent": "codex",
       "model": "gpt-5",
       "effort": "high",
@@ -926,6 +927,7 @@
     "patch": {
       "researchStyle": null,
       "groupId": null,
+      "renamingTo": null,
       "settledAt": null,
       "snoozedUntil": null,
       "goal": null,

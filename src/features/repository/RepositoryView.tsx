@@ -38,6 +38,7 @@ import { ActionsPanel } from "@/features/actions/ActionsPanel";
 import { RunDetailView } from "@/features/actions/RunDetailView";
 import { RunSlots } from "@/features/actions/run-slots";
 import { ciRunNoun, RUN_PANE_EMPTY } from "@/features/actions/status";
+import { AgentDialogsHost } from "@/features/agent/dialogs/AgentDialogsHost";
 import {
   NeedsYouBadge,
   useNeedsYou,
@@ -65,7 +66,8 @@ import { JiraIssueView } from "@/features/issues/JiraIssueView";
 import { LocalIssueView } from "@/features/issues/LocalIssueView";
 import { RemoteIssueView } from "@/features/issues/RemoteIssueView";
 import { ProjectsBoardPanel } from "@/features/projects/ProjectsBoardPanel";
-import { CreateLocalPrDialog } from "@/features/pulls/CreateLocalPrDialog";
+import { LocalPrCreateHost } from "@/features/pulls/CreateLocalPrDialog";
+import { ForgePrCreateHost } from "@/features/pulls/CreatePrDialog";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import { PullRequestsPanel } from "@/features/pulls/PullRequestsPanel";
 import { RemotePrView } from "@/features/pulls/RemotePrView";
@@ -308,8 +310,6 @@ export function RepositoryView({ stay = 0 }: { stay?: number }) {
   const selectedFinding = useUiStore((s) => s.selectedFinding);
   const selectedTag = useUiStore((s) => s.selectedTag);
   const selectedTodo = useUiStore((s) => s.selectedTodo);
-  const localPrCreate = useUiStore((s) => s.localPrCreate);
-  const closeLocalPrCreate = useUiStore((s) => s.closeLocalPrCreate);
   const openCommitDialog = useUiStore((s) => s.openCommitDialog);
   // The detail panes run off deferred selections so rapidly arrowing a list
   // (commits, PRs) only loads + renders the item landed on, not every one
@@ -1226,16 +1226,10 @@ export function RepositoryView({ stay = 0 }: { stay?: number }) {
       {/* Hoisted: its success handler navigates to the Pulls tab, so a
           panel-hosted instance would conceal with the tab that launched it
           mid-close and not finish closing until that tab is next shown. One
-          instance here serves every opener. */}
-      <CreateLocalPrDialog
-        repoPath={repoPath}
-        defaultHead={localPrCreate?.defaultHead}
-        defaultBase={localPrCreate?.defaultBase}
-        open={localPrCreate !== null}
-        onOpenChange={(o) => {
-          if (!o) closeLocalPrCreate();
-        }}
-      />
+          host here serves every opener. */}
+      <LocalPrCreateHost repoPath={repoPath} />
+      <ForgePrCreateHost repoPath={repoPath} />
+      {aiEnabled && <AgentDialogsHost />}
       {/* Hoisted: the commit path that outlives the inline box. A collapsed
           sidebar hides the aside's panels, so CommitBox's <Activity> tears down
           its effects and its `commit` hotkey with them. */}

@@ -55,6 +55,7 @@ const branch = {
   deletedAt: 1,
   keptLocal: false,
   upstream: null,
+  session: null,
 };
 const tab = { identity: ID, path: REPO, name: "shop" };
 const checkout = { path: REPO, mainPath: REPO, at: 5 };

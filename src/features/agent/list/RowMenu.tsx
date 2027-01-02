@@ -23,6 +23,7 @@ import {
   useTidyDays,
 } from "@/features/agent/store";
 import {
+  askKeep,
   configure,
   discard,
   markRead,
@@ -34,7 +35,7 @@ import {
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { useAskedName } from "@/features/agent/store/use-asked";
 import { useCutOff } from "@/features/agent/store/use-cut-off";
-import { type Keeping, useKeep } from "@/features/agent/store/use-keep";
+import { useKeep } from "@/features/agent/store/use-keep";
 import { rowStatus } from "@/features/agent/words/status";
 import { END_HOLD_REASON, endHoldText } from "@/features/agent/words/timeline";
 import { pickFound } from "./pick";
@@ -115,25 +116,6 @@ function SnoozeMenu({
   );
 }
 
-/** Held while git counts, so that no press gets there before the choice does. */
-function KeepItems({
-  keeping: { choices, isWorthIt, isCounting },
-  ending,
-  waitClosed,
-}: {
-  keeping: Keeping;
-  ending?: string;
-  waitClosed: () => Promise<void>;
-}) {
-  const counting = isCounting ? "" : undefined;
-  const held = ending ?? counting ?? (isWorthIt ? undefined : "no changes yet");
-  return choices.map(({ way, label, run }) => (
-    <Item key={way} held={held} onClick={() => void waitClosed().then(run)}>
-      {label}
-    </Item>
-  ));
-}
-
 /** What can be done to one session from the list. */
 export function RowMenuItems({
   summary,
@@ -170,7 +152,9 @@ export function RowMenuItems({
   const busyOne = useAgentStore((s) => heldFor(s, id, endReason(s, id)));
   const needer = useAgentStore((s) => heldFor(s, id, discardReason(s, id)));
   const isGone = useIsFolderGone(id);
-  const keeping = useKeep(summary);
+  const { isWorthIt, isCounting } = useKeep(summary);
+  // Without a word while git counts: it is over in a moment.
+  const nothingToKeep = isCounting ? "" : "no changes yet";
   const isCutOff = cutOff !== null;
   const ending =
     taken ?? (reason ? endHoldText(reason, busyOne).short : undefined);
@@ -188,7 +172,12 @@ export function RowMenuItems({
       )}
       <ContextMenuSeparator />
       {!kept && workspace.mode === "worktree" && (
-        <KeepItems keeping={keeping} ending={ending} waitClosed={waitClosed} />
+        <Item
+          held={ending ?? (isWorthIt ? undefined : nothingToKeep)}
+          onClick={() => void waitClosed().then(() => askKeep(id))}
+        >
+          Keep…
+        </Item>
       )}
       {(kept || isCutOff || isGone) && (
         <Item

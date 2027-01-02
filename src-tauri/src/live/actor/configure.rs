@@ -709,6 +709,7 @@ pub(super) fn check_patch(patch: &SessionPatch) -> AppResult<()> {
         kept,
         removing_since,
         removing_by,
+        renaming_to,
         pinned: _,
         settled_at: _,
         snoozed_until: _,
@@ -728,6 +729,7 @@ pub(super) fn check_patch(patch: &SessionPatch) -> AppResult<()> {
         || kept.is_some()
         || removing_since.is_some()
         || removing_by.is_some()
+        || renaming_to.is_some()
         || imported_from.is_some();
     let unknown = *agent == Some(Agent::Unknown)
         || *access == Some(Access::Unknown)

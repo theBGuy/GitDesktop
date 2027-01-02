@@ -85,6 +85,13 @@ impl Contained {
         (id, folder)
     }
 
+    /// One more turn, which writes `more.txt`.
+    async fn goes_on(&self, id: &str, folder: &Workspace) {
+        let script = asked(&self.rig, id, "And more").await;
+        std::fs::write(Path::new(&folder.path).join("more.txt"), "more\n").unwrap();
+        self.ends(id, &script).await;
+    }
+
     async fn ends(&self, id: &str, script: &Script) {
         let turns = self.rig.logged(id).turns.len();
         script.emit(said(&format!("t{turns}"), "Done.")).await;
@@ -152,6 +159,12 @@ impl Contained {
     }
 }
 
+/// How many commits the session's branch has of its own.
+async fn commits(rig: &Rig, folder: &Workspace) -> String {
+    let range = format!("{}..{}", folder.base, folder.branch);
+    git(&rig.repo, &["rev-list", "--count", &range]).await
+}
+
 fn leave(marker: &Path, name: &str) -> String {
     let marker = marker.to_string_lossy().replace('\\', "/");
     format!("echo {name} >> '{marker}'")
@@ -192,11 +205,15 @@ async fn a_turn_beside_the_agents_repositories_is_saved_and_taken_back() {
     assert!(!at("c.txt").exists() && at("vendor/x/mine.txt").exists());
     inside.ran_nothing("going back");
 
+    // A join has something to do then, with a link in its index.
+    inside.goes_on(&id, &folder).await;
     // git removes no worktree that holds a submodule, except by force.
     for squash in [false, true] {
         let refused = why(rig.manager.keep(&id, squash, None).await);
         assert!(refused.contains("containing submodules"), "{refused}");
         inside.ran_nothing("a refused Keep");
+        let left = if squash { "1" } else { "2" };
+        assert_eq!(commits(rig, &folder).await, left);
         let record = rig.logged(&id).record;
         assert!(!record.kept && record.removing_since.is_none());
     }
@@ -221,9 +238,12 @@ async fn a_contained_session_is_kept_and_comes_back_contained() {
                 inside.replaces_git(folder).await;
             })
             .await;
+        inside.goes_on(&id, &folder).await;
         rig.manager.keep(&id, squash, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists());
         inside.ran_nothing("Keep");
+        let left = if squash { "1" } else { "2" };
+        assert_eq!(commits(rig, &folder).await, left);
         let aside = inside.aside(&folder).expect("the agent's own commits");
         assert!(aside.join("config").is_file());
         let named = rig.manager.set_aside(&id).await.unwrap();

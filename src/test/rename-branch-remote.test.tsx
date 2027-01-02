@@ -3,9 +3,16 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { Profiler, type ReactNode } from "react";
+import { Profiler, type ReactNode, useLayoutEffect } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -21,14 +28,26 @@ import {
   type RemoteRenameOffer,
   RenameBranchDialog,
 } from "@/features/repository/RenameBranchDialog";
+import { useRenameBranchHold } from "@/features/repository/RenameBranchHost";
 import { GIT_PUSH_TIMEOUT_MESSAGE, presentError } from "@/lib/error-summary";
 import {
   forgePrsOnRemoteBranch,
   gitBranches,
   gitRemoteRenameCheck,
   gitRenameBranch,
+  gitStatus,
 } from "@/lib/git/api";
-import { remoteRenameCheckOptions, usePush } from "@/lib/git/queries";
+import {
+  BRANCH_PUSH_ACTIVE_MESSAGE,
+  BRANCH_PUSH_ELSEWHERE_MESSAGE,
+  beginHeaderDetection,
+  branchPushHoldReason,
+  endHeaderDetection,
+  remoteRenameCheckOptions,
+  repoStatusOptions,
+  usePush,
+} from "@/lib/git/queries";
+import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import type {
   RemoteBranchPulls,
   RemoteRenameCheck,
@@ -58,6 +77,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitRenameBranchRemote: renameRemoteSpy,
   gitRenameBranch: vi.fn(),
   gitBranches: vi.fn(),
+  // The rename hold's current branch.
+  gitStatus: vi.fn(),
   gitPush: vi.fn(() => new Promise(() => undefined)),
 }));
 // A stand-in generator: the chord's dispatch is what these tests read.
@@ -156,6 +177,10 @@ beforeEach(() => {
   });
   vi.mocked(gitRenameBranch).mockResolvedValue({ warning: null } as never);
   vi.mocked(gitBranches).mockResolvedValue([{ name: "feat" }] as never);
+  vi.mocked(gitStatus).mockResolvedValue({
+    branch: { name: "main" },
+    entries: [],
+  } as never);
   spies = {
     success: vi.spyOn(toast, "success"),
     warning: vi.spyOn(toast, "warning"),
@@ -178,6 +203,7 @@ type Props = {
   ai: boolean;
   /** False once a branch re-read no longer lists the target's upstream. */
   upstream: boolean;
+  note?: string;
 };
 
 /** Called after every commit under the dialog, portal included. */
@@ -235,6 +261,7 @@ function renderDialog(
           }
           committedStatus="ready"
           committedRev={null}
+          note={props.note}
           onOpenSettings={() => undefined}
         />
       </Profiler>
@@ -482,6 +509,167 @@ async function refetchRepo(queryClient: QueryClient, repo = REPO) {
 const readCalls = () =>
   vi.mocked(gitRemoteRenameCheck).mock.calls.length +
   vi.mocked(forgePrsOnRemoteBranch).mock.calls.length;
+
+describe("the host's note", () => {
+  const NOTE = "It keeps working on this branch.";
+
+  // Control: render the note after the upstream sentences, and this fails first.
+  it.each([
+    [
+      "without the remote offer",
+      { remoteRename: null },
+      `Renames feat. ${NOTE} feat tracks origin/feat. Renaming changes only the local name; the branch on origin keeps its name.`,
+    ],
+    [
+      "with the remote offer",
+      { remoteRename: ORIGIN },
+      `Renames feat. ${NOTE} feat tracks origin/feat.`,
+    ],
+    [
+      "without an upstream",
+      { remoteRename: null, upstream: false },
+      `Renames feat. ${NOTE}`,
+    ],
+  ] as const)("the note follows the first sentence %s", (_, props, text) => {
+    renderDialog({ ...props, note: NOTE });
+    expect(screen.getByText(/^Renames/).textContent).toBe(text);
+    expect(screen.getByRole("dialog")).toHaveAccessibleDescription(text);
+  });
+
+  it("without one the description is the dialog's own", () => {
+    renderDialog();
+    expect(screen.getByText(/^Renames/).textContent).toBe(
+      "Renames feat. feat tracks origin/feat.",
+    );
+  });
+});
+
+describe("the hold an opener of the dialog carries", () => {
+  const hold: { current: ReturnType<typeof useRenameBranchHold> | null } = {
+    current: null,
+  };
+  function HoldProbe() {
+    const live = useRenameBranchHold(REPO);
+    useLayoutEffect(() => {
+      hold.current = live;
+    });
+    return null;
+  }
+  const refuse = (branch: string) => {
+    let refused: boolean | undefined;
+    act(() => {
+      refused = hold.current?.refuse(branch);
+    });
+    return refused;
+  };
+
+  // Control: drop `exceptOwnRename` from the hook's refusal; first failure A1.
+  it("its own remote rename doesn't refuse the open", async () => {
+    const landed = deferred<RemoteRenameOutcome>();
+    vi.mocked(gitRenameBranchRemote).mockReturnValue(landed.promise);
+    const { user } = renderDialog({}, () => <HoldProbe />);
+    await rename(user);
+    await tickClear(user);
+    await user.click(submit());
+    await waitFor(() => expect(gitRenameBranchRemote).toHaveBeenCalled());
+    spies.info.mockClear();
+    // A1
+    expect(refuse("feat")).toBe(false);
+    expect(refuse("feat2")).toBe(false);
+    expect(spies.info).not.toHaveBeenCalled();
+    expect(hold.current?.holdOf("feat")).toBeNull();
+    await act(async () => landed.resolve({ status: "renamed", warning: null }));
+  });
+
+  /** The hook beside pushes of this checkout's and one of its sibling's. */
+  async function mountHold() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result } = renderHook(
+      () => {
+        const here = usePush(REPO);
+        const there = usePush(SIBLING);
+        return {
+          feat: () => here.mutateAsync({ setUpstream: false, branch: "feat" }),
+          head: () =>
+            here.mutateAsync({ setUpstream: false, startedOn: "main" }),
+          featThere: () =>
+            there.mutateAsync({ setUpstream: false, branch: "feat" }),
+        };
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>
+            <HoldProbe />
+            {children}
+          </QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => {
+      for (const { queryKey } of [
+        repoIdentityQueryOptions(REPO),
+        repoIdentityQueryOptions(SIBLING),
+        repoStatusOptions(REPO),
+      ])
+        expect(queryClient.getQueryData(queryKey)).toBeDefined();
+    });
+    return result;
+  }
+
+  it("a push of the branch from here holds and refuses, another branch's doesn't", async () => {
+    const pushes = await mountHold();
+    expect(hold.current?.holdOf("feat")).toBeNull();
+    act(() => {
+      void pushes.current.feat();
+    });
+    await waitFor(() =>
+      expect(hold.current?.holdOf("feat")).toBe(branchPushHoldReason(false)),
+    );
+    expect(hold.current?.holdOf("topic")).toBeNull();
+    expect(refuse("topic")).toBe(false);
+    expect(spies.info).not.toHaveBeenCalled();
+    expect(refuse("feat")).toBe(true);
+    expect(spies.info.mock.calls).toEqual([[BRANCH_PUSH_ACTIVE_MESSAGE]]);
+  });
+
+  it("a HEAD push holds the branch it started on", async () => {
+    const pushes = await mountHold();
+    act(() => {
+      void pushes.current.head();
+    });
+    await waitFor(() =>
+      expect(hold.current?.holdOf("main")).toBe(branchPushHoldReason(false)),
+    );
+    expect(hold.current?.holdOf("feat")).toBeNull();
+  });
+
+  it("another worktree's push of the branch is named as that", async () => {
+    const pushes = await mountHold();
+    act(() => {
+      void pushes.current.featThere();
+    });
+    await waitFor(() =>
+      expect(hold.current?.holdOf("feat")).toBe(BRANCH_PUSH_ELSEWHERE_MESSAGE),
+    );
+    expect(refuse("feat")).toBe(true);
+    expect(spies.info.mock.calls).toEqual([[BRANCH_PUSH_ELSEWHERE_MESSAGE]]);
+  });
+
+  it("the sync bar's check of the branch holds and refuses too", async () => {
+    await mountHold();
+    let token: object = {};
+    act(() => {
+      token = beginHeaderDetection(REPO, "feat");
+    });
+    expect(hold.current?.holdOf("feat")).toBe(branchPushHoldReason(false));
+    expect(refuse("feat")).toBe(true);
+    expect(spies.info.mock.calls).toEqual([[BRANCH_PUSH_ACTIVE_MESSAGE]]);
+    act(() => endHeaderDetection(token));
+    expect(hold.current?.holdOf("feat")).toBeNull();
+  });
+});
 
 describe("while a relocate still has records to bring to the repository", () => {
   const MOVING =

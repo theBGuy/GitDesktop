@@ -297,6 +297,9 @@ export function useCreatePr(repo: string) {
       lens?: RemoteLens;
       /** Staged images the body references, in first-occurrence order. */
       attachments?: AttachmentRefs;
+      /** No branch named `head` may be on the remote yet; the backend refuses
+       *  the push when one is. */
+      creates?: boolean;
     }) =>
       api.forgePrCreate(
         repo,
@@ -310,6 +313,7 @@ export function useCreatePr(repo: string) {
         args.assignees,
         args.lens ?? "origin",
         args.attachments,
+        args.creates,
       ),
     {
       // Pinned: the call and its invalidation close over `repo`, and the dialog

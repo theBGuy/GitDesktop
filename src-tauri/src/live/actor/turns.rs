@@ -398,13 +398,18 @@ impl<H: Host> Actor<H> {
         });
         Place {
             mode: record.workspace.mode,
+            repo_path: record.repo_path.clone(),
             path: record.workspace.path.clone(),
             branch: record.workspace.branch.clone(),
+            base: record.workspace.base.clone(),
+            renaming_to: record.renaming_to.clone(),
+            settles: self.lent.is_none() && self.borrowed.is_none(),
             session: record.id.clone(),
             session_dir: self.dir.clone(),
             turn_index: turn.index,
             subject: subject_of(&self.session.turns, &turn.id),
             known_head: known_head.unwrap_or_else(|| record.workspace.base.clone()),
+            last_head: self.last_head(),
             before: turn.before.clone(),
             previous,
             guarded: self
@@ -413,6 +418,7 @@ impl<H: Host> Actor<H> {
                 .filter(|(of, _)| *of == turn.id)
                 .and_then(|(_, guarded)| guarded.clone()),
             is_dirty: self.save_refused,
+            joined: self.joined.clone(),
         }
     }
 
@@ -589,10 +595,13 @@ impl<H: Host> Actor<H> {
     }
 
     pub(super) fn took_before(&mut self, turn_id: &str, before: Before) -> AppResult<()> {
-        let before = match before {
-            Ok(None) => return Ok(()),
-            Ok(Some(before)) => before,
+        let Began { before, noted } = match before {
+            Ok(began) => began,
             Err(note) => return self.note(turn_id, note.code, &note.text),
+        };
+        self.note_branch(noted)?;
+        let Some(before) = before else {
+            return Ok(());
         };
         self.record(SessionEvent::TurnPatched {
             turn_id: turn_id.to_string(),
@@ -623,11 +632,13 @@ impl<H: Host> Actor<H> {
     ) -> AppResult<()> {
         let Taken {
             checkpoint,
+            noted,
             mut note,
             left_out,
             changed,
             ..
         } = taken;
+        self.note_branch(noted)?;
         let refusal = match &checkpoint {
             Checkpoint::None {
                 reason: NoCheckpoint::Refused,

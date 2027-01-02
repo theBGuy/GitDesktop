@@ -296,7 +296,44 @@ fn a_commit_is_called_by_what_the_turn_is_for() {
     ] {
         let last = turns.last().unwrap().id.clone();
         assert_eq!(super::super::goal::subject_of(&turns, &last), subject);
+        // And known again by it. A description is somebody's, and so are other words.
+        let named = |message: &str| is_named_by_us(&turns, false, message);
+        assert!(named(subject), "{subject}");
+        for other in [format!("{subject}\n\nWhy"), format!("{subject} now")] {
+            assert!(!named(&other), "{other}");
+        }
     }
+    // Going back behind a plan hides it, and its commit can stay.
+    let gone = |mut turn: Turn| {
+        turn.hidden = true;
+        turn
+    };
+    let plan_and_go = || {
+        vec![
+            gone(first("feat: add x")),
+            gone(turn("b", user, go, none())),
+        ]
+    };
+    let older = turn("o", user, "Plan y", plan("feat: add y"));
+    for turns in [plan_and_go(), [vec![older], plan_and_go()].concat()] {
+        assert!(is_named_by_us(&turns, false, "feat: add x"));
+        assert!(!is_named_by_us(&turns, false, "feat: add z"));
+    }
+    assert!(!is_named_by_us(&[first("Plan")], false, "Plan"));
+    let turns = [turn(
+        "a",
+        user,
+        &format!("{}!", "\u{1f980}".repeat(80)),
+        none(),
+    )];
+    let [now, released] = [72, 36].map(|count| "\u{1f980}".repeat(count));
+    for (message, is_ours) in [(&now, [true, true]), (&released, [false, true])] {
+        let named = [false, true].map(|is_imported| is_named_by_us(&turns, is_imported, message));
+        assert_eq!(named, is_ours, "{message}");
+    }
+    // What the release called the one commit of a session without words.
+    assert!(is_named_by_us(&turns, true, "Agent session"));
+    assert!(!is_named_by_us(&[], true, "Some session"));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let page = root.join("src/features/agent/composer/use-send.ts");
     let page = std::fs::read_to_string(page).unwrap();

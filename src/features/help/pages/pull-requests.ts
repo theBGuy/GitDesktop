@@ -108,7 +108,9 @@ request from the repository itself takes the \`<owner>/<branch>\` form too when 
 branch of the same name belongs to another remote, because it tracks that name there or
 is set to push there; on GitLab and Bitbucket, **Checkout** asks you to rename yours
 instead. Under **Upstream**, the parent repository's own pull request takes that form
-whenever you have a branch of the same name that isn't the pull request's.
+whenever you have a branch of the same name that isn't the pull request's.{{ai}} While an
+open agent session has the branch in its own folder, **Checkout** and its worktree option
+are held, with the session's title in the reason.{{/ai}}
 
 When a fork's pull request is to your GitHub repository and you commit on the branch
 **Checkout** made for it in your current folder, **Push** (labeled **Publish branch**
@@ -684,12 +686,12 @@ Merges an agent sends through GitDesktop's MCP server get the same check.
 
 The **Delete _branch_ on the remote after merging** checkbox starts ticked when **After
 merging** is on in *Branch rules*, except for a pull request from a fork, the default
-branch, a promotion branch, an agent session's branch, or a branch a rule blocks from
-deletion; if the merge dialog opens while GitDesktop is still loading the branch rules,
-or when it can't tell which branch is the default, the setting doesn't tick it.
+branch, a promotion branch, an agent session's hidden branch, or a branch a rule blocks
+from deletion; if the merge dialog opens while GitDesktop is still loading the branch
+rules, or when it can't tell which branch is the default, the setting doesn't tick it.
 Otherwise a **GitLab** merge request or **Bitbucket** pull request starts the checkbox
 from its own delete choice made on the forge, forks included, and a **GitHub** pull
-request starts unticked. An agent session's branch and a branch a rule blocks from
+request starts unticked. An agent session's hidden branch and a branch a rule blocks from
 deletion can't be deleted from the dialog, and the default branch gets no checkbox.
 GitDesktop asks the forge to delete the branch only when the checkbox is ticked.
 On **GitHub** it deletes the branch only once GitHub reports the pull request merged, so

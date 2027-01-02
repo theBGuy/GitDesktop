@@ -29,7 +29,7 @@ use super::checkpoint::{
 };
 use super::names;
 use crate::error::{AppError, AppResult};
-use crate::git::branches::exact_branch_tip;
+use crate::git::branches::{exact_branch_tip, holds_branch_checked};
 use crate::git::container_worktree::recorded_git_folder;
 use crate::git::nested_git::has_git_folder;
 use crate::git::ops::{parse_gitdir_pointer, resolve_git_admin_dir};
@@ -38,7 +38,7 @@ use crate::git::runner::{
 };
 use crate::git::worktree::{
     canonical_wt_path, git_common_dir, is_about_rights, let_change, list_worktree_records,
-    no_access, normalize_wt_path, registered_path, unlock_worktree, WorktreeRecord,
+    no_access, normalize_wt_path, registered_path, unlock_worktree,
 };
 use crate::state::AppState;
 
@@ -434,12 +434,21 @@ pub(crate) async fn is_the_sessions(folder: Folder<'_>, was_begun: bool) -> AppR
     // A copy of the worktree, which itself is somewhere else.
     let is_copy = registered_path(&admin)
         .is_some_and(|there| !is_here(&there) && Path::new(&there).join(".git").exists());
-    // A worktree of the user's own, while the session's branch is out in the one that moved.
+    // By the exact name: with the branch in two folders, the one here can be the user's.
     let on_another = listed.is_some_and(|one| one.branch_name() != folder.branch);
-    let is_out = |one: &WorktreeRecord| {
-        one.branch_name() == folder.branch && one.prunable.is_none() && !is_here(&one.path)
-    };
-    Ok(!is_copy && !(on_another && records.iter().any(is_out)))
+    if is_copy || !on_another {
+        return Ok(!is_copy);
+    }
+    // A worktree of the user's own, while the session's branch is out in the one that moved.
+    for one in &records {
+        if one.prunable.is_none()
+            && !is_here(&one.path)
+            && holds_branch_checked(repo_path, one.branch_name(), folder.branch).await?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Moves what stands in the place of a container session's `.git` out of the folder and puts

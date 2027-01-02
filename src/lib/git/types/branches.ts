@@ -73,6 +73,9 @@ export interface Branch {
   /** Marked Keep local (`branch.<name>.gitdesktopLocalOnly`, as the Rust push
    *  guard reads it): GitDesktop and its MCP server refuse to push or publish it. */
   keepLocal: boolean;
+  /** The agent session whose mark (`branch.<name>.gitdesktopSession`) the
+   *  branch carries; null when none. Absent = unknown. */
+  session?: string | null;
   /** The live upstream is its remote's default branch; false for no, unknown,
    *  gone, a local `.` upstream, or none. */
   upstreamIsRemoteDefault: boolean;
@@ -86,8 +89,8 @@ export interface Branch {
   namedPushRefused?: boolean;
   /** The branch was renamed from the differently named branch it still tracks
    *  on its upstream remote (read from its reflog). Absent reads false. Read by
-   *  the switcher's PR chip and the header's pull request number; Create PR takes
-   *  the backend's refusal. */
+   *  the switcher's PR chip, the header's pull request number, an agent session's
+   *  pull request, and `createsOwnName` for a pull request's first push. */
   renamedFromUpstream?: boolean;
 }
 

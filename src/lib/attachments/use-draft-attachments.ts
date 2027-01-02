@@ -8,6 +8,7 @@ import {
   type UploadAct,
 } from "./references";
 import {
+  type AttachmentMount,
   type AttachmentSurface,
   draftEntry,
   mintAttachmentOwner,
@@ -86,15 +87,17 @@ export function uploadActFor(draftKey: string): UploadAct {
 /**
  * One host instance's owner token. With `sweep`, its mount releases every entry
  * and held copy of its surface another owner left behind, or, given `host`,
- * only those another instance of that same host left; an `<Activity>` re-show
+ * only those another instance of that same host left (`mount`: and never those of
+ * another draft this instance keeps); an `<Activity>` re-show
  * replays the sweep with the same owner, so it frees nothing of its own.
  */
 export function useAttachmentOwner(
   surface: AttachmentSurface,
   sweep: boolean,
   host?: string,
+  mount?: AttachmentMount,
 ): object {
-  const [owner] = useState(() => mintAttachmentOwner(host));
+  const [owner] = useState(() => mintAttachmentOwner(host, mount));
   useEffect(() => {
     if (sweep) sweepOtherOwners(surface, owner);
   }, [surface, owner, sweep]);

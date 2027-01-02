@@ -127,6 +127,7 @@ const OUTCOME: WorktreeRemoveOutcome = {
   branchTip: null,
   branchKeptLocal: null,
   branchUpstream: null,
+  branchSession: null,
   tipMoved: null,
 };
 

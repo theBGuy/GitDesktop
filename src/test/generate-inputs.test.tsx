@@ -394,6 +394,8 @@ describe("createPrIdentity", () => {
     head: "feat",
     draft: 1,
     parent: { pending: false, names: ["dev", "rel"], base: "dev" },
+    proposal: null,
+    isBaseHeld: false,
     forkNames: ["main", "feat"],
     forkBase: () => "main",
     presetBase: null,
@@ -475,6 +477,8 @@ describe("cachedCreatePrIdentity", () => {
     draft: 1,
     forkNames: ["main", "feat"],
     forkBase: () => "main",
+    wantedOnParent: undefined,
+    proposal: null,
     preset: undefined,
   };
   const seedGate = (qc: QueryClient, remotes: string[]) => {
@@ -508,6 +512,25 @@ describe("cachedCreatePrIdentity", () => {
       head: "feat",
       draft: 1,
     });
+  });
+
+  it("gives a proposal of the other target's way to this one's, a pick's not", () => {
+    const open = client();
+    seedGate(open, ["origin", "upstream"]);
+    open.setQueryData(createPrParentBranchesOptions(REPO).queryKey, {
+      names: ["main", "release"],
+      defaultBase: "main",
+      fetchError: null,
+    });
+    const wanting = { ...state, wantedOnParent: "release" };
+    const refOf = (lens: RemoteLens | null) =>
+      cachedCreatePrIdentity(open, REPO, {
+        ...wanting,
+        proposal: lens && { lens, isFallback: false },
+      }).identity.baseRef;
+    expect(refOf("origin")).toBe("refs/remotes/upstream/release");
+    expect(refOf("upstream")).toBe("refs/remotes/upstream/main");
+    expect(refOf(null)).toBe("refs/remotes/upstream/main");
   });
 
   // Control: read the parent as answered; first failure: the reseed.
@@ -720,6 +743,8 @@ describe("createPrRunInputs", () => {
         draft: 1,
         forkNames: ["main", "feat"],
         forkBase: () => "main",
+        wantedOnParent: undefined,
+        proposal: null,
         preset: undefined,
       },
       identity: {

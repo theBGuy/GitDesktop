@@ -125,14 +125,33 @@ const recordFiles = new WeakMap<StagedRecord, Blob>();
 const postSeeds = new WeakMap<object, PostSeeds>();
 /** Stages in flight per draft key, from the call until its result is known. */
 const staging = new Map<string, number>();
+/** One of several drafts a host instance keeps at once. */
+export interface AttachmentMount {
+  /** One object per host instance. */
+  of: object;
+  /** Names the draft within it. */
+  key: string;
+}
+
 /** The host an owner was minted for; its sweep reaches only that host's owners. */
-const ownerHosts = new WeakMap<object, string>();
+const ownerHosts = new WeakMap<
+  object,
+  { host: string; mount: AttachmentMount | undefined }
+>();
 
 /** A host instance's owner token. With `host`, the surface's sweep from this
- *  owner ends only entries another owner of the same host left behind. */
-export function mintAttachmentOwner(host?: string): object {
+ *  owner ends only entries another owner of the same host left behind; with
+ *  `mount` too, never those of another draft the same host instance keeps. */
+export function mintAttachmentOwner(
+  host?: string,
+  mount?: AttachmentMount,
+): object {
   const owner = {};
-  if (host !== undefined) ownerHosts.set(owner, host);
+  if (host !== undefined)
+    ownerHosts.set(owner, {
+      host,
+      mount: mount && { of: mount.of, key: mount.key },
+    });
   return owner;
 }
 
@@ -612,13 +631,20 @@ export function attachmentStoreSizes() {
  * mount of a host instance stands in for the previous instance's unmount, which
  * an effect cleanup can't tell from an `<Activity>` hide. An owner minted for a
  * host reaches only that host's owners, so two hosts of one surface mounted at
- * once never end each other's drafts. An entry whose post is in flight ends at
- * that post's settle.
+ * once never end each other's drafts, nor do two drafts one host keeps. An entry
+ * whose post is in flight ends at that post's settle.
  */
 export function sweepOtherOwners(surface: AttachmentSurface, owner: object) {
-  const host = ownerHosts.get(owner);
-  const swept = (other: object) =>
-    other !== owner && ownerHosts.get(other) === host;
+  const mine = ownerHosts.get(owner);
+  const swept = (other: object) => {
+    const theirs = ownerHosts.get(other);
+    if (other === owner || theirs?.host !== mine?.host) return false;
+    const isNeighbour =
+      mine?.mount !== undefined &&
+      mine.mount.of === theirs?.mount?.of &&
+      mine.mount.key !== theirs.mount.key;
+    return !isNeighbour;
+  };
   for (const [draftKey, entry] of [...entries]) {
     if (surfaceOf(draftKey) === surface && swept(entry.owner))
       endDraftAttachments(draftKey);

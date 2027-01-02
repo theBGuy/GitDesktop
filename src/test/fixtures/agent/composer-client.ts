@@ -74,6 +74,7 @@ export function composerClient(
       ["repo", repo, "branches"],
       [
         branch("feature/drafts"),
+        branch("gd/session/a"),
         branch("gd/session/ab12"),
         branch("main", true),
         branch("release"),

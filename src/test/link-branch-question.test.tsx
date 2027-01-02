@@ -41,6 +41,8 @@ import { __resetNavHistoryForTests } from "@/lib/stores/nav-history";
 import { useUiStore } from "@/lib/stores/ui";
 import { useWorktreeRemovalStore } from "@/lib/stores/worktree-removal";
 import { installTransport } from "@/lib/transport";
+import { listSessions, openSentence } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 
 const h = vi.hoisted(() => ({
   emit: undefined as (() => void) | undefined,
@@ -178,6 +180,8 @@ let settings: AppSettings;
 let head: { name: string | null; detached: boolean; oid: string };
 let entries: unknown[];
 let local: string[];
+/** The session each local branch is marked with. */
+let marks: Record<string, string>;
 /** The branches known here from each remote, and those a fetch brings. */
 let known: string[];
 let onRemote: string[];
@@ -291,7 +295,7 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "git_status":
       return { branch: head, entries };
     case "git_branches":
-      return local.map((name) => ({ name }));
+      return local.map((name) => ({ name, session: marks[name] ?? null }));
     case "git_remote_branches":
       return known.map((ref) => {
         const [remote, ...rest] = ref.split("/");
@@ -348,6 +352,11 @@ const gone = (dialog: typeof question) =>
 const expectOpen = (dialog: typeof question) =>
   expect(dialog()).toHaveAttribute("data-open");
 const button = (name: string) => screen.getByRole("button", { name });
+/** The app holds a button by `aria-disabled`, which `toBeEnabled` doesn't look at. */
+const expectFree = (name: string) => {
+  expect(button(name)).toBeEnabled();
+  expect(button(name)).not.toHaveAttribute("aria-disabled");
+};
 const statusLine = () => within(question() as HTMLElement).getByRole("status");
 const pressNow = async (name: string) => {
   await userEvent.click(button(name));
@@ -447,6 +456,7 @@ beforeEach(async () => {
   head = { name: "main", detached: false, oid: OID };
   entries = [];
   local = ["main", "feat/a"];
+  marks = {};
   known = ["origin/main"];
   onRemote = [];
   worktrees = [];
@@ -524,7 +534,7 @@ describe("the question", () => {
       `A link asked for this branch of acme/widgets. ${here} GitDesktop fetches the branch first if it isn't here yet.`,
     );
     expect(button(stayLabel)).toBeInTheDocument();
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(statusLine()).toHaveTextContent(/^$/);
     expect(spoken()).toEqual(["Opened widgets."]);
   });
@@ -750,8 +760,7 @@ describe("a press that comes too soon", () => {
     expect(ran("git_branches")).toEqual([]);
     expectOpen(question);
     // Nothing shows for it either.
-    expect(button("Switch")).toBeEnabled();
-    expect(button("Switch")).not.toHaveAttribute("aria-disabled");
+    expectFree("Switch");
     expect(statusLine()).toHaveTextContent(/^$/);
     later(1);
     await pressIt("Switch");
@@ -854,6 +863,35 @@ describe("Switch", () => {
     ]);
     expect(spoken()).toEqual(["Opened widgets.", "Switched to feat/a."]);
     expect(said(info)).toEqual([]);
+  });
+
+  it("says that an open session has the branch, and checks nothing out", async () => {
+    await asked();
+    // Marked since the question came up: the press reads the list again.
+    marks["feat/a"] = "s1";
+    listSessions([summary("s1", { title: "Fix the login" })]);
+    await press("Switch");
+    await waitFor(() =>
+      expect(statusLine()).toHaveTextContent(
+        openSentence("feat/a", "Fix the login"),
+      ),
+    );
+    expectOpen(question);
+    expect(wrote()).toEqual([]);
+    // Kept since: the next press starts over.
+    listSessions([summary("s1", { kept: true })]);
+    await press("Switch");
+    await isOver();
+    expect(ran("git_checkout_branch")).toHaveLength(1);
+  });
+
+  it("checks out a branch whose mark the list doesn't hold", async () => {
+    marks["feat/a"] = "gone";
+    listSessions([summary("s1")]);
+    await asked();
+    await press("Switch");
+    await isOver();
+    expect(ran("git_checkout_branch")).toHaveLength(1);
   });
 
   it("only closes when the branch was checked out meanwhile", async () => {
@@ -964,7 +1002,7 @@ describe("Switch", () => {
     await press("Switch");
     expect(said(info)).toEqual(["This worktree is being removed."]);
     expectOpen(question);
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(st().repoPath).toBe(WIDGETS);
   });
 
@@ -1073,7 +1111,7 @@ describe("Switch", () => {
     failures.set(cmd, refusal("fatal: broken"));
     await press("Switch");
     expect(statusLine()).toHaveTextContent(/broken/);
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
     expect(head.name).toBe("main");
     failures.clear();
     await press("Switch");
@@ -1152,7 +1190,7 @@ describe("Switch", () => {
     await press("Switch");
     expect(ran("git_branches")).toEqual([]);
     act(() => useUiStore.setState({ amendingHash: null }));
-    expect(button("Switch")).toBeEnabled();
+    expectFree("Switch");
   });
 
   it.each<[string, string[], string | null]>([
@@ -1173,7 +1211,7 @@ describe("Switch", () => {
       expect(said(info)).toEqual([
         "A worktree is being promoted to your main workspace. Try again once it finishes.",
       ]);
-      expect(button("Switch")).toBeEnabled();
+      expectFree("Switch");
     },
   );
 });

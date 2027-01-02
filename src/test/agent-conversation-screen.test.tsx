@@ -18,12 +18,15 @@ import type {
 } from "@/features/agent/contract";
 import type { SidePanelProps } from "@/features/agent/panel/SidePanel";
 import { useAgentStore } from "@/features/agent/store";
+import { useAgentDialogs } from "@/features/agent/store/dialogs";
 import { useGoneFolders } from "@/features/agent/store/folders";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { writeClipboard } from "@/lib/clipboard";
+import { remotesOptions } from "@/lib/git/queries";
 import { hasEligibleHandler } from "@/lib/hotkeys/handler-registry";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import type { ActionId } from "@/lib/hotkeys/registry";
+import { queryClient } from "@/lib/query-client";
 import { useUiStore } from "@/lib/stores/ui";
 import { TOAST_BAR_GAP, toastClearance } from "@/lib/toast-clearance";
 import {
@@ -46,11 +49,11 @@ import {
   turn,
 } from "./fixtures/agent/session-turns";
 import { snapshot } from "./fixtures/agent/sessions";
-import { callsOf, fake } from "./fixtures/agent/store-harness";
+import { callsOf, commitsAre, fake } from "./fixtures/agent/store-harness";
 import { NO_WORKSPACE, NOW, REPO, worktree } from "./fixtures/agent/summaries";
 
 const { size, forge, panel, branches } = vi.hoisted(() => ({
-  branches: { data: undefined as { name: string }[] | undefined },
+  branches: { rows: [] as { name: string }[] },
   size: {
     width: 1200 as number | null,
     set: undefined as (() => void) | undefined,
@@ -62,12 +65,6 @@ vi.mock(
   "@/features/agent/api",
   async () => (await import("./fixtures/agent/store-harness")).fakeApi,
 );
-const git = vi.hoisted(() => ({ count: vi.fn(), files: vi.fn() }));
-vi.mock("@/lib/git/api", async (original) => ({
-  ...(await original<typeof import("@/lib/git/api")>()),
-  gitBranchAheadCount: git.count,
-  gitRangeFiles: git.files,
-}));
 vi.mock("@/features/terminal/session-shells", () => ({}));
 vi.mock("@/features/agent/composer/Composer", async () => {
   const { Box } = await import("./fixtures/agent/session-harness");
@@ -113,9 +110,12 @@ vi.mock("@/lib/pulls/audit", async (importOriginal) => ({
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useForgeStatus: () => forge,
-  useBranches: () => branches,
   useRemotes: () => ({ data: ["origin", "team/fork"] }),
   forgeFeatureReady: () => forge.data !== undefined,
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitBranches: async () => branches.rows,
 }));
 vi.mock("@/lib/clipboard", async (importOriginal) => {
   const copied = vi.fn(async (_: string) => undefined);
@@ -139,8 +139,13 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"], now: NOW });
   resetScreen();
   // What the turns say stands until git has answered, and when it can't.
-  git.count.mockRejectedValue(new Error("no"));
-  git.files.mockResolvedValue([{ path: "a" }]);
+  commitsAre(null);
+  branches.rows = [{ name: "gd/session/s" }];
+  useAgentDialogs.setState((s) => ({
+    dialog: null,
+    isSubmitting: false,
+    closes: s.closes + 1,
+  }));
   size.width = 1200;
   forge.data = undefined;
   panel.terminals.length = 0;
@@ -218,13 +223,13 @@ describe("the header", () => {
       "a finished worktree session",
       {},
       {},
-      { Open: null, Discard: null, Keep: null },
+      { Open: null, Discard: null, Keep: null, "Create PR": null },
     ],
     [
       "a running one",
       { phase: "running" },
       {},
-      { Open: null, Discard: WORKING, Keep: WORKING },
+      { Open: null, Discard: WORKING, Keep: WORKING, "Create PR": WORKING },
     ],
     [
       "one with nothing to keep",
@@ -236,7 +241,12 @@ describe("the header", () => {
       "one open elsewhere",
       { heldElsewhere: true },
       {},
-      { Open: null, Discard: ELSEWHERE, Keep: ELSEWHERE },
+      {
+        Open: null,
+        Discard: ELSEWHERE,
+        Keep: ELSEWHERE,
+        "Create PR": ELSEWHERE,
+      },
     ],
     ["a kept one", {}, { kept: true }, { Delete: null, "Create PR": null }],
     ...(["keep", "discard", "resume", "halfGone", undefined] as const).map(
@@ -306,25 +316,6 @@ describe("the header", () => {
       }
     },
   );
-
-  it("offers one plain Keep where the folder is only partly there", () => {
-    const commit = { type: "commit" as const, hash: "b" };
-    put("arm", {}, { groupId: "g" }, { active: false });
-    put(
-      "s",
-      {
-        turns: [
-          turn("t1", [], { checkpoint: commit }),
-          turn("t2", [], { checkpoint: commit }),
-        ],
-      },
-      { groupId: "g", removingSince: NOW },
-    );
-    draw();
-    expect(header().getByRole("button", { name: "Keep" })).not.toHaveAttribute(
-      "aria-haspopup",
-    );
-  });
 
   it("lets a side chat that works hold Keep and Discard there, and not Resume", async () => {
     const chat = (phase: Phase) =>
@@ -408,7 +399,8 @@ describe("the header", () => {
       expect(isLive(id)).toBe(true);
     put("s", {}, { changes: undefined });
     await waitFor(() => expect(isLive("agent-resume-session")).toBe(false));
-    expect(isLive("agent-keep-session")).toBe(false);
+    // Still offered, and held: its key says why.
+    expect(isLive("agent-keep-session")).toBe(true);
   });
 
   it("offers Resume in the header and the palette once the folder was found missing", async () => {
@@ -424,10 +416,6 @@ describe("the header", () => {
     act(() => useGoneFolders.setState({ paths: new Set(["C:/worktrees/s"]) }));
     header().getByRole("button", { name: "Resume" });
     await waitFor(() => expect(isLive("agent-resume-session")).toBe(true));
-    // There is nowhere to make one commit of several: Keep has no menu of ways.
-    expect(header().getByRole("button", { name: "Keep" })).not.toHaveAttribute(
-      "aria-haspopup",
-    );
     act(() => dispatchAction("agent-resume-session"));
     await waitFor(() => expect(useAgentStore.getState().busy.s).toBe("resume"));
     act(() => useGoneFolders.setState({ paths: new Set() }));
@@ -453,141 +441,120 @@ describe("the header", () => {
     header().getByText("Read only so far");
   });
 
-  it("offers the ways to keep several commits, and the other arms", async () => {
-    const commit = { type: "commit" as const, hash: "b" };
-    for (const id of ["arm-1", "arm-2"])
-      put(id, {}, { groupId: "g" }, { active: false });
-    put(
-      "s",
-      {
-        turns: [
-          turn("t1", [], { checkpoint: commit }),
-          turn("t2", [], { checkpoint: commit }),
-        ],
-      },
-      { groupId: "g" },
-    );
-    const { user } = draw();
-    await user.click(header().getByRole("button", { name: "Keep" }));
-    const items = await screen.findAllByRole("menuitem");
-    expect(items.map((one) => one.textContent)).toEqual([
-      "Keep as one commit",
-      "Keep all 2 commits",
-      "Keep and discard 2 others",
-    ]);
-    await user.click(items[2]);
-    const asked = within(await screen.findByRole("dialog"));
-    asked.getByText("Keep this one and discard 2 others?");
-    asked.getByText(
-      /throwing away their work[.] A session that still works stays/,
-    );
-    await user.click(asked.getByRole("button", { name: "Cancel" }));
-    expect(callsOf("keepSession")).toEqual([]);
-  });
-
-  it("asks before every way to keep when it deletes what git ignores", async () => {
-    const commit = { type: "commit" as const, hash: "b" };
-    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
-    put("arm", {}, { groupId: "g" }, { active: false });
-    put(
-      "s",
-      {
-        turns: [
-          turn("t1", [], { checkpoint: commit }),
-          turn("t2", [], { checkpoint: commit }),
-        ],
-      },
-      { groupId: "g" },
-    );
-    const { user } = draw();
-    const refuse = async () => {
-      const asked = within(await screen.findByRole("dialog"));
-      asked.getByText(/draft[.]local/);
-      await user.click(asked.getByRole("button", { name: "Cancel" }));
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    };
-    for (const name of [
-      "Keep as one commit",
-      "Keep all 2 commits",
-      "Keep and discard 1 other",
-    ]) {
-      await user.click(header().getByRole("button", { name: "Keep" }));
-      await user.click(await screen.findByRole("menuitem", { name }));
-      await refuse();
-    }
-    for (const id of [
-      "agent-keep-one-commit",
-      "agent-keep-all-commits",
-      "agent-keep-discard-others",
-    ] as const) {
-      act(() => void dispatchAction(id));
-      await refuse();
-    }
-    expect(callsOf("keepSession")).toEqual([]);
-  });
-
   it.each([1200, 640])(
-    "opens the choices of Keep by its shortcut, on the first one, at %i px",
+    "opens the Keep dialog from its button and by its key, at %i px",
     async (width) => {
       size.width = width;
-      git.count.mockResolvedValue(3);
-      put("s", {
-        turns: [turn("t1", [], { checkpoint: { type: "commit", hash: "b" } })],
-      });
+      commitsAre({ all: 3, count: 3, words: null });
+      put("arm", {}, { groupId: "g" }, { active: false });
+      put("s", {}, { groupId: "g" });
       const { user } = draw();
-      await waitFor(() => expect(isLive("agent-keep-one-commit")).toBe(true));
-      for (let times = 0; times < 2; times++) {
-        act(() => void dispatchAction("agent-keep-session"));
-        const one = await screen.findByRole("menuitem", {
-          name: "Keep as one commit",
-        });
-        await waitFor(() => expect(one).toHaveFocus());
-        await user.keyboard("{ArrowDown}");
-        expect(
-          screen.getByRole("menuitem", { name: "Keep all 3 commits" }),
-        ).toHaveFocus();
-        await user.keyboard("{Escape}");
-        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      const shown = () => useAgentDialogs.getState().dialog;
+      if (width === 640) {
+        await user.click(
+          header().getByRole("button", { name: "More actions" }),
+        );
+        await user.click(await screen.findByRole("menuitem", { name: "Keep" }));
+      } else {
+        const keep = header().getByRole("button", { name: "Keep" });
+        expect(keep).not.toHaveAttribute("aria-haspopup");
+        await user.click(keep);
       }
+      await waitFor(() =>
+        expect(shown()).toMatchObject({ kind: "keep", id: "s" }),
+      );
+      const first = shown();
+      act(() =>
+        useAgentDialogs.setState(({ closes }) => ({
+          dialog: null,
+          closes: closes + 1,
+        })),
+      );
+      act(() => void dispatchAction("agent-keep-session"));
+      await waitFor(() =>
+        expect(shown()).toMatchObject({ kind: "keep", id: "s" }),
+      );
+      expect(shown()).not.toBe(first);
+      expect(callsOf("keepSessionAs")).toEqual([]);
     },
   );
 
-  it("counts the commits an agent made itself, several in one turn", async () => {
-    git.count.mockResolvedValue(3);
-    put("s", {
-      turns: [turn("t1", [], { checkpoint: { type: "commit", hash: "b" } })],
+  describe("while git counts the commits", () => {
+    const keep = () => header().getByRole("button", { name: "Keep" });
+    const COUNTING = "Counting the session's commits.";
+
+    it("holds Keep as long as nothing else is worth it, and its key says why", async () => {
+      const told = vi.spyOn(toast, "info").mockReturnValue(1);
+      fake.answers = {};
+      put("s", { turns: [turn("t1")] }, { changes: undefined });
+      draw();
+      expect(keep()).toHaveAccessibleDescription(COUNTING);
+      act(() => void dispatchAction("agent-keep-session"));
+      expect(told.mock.calls).toEqual([[COUNTING]]);
+      expect(useAgentDialogs.getState().dialog).toBeNull();
+      commitsAre({ all: 2, count: 2 });
+      await act(() =>
+        callsOf("sessionCommits")[0].resolve(fake.answers.sessionCommits),
+      );
+      await waitFor(() =>
+        expect(keep()).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      told.mockRestore();
     });
-    const { user } = draw();
-    await waitFor(() =>
-      expect(header().getByRole("button", { name: "Keep" })).toHaveAttribute(
-        "aria-haspopup",
-      ),
-    );
-    await user.click(header().getByRole("button", { name: "Keep" }));
-    await screen.findByRole("menuitem", { name: "Keep all 3 commits" });
-    expect(isLive("agent-keep-one-commit")).toBe(true);
-    expect(isLive("agent-keep-discard-others")).toBe(false);
+
+    it("offers Keep during the count when the session holds work", () => {
+      fake.answers = {};
+      put("s");
+      draw();
+      expect(callsOf("sessionCommits")).toHaveLength(1);
+      expect(keep()).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    it("keeps Keep offered when the commits are counted again", async () => {
+      commitsAre({ all: 1 });
+      put("s", {}, { changes: undefined });
+      draw();
+      await waitFor(() =>
+        expect(keep()).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      fake.answers = {};
+      put(
+        "s",
+        {},
+        {
+          changes: undefined,
+          last: { outcome: "done", access: "edit", endedAt: NOW },
+        },
+      );
+      await waitFor(() => expect(callsOf("sessionCommits")).toHaveLength(1));
+      expect(keep()).not.toHaveAttribute("aria-disabled", "true");
+    });
   });
 
-  it("holds Keep and its shortcut until the commits are counted", async () => {
-    let answer = (_: number) => undefined as void;
-    git.count.mockReturnValue(
-      new Promise<number>((resolve) => {
-        answer = resolve;
-      }),
-    );
-    put("s", { turns: [turn("t1")] });
-    draw();
-    const keep = () => header().getByRole("button", { name: "Keep" });
-    expect(keep()).toHaveAccessibleDescription(
-      "Counting the session's commits.",
-    );
-    expect(isLive("agent-keep-session")).toBe(false);
-    act(() => answer(2));
-    await waitFor(() => expect(keep()).toHaveAttribute("aria-haspopup"));
-    expect(keep()).not.toHaveAttribute("aria-disabled", "true");
-    expect(isLive("agent-keep-session")).toBe(true);
-  });
+  it.each<[string, Partial<Snapshot>, Partial<SessionSummary>, string]>([
+    ["works", { phase: "running" }, {}, "The agent is still working."],
+    [
+      "has nothing to keep",
+      {},
+      { changes: undefined },
+      "There are no changes to keep yet.",
+    ],
+  ])(
+    "says why Keep is held when its key is pressed: it %s",
+    async (_, state, about, why) => {
+      const told = vi.spyOn(toast, "info").mockReturnValue(1);
+      put("s", state, about);
+      draw();
+      await counted();
+      expect(
+        header().getByRole("button", { name: "Keep" }),
+      ).toHaveAccessibleDescription(why);
+      act(() => void dispatchAction("agent-keep-session"));
+      expect(told.mock.calls).toEqual([[why]]);
+      expect(useAgentDialogs.getState().dialog).toBeNull();
+      told.mockRestore();
+    },
+  );
 
   it("shows on Discard that it looks what would go", async () => {
     put("s");
@@ -607,159 +574,57 @@ describe("the header", () => {
     expect(button).not.toHaveAttribute("aria-disabled", "true");
   });
 
-  it("offers Keep where the turns undo each other, for the commits as they are", async () => {
-    git.count.mockResolvedValue(2);
-    git.files.mockResolvedValue([]);
-    put("s", {}, { changes: undefined });
-    draw();
-    await waitFor(() => expect(isLive("agent-keep-session")).toBe(true));
-    const button = header().getByRole("button", { name: "Keep" });
-    expect(button).not.toHaveAttribute("aria-disabled", "true");
-    expect(button).not.toHaveAttribute("aria-haspopup");
-  });
-
-  it("says that the side chats of the other arms go too, not its own", async () => {
-    for (const id of ["arm-1", "arm-2"])
-      put(id, {}, { groupId: "g" }, { active: false });
-    for (const [id, sessionId] of [
-      ["c1", "arm-1"],
-      ["c2", "arm-2"],
-      ["c3", "s"],
-    ])
-      put(
-        id,
-        {},
-        { workspace: NO_WORKSPACE, links: [{ type: "sideOf", sessionId }] },
-        { active: false },
-      );
-    put("s", {}, { groupId: "g" });
-    const { user } = draw();
-    await user.click(header().getByRole("button", { name: "Keep" }));
-    await user.click(
-      await screen.findByRole("menuitem", {
-        name: "Keep and discard 2 others",
-      }),
-    );
-    expect(await screen.findByRole("dialog")).toHaveTextContent(
-      "throwing away their work. Their 2 side chats go too. A session that still works stays. This can't be undone.",
-    );
-  });
-
-  it("says what else goes with the other arms", async () => {
-    for (const id of ["arm-1", "arm-2"])
-      put(
-        id,
-        {},
-        { groupId: "g", isolation: "container", workspace: worktree(id) },
-        { active: false },
-      );
-    put(
-      "k1",
-      {},
-      {
-        workspace: NO_WORKSPACE,
-        links: [{ type: "sideOf", sessionId: "arm-1", byAgent: true }],
-      },
-      { active: false },
-    );
-    put("s", {}, { groupId: "g" });
-    const { user } = draw();
-    await user.click(header().getByRole("button", { name: "Keep" }));
-    await user.click(
-      await screen.findByRole("menuitem", {
-        name: "Keep and discard 2 others",
-      }),
-    );
-    await vi.waitFor(() => expect(callsOf("sessionSetAside")).toHaveLength(2));
-    await act(async () => {
-      await callsOf("sessionSetAside")[0].resolve(["C:/aside/one"]);
-      await callsOf("sessionSetAside")[1].reject();
-    });
-    expect(await screen.findByRole("dialog")).toHaveTextContent(
-      "What they asked other agents goes too. The repository one of the agents made in its folder, set aside at C:/aside/one, goes too. GitDesktop couldn't check whether the agents left repositories of their own in these sessions' folders. A session that still works stays.",
-    );
-  });
-
-  describe("while it looks for what the other arms left", () => {
-    async function asks() {
-      for (const id of ["arm-1", "arm-2"])
-        put(
-          id,
-          {},
-          { groupId: "g", isolation: "container", workspace: worktree(id) },
-          { active: false },
-        );
-      put("s", {}, { groupId: "g" });
-      const { user } = draw();
-      await user.click(header().getByRole("button", { name: "Keep" }));
-      await user.click(
-        await screen.findByRole("menuitem", {
-          name: "Keep and discard 2 others",
-        }),
-      );
-      await vi.waitFor(() =>
-        expect(callsOf("sessionSetAside")).toHaveLength(2),
-      );
-    }
-    const answerBoth = () =>
-      act(async () => {
-        for (const call of callsOf("sessionSetAside")) await call.resolve([]);
-      });
-
-    it("counts only the arms that still rest", async () => {
-      await asks();
-      act(() =>
-        put("arm-2", { phase: "running" }, { groupId: "g" }, { active: false }),
-      );
-      await answerBoth();
-      expect(await screen.findByRole("dialog")).toHaveTextContent(
-        "Keep this one and discard 1 other?",
-      );
-    });
-
-    it("asks nothing once the repository changed", async () => {
-      await asks();
-      const { repoPath } = useUiStore.getState();
-      act(() => useUiStore.setState({ repoPath: "C:/repos/other" }));
-      await answerBoth();
-      expect(screen.queryByRole("dialog")).toBeNull();
-      act(() => useUiStore.setState({ repoPath }));
-    });
-  });
-
   describe("the base a pull request is proposed for", () => {
     const propose = async (startedFrom?: string) => {
-      branches.data = ["main", "develop", "gd/session/x"].map((name) => ({
-        name,
-      }));
+      branches.rows = ["main", "develop", "fix/x", "gd/session/x"].map(
+        (name) => ({
+          name,
+        }),
+      );
+      queryClient.setQueryData(remotesOptions(REPO).queryKey, [
+        "origin",
+        "team/fork",
+      ]);
       put(
         "s",
         {},
-        { kept: true, workspace: { ...worktree("s"), startedFrom } },
+        {
+          kept: true,
+          workspace: { ...worktree("s"), branch: "fix/x", startedFrom },
+        },
       );
       const { user } = draw();
       await user.click(header().getByRole("button", { name: "Create PR" }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Local pull request" }),
+      );
+      await waitFor(() =>
+        expect(useUiStore.getState().localPrCreate).not.toBeNull(),
+      );
       return useUiStore.getState().localPrCreate;
     };
+    const proposed = (defaultBase: string | undefined) => ({
+      defaultHead: "fix/x",
+      defaultBase,
+      title: undefined,
+      body: undefined,
+      stays: true,
+    });
     afterEach(() => {
-      branches.data = undefined;
+      branches.rows = [];
+      queryClient.clear();
+      useUiStore.setState({ localPrCreate: null });
     });
 
     it("is the branch the session was started from", async () => {
-      expect(await propose("develop")).toStrictEqual({
-        defaultHead: "gd/session/s",
-        defaultBase: "develop",
-      });
+      expect(await propose("develop")).toStrictEqual(proposed("develop"));
     });
 
     it.each([
       ["origin/develop", "develop"],
       ["team/fork/main", "main"],
     ])("is the branch here of the same name for %s", async (from, base) => {
-      expect(await propose(from)).toStrictEqual({
-        defaultHead: "gd/session/s",
-        defaultBase: base,
-      });
+      expect(await propose(from)).toStrictEqual(proposed(base));
     });
 
     it.each([
@@ -768,10 +633,7 @@ describe("the header", () => {
       ["is one of the app's own", "gd/session/x"],
       ["isn't known", undefined],
     ])("is left to the dialog when that branch %s", async (_, from) => {
-      expect(await propose(from)).toStrictEqual({
-        defaultHead: "gd/session/s",
-        defaultBase: undefined,
-      });
+      expect(await propose(from)).toStrictEqual(proposed(undefined));
     });
   });
 
@@ -876,7 +738,7 @@ describe("the header", () => {
     ])("keeps its actions beside Discard and Keep: %s", (_, turns, own) => {
       put("s", { turns });
       draw();
-      expect(names()).toEqual(["Open", ...own, "Discard", "Keep"]);
+      expect(names()).toEqual(["Open", ...own, "Discard", "Keep", "Create PR"]);
     });
 
     it("stays without one too after a plain answer", () => {
@@ -895,6 +757,8 @@ describe("the header", () => {
         "Save report",
         "Discard",
         "Keep",
+        "Create remote pull request (not connected)",
+        "Create local pull request",
       ]);
     });
   });
@@ -938,7 +802,7 @@ describe("the header", () => {
   it("makes an issue of the plan that counts", async () => {
     const old = { ...PLAN, id: "o", title: "Old", state: "superseded" } as Item;
     put("s", { ...NO_FOLDER, turns: [turn("t1", [PLAN, old])] }, last("plan"));
-    forge.data = { provider: "gitlab" };
+    forge.data = { provider: "gitlab", implemented: { mrCreate: true } };
     const { user } = draw();
     const open = () =>
       user.click(header().getByRole("button", { name: "Create issue" }));
@@ -973,11 +837,18 @@ describe("the header", () => {
         ] as const
       ).filter((id) => hasEligibleHandler(id, ({ enabled }) => enabled));
     put("s");
-    draw();
+    const { user } = draw();
     await counted();
-    expect(live()).toEqual(["agent-keep-session", "agent-discard-session"]);
+    expect(live()).toEqual([
+      "agent-keep-session",
+      "agent-discard-session",
+      "agent-create-pr",
+    ]);
     act(() => put("s", { phase: "running" }));
-    expect(live()).toEqual([]);
+    // Held, which their keys say.
+    expect(live()).toEqual(["agent-keep-session", "agent-create-pr"]);
+    act(() => put("s", {}, { changes: undefined }));
+    expect(live()).toEqual(["agent-keep-session", "agent-discard-session"]);
     act(() => put("s", {}, { kept: true }));
     expect(live()).toEqual([
       "agent-resume-session",
@@ -985,9 +856,21 @@ describe("the header", () => {
       "agent-create-pr",
     ]);
     await act(async () => void dispatchAction("agent-create-pr"));
-    expect(useUiStore.getState().localPrCreate).toEqual({
-      defaultHead: "gd/session/s",
-    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("menuitem", { name: "Local pull request" }),
+      ).toHaveFocus(),
+    );
+    await user.keyboard("{Enter}");
+    // Its hidden branch gets a name first.
+    await waitFor(() =>
+      expect(useAgentDialogs.getState().dialog).toMatchObject({
+        kind: "name",
+        id: "s",
+        then: "local",
+      }),
+    );
+    expect(useUiStore.getState().localPrCreate).toBeNull();
   });
 });
 
@@ -1200,6 +1083,8 @@ describe("two panes", () => {
       "Stop",
       "Discard (still working)",
       "Keep (still working)",
+      "Create remote pull request (still working)",
+      "Create local pull request (still working)",
     ]);
     await user.click(items[0]);
     await waitFor(() => expect(callsOf("stopSession")).toHaveLength(1));

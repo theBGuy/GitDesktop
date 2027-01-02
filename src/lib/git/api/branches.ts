@@ -64,6 +64,14 @@ export const gitSetBranchKeepLocal = (
   keepLocal: boolean,
 ) => invoke<void>("git_set_branch_keep_local", { repoPath, name, keepLocal });
 
+/** Marks a restored branch as `session`'s again. Rejects for a name that is an agent
+ *  session's own or carries another session's mark; a branch that isn't there gets none. */
+export const gitSetBranchSession = (
+  repoPath: string,
+  name: string,
+  session: string,
+) => invoke<void>("git_set_branch_session", { repoPath, name, session });
+
 /** What a completed rename reports beyond success. */
 export interface RenameBranchOutcome {
   /** Set when the branch was renamed but its local pull requests couldn't all be
@@ -128,8 +136,9 @@ export const forgePrsOnRemoteBranch = (
   });
 
 /** What a local branch delete did. `tip` is the commit the branch pointed at
- *  when it was deleted (a lowercase full id); `keptLocal` and `upstream` are the
- *  Keep local mark and upstream the delete removed, read under its own lock.
+ *  when it was deleted (a lowercase full id); `keptLocal`, `upstream` and `session`
+ *  are the Keep local mark, upstream and agent session's mark (its id) the delete
+ *  removed, read under its own lock.
  *  `tipMoved` comes back only when an `expectedTip` was sent and the branch
  *  pointed elsewhere: nothing was deleted. */
 export type DeleteBranchOutcome =
@@ -138,14 +147,15 @@ export type DeleteBranchOutcome =
       tip: string;
       keptLocal: boolean;
       upstream: string | null;
+      session: string | null;
     }
   | { status: "tipMoved"; expected: string; actual: string };
 
 /** Deletes a local branch. With `expectedTip` (a full object id) the delete
  *  happens only while the branch still points there. The delete also removes
  *  the branch's whole `branch.<name>` config section; a "deleted" answer
- *  carries the Keep local mark and upstream it removed, normalized so a
- *  malformed mark reads as marked. */
+ *  carries what it removed, normalized so a malformed Keep local mark reads as
+ *  marked. */
 export const gitDeleteBranch = async (
   repoPath: string,
   name: string,
@@ -156,7 +166,9 @@ export const gitDeleteBranch = async (
     name,
     expectedTip: expectedTip ?? null,
   });
-  return out.status === "deleted" ? { ...out, ...deleteFactsOf(out) } : out;
+  if (out.status !== "deleted") return out;
+  const session = typeof out.session === "string" ? out.session : null;
+  return { ...out, ...deleteFactsOf(out), session };
 };
 
 /** Deletes `name` on `remote`, leased on `expectedTip` (a full commit id): a

@@ -91,6 +91,7 @@ function entry(
     deletedAt: 1_000 + n,
     keptLocal: false,
     upstream: null,
+    session: null,
     ...overrides,
   };
 }
@@ -103,6 +104,7 @@ describe("recordDeletedBranches", () => {
       tip: tipOf(7),
       keptLocal: true,
       upstream: "origin/feat/x",
+      session: "s1",
     });
     await expect(store.recordDeletedBranches(REPO, [minted])).resolves.toBe(
       true,
@@ -111,6 +113,7 @@ describe("recordDeletedBranches", () => {
     expect([...h.data.keys()]).toEqual([ID]);
     expect(h.data.get(ID)).toEqual([minted]);
     expect(minted).toMatchObject({
+      session: "s1",
       id: expect.any(String),
       deletedAt: expect.any(Number),
     });
@@ -126,6 +129,7 @@ describe("recordDeletedBranches", () => {
         tip: tipOf(i + 1),
         keptLocal: false,
         upstream: null,
+        session: null,
       });
       written.push(e);
       await store.recordDeletedBranches(REPO, [e]);
@@ -197,6 +201,7 @@ describe("recordDeletedBranches", () => {
           tip: tipOf(i),
           keptLocal: false,
           upstream: null,
+          session: null,
         }),
       );
       expect(batch.map((e) => e.deletedAt)).toEqual([5_000, 5_001, 5_002]);
@@ -277,6 +282,19 @@ describe("parseDeletedBranches", () => {
       { ...entry(2), keptLocal: true },
       { ...entry(1), keptLocal: true, upstream: null },
     ]);
+  });
+
+  it("reads an entry an older version wrote, or an unreadable mark, as no session's", async () => {
+    const { parseDeletedBranches } = await fresh();
+    const { session: _, ...older } = entry(4);
+    expect(
+      parseDeletedBranches([
+        older,
+        { ...entry(3), session: 7 },
+        { ...entry(2), session: "" },
+        { ...entry(1), session: "s1" },
+      ]).map((e) => e.session),
+    ).toEqual([null, null, null, "s1"]);
   });
 
   it("sorts and caps an unsorted over-cap array", async () => {

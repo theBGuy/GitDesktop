@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 
+use super::life::branch_now;
 use super::standing::{has_folder, Standing};
 use crate::live::actor::{Handle, Page};
 use crate::live::checkpoint;
@@ -378,7 +379,8 @@ impl List {
             };
             let changes = checkpoint::changes(folder, &range.from, range.to.commit()).await;
             if matches!(range.to, To::Folder(Some(_))) && own.is_dir() {
-                is_done = checkpoint::is_all_committed(folder, &summary.workspace.branch).await;
+                let branch = branch_now(&summary).await;
+                is_done = checkpoint::is_all_committed(folder, &branch).await;
             }
             if let (Some(saved), Some(changes)) = (saved, changes.clone()) {
                 saved.write(changes).await;

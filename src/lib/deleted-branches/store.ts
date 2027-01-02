@@ -9,8 +9,9 @@ import { writeWithRollback } from "@/lib/plugin-store-rollback";
 
 // The branches deleted in this app's window, per repository identity
 // (git-common-dir), so every linked worktree shares one list. Only the commit
-// the branch pointed at restores its work; the Keep local mark and the upstream
-// come from the delete's own outcome, read before it removed the branch's config.
+// the branch pointed at restores its work; the Keep local mark, the upstream and
+// the agent session's mark come from the delete's own outcome, read before it
+// removed the branch's config.
 // A list stored under a raw checkout path (a relocate whose identity didn't
 // resolve) is read beside the identity's, and every write from that path folds it
 // into the identity's list and deletes the raw key.
@@ -31,6 +32,9 @@ export interface DeletedBranchEntry {
   keptLocal: boolean;
   /** The branch's upstream at delete time, display only. */
   upstream: string | null;
+  /** The agent session the branch was marked with; its id, so a restore can mark it
+   *  again. Null for an entry an older version wrote. */
+  session: string | null;
 }
 
 const STORE_FILE = "deleted-branches.json";
@@ -52,7 +56,10 @@ let lastAt = 0;
 /** Mints id + deletedAt; deletedAt is strictly increasing per process, so one
  *  batch keeps its order. */
 export function mintDeletedBranch(
-  d: Pick<DeletedBranchEntry, "name" | "tip" | "keptLocal" | "upstream">,
+  d: Pick<
+    DeletedBranchEntry,
+    "name" | "tip" | "keptLocal" | "upstream" | "session"
+  >,
 ): DeletedBranchEntry {
   const deletedAt = Math.max(Date.now(), lastAt + 1);
   lastAt = deletedAt;
@@ -63,16 +70,15 @@ export function mintDeletedBranch(
     deletedAt,
     keptLocal: d.keptLocal,
     upstream: d.upstream,
+    session: d.session,
   };
 }
 
 function parseEntry(value: unknown): DeletedBranchEntry | null {
   if (value == null || typeof value !== "object" || Array.isArray(value))
     return null;
-  const { id, name, tip, deletedAt, keptLocal, upstream } = value as Record<
-    string,
-    unknown
-  >;
+  const { id, name, tip, deletedAt, keptLocal, upstream, session } =
+    value as Record<string, unknown>;
   if (typeof id !== "string" || id === "") return null;
   if (typeof name !== "string" || name === "") return null;
   if (typeof tip !== "string" || !FULL_OID_RE.test(tip)) return null;
@@ -85,6 +91,7 @@ function parseEntry(value: unknown): DeletedBranchEntry | null {
     // Unreadable reads as marked: a restore then can't make it pushable.
     keptLocal: typeof keptLocal === "boolean" ? keptLocal : true,
     upstream: typeof upstream === "string" ? upstream : null,
+    session: typeof session === "string" && session !== "" ? session : null,
   };
 }
 

@@ -2748,7 +2748,7 @@ mod tests {
         let elsewhere = s.outer.path().join("w").join(&made.id);
         let elsewhere = elsewhere.to_string_lossy().into_owned();
         ok(&s.repo, &["worktree", "add", "-q", "--detach", &elsewhere]).await;
-        resume_session_worktree(&state, &s.repo, wt, &made.branch, false)
+        resume_session_worktree(&state, &s.repo, wt, &made.branch, &made.id, false)
             .await
             .unwrap();
         let second = recorded(wt).expect("recorded by the resume");
@@ -3093,7 +3093,7 @@ mod tests {
         assert_eq!(recorded(&s.wt), None);
         let on_disk = SessionFolder::of(Path::new(&s.wt)).unwrap().record_path();
         assert!(!on_disk.exists(), "its repository was never asked");
-        resume_session_worktree(&state, &s.repo, &s.wt, "s", false)
+        resume_session_worktree(&state, &s.repo, &s.wt, "s", "s1", false)
             .await
             .unwrap();
         s.took();
@@ -3175,7 +3175,7 @@ mod tests {
         assert_eq!(on_disk.git_folder, None, "its repository wasn't asked");
         known().remove(&session_key(&s.wt));
         let state = AppState::default();
-        resume_session_worktree(&state, &s.repo, &s.wt, "s", false)
+        resume_session_worktree(&state, &s.repo, &s.wt, "s", "s1", false)
             .await
             .unwrap();
         s.took();

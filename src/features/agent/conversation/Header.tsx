@@ -5,10 +5,11 @@ import {
   EyeIcon,
   GitBranchIcon,
   type Icon,
+  PencilSimpleIcon,
   SidebarSimpleIcon,
   SparkleIcon,
 } from "@phosphor-icons/react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ElapsedTime } from "@/components/elapsed-time";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
@@ -29,11 +30,13 @@ import { CreateLocalIssueDialog } from "@/features/issues/CreateLocalIssueDialog
 import { useCloseSettled } from "@/features/repository/publish-confirm";
 import { formatUsd } from "@/lib/ai/cost";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
-import { usePrAuditByBranch } from "@/lib/pulls/audit";
+import type { PrAudit } from "@/lib/pulls/audit";
+import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { PrAuditChip } from "./PrAuditChip";
 import { SessionOpenMenu } from "./SessionOpenMenu";
 import { type EndAction, useEndActions } from "./use-end-actions";
+import { useCutControls, WHOLE_ATTR } from "./whole";
 
 function Chip({
   icon: ChipIcon,
@@ -48,7 +51,8 @@ function Chip({
     <span
       className={cn(
         "flex items-center gap-1 whitespace-nowrap",
-        shrinks ? "min-w-0 shrink-4" : "shrink-0",
+        // Never below its icon: what stands close to it would cover that.
+        shrinks ? "min-w-3 shrink-4" : "shrink-0",
       )}
     >
       {ChipIcon && <ChipIcon aria-hidden className="size-3 shrink-0" />}
@@ -74,7 +78,7 @@ function Status({ summary }: { summary: SessionSummary }) {
   const works =
     phase !== "idle" && approvals + questions === 0 && !asked && !busy;
   return (
-    <span className={cn("flex min-w-0 items-center gap-1", tone)}>
+    <span className={cn("flex min-w-3 items-center gap-1", tone)}>
       <StatusIcon
         aria-hidden
         weight={weight}
@@ -98,18 +102,29 @@ function Status({ summary }: { summary: SessionSummary }) {
 
 function Chips({
   summary,
-  repoPath,
+  audit,
+  rename,
+  openPull,
 }: {
   summary: SessionSummary;
-  repoPath: string;
+  /** The pull request on its branch. */
+  audit: PrAudit | undefined;
+  /** Null for a branch whose name is the app's. */
+  rename: EndAction | null;
+  /** Null without a pull request to open. */
+  openPull: EndAction | null;
 }) {
-  const { id, workspace, workingAgent, model, isolation, costUsd, kept } =
-    summary;
+  const { id, workspace, workingAgent, model, isolation, costUsd } = summary;
   const number = useAgentNumber(id);
-  const audit = usePrAuditByBranch(repoPath, kept).get(workspace.branch);
   const hasBranch = workspace.mode === "worktree";
+  const rowRef = useRef<HTMLDivElement>(null);
+  const cut = useCutControls(rowRef).split(" ");
   return (
-    <div className="flex items-center gap-3 overflow-hidden text-[11px] leading-4 text-muted-foreground">
+    <div
+      ref={rowRef}
+      // The padding is what shows of a focus ring.
+      className="-my-0.5 flex items-center gap-3 overflow-hidden py-0.5 text-[11px] leading-4 text-muted-foreground"
+    >
       <Status summary={summary} />
       {hasBranch ? (
         <Chip icon={GitBranchIcon} shrinks>
@@ -127,11 +142,41 @@ function Chips({
           </span>
         </Chip>
       )}
+      {rename && (
+        <span
+          {...{ [WHOLE_ATTR]: "rename" }}
+          inert={cut.includes("rename")}
+          // Close to the name it changes.
+          className="relative -ms-2 inline-flex shrink-0"
+        >
+          <DisabledReasonButton
+            variant="ghost"
+            size="icon-xs"
+            className="-my-px h-4.5 w-5"
+            aria-label={rename.label}
+            title={rename.label}
+            disabled={rename.hold !== null}
+            reason={rename.hold?.long}
+            onClick={rename.run}
+          >
+            <PencilSimpleIcon />
+          </DisabledReasonButton>
+        </span>
+      )}
       {workspace.mode === "none" && (
         <Chip icon={EyeIcon}>Read only so far</Chip>
       )}
       {isolation === "container" && <Chip icon={CubeIcon}>Container</Chip>}
-      {audit && <PrAuditChip audit={audit} />}
+      {audit && (
+        <span
+          // Plain text can be read while it is cut off.
+          {...(openPull && { [WHOLE_ATTR]: "pull" })}
+          inert={cut.includes("pull")}
+          className="inline-flex shrink-0"
+        >
+          <PrAuditChip audit={audit} open={openPull} />
+        </span>
+      )}
       {costUsd !== undefined && costUsd > 0 && (
         <Chip>
           <span className="tabular-nums">{formatUsd(costUsd)}</span>
@@ -151,8 +196,9 @@ function Chips({
 const takeFocus = (item: HTMLElement | null) =>
   queueMicrotask(() => item?.focus({ preventScroll: true }));
 
-/** A menu whose items run once it has closed, so a prompt they open keeps its focus.
- *  `landOn` = the item a shortcut opened it on. */
+/** A menu whose items run once it has closed, so a prompt they open keeps its focus, and only
+ *  in the repository they were picked in: what they run reads the open one. `landOn` = the item a
+ *  shortcut opened it on. */
 function ActionMenu({
   trigger,
   items,
@@ -166,11 +212,19 @@ function ActionMenu({
 }) {
   const [isPressed, setIsPressed] = useState(false);
   const open = isPressed || landOn !== null;
+  // Picked once per opening: an item that becomes free meanwhile takes no focus.
+  const [landsOn, setLandsOn] = useState(landOn);
+  if ((landsOn === null) !== (landOn === null)) setLandsOn(landOn);
   const setOpen = (next: boolean) => {
     setIsPressed(next);
     if (!next) onLanded?.();
   };
   const { onOpenChangeComplete, waitClosed } = useCloseSettled(open);
+  const runOnceClosed = async (run: () => void) => {
+    const { repoPath } = useUiStore.getState();
+    await waitClosed();
+    if (useUiStore.getState().repoPath === repoPath) run();
+  };
   return (
     <DropdownMenu
       open={open}
@@ -182,11 +236,11 @@ function ActionMenu({
         {items.map(({ label, run, hold, destructive }) => (
           <DropdownMenuItem
             key={label}
-            ref={label === landOn ? takeFocus : undefined}
+            ref={label === landsOn ? takeFocus : undefined}
             variant={destructive ? "destructive" : "default"}
             disabled={hold !== null}
             className={MENU_HELD_ROW_CLASS}
-            onClick={() => void waitClosed().then(run)}
+            onClick={() => void runOnceClosed(run)}
           >
             {hold ? `${label} (${hold.short})` : label}
           </DropdownMenuItem>
@@ -196,16 +250,36 @@ function ActionMenu({
   );
 }
 
+/** The choices of an action, which a hold on all of it holds too. */
+const asItems = (
+  choices: NonNullable<EndAction["choices"]>,
+  hold: EndAction["hold"] = null,
+) => choices.map((one) => ({ ...one, hold: hold ?? one.hold ?? null }));
+
+const firstFree = (items: ReturnType<typeof asItems>) =>
+  items.find(({ hold }) => hold === null)?.label ?? null;
+
 type Landing = Pick<Parameters<typeof ActionMenu>[0], "landOn" | "onLanded">;
 
-function ActionButton({ action, ...landing }: { action: EndAction } & Landing) {
+function ActionButton({
+  action,
+  isAsked,
+  onLanded,
+}: {
+  action: EndAction;
+  /** A shortcut asks for its choices. */
+  isAsked: boolean;
+} & Pick<Landing, "onLanded">) {
   const { label, icon: ActionIcon, variant, hold, run, choices } = action;
   const held = { disabled: hold !== null, reason: hold?.long };
-  if (choices)
+  if (choices) {
+    // A menu can be open when the hold comes.
+    const items = asItems(choices, hold);
     return (
       <ActionMenu
-        {...landing}
-        items={choices.map((one) => ({ ...one, hold: null }))}
+        landOn={isAsked ? firstFree(items) : null}
+        onLanded={onLanded}
+        items={items}
         trigger={
           <DropdownMenuTrigger
             render={
@@ -218,6 +292,7 @@ function ActionButton({ action, ...landing }: { action: EndAction } & Landing) {
         }
       />
     );
+  }
   return (
     <DisabledReasonButton size="sm" variant={variant} {...held} onClick={run}>
       {label === "Copy" && <ActionIcon aria-hidden />}
@@ -226,19 +301,14 @@ function ActionButton({ action, ...landing }: { action: EndAction } & Landing) {
   );
 }
 
-const asItems = (actions: EndAction[]) =>
-  actions.flatMap(({ choices, ...action }) =>
-    choices
-      ? choices.map((choice) => ({
-          ...choice,
-          label:
-            action.label === "Create issue"
-              ? `Create ${choice.label.replace("Local", "local")}`
-              : choice.label,
-          hold: action.hold,
-        }))
-      : [action],
-  );
+/** The same in the narrow menu, where no button says what the choices are of. */
+const inMenu = ({ choices, ...action }: EndAction) =>
+  choices
+    ? asItems(choices, action.hold).map((choice) => ({
+        ...choice,
+        label: `Create ${choice.label.replace(/^(Local|Remote)/, (word) => word.toLowerCase())}`,
+      }))
+    : [action];
 
 /** What the session is, how it is doing, and how to end it. */
 export function Header({
@@ -255,13 +325,21 @@ export function Header({
   onShowPanel?: () => void;
 }) {
   const { kept, workspace, isolation } = summary;
-  const [landOn, setLandOn] = useState<string | null>(null);
-  const { actions, stopAction, issueDraft, setIssueDraft } = useEndActions(
-    repoPath,
-    summary,
-    setLandOn,
-  );
-  const landing = { landOn, onLanded: () => setLandOn(null) };
+  /** The label of the action whose choices a shortcut asked for. */
+  const [asked, setAsked] = useState<string | null>(null);
+  const {
+    actions,
+    stopAction,
+    audit,
+    rename,
+    openPull,
+    issueDraft,
+    setIssueDraft,
+  } = useEndActions(repoPath, summary, setAsked);
+  const onLanded = () => setAsked(null);
+  const askedFor = actions.find((action) => action.label === asked);
+  // Its button went with the menu open, or is held: one that is back opens nothing by itself.
+  if (asked !== null && (!askedFor || askedFor.hold !== null)) setAsked(null);
   const label = sessionLabel(summary);
   return (
     <header className="flex shrink-0 items-start gap-3 border-b px-3.5 py-2.25">
@@ -273,7 +351,12 @@ export function Header({
         >
           {label}
         </h1>
-        <Chips summary={summary} repoPath={repoPath} />
+        <Chips
+          summary={summary}
+          audit={audit}
+          rename={rename}
+          openPull={openPull}
+        />
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         {workspace.mode === "worktree" && !kept && (
@@ -284,8 +367,12 @@ export function Header({
         )}
         {narrow ? (
           <ActionMenu
-            {...landing}
-            items={asItems(stopAction ? [stopAction, ...actions] : actions)}
+            // The chips' own two last: their row may have no room for them.
+            items={[stopAction, ...actions, rename, openPull]
+              .filter((one) => one !== null)
+              .flatMap(inMenu)}
+            landOn={askedFor ? firstFree(inMenu(askedFor)) : null}
+            onLanded={onLanded}
             trigger={
               <DropdownMenuTrigger
                 render={
@@ -304,9 +391,10 @@ export function Header({
         ) : (
           actions.map((action) => (
             <ActionButton
-              key={action.label}
+              key={action.key ?? action.label}
               action={action}
-              {...(action.label === "Keep" && landing)}
+              isAsked={action === askedFor}
+              onLanded={onLanded}
             />
           ))
         )}

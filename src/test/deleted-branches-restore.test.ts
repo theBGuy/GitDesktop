@@ -26,6 +26,7 @@ import {
   gitFindCommitsByPrefix,
   gitObjectsPresent,
   gitSetBranchKeepLocal,
+  gitSetBranchSession,
 } from "@/lib/git/api";
 import type { CommitPrefixMatch } from "@/lib/git/types";
 import { useUiStore } from "@/lib/stores/ui";
@@ -38,6 +39,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitObjectsPresent: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
+  gitSetBranchSession: vi.fn(),
 }));
 vi.mock("@/lib/deleted-branches/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/deleted-branches/store")>()),
@@ -61,6 +63,7 @@ function entry(
     deletedAt: 1_000,
     keptLocal: false,
     upstream: null,
+    session: null,
     ...overrides,
   };
 }
@@ -90,6 +93,7 @@ beforeEach(() => {
   vi.mocked(gitObjectsPresent).mockResolvedValue(true);
   vi.mocked(gitFindCommitsByPrefix).mockResolvedValue([]);
   vi.mocked(gitSetBranchKeepLocal).mockResolvedValue(undefined);
+  vi.mocked(gitSetBranchSession).mockResolvedValue(undefined);
   vi.mocked(gitCreateBranch).mockResolvedValue(undefined);
   vi.mocked(forgetDeletedBranch).mockResolvedValue(true);
 });
@@ -411,6 +415,53 @@ describe("restoreDeletedBranch", () => {
       status: "restored",
       recordKept: true,
     });
+  });
+});
+
+describe("a session's branch", () => {
+  const ofSession = entry({ session: "s1" });
+  const order = (mock: unknown) =>
+    vi.mocked(mock as () => void).mock.invocationCallOrder[0];
+
+  it("is marked again once it is back, before it is forgotten", async () => {
+    await expect(restoreDeletedBranch(REPO, ofSession)).resolves.toEqual({
+      status: "restored",
+    });
+    expect(vi.mocked(gitSetBranchSession).mock.calls).toEqual([
+      [REPO, "feat/x", "s1"],
+    ]);
+    expect(order(gitCreateBranch)).toBeLessThan(order(gitSetBranchSession));
+    expect(order(gitSetBranchSession)).toBeLessThan(order(forgetDeletedBranch));
+  });
+
+  it("is marked again where the name is already back", async () => {
+    nameAt(TIP);
+    await restoreDeletedBranch(REPO, ofSession);
+    expect(gitSetBranchSession).toHaveBeenCalledWith(REPO, "feat/x", "s1");
+  });
+
+  it("is marked again after a create that landed despite rejecting", async () => {
+    vi.mocked(gitBranchTips)
+      .mockResolvedValueOnce({})
+      .mockResolvedValue({ "feat/x": TIP });
+    vi.mocked(gitCreateBranch).mockRejectedValue(new Error("timed out"));
+    await restoreDeletedBranch(REPO, ofSession);
+    expect(gitSetBranchSession).toHaveBeenCalledWith(REPO, "feat/x", "s1");
+  });
+
+  it("is restored though the mark couldn't be set", async () => {
+    vi.mocked(gitSetBranchSession).mockRejectedValue(new Error("locked"));
+    await expect(restoreDeletedBranch(REPO, ofSession)).resolves.toEqual({
+      status: "restored",
+    });
+    expect(forgetDeletedBranch).toHaveBeenCalledWith(REPO, "id-1");
+  });
+
+  it("is left alone at another commit, and a branch without a mark gets none", async () => {
+    await restoreDeletedBranch(REPO, entry());
+    nameAt(OTHER);
+    await restoreDeletedBranch(REPO, ofSession);
+    expect(gitSetBranchSession).not.toHaveBeenCalled();
   });
 });
 

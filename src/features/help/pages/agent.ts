@@ -127,11 +127,11 @@ don't trust.
 
 At Edit you choose the place:
 
-- **New worktree** is a copy of the repository in a folder of its own, on its own branch
-  (\`gd/session/…\`). It starts from the branch, pull request or session named beside
-  it. Your files stay as they are, and the agent's changes are committed there after
-  each turn. When a branch picker is shown beside it, typing while the picker is closed
-  opens it and searches.
+- **New worktree** is a copy of the repository in a folder of its own, on its own branch,
+  hidden (\`gd/session/…\`) until you name it. It starts from the branch, pull request or
+  session named beside it. Your files stay as they are, and the agent's changes are
+  committed there after each turn. When a branch picker is shown beside it, typing while
+  the picker is closed opens it and searches.
 - **Current checkout** edits the files you have open. There is no extra branch, and
   nothing is committed to yours: the changes are on the **Changes** tab, for you to look
   through and commit. To show what each turn changed, GitDesktop keeps hidden snapshots
@@ -394,24 +394,60 @@ stricter one. Where only looser ones are left, nothing changes until you pick on
 servers the new agent can't use stay picked for the others. A session in a container
 can't change to Antigravity.
 
+## Branch and pull request
+
+Once you name a session's branch, it is in the branch menu like any other (see *Branches
+& compare*), and the session goes on working on it.
+
+- **Create PR** opens a pull request on GitHub or Bitbucket, a merge request on GitLab,
+  or a **Local pull request**, from an open session or one you kept. If you haven't named
+  the branch yet, **Name the branch first** asks for it. The pull request is proposed for
+  the branch the session started from, or for the default branch where the repository it
+  goes to has no branch of that name. When there is one commit and you or the agent wrote
+  its message, it begins with that title and description. You stay on the session's page.
+- **The name** starts from the session's title. **Generate from changes** under it
+  suggests one from the session's commits. A commit's title and description have a
+  **Generate from changes** of their own. They start empty unless you or the agent already
+  wrote a message for the commit.
+- **The commits** are in the same dialog while the session is open. With several, **One
+  commit** joins them under your title and description, and **All … commits** leaves them
+  as they are. One commit also takes the files that are staged in the session's worktree.
+  A single commit that GitDesktop named has the same choice: **With a new title** or **As
+  it is**. If some of the commits are on a remote already or came from another branch, they
+  all stay as they are. **Push** only asks about the new ones.
+- **Push … commits** shows at the top of an open session when its branch is on a remote
+  and has new commits. It asks about the commits in the same way, and an open pull
+  request updates with them. When the remote has commits the session doesn't, it says so
+  and waits. It never pushes by itself or with force. Push the branch of a kept session
+  from the branch menu.
+- **The pull request** shows at the top of the session with its state. Press it to open it
+  in **Pull requests**. Once it is merged or closed, you can create another for new
+  commits.
+- **Rename branch** is the pencil beside the branch's name. You can also rename the branch
+  in the branch menu or a terminal: the session finds it again.
+
 ## Finish
 
-- **Keep** removes the worktree and leaves the work on the session's branch. With more
-  than one commit you choose **Keep as one commit** or **Keep all … commits**. If the
-  worktree holds files that Git ignores and you could miss, such as local settings,
-  **Keep** names them and asks first, because no commit has them. For a task you gave to
-  several agents, **Keep and discard … others** joins this one's commits into one where it
-  can, and discards the sessions it counts. One that is still working stays, and so does
-  one that changes after the question.
-- **Discard** deletes the session, its worktree and its branch, unless the branch gained
-  commits from somewhere else. It names the ignored files that go too. A session in your
-  current checkout leaves its changes in your files, and has no **Keep**.
-  In a session's own worktree, **Keep** and **Discard** both stop when another worktree is
-  in that folder, or has its Git data there, and say what to do with that one first.
-- A kept session offers **Create PR** (a local pull request from its branch, proposed for
-  the branch the session started from) and **Delete**, which removes the conversation and
-  leaves the branch. **Resume** builds the worktree again so you can go on. The row shows
-  the state of a pull request on its branch.
+- **Keep** removes the worktree and leaves the work on the session's branch. If you
+  haven't named the branch yet, it asks for the name and about the commits, as **Create
+  PR** does. If the worktree holds files that Git ignores and you could miss, such as
+  local settings, it names them, and the button reads **Keep and delete**, because no
+  commit has them. For a task you gave to several agents, you can tick **Discard the …
+  other sessions on this task**. The button then reads **Keep and discard**. One that is
+  still working stays, and so does one that had another turn in the meantime. When one is
+  discarded, edits you made in its worktree yourself go with it. When there is nothing to
+  ask about, **Keep** goes ahead at once.
+- **Discard** deletes the session, its worktree and its branch, with every commit on it.
+  Only a branch you named stays. Edits in the worktree that aren't committed go too. It
+  names the ignored files that go as well. A session in your current checkout leaves its
+  changes in your files, and has no **Keep**. In a session's own worktree, **Keep** and
+  **Discard** both stop when another worktree is in that folder, or has its Git data
+  there, and say what to do with that one first.
+- A kept session offers **Create PR** and **Delete**, which removes the conversation and
+  leaves the branch. **Resume** builds the worktree again so you can go on. If the branch
+  is open in another folder, **Resume** names that folder: switch it to another branch
+  first. If you deleted the branch in GitDesktop, bring it back with **Recover lost
+  work** first. The row shows the state of a pull request on its branch.
 - If a session's worktree was deleted outside GitDesktop, **Changes** says so and offers
   **Resume** too.
 - If a session's folder is only partly there, **Resume** makes it complete again. When
@@ -612,15 +648,17 @@ preview a merge's outcome. On top of that, **Allow destructive** (\`--allow-dest
 which requires \`--allow-git-write\` too — on its own it grants nothing) unlocks the
 **irreversible** operations: delete a branch, discard changes, reset, force-push (with
 lease), delete a remote branch, drop a stash (by the sha that list stashes reports), delete
-a tag, and drop commits on a guarded rebase pull. Agent-session branches
+a tag, and drop commits on a guarded rebase pull. The hidden branches of agent sessions
 (\`gd/session/*\`) are refused by the branch-mutating tools; push and force-push refuse
-one, whether named or checked out, and it can't be a pull request's head. Push and
+one, whether given by name or checked out, and it can't be a pull request's head. Push and
 force-push also refuse a push that would land on a \`gd/session/*\` branch through another
-branch, and a push of a branch into the local branch it tracks. An in-flight
-agent session is never broken: these tools, and Push or Publish in the app, never
-publish its branch. A branch marked **Keep local** is refused the same way: push,
-force-push and pull-request creation won't publish it, and none of the three pushes to a
-remote configured as a mirror.
+branch, and a push of a branch into the local branch it tracks. Push and Publish in the
+app never publish a hidden one either. A session's branch that you named is an ordinary
+branch to these tools. After a rename the session finds it again. After you kept the
+session, deleting it answers that the session can't be resumed without it. While the
+session is open, the delete is refused. A branch marked **Keep local** is refused the same
+way: push, force-push and pull-request creation won't publish it, and none of the three
+pushes to a remote configured as a mirror.
 
 ### AI generation recipes
 

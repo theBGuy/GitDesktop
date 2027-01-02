@@ -1,9 +1,12 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   committedNameBase,
   committedNameSource,
   resolveCommittedNameSource,
+  useCommittedNameSource,
 } from "@/features/repository/committed-name-source";
 import { startInputWait } from "@/lib/ai/generate-inputs";
 import {
@@ -186,5 +189,141 @@ describe("resolveCommittedNameSource", () => {
     ).toBeNull();
     expect(gitDefaultBranch).not.toHaveBeenCalled();
     expect(gitRemoteBranches).not.toHaveBeenCalled();
+  });
+
+  describe("with a base of the caller's", () => {
+    const SHA1 = "a1".repeat(20);
+    const SHA256 = "b2".repeat(32);
+    const LABEL = "the commit this session started from";
+
+    // Control: ignore `base`, and the ahead read's arguments fail first.
+    it.each([SHA1, SHA256])(
+      "compares with that commit, and reads no default branch (%s)",
+      async (rev) => {
+        await resolveCommittedNameSource(queryClient, REPO, NAMED, wait, {
+          rev,
+          label: LABEL,
+        });
+        expect(gitBranchAhead).toHaveBeenCalledWith(
+          REPO,
+          `${rev}^{commit}`,
+          NAMED,
+        );
+        expect(gitBranchAhead).toHaveBeenCalledTimes(1);
+        expect(gitDefaultBranch).not.toHaveBeenCalled();
+        expect(gitRemoteBranches).not.toHaveBeenCalled();
+        expect(gitBranches).not.toHaveBeenCalled();
+      },
+    );
+
+    // Control: put the id into the source's `base`, and this fails first.
+    it("the source carries the label, not the id", async () => {
+      expect(
+        await resolveCommittedNameSource(queryClient, REPO, NAMED, wait, {
+          rev: SHA1,
+          label: LABEL,
+        }),
+      ).toEqual({
+        base: LABEL,
+        baseRev: `${SHA1}^{commit}`,
+        compare: NAMED,
+        subjects: ["second", "first"],
+      });
+    });
+
+    it.each([SHA1.slice(0, 7), "main", ""])(
+      "gives null for a base that is no full id (%j)",
+      async (rev) => {
+        expect(
+          await resolveCommittedNameSource(queryClient, REPO, NAMED, wait, {
+            rev,
+            label: LABEL,
+          }),
+        ).toBeNull();
+        expect(gitBranchAhead).not.toHaveBeenCalled();
+        expect(gitDefaultBranch).not.toHaveBeenCalled();
+      },
+    );
+
+    it("starts no read for a null named rev", async () => {
+      expect(
+        await resolveCommittedNameSource(queryClient, REPO, null, wait, {
+          rev: SHA1,
+          label: LABEL,
+        }),
+      ).toBeNull();
+      expect(gitBranchAhead).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe("useCommittedNameSource's status", () => {
+  const never = () => new Promise<never>(() => undefined);
+
+  beforeEach(() => {
+    vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+    vi.mocked(gitRemoteBranches).mockResolvedValue([]);
+    vi.mocked(gitBranches).mockResolvedValue([local("main"), local("feature")]);
+    vi.mocked(gitBranchAhead).mockResolvedValue([commit("first")]);
+  });
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function read() {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result } = renderHook(() => useCommittedNameSource(REPO, NAMED), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, children),
+    });
+    return { client, result };
+  }
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 30)));
+
+  it("is pending while the local list loads, where origin has no default branch", async () => {
+    vi.mocked(gitBranches).mockImplementation(never);
+    const { result } = read();
+    await waitFor(() => expect(gitRemoteBranches).toHaveBeenCalled());
+    await settle();
+    expect(result.current).toEqual({ source: null, status: "pending" });
+  });
+
+  it("is an error once that list failed", async () => {
+    vi.mocked(gitBranches).mockRejectedValue(new Error("no list"));
+    const { result } = read();
+    await waitFor(() => expect(result.current.status).toBe("error"));
+    expect(result.current.source).toBeNull();
+  });
+
+  it("compares with the local default once it answered, and past a failed re-read", async () => {
+    const { client, result } = read();
+    await waitFor(() => expect(result.current.source?.base).toBe("main"));
+    expect(result.current.status).toBe("ready");
+    vi.mocked(gitBranches).mockRejectedValue(new Error("no list"));
+    await act(() => client.refetchQueries(branchesOptions(REPO)));
+    expect(result.current.status).toBe("ready");
+    expect(result.current.source?.base).toBe("main");
+  });
+
+  it("is ready without a base once the list answered without the default", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([local("feature")]);
+    const { result } = read();
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    await settle();
+    expect(result.current).toEqual({ source: null, status: "ready" });
+  });
+
+  it.each([
+    ["loads", never],
+    ["failed", () => Promise.reject(new Error("no list"))],
+  ])("ready while the local list %s, where origin has it", async (_, list) => {
+    vi.mocked(gitRemoteBranches).mockResolvedValue([remote("origin", "main")]);
+    vi.mocked(gitBranches).mockImplementation(list);
+    const { result } = read();
+    await waitFor(() => expect(result.current.source).not.toBeNull());
+    await settle();
+    expect(result.current.status).toBe("ready");
   });
 });

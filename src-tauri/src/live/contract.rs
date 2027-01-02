@@ -360,6 +360,9 @@ pub struct SessionRecord {
     /// Why; there exactly while `removing_since` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removing_by: Option<RemovingBy>,
+    /// The name GitDesktop is giving its branch, from before git does it until the record has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renaming_to: Option<String>,
     pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<i64>,
@@ -443,6 +446,12 @@ pub struct SessionPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub removing_by: Option<Option<RemovingBy>>,
+    #[serde(
+        default,
+        deserialize_with = "nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub renaming_to: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
     #[serde(
@@ -505,6 +514,7 @@ impl SessionPatch {
             kept,
             removing_since,
             removing_by,
+            renaming_to,
             pinned,
             settled_at,
             snoozed_until,
@@ -1967,6 +1977,100 @@ impl Seen {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitWords {
+    pub title: String,
+    pub description: String,
+}
+
+/// What the commits of a session were when somebody was asked about them, as [`SessionCommits`]
+/// has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinOf {
+    pub tip: String,
+    pub from: String,
+    pub staged: Option<String>,
+}
+
+/// The one commit that a session's commits become.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinWish {
+    pub title: String,
+    pub description: String,
+    /// What these words were written for. A join of anything else is refused, as far as
+    /// GitDesktop's own locks reach: with `changedSince` unless these commits can't become one at
+    /// all by now. That nothing is staged any more is no reason.
+    pub of: JoinOf,
+}
+
+/// What Keep, Create PR and Push want of a session's branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchWish {
+    /// The name it gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The one commit that its commits become; absent = they stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinWish>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchDone {
+    /// Its name now.
+    pub branch: String,
+    pub head: String,
+    /// Its commits became one by this.
+    pub joined: bool,
+    pub warning: Option<String>,
+}
+
+/// Why the commits of a session stay as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WhyNot {
+    /// There is none, or together they change nothing.
+    Nothing,
+    /// Somebody else has some of them, or could.
+    Shared,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The commits on a session's branch, each id a full one. `tip` is empty where the branch is gone or
+/// can't be called the session's, and `from` is the session's base then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCommits {
+    pub branch: String,
+    pub tip: String,
+    /// Where those begin that nobody else has: the session's base, or its upstream's tip.
+    pub from: String,
+    /// From `from` to `tip`.
+    pub count: u32,
+    pub can_join: bool,
+    /// `None` exactly when they can become one.
+    pub why_not: Option<WhyNot>,
+    /// An id of what is staged that no commit has, which the one commit would also take along. Another
+    /// one once anything else is staged; `None` = nothing is.
+    pub staged: Option<String>,
+    /// Of the one commit, when `count` is 1 and it can be written anew. As in `only`, `None` also
+    /// where GitDesktop named the commit itself, as far as this session's own turns tell: a fork can
+    /// begin at a commit that a later turn of its parent's made, and shows that one's title.
+    pub words: Option<CommitWords>,
+    /// From the session's base to `tip`.
+    pub all: u32,
+    /// Of the branch's one commit, when `all` is 1.
+    pub only: Option<CommitWords>,
+    /// A join was cut off, and these commits aren't on the branch yet: until a command puts them
+    /// back, whoever reads the branch itself finds it at the commit the join began at.
+    pub set_aside: bool,
+}
+
 /// What the user was told that a discard deletes with the session's folder. The TS mirror is
 /// `ToldGone` in `src/features/agent/api.ts`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2200,6 +2304,7 @@ mod tests {
             Waiting = "waiting", Failed = "failed",
         }
         ImportStore { Delegate = "delegate", Plan = "plan", Research = "research" }
+        WhyNot { Nothing = "nothing", Shared = "shared" }
         RemovingBy {
             Keep = "keep", Discard = "discard", Resume = "resume", HalfGone = "halfGone",
         }
@@ -2290,7 +2395,7 @@ mod tests {
                 "codex": { "id": "c2", "nativeId": "n", "cwd": "/w", "lastTurnId": "t1" },
             },
             "links": links(), "groupId": "g", "kept": true, "removingSince": 2,
-            "removingBy": "keep", "pinned": true, "settledAt": 2,
+            "removingBy": "keep", "renamingTo": "feat/x", "pinned": true, "settledAt": 2,
             "snoozedUntil": 0, "seenSeq": 9,
             "goal": {
                 "text": "g", "state": "stopped", "why": "blocked", "said": "a key", "since": 4,
@@ -2732,6 +2837,73 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn what_is_asked_and_said_of_a_branch_keeps_its_wire_shape() {
+        round_trips::<BranchWish>(&json!({}));
+        let words = json!({ "title": "T", "description": "D" });
+        for staged in [json!(null), json!("i")] {
+            let mut join = words.clone();
+            join["of"] = json!({ "tip": "t", "from": "f", "staged": staged });
+            round_trips::<BranchWish>(&json!({ "branch": "feat/x", "join": join }));
+        }
+        let done = BranchDone {
+            branch: "feat/x".into(),
+            head: "h".into(),
+            joined: true,
+            warning: None,
+        };
+        let expected = json!({ "branch": "feat/x", "head": "h", "joined": true, "warning": null });
+        assert_eq!(serde_json::to_value(done).unwrap(), expected);
+        let one = || CommitWords {
+            title: "T".into(),
+            description: "D".into(),
+        };
+        let mut commits = SessionCommits {
+            branch: "feat/x".into(),
+            tip: "t".into(),
+            from: "f".into(),
+            count: 1,
+            can_join: true,
+            why_not: None,
+            staged: Some("i".into()),
+            words: Some(one()),
+            all: 2,
+            only: None,
+            set_aside: false,
+        };
+        let mut expected = json!({
+            "branch": "feat/x", "tip": "t", "from": "f", "count": 1, "canJoin": true,
+            "whyNot": null, "staged": "i", "words": words, "all": 2, "only": null,
+            "setAside": false,
+        });
+        assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
+        (commits.can_join, commits.why_not) = (false, Some(WhyNot::Shared));
+        (commits.words, commits.only) = (None, Some(one()));
+        (commits.staged, commits.set_aside) = (None, true);
+        (expected["staged"], expected["setAside"]) = (json!(null), json!(true));
+        expected["canJoin"] = json!(false);
+        expected["whyNot"] = json!("shared");
+        (expected["words"], expected["only"]) = (json!(null), words);
+        assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
+    }
+
+    /// Without that nobody could tell whether the work is still what the words are about.
+    #[test]
+    fn a_join_says_which_commits_it_is_for() {
+        let of = json!({ "tip": "t", "from": "f", "staged": null });
+        let wish = |of: &Value| json!({ "join": { "title": "T", "description": "D", "of": of } });
+        let reads = |wish: Value| serde_json::from_value::<BranchWish>(wish).is_ok();
+        assert!(reads(wish(&of)));
+        let mut without = wish(&of);
+        without["join"].as_object_mut().unwrap().remove("of");
+        assert!(!reads(without), "no of");
+        for field in ["tip", "from"] {
+            let mut less = of.clone();
+            less.as_object_mut().unwrap().remove(field);
+            assert!(!reads(wish(&less)), "no {field}");
+        }
+    }
+
     /// The page names what it wants, and nothing the engine counts by.
     #[test]
     fn a_goal_from_a_page_has_no_counts() {
@@ -2908,7 +3080,7 @@ mod tests {
                 clearable.push(field.clone());
             }
         }
-        assert_eq!(clearable.len(), 8);
+        assert_eq!(clearable.len(), 9);
         for field in clearable {
             let patch = json!({ field.as_str(): null });
             assert_eq!(serde_json::to_value(read(patch.clone())).unwrap(), patch);

@@ -15542,8 +15542,8 @@ test("reused-view-pending fails closed on inputs it cannot read", () => {
 });
 
 test("reused-view-pending keeps its member list, reasons and limitations", () => {
-  assert.equal(REUSED_VIEW_MEMBERS.length, 21);
-  assert.equal(new Set(REUSED_VIEW_MEMBERS).size, 21);
+  assert.equal(REUSED_VIEW_MEMBERS.length, 22);
+  assert.equal(new Set(REUSED_VIEW_MEMBERS).size, 22);
   assert.ok(
     REUSED_VIEW_MEMBERS.includes("src/features/pulls/PrWorktreeCheckout.tsx"),
   );

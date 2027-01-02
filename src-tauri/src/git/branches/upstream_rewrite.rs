@@ -492,6 +492,12 @@ pub(super) async fn branch_reset_to_upstream_within(
 }
 
 fn checked_out_in(branch: &str, path: &str) -> AppError {
+    if is_session_folder(path) {
+        return AppError::Command(format!(
+            "{branch} is open in an agent session's folder, so it wasn't reset. Keep or discard \
+             that session in GitDesktop first."
+        ));
+    }
     AppError::Command(format!(
         "{branch} is checked out in the worktree at {path} — switch that worktree to another \
          branch (or remove it) before resetting {branch}."
@@ -1178,6 +1184,27 @@ mod tests {
     };
     use crate::git::runner::{GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD};
     use std::sync::Arc;
+
+    /// Nobody is told to remove an agent session's folder, which can hold work in no commit.
+    #[test]
+    fn a_reset_of_a_sessions_branch_says_to_keep_or_discard_it() {
+        use crate::git::container_worktree::use_test_base;
+        let dir = tempfile::tempdir().unwrap();
+        use_test_base(Some(dir.path().to_path_buf()));
+        let at = |parts: [&str; 2]| {
+            let folder = parts
+                .iter()
+                .fold(dir.path().to_path_buf(), |to, one| to.join(one));
+            checked_out_in("feat", &folder.join("s1").to_string_lossy()).to_string()
+        };
+        assert_eq!(
+            at(["worktrees", "0123456789abcdef"]),
+            "feat is open in an agent session's folder, so it wasn't reset. Keep or discard that \
+             session in GitDesktop first."
+        );
+        assert!(at(["mine", "0123456789abcdef"]).ends_with("before resetting feat."));
+        use_test_base(None);
+    }
 
     // --- Rewrite-aware divergence (`git_branch_rewrite_status`). ---
 

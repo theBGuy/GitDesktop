@@ -49,6 +49,7 @@ import {
   gitRemoteBranches,
   gitRemotes,
   gitSetBranchKeepLocal,
+  gitSetBranchSession,
   gitStashCount,
   gitStatus,
   gitUpdateBranchFrom,
@@ -71,6 +72,8 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useMutation } from "@/lib/started-mutation";
 import { useUiStore } from "@/lib/stores/ui";
+import { listSessions } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -104,6 +107,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitObjectsPresent: vi.fn(),
   gitFindCommitsByPrefix: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
+  gitSetBranchSession: vi.fn(async () => undefined),
   gitCreateBranch: vi.fn(),
   // What a row's "Update from" sends.
   gitUpdateBranchFrom: vi.fn(),
@@ -267,6 +271,7 @@ beforeEach(() => {
     tip: TIP,
     keptLocal: false,
     upstream: null,
+    session: null,
   });
   // Every listed branch reads at TIP, the tip the delete answers with.
   vi.mocked(gitBranchTips).mockImplementation(async (_repo, names) =>
@@ -1100,6 +1105,7 @@ describe("deleting a branch from the branch menu", () => {
       tip: TIP,
       keptLocal: true,
       upstream: "origin/x",
+      session: null,
     });
     const { user } = renderSwitcher();
     await deleteBranch(user, "feat/b");
@@ -1205,7 +1211,13 @@ describe("deleting a branch from the branch menu", () => {
     const held = deferred<void>();
     vi.mocked(gitDeleteBranch).mockImplementation(async () => {
       await held.promise;
-      return { status: "deleted", tip: TIP, keptLocal: false, upstream: null };
+      return {
+        status: "deleted",
+        tip: TIP,
+        keptLocal: false,
+        upstream: null,
+        session: null,
+      };
     });
     const error = vi.spyOn(toast, "error");
     const button = await pressable(confirm);
@@ -1367,6 +1379,44 @@ describe("deleting a branch from the branch menu", () => {
       [REPO, "feat", TIP],
     ]);
     expect(recordDeletedBranches).not.toHaveBeenCalled();
+  });
+});
+
+describe("the branch of an agent session", () => {
+  const PLAIN =
+    "Deletes feat locally, including commits that exist only on it. The branch can be restored from Recover lost work.";
+  const NOTE =
+    "An agent session you kept works on this branch. Without it the session can't be resumed.";
+  const bodyOf = (confirm: HTMLElement) =>
+    confirm.querySelector('[data-slot="dialog-description"]')?.textContent;
+
+  it.each<[string, string | null, boolean, string]>([
+    ["a kept session's", "s1", true, `${PLAIN} ${NOTE}`],
+    ["a mark the list doesn't hold", "s2", true, PLAIN],
+    ["no mark", null, true, PLAIN],
+  ])(
+    "the confirm says what deleting it costs: %s",
+    async (_name, mark, kept, body) => {
+      listSessions([summary("s1", { kept })]);
+      reads.branches.push(branchRow({ name: "feat", session: mark }));
+      const { user } = renderSwitcher();
+      expect(bodyOf(await openDeleteConfirm(user, "feat"))).toBe(body);
+    },
+  );
+
+  it("is never what deleting the current branch switches to while a session has it open", async () => {
+    vi.mocked(gitDefaultBranch).mockResolvedValue(null);
+    listSessions([summary("s1")]);
+    reads.head = headOn("feat");
+    reads.branches = [
+      trackedRow("feat", { isCurrent: true }),
+      branchRow({ name: "named", session: "s1" }),
+      branchRow({ name: "other" }),
+    ];
+    const { user } = renderSwitcher();
+    await pressDelete(user, await openDeleteConfirm(user, "feat", "feat"));
+    await waitFor(() => expect(gitCheckoutBranch).toHaveBeenCalled());
+    expect(vi.mocked(gitCheckoutBranch).mock.calls).toEqual([[REPO, "other"]]);
   });
 });
 
@@ -1623,7 +1673,13 @@ describe("dismissing a current-branch delete's confirm", () => {
     const held = deferred<void>();
     vi.mocked(gitDeleteBranch).mockImplementation(async () => {
       await held.promise;
-      return { status: "deleted", tip: TIP, keptLocal: false, upstream: null };
+      return {
+        status: "deleted",
+        tip: TIP,
+        keptLocal: false,
+        upstream: null,
+        session: null,
+      };
     });
     const { user } = renderSwitcher();
     const confirm = await openDeleteConfirm(user, "feat", "feat");
@@ -1704,6 +1760,7 @@ describe("the delete toast's Restore", () => {
       tip: TIP,
       keptLocal: true,
       upstream: "origin/feat/b",
+      session: "s1",
     });
     const { user, switchTo } = renderSwitcher();
     await deleteBranch(user, "feat/b");
@@ -1734,6 +1791,10 @@ describe("the delete toast's Restore", () => {
       ["feat/b"],
     ]);
     expect(gitSetBranchKeepLocal).toHaveBeenCalledWith(REPO, "feat/b", true);
+    expect(recorded()[1][0]).toMatchObject({ session: "s1" });
+    expect(vi.mocked(gitSetBranchSession).mock.calls).toEqual([
+      [REPO, "feat/b", "s1"],
+    ]);
     expect(gitCreateBranch).toHaveBeenCalledWith(
       REPO,
       "feat/b",

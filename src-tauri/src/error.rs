@@ -216,6 +216,8 @@ pub enum AgentSessionRefusal {
     ChangedSince,
     /// The files git ignores there aren't the ones that question told of.
     IgnoredLeft,
+    /// The name asked for can't be the one of a branch here.
+    BranchName,
 }
 
 impl AgentSessionRefusal {
@@ -235,6 +237,7 @@ impl AgentSessionRefusal {
             AgentSessionRefusal::CommitGone => "commitGone",
             AgentSessionRefusal::ChangedSince => "changedSince",
             AgentSessionRefusal::IgnoredLeft => "ignoredLeft",
+            AgentSessionRefusal::BranchName => "branchName",
         }
     }
 }
@@ -966,6 +969,7 @@ mod tests {
             (AgentSessionRefusal::CommitGone, "commitGone"),
             (AgentSessionRefusal::ChangedSince, "changedSince"),
             (AgentSessionRefusal::IgnoredLeft, "ignoredLeft"),
+            (AgentSessionRefusal::BranchName, "branchName"),
         ] {
             let err = AppError::AgentSession {
                 code,

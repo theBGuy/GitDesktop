@@ -127,6 +127,8 @@ async fn a_keep_refuses_before_it_touches_the_commits() {
         assert_eq!(git(path, &["status", "--porcelain"]).await, "");
 
         remove_with_git(&rig, &inner).await;
+        // Its branch would keep the first commit from being joined.
+        git(&rig.repo, &["branch", "-D", "worktree-feat"]).await;
         rig.manager.keep(&id, squash, None).await.unwrap();
         assert!(!Path::new(path).exists() && rig.logged(&id).record.kept);
         let left = if squash { "1" } else { "2" };
@@ -173,7 +175,7 @@ async fn a_keep_counts_the_files_of_a_checkout_that_git_sees() {
 #[tokio::test]
 async fn a_checkout_that_a_squashs_hook_makes_stays() {
     let rig = ignoring().await;
-    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
     let body = format!(
         "unset $(git rev-parse --local-env-vars)\n\

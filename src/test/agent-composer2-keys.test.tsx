@@ -465,6 +465,48 @@ describe("sessions that can't take a message now", () => {
     expect(sent("resumeSession")).toEqual([["a"]]);
   });
 
+  it("kept, its branch gone: says so until it is back", async () => {
+    const { client } = await drawComposer([
+      session("a", { record: { kept: true } }),
+    ]);
+    const key = ["repo", REPO, "branches"];
+    const rows = client.getQueryData<{ name: string }[]>(key) ?? [];
+    /** react-query tells of an answer a task later. */
+    const told = () => act(() => new Promise((done) => setTimeout(done)));
+    const list = (next: object[]) => {
+      client.setQueryData(key, next);
+      return told();
+    };
+    const GONE =
+      "Its branch gd/session/a is gone from this repository. If you deleted it in GitDesktop, bring it back with Recover lost work, then resume.";
+    const KEPT = "Kept on branch gd/session/a. Resume it to keep working here.";
+    expect(box()).toHaveAccessibleDescription(KEPT);
+    const others = rows.filter(({ name }) => name !== "gd/session/a");
+    await list(others);
+    expect(box()).toHaveAccessibleDescription(GONE);
+    expect(button("Resume")).not.toHaveAttribute("aria-disabled", "true");
+    // The name was used again, for another session's.
+    await list([...others, { name: "gd/session/a", session: "b" }]);
+    expect(box()).toHaveAccessibleDescription(GONE);
+    // A rename that the session hasn't heard of yet.
+    await list([...others, { name: "fix/new", session: "a" }]);
+    expect(box()).toHaveAccessibleDescription(KEPT);
+    await list(others);
+    expect(box()).toHaveAccessibleDescription(GONE);
+    await client
+      .fetchQuery({
+        queryKey: key,
+        queryFn: () => Promise.reject(new Error("no list")),
+        staleTime: 0,
+        retry: false,
+      })
+      .catch(() => undefined);
+    await told();
+    expect(box()).toHaveAccessibleDescription(KEPT);
+    await list(rows);
+    expect(box()).toHaveAccessibleDescription(KEPT);
+  });
+
   it("open in another window: says so and takes nothing", async () => {
     const { user } = await drawComposer([
       session("a", { heldElsewhere: true }),

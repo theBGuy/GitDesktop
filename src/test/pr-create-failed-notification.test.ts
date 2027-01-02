@@ -284,4 +284,12 @@ const NOT_AT_PUSH = (noun: string) => [
     message: "origin is a mirror",
     remote: "origin",
   },
+  {
+    kind: "pushDestinationExists",
+    message:
+      "origin already has a branch named my-branch, and it points at a different commit, so my-branch wasn't pushed.",
+    branch: "my-branch",
+    remote: "origin",
+    dest: "my-branch",
+  },
 ];

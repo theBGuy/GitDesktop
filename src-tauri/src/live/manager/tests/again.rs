@@ -21,7 +21,7 @@ pub(super) fn hook(rig: &Rig, name: &str, body: &str) -> PathBuf {
 }
 
 /// The agent of a session whose first connection was closed.
-async fn reopened(rig: &Rig, id: &str) -> Script {
+pub(super) async fn reopened(rig: &Rig, id: &str) -> Script {
     guarded("the new connection", async {
         loop {
             let script = rig.host.script(id).await;
@@ -964,7 +964,7 @@ pub(super) fn slow_commits(rig: &Rig) -> (PathBuf, PathBuf) {
 #[tokio::test]
 async fn a_keep_the_app_ends_in_is_logged_with_its_squash() {
     let rig = Rig::new().await.watched().await;
-    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
     let (there, go) = slow_commits(&rig);
     let keeping = tokio::spawn({
@@ -992,7 +992,7 @@ async fn a_keep_the_app_ends_in_is_logged_with_its_squash() {
 #[tokio::test]
 async fn the_end_waits_for_a_folder_only_so_long() {
     let rig = Rig::new().await.watched().await;
-    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
     let (there, go) = slow_commits(&rig);
     let keeping = tokio::spawn({
         let (manager, id) = (rig.manager.clone(), id.clone());

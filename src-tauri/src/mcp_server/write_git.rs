@@ -1465,6 +1465,8 @@ impl GitDesktopMcp {
                        the full commit id the branch pointed at, and create_branch with `from` \
                        set to that id restores the branch (its upstream and settings are not \
                        restored); commits only that branch held stay until git prunes them. \
+                       The result also says when an agent session worked on the branch, which \
+                       can't be resumed without it. \
                        Optional expectedTip: delete only while the branch still points at that \
                        full commit id, otherwise nothing is deleted and the error names where \
                        the branch is now. Refuses to delete a GitDesktop agent-session branch \
@@ -1492,10 +1494,18 @@ impl GitDesktopMcp {
         .await
         .map_err(app_err)?;
         match outcome {
-            DeleteBranchOutcome::Deleted { tip, .. } => ok_text(format!(
-                "branch deleted: {name} (was {tip}) — create_branch with `from` set to that id \
-                 restores it"
-            )),
+            DeleteBranchOutcome::Deleted { tip, session, .. } => {
+                let session = match session {
+                    Some(_) => {
+                        ". An agent session worked on this branch, and can't be resumed without it."
+                    }
+                    None => "",
+                };
+                ok_text(format!(
+                    "branch deleted: {name} (was {tip}) — create_branch with `from` set to that \
+                     id restores it{session}"
+                ))
+            }
             // A caller-supplied precondition failed, the class the session-branch refusal uses.
             DeleteBranchOutcome::TipMoved { expected, actual } => Err(McpError::invalid_params(
                 format!(
@@ -2803,6 +2813,69 @@ mod tests {
         assert!(text.contains("branch deleted: feat"), "{text}");
         assert!(text.contains(&format!("(was {a})")), "{text}");
         assert_eq!(branch_tip(&repo, "feat").await, None);
+    }
+
+    #[tokio::test]
+    async fn delete_branch_tool_says_when_the_branch_was_a_sessions() {
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-mark-").await;
+        for name in ["marked", "other"] {
+            git(&repo, &["branch", name, &a]).await;
+        }
+        crate::git::branches::set_branch_session(&repo, "marked", "s1")
+            .await
+            .unwrap();
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+        for (name, more) in [
+            (
+                "marked",
+                ". An agent session worked on this branch, and can't be resumed without it.",
+            ),
+            ("other", ""),
+        ] {
+            let result = h
+                .delete_branch(Parameters(delete_args(name)))
+                .await
+                .expect("the delete runs");
+            let content = serde_json::to_value(&result.content).unwrap();
+            let text = format!(
+                "branch deleted: {name} (was {a}) — create_branch with `from` set to that id \
+                 restores it{more}"
+            );
+            assert_eq!(content[0]["text"], text);
+            assert_eq!(branch_tip(&repo, name).await, None);
+        }
+    }
+
+    /// The mark can come and go while the delete waits for its turn.
+    #[tokio::test]
+    async fn delete_branch_tool_goes_by_the_mark_at_the_delete() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let (_dir, repo, a, _b) = two_commit_repo("gd-mcp-delete-mark-read-").await;
+        let h = GitDesktopMcp::with_options(repo.clone(), false, false, true, true);
+        let key = "branch.feat.gitdesktopSession";
+        let (sets, unsets) = (["config", key, "s1"], ["config", "--unset", key]);
+        for (is_marked, meanwhile) in [(true, unsets), (false, sets)] {
+            git(&repo, &["branch", "feat", &a]).await;
+            if is_marked {
+                git(&repo, &sets).await;
+            }
+            let hook: DeletePhaseHook = {
+                let repo = repo.clone();
+                std::sync::Arc::new(move |phase| {
+                    let repo = repo.clone();
+                    Box::pin(async move {
+                        if phase == DeletePhase::BeforeDelete {
+                            git(&repo, &meanwhile).await;
+                        }
+                    })
+                })
+            };
+            let delete = h.delete_branch(Parameters(delete_args("feat")));
+            let result = DELETE_PHASE_HOOK.scope(hook, delete).await;
+            let text = result_text(&result.expect("the delete runs"));
+            assert_eq!(text.contains("An agent session"), !is_marked, "{text}");
+            assert_eq!(branch_tip(&repo, "feat").await, None);
+        }
     }
 
     /// Both spellings of the pin reach the core: a stale one refuses as invalid params

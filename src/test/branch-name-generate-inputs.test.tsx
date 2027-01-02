@@ -20,6 +20,14 @@ import {
 } from "vitest";
 import { useAiStream } from "@/features/conversations/useAiStream";
 import { CreateBranchDialog } from "@/features/repository/CreateBranchDialog";
+import {
+  type CommittedNameBase,
+  useCommittedNameSource,
+} from "@/features/repository/committed-name-source";
+import {
+  GenerateBranchNameButton,
+  useBranchNameGenerateAction,
+} from "@/features/repository/GenerateBranchNameButton";
 import { RenameBranchDialog } from "@/features/repository/RenameBranchDialog";
 import { useGenerateBranchName } from "@/features/repository/useGenerateBranchName";
 import { createAiClient } from "@/lib/ai/client";
@@ -300,6 +308,252 @@ describe("branch name: the committed-work lookup is read inside the run (f)", ()
       "refs/heads/feat",
       expect.any(Number),
       [],
+    );
+  });
+});
+
+describe("branch name: a base of the caller's in place of the default branch", () => {
+  const FEAT = "refs/heads/feat";
+  const START = "c3".repeat(20);
+  const BASE: CommittedNameBase = {
+    rev: START,
+    label: "the commit this session started from",
+  };
+  const NO_COMMITS =
+    "This session has no commits yet to name the branch after.";
+
+  beforeEach(() => {
+    vi.mocked(gitStagedDiff).mockResolvedValue(EMPTY_DIFF as never);
+    vi.mocked(gitBranches).mockResolvedValue([{ name: "main" } as Branch]);
+    vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { name: "main", remote: "origin" } as RemoteBranch,
+    ]);
+    vi.mocked(gitBranchAhead).mockResolvedValue([
+      { subject: "Add parser" },
+    ] as never);
+  });
+
+  const committedDiff = async (diff: unknown) => {
+    const { gitBranchDiff } = await import("@/lib/git/api");
+    vi.mocked(gitBranchDiff).mockResolvedValue(diff as never);
+    return gitBranchDiff;
+  };
+
+  function noDefaultReads() {
+    expect(gitDefaultBranch).not.toHaveBeenCalled();
+    expect(gitRemoteBranches).not.toHaveBeenCalled();
+  }
+
+  it("diffs against that commit and never reads the default branch", async () => {
+    const gitBranchDiff = await committedDiff(DIFF);
+    const { result } = mount();
+    await act(() =>
+      result.current.generate({
+        ...opts(),
+        useWorkingTree: false,
+        committedRev: FEAT,
+        base: BASE,
+      }),
+    );
+    expect(gitBranchDiff).toHaveBeenCalledWith(
+      REPO,
+      `${START}^{commit}`,
+      FEAT,
+      expect.any(Number),
+      [],
+    );
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Add parser");
+    noDefaultReads();
+  });
+
+  it("calls the base by its label when nothing is left to name from", async () => {
+    await committedDiff(EMPTY_DIFF);
+    const { result } = mount();
+    await act(() =>
+      result.current.generate({
+        ...opts(),
+        useWorkingTree: false,
+        committedRev: FEAT,
+        base: BASE,
+      }),
+    );
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [
+        "No net changes vs the commit this session started from to name this branch after.",
+      ],
+    ]);
+  });
+
+  function lookup(namedRev: string | null, base?: CommittedNameBase) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    return renderHook(() => useCommittedNameSource(REPO, namedRev, base), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    }).result;
+  }
+
+  // Control: let the hook ignore `base`; first failure A1.
+  it("the button's source is compared with the given base", async () => {
+    const result = lookup(FEAT, BASE);
+    expect(result.current).toEqual({ source: null, status: "pending" });
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    // A1
+    expect(result.current.source).toEqual({
+      base: BASE.label,
+      baseRev: `${START}^{commit}`,
+      compare: FEAT,
+      subjects: ["Add parser"],
+    });
+    noDefaultReads();
+  });
+
+  it("a base that is no full id gives no source and starts no read", async () => {
+    const result = lookup(FEAT, { ...BASE, rev: START.slice(0, 7) });
+    await macrotask();
+    expect(result.current).toEqual({ source: null, status: "ready" });
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+    noDefaultReads();
+  });
+
+  it("says a comparison with the given base failed", async () => {
+    vi.mocked(gitBranchAhead).mockRejectedValue(new Error("git failed"));
+    const result = lookup(FEAT, BASE);
+    await waitFor(() => expect(result.current.status).toBe("error"));
+    expect(result.current.source).toBeNull();
+  });
+
+  it("without a base it compares with the default branch once the remote list answers", async () => {
+    const remotes = deferred<RemoteBranch[]>();
+    vi.mocked(gitRemoteBranches).mockReturnValue(remotes.promise);
+    const result = lookup(FEAT);
+    await waitFor(() => expect(gitRemoteBranches).toHaveBeenCalled());
+    await macrotask();
+    expect(result.current).toEqual({ source: null, status: "pending" });
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+    await act(async () =>
+      remotes.resolve([{ name: "main", remote: "origin" } as RemoteBranch]),
+    );
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    expect(result.current.source).toEqual({
+      base: "origin/main",
+      baseRev: "refs/remotes/origin/main",
+      compare: FEAT,
+      subjects: ["Add parser"],
+    });
+  });
+
+  it("without a base it never settles on the local default over a failed remote list", async () => {
+    vi.mocked(gitRemoteBranches).mockRejectedValue(new Error("offline"));
+    const result = lookup(FEAT);
+    await waitFor(() => expect(result.current.status).toBe("error"));
+    expect(result.current.source).toBeNull();
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+  });
+
+  it("without a base it reads as ready when the named branch is the local default", async () => {
+    vi.mocked(gitRemoteBranches).mockResolvedValue([]);
+    const result = lookup("refs/heads/main");
+    await waitFor(() => expect(result.current.status).toBe("ready"));
+    expect(result.current.source).toBeNull();
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+  });
+
+  it("a null named rev is ready, with no remote listing and no log walk", async () => {
+    const result = lookup(null);
+    await macrotask();
+    expect(result.current).toEqual({ source: null, status: "ready" });
+    expect(gitRemoteBranches).not.toHaveBeenCalled();
+    expect(gitBranchAhead).not.toHaveBeenCalled();
+  });
+
+  /** A host that names `feat` from its commits, as a dialog composes them. */
+  function Host(props: { base?: CommittedNameBase; noSourceReason?: string }) {
+    const gen = useGenerateBranchName(REPO);
+    const { source, status } = useCommittedNameSource(REPO, FEAT, props.base);
+    const shared = {
+      gen,
+      aiEnabled: true,
+      aiConfigured: true,
+      hasChanges: false,
+      headExists: true,
+      nameTarget: "other-branch" as const,
+      committedFallback: source,
+    };
+    const action = useBranchNameGenerateAction({
+      ...shared,
+      entries: [],
+      committedRev: FEAT,
+      base: props.base,
+      onName: () => undefined,
+    });
+    return (
+      <GenerateBranchNameButton
+        {...shared}
+        action={action}
+        hint=""
+        committedStatus={status}
+        basedElsewhere={null}
+        noSourceReason={props.noSourceReason}
+        onSetupAi={() => undefined}
+      />
+    );
+  }
+
+  function renderHost(props: Parameters<typeof Host>[0]) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <Host {...props} />
+      </QueryClientProvider>,
+    );
+    return screen.getByRole("button", { name: /Generate from changes/ });
+  }
+
+  it("the button's press compares with the same base", async () => {
+    const gitBranchDiff = await committedDiff(DIFF);
+    const user = userEvent.setup();
+    const button = renderHost({ base: BASE });
+    await waitFor(() =>
+      expect(button).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    await user.click(button);
+    await waitFor(() => expect(prompts).toHaveLength(1));
+    expect(vi.mocked(gitBranchDiff).mock.calls.map((c) => c[1])).toEqual([
+      `${START}^{commit}`,
+    ]);
+    noDefaultReads();
+  });
+
+  it.each([
+    [NO_COMMITS, NO_COMMITS],
+    [
+      undefined,
+      "This branch has no commits the default branch doesn't — nothing to name it after",
+    ],
+  ])(
+    "with nothing to name from and noSourceReason %j the button says %j",
+    async (noSourceReason, shown) => {
+      vi.mocked(gitBranchAhead).mockResolvedValue([]);
+      const button = renderHost({ base: BASE, noSourceReason });
+      await waitFor(() => expect(button).toHaveAccessibleDescription(shown));
+      expect(button).toHaveAttribute("aria-disabled", "true");
+    },
+  );
+
+  it("a failed lookup outranks the caller's no-source sentence", async () => {
+    vi.mocked(gitBranchAhead).mockRejectedValue(new Error("git failed"));
+    const button = renderHost({ base: BASE, noSourceReason: NO_COMMITS });
+    await waitFor(() =>
+      expect(button).toHaveAccessibleDescription(
+        "Couldn't check this branch's committed work",
+      ),
     );
   });
 });

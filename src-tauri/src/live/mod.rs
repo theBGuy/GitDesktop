@@ -37,6 +37,8 @@ mod schedule;
 mod shown;
 mod stamps;
 
+pub(crate) use contract::JoinOf;
+
 /// Commits a turn's work as the engine does, on whichever branch the folder is, for the tests of
 /// the git layer. `None` = there was nothing to commit.
 #[cfg(test)]
@@ -49,7 +51,8 @@ pub(crate) async fn commit_turn(
     let on = crate::git::branches::current_branch_name(worktree).await?;
     let branch = on.expect("a branch");
     let known = checkpoint::worktree_head(worktree).await?;
-    let taken = checkpoint::commit_worktree(state, worktree, &branch, &known, subject).await;
+    let of = checkpoint::Logged::plain(worktree, &branch, "s1", &known);
+    let taken = checkpoint::commit_worktree(state, &of, &known, subject).await;
     match taken.checkpoint {
         Checkpoint::Commit { hash, .. } => Ok(Some(hash)),
         Checkpoint::None {

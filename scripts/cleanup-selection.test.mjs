@@ -462,7 +462,8 @@ const CONTEXT =
   "const selectionContext = `${mode}\\n${windowDays}\\n${criteria.merged ? 1 : 0}${criteria.closed ? 1 : 0}${criteria.idle ? 1 : 0}\\n${includeWorktrees ? 1 : 0}`;";
 const CRITERIA_TOKEN =
   "\\n${criteria.merged ? 1 : 0}${criteria.closed ? 1 : 0}${criteria.idle ? 1 : 0}";
-const AUTO_FILTER = ".filter((c) => c.merged && !c.worktree)";
+const AUTO_FILTER =
+  ".filter((c) => c.merged && !c.worktree && !c.branch.session)";
 const SETTLE_CALL = "applySettledChecks(prev, touchedRef.current, want)";
 const RESEED_TOUCH = "touchedRef.current = new Set(keptRef.current);";
 const MERGE_WRITE =

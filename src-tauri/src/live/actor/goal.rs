@@ -11,11 +11,52 @@ use crate::live::goal::{self, Next};
 /// `GO_AHEAD` in `src/features/agent/composer/use-send.ts`.
 const GO_AHEAD: &str = "Go ahead with the plan.";
 
+/// What a turn's commit is called where the turn has no words for it.
+const NO_WORDS: &str = "Agent turn";
+
+/// What the release that sessions are imported from called the one commit it kept a session as, where
+/// the first message had no words for it.
+const NO_WORDS_KEPT: &str = "Agent session";
+
 /// What the commit of `turns`' turn `id` is called: the user's words, or what stands behind a
 /// message that GitDesktop wrote.
 pub(super) fn subject_of(turns: &[Turn], id: &str) -> String {
-    let fallback = "Agent turn";
-    let mut at = turns.iter().position(|turn| turn.id == id);
+    subject_at(turns, turns.iter().position(|turn| turn.id == id))
+}
+
+/// Whether `message`, a cleaned one, is what GitDesktop itself calls a commit of one of `turns`, in an
+/// imported session also what the release before called it. Somebody who chose the very same words
+/// can't be told from it. Every plan's title counts, since one that was gone back behind names its
+/// turn's commit no more.
+pub(crate) fn is_named_by_us(turns: &[Turn], is_imported: bool, message: &str) -> bool {
+    if message.contains('\n') {
+        return false;
+    }
+    let names_it = |(at, turn): (usize, &Turn)| {
+        let mut titles = turn.items.iter().filter_map(plan_title);
+        subject_at(turns, Some(at)) == message
+            || titles.any(|title| checkpoint::subject(title, NO_WORDS) == message)
+            || (is_imported && released_subject(&turn.prompt.text) == message)
+    };
+    [NO_WORDS, NO_WORDS_KEPT].contains(&message) || turns.iter().enumerate().any(names_it)
+}
+
+/// A commit's subject as that release cut it from a message: JavaScript counts some characters as
+/// two, and trims a byte order mark.
+fn released_subject(prompt: &str) -> String {
+    let line = prompt.split('\n').next().unwrap_or_default();
+    let units: Vec<u16> = line
+        .encode_utf16()
+        .take(checkpoint::SUBJECT_CHARS)
+        .collect();
+    let is_blank = |c: char| c.is_whitespace() || c == '\u{feff}';
+    String::from_utf16_lossy(&units)
+        .trim_matches(is_blank)
+        .into()
+}
+
+fn subject_at(turns: &[Turn], mut at: Option<usize>) -> String {
+    let fallback = NO_WORDS;
     while let Some(turn) = at.map(|at| &turns[at]) {
         // An agent reads the subject in git's log.
         if turn.withheld.is_some() {
@@ -53,19 +94,21 @@ fn planned(turns: &[Turn]) -> Option<&str> {
     let shown = turns.iter().rev().filter(|turn| !turn.hidden);
     let mut plans = shown.flat_map(|turn| {
         let items = turn.items.iter().rev();
-        let titles = items.filter_map(|item| match item {
-            Item::Plan { title, .. } => Some(title.trim()),
-            _ => None,
-        });
-        titles.map(move |title| (title, turn))
+        let plans = items.filter(|item| matches!(item, Item::Plan { .. }));
+        plans.map(move |plan| (plan_title(plan), turn))
     });
     let (title, turn) = plans.next().filter(|(_, turn)| turn.withheld.is_none())?;
+    Some(title.unwrap_or(&turn.prompt.text))
+}
+
+/// The title of a plan that has one which says anything.
+fn plan_title(item: &Item) -> Option<&str> {
+    let Item::Plan { title, .. } = item else {
+        return None;
+    };
+    let title = title.trim();
     let says_nothing = title.is_empty() || title.eq_ignore_ascii_case("plan");
-    Some(if says_nothing {
-        &turn.prompt.text
-    } else {
-        title
-    })
+    (!says_nothing).then_some(title)
 }
 
 impl<H: Host> Actor<H> {

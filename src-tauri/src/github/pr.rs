@@ -1700,7 +1700,8 @@ mod attach_tests {
             held.and_then(|r| r.parent().filter(|c| c.args().iter().any(|x| x == r)))
                 .is_some_and(|c| {
                     c.kind() == Kind::Call
-                        && c.path() == "crate::git::remote::run_git_mutating_with_creds_for_branch"
+                        && c.path()
+                            == "crate::git::remote::leased_run_git_mutating_with_creds_for_branch"
                 })
         });
         if !direct {
@@ -1935,9 +1936,9 @@ mod attach_tests {
             "{name}: {why}"
         );
         let pattern = body.replacen(
-            "crate::git::remote::run_git_mutating_with_creds_for_branch(",
+            "crate::git::remote::leased_run_git_mutating_with_creds_for_branch(",
             "if let argv_pat!(&[\"push\", ..]) = extra_argv { run_extra(extra_argv).await?; }\n        \
-             crate::git::remote::run_git_mutating_with_creds_for_branch(",
+             crate::git::remote::leased_run_git_mutating_with_creds_for_branch(",
             1,
         );
         assert_ne!(pattern, body);
@@ -1946,7 +1947,7 @@ mod attach_tests {
         assert_eq!(why, "3 `\"push\"` literals, want 2", "{name}: {why}");
         // A push through another runner.
         let other = body.replacen(
-            "crate::git::remote::run_git_mutating_with_creds_for_branch(",
+            "crate::git::remote::leased_run_git_mutating_with_creds_for_branch(",
             "crate::git::remote::run_git_mutating_with_creds(",
             1,
         );
@@ -3597,7 +3598,7 @@ mod attach_tests {
             (
                 "gh_pr_create_core",
                 pr,
-                "run_git_mutating_with_creds_for_branch",
+                "leased_run_git_mutating_with_creds_for_branch",
                 "&origin_slug",
                 REST_SIDE,
                 true,
@@ -13960,6 +13961,7 @@ pub(crate) async fn gh_pr_create_core(
     assignees: Vec<String>,
     lens: Option<String>,
     attachments: Option<AttachmentRefs>,
+    creates: bool,
 ) -> AppResult<PrCreateOutcome> {
     // Pre-mutation guards: every local precondition is checked BEFORE the push, so
     // no remote mutation happens on an input we'd have rejected.
@@ -14010,12 +14012,13 @@ pub(crate) async fn gh_pr_create_core(
         // Push `head` to origin — origin IS the fork; the PR's head lives there.
         let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
         let spec = crate::git::remote::publish_refspec(&head);
-        crate::git::remote::run_git_mutating_with_creds_for_branch(
+        crate::git::remote::leased_run_git_mutating_with_creds_for_branch(
             state,
             &repo_path,
             &cred,
             &["push", "-u", "origin", &spec],
             NETWORK_TIMEOUT,
+            creates,
             &head,
         )
         .await?;
@@ -14081,12 +14084,13 @@ pub(crate) async fn gh_pr_create_core(
     // gh can only open a PR for a branch that exists on the remote.
     let cred = crate::forge::credential_config_for_remote(&repo_path, "origin").await?;
     let spec = crate::git::remote::publish_refspec(&head);
-    crate::git::remote::run_git_mutating_with_creds_for_branch(
+    crate::git::remote::leased_run_git_mutating_with_creds_for_branch(
         state,
         &repo_path,
         &cred,
         &["push", "-u", "origin", &spec],
         NETWORK_TIMEOUT,
+        creates,
         &head,
     )
     .await?;

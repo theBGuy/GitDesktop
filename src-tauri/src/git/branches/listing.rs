@@ -124,6 +124,7 @@ pub async fn git_branches(repo_path: String) -> AppResult<Vec<Branch>> {
                 .filter(|r| !r.is_empty())
                 .map(str::to_string),
             keep_local: flags.keep_local.contains(name),
+            session: flags.session.get(name).cloned(),
             upstream_is_remote_default,
             renamed_from_upstream: false,
             named_push_remote,

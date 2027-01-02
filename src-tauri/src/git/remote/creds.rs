@@ -873,6 +873,10 @@ mod tests {
                 include_str!("../branches/renamed_copy.rs"),
             ),
             cut(
+                "branches/session.rs",
+                include_str!("../branches/session.rs"),
+            ),
+            cut(
                 "branches/spelling.rs",
                 include_str!("../branches/spelling.rs"),
             ),

@@ -30,6 +30,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
     data: { provider: forge.provider, login: "me" } as ForgeStatus,
   }),
   useRepoIdentity: () => ({ data: REPO }),
+  useRemotes: () => ({ data: ["origin"] }),
   usePrList: (_repo: string, _on: boolean, state: string) => ({
     data:
       state === "open"
@@ -48,6 +49,10 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 vi.mock("@/lib/pulls/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/queries")>()),
   useLocalPrs: () => ({ data: [] }),
+}));
+vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
+  loadRepoLens: async () => "origin",
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
@@ -128,7 +133,11 @@ describe("the session audit chip labels a remote PR by its forge's sigil", () =>
     const { result } = renderHook(() => usePrAuditByBranch(REPO, true), {
       wrapper: wrapperFor(client),
     });
-    expect(result.current.get("feat")).toEqual({ state: "open", label });
+    expect(result.current.get("feat")).toEqual({
+      state: "open",
+      label,
+      pull: { kind: "remote", number: 12, lens: "origin", headSha: null },
+    });
   });
 });
 

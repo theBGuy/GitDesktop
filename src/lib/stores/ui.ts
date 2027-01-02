@@ -605,6 +605,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   // entries can't leak across repos, and clearing here would kill the queued-merge
   // chip's promised session persistence on any repo round-trip.
   localPrCreate: null,
+  forgePrCreate: null,
   commitDialogOpen: false,
   pendingPrSection: null,
   pendingReviewId: null,
@@ -798,6 +799,30 @@ function writtenSince(
   return isEmptyDraft(written) ? undefined : written;
 }
 
+/** What an opener of the hoisted "create local PR" dialog hands in. */
+export interface LocalPrSeed {
+  defaultHead?: string;
+  defaultBase?: string;
+  title?: string;
+  body?: string;
+  /** Stay where the user is after it was created. */
+  stays?: boolean;
+}
+
+/** What an opener of the hoisted forge create dialog hands in. */
+export interface ForgePrSeed {
+  head: string;
+  /** For a pull request on origin. */
+  base?: string;
+  /** For one on the parent of a fork, taken where the parent has that branch. With it, a
+   *  switch between the two moves a Base that the user didn't pick. */
+  parentBase?: string;
+  title?: string;
+  body?: string;
+  /** Refuse the push when the remote has a branch of this name at another commit. */
+  creates?: boolean;
+}
+
 export interface UiState {
   view: AppView;
   /** Underlying view to return to when an overlay (settings, help, explore, my
@@ -895,11 +920,15 @@ export interface UiState {
    *  tab switch requestCreate performs, but not a repo switch (CROSS_REPO_RESET). */
   pendingCreate: CreateKind | null;
   /** The hoisted "create local PR" dialog: null = closed; an object = open, with
-   *  optional branch seeds. Lives at RepositoryView level (outside the tab
+   *  optional seeds. Lives at RepositoryView level (outside the tab
    *  <Activity> wrappers) because its success handler navigates to the Pulls tab —
    *  a panel-hosted instance would conceal with the tab that launched it mid-close,
    *  deferring its close and unmount until that tab is next shown. */
-  localPrCreate: { defaultHead?: string; defaultBase?: string } | null;
+  localPrCreate: LocalPrSeed | null;
+  /** The hoisted forge create dialog for a branch another tab shows (an agent
+   *  session's): null = closed, from the START of the close on, while the popup
+   *  still fades. Compare and Pull requests keep dialogs of their own. */
+  forgePrCreate: ForgePrSeed | null;
   /** Whether the pop-out commit dialog is open. In the store (not panel state)
    *  because the dialog is hoisted at RepositoryView level and opens from the
    *  palette as well as the commit box — including while the sidebar is
@@ -1266,12 +1295,12 @@ export interface UiState {
   /** Switch to the create's tab and flag its panel to open the dialog. */
   requestCreate: (kind: CreateKind) => void;
   clearPendingCreate: () => void;
-  /** Open the hoisted create-local-PR dialog, optionally seeding its branches. */
-  openLocalPrCreate: (seeds?: {
-    defaultHead?: string;
-    defaultBase?: string;
-  }) => void;
+  /** Open the hoisted create-local-PR dialog, optionally seeding it. */
+  openLocalPrCreate: (seed?: LocalPrSeed) => void;
   closeLocalPrCreate: () => void;
+  /** Open / close the hoisted forge create dialog. */
+  openForgePrCreate: (seed: ForgePrSeed) => void;
+  closeForgePrCreate: () => void;
   /** Open / close the hoisted pop-out commit dialog. */
   openCommitDialog: () => void;
   closeCommitDialog: () => void;
@@ -2151,6 +2180,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingIssueDraft: null,
     pendingCreate: null,
     localPrCreate: null,
+    forgePrCreate: null,
     commitDialogOpen: false,
     commitDialogSession: 0,
     selectedRunId: null,
@@ -2212,6 +2242,7 @@ export const useUiStore = create<UiState>()((set, get) => {
             repoPath: info.root,
             repoName: info.name,
             localPrCreate: null,
+            forgePrCreate: null,
             commitDialogOpen: false,
             pendingIssueDraft: null,
             pendingCreate: null,
@@ -2695,8 +2726,10 @@ export const useUiStore = create<UiState>()((set, get) => {
         interactionEpoch: s.interactionEpoch + 1,
       })),
     clearPendingCreate: () => set({ pendingCreate: null }),
-    openLocalPrCreate: (seeds) => set({ localPrCreate: seeds ?? {} }),
+    openLocalPrCreate: (seed) => set({ localPrCreate: seed ?? {} }),
     closeLocalPrCreate: () => set({ localPrCreate: null }),
+    openForgePrCreate: (seed) => set({ forgePrCreate: seed }),
+    closeForgePrCreate: () => set({ forgePrCreate: null }),
     openCommitDialog: () =>
       set((s) =>
         s.commitDialogOpen

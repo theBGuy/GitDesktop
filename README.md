@@ -88,7 +88,7 @@ one only when you say so (Settings → Updates). To build from source, see
 - **Coding agents with guardrails**: let Claude Code, Codex, Copilot, opencode
   or Google Antigravity (on Windows) research, plan and edit in one session.
   You choose what it may do without asking, answer its requests in the app,
-  and keep the result as a branch or a local pull request. It works in a
+  and keep the result as a branch or a pull request. It works in a
   worktree of its own, in your checkout, or in a container (every agent but
   Antigravity, one turn at a time and without asking).
 - **MCP in both directions**: give agent sessions your MCP servers (Codex takes

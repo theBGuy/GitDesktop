@@ -6923,26 +6923,27 @@ mod attach_tests {
         use crate::github::repo_meta::tests::wiring_body;
         const CHECK: &str = "refuse_moved_origin";
         const PUSH: &str = "run_git_mutating_with_creds_for_branch";
+        const LEASED: &str = "leased_run_git_mutating_with_creds_for_branch";
         const UPLOAD: &str = "upload_and_rewrite";
         const POST: &str = "glab_write_fields";
         let name = "create_mr";
         let mr = wiring_body(include_str!("gitlab.rs"), name);
         let scan = Scan::body(name, &mr);
         let call = |c: &str| format!("{c}(");
-        let ordered = |s: &Scan| in_order(s, &[PUSH, UPLOAD, POST]);
+        let ordered = |s: &Scan| in_order(s, &[LEASED, UPLOAD, POST]);
         assert_eq!(
             ordered(&scan),
             Ok(()),
             "{}: the push, the uploads and the POST must run in that order",
             scan.label()
         );
-        let early = swap_first(&mr, &call(PUSH), &call(UPLOAD));
+        let early = swap_first(&mr, &call(LEASED), &call(UPLOAD));
         flips(
             &ordered,
             &scan,
             &early,
             "an upload ahead of the push",
-            "`upload_and_rewrite` after `run_git_mutating_with_creds_for_branch`",
+            "`upload_and_rewrite` after `leased_run_git_mutating_with_creds_for_branch`",
         );
         let posted = swap_first(&mr, &call(UPLOAD), &call(POST));
         flips(
@@ -14718,6 +14719,7 @@ pub async fn create_mr(
     labels: &[String],
     assignees: &[String],
     attachments: Option<crate::attachments::AttachmentRefs>,
+    creates: bool,
 ) -> AppResult<PrRef> {
     for b in [base, head] {
         // The shared ref validator (empty / leading `-` / refspec metacharacters);
@@ -14763,12 +14765,13 @@ pub async fn create_mr(
     refuse_moved_origin(repo_path, &origin).await?;
     // NETWORK domain (see `publish_repo`'s push): the `-c` entries ride `push_args`,
     // so the empty `cred` slice changes neither the command nor the ambient retry.
-    crate::git::remote::run_git_mutating_with_creds_for_branch(
+    crate::git::remote::leased_run_git_mutating_with_creds_for_branch(
         state,
         repo_path,
         &[],
         &push_args,
         crate::git::runner::NETWORK_TIMEOUT,
+        creates,
         head,
     )
     .await?;

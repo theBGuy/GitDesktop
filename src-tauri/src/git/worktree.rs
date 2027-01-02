@@ -2,8 +2,9 @@
 //! happens in an isolated branch checkout OUTSIDE the repo, so the user's working
 //! tree, index, and current branch are never touched no matter what the agent does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,23 +13,32 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 
-use crate::error::{AppError, AppResult};
+use crate::error::{AgentSessionRefusal, AppError, AppResult};
+use crate::fsops::{canonicalize_existing_prefix, off_thread};
+use crate::git::ai_ignore::repo_ignorecase;
 use crate::git::branches::{
-    delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
-    TrackedBy, UPSTREAM_WRITE_FAILED,
+    checkouts_busy_with, commit_at, delete_branch_ref_at, direct_tracking_target, exact_branch_tip,
+    full_object_id, has_message, holds_branch_checked, join_facts, move_session_branch,
+    restore_upstream, set_branch_session, JoinFacts, RefDeleteAt, SessionAt, TrackedBy,
+    UPSTREAM_WRITE_FAILED,
 };
 use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
+use crate::git::ignored_guard::{check_failed, ignored_files_in_the_way, name_paths};
 use crate::git::init_folder::is_bare_repository;
+use crate::git::junction_guard::{self, Writes};
 use crate::git::junctions::{Check, Removal};
 use crate::git::nested_worktree::{refusal_of, refuse_nested};
+use crate::git::ops::linked_component;
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
     try_acquire_repo_lock, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
     WORKTREE_OP_TIMEOUT,
 };
+use crate::live::JoinOf;
 use crate::state::AppState;
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -420,6 +430,8 @@ pub(crate) async fn create_session_worktree(
             return Err(error);
         }
     };
+    // Without it the session only doesn't follow a rename made by hand.
+    let _ = set_branch_session(repo_path, &branch, &id).await;
     Ok(WorktreeInfo {
         id,
         path: path_str,
@@ -1031,6 +1043,16 @@ pub(crate) fn canonical_wt_path(p: &str) -> String {
     normalize_wt_path(&strip_verbatim(&resolved))
 }
 
+/// [`canonical_wt_path`] of a folder that can be gone while the other side is another source's
+/// spelling: git's list has it resolved, a session's record as it was given, so it is resolved
+/// through the nearest folder above it that is there.
+pub(crate) fn canonical_gone_wt_path(p: &str) -> String {
+    let resolved = canonicalize_existing_prefix(Path::new(p))
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string());
+    normalize_wt_path(&strip_verbatim(&resolved))
+}
+
 /// Unwraps a Windows verbatim spelling to the form git prints. `dunce` drops the
 /// prefix only from drive paths it can express plainly (dunce 1.0.5 keeps it past
 /// MAX_PATH, on reserved names, and on every UNC share), so both leftover forms land
@@ -1376,6 +1398,9 @@ pub struct WorktreeRemoveOutcome {
     /// The deleted branch's upstream, display form (`origin/x`); `None` unless
     /// `branch_cleanup` is `Deleted` and an upstream was read.
     pub branch_upstream: Option<String>,
+    /// The agent session the deleted branch was marked with, read under the delete's lock;
+    /// `None` unless `branch_cleanup` is `Deleted` and a mark was read.
+    pub branch_session: Option<String>,
     /// `Some` only when a pinned branch tip missed BEFORE the removal began: nothing was
     /// removed, and `branch_cleanup` reads `SparedMoved`.
     pub tip_moved: Option<WorktreeTipMoved>,
@@ -1751,6 +1776,7 @@ pub(crate) async fn remove_worktree_after<'a>(
                     branch_tip: None,
                     branch_kept_local: None,
                     branch_upstream: None,
+                    branch_session: None,
                     tip_moved: Some(WorktreeTipMoved {
                         expected: pin,
                         actual: tip.clone(),
@@ -1973,15 +1999,16 @@ pub(crate) async fn remove_worktree_after<'a>(
         (Some(_), TipRead::Unreadable) => (BranchCleanup::SparedUnreadable, None),
         _ => (BranchCleanup::NotRequested, None),
     };
-    let (branch_tip, branch_kept_local, branch_upstream) = match deleted {
-        Some(d) => (Some(d.tip), Some(d.kept_local), d.upstream),
-        None => (None, None, None),
+    let (branch_tip, branch_kept_local, branch_upstream, branch_session) = match deleted {
+        Some(d) => (Some(d.tip), Some(d.kept_local), d.upstream, d.session),
+        None => (None, None, None, None),
     };
     Ok(WorktreeRemoveOutcome {
         branch_cleanup,
         branch_tip,
         branch_kept_local,
         branch_upstream,
+        branch_session,
         tip_moved: None,
     })
 }
@@ -2630,12 +2657,13 @@ async fn gitlink_checkout_resolves(folder: &str) -> bool {
 }
 
 /// What [`delete_branch_if_unmoved`] removed: the tip it deleted at, with the Keep local
-/// mark and upstream the delete read under its lock.
+/// mark, the upstream and the agent session the delete read under its lock.
 #[derive(Debug, PartialEq, Eq)]
 struct DeletedBranch {
     tip: String,
     kept_local: bool,
     upstream: Option<String>,
+    session: Option<String>,
 }
 
 /// A branch-tip read that keeps "gone" apart from "couldn't tell".
@@ -2684,12 +2712,14 @@ async fn delete_branch_if_unmoved(
         Ok(RefDeleteAt::Deleted {
             kept_local,
             upstream,
+            session,
         }) => (
             BranchCleanup::Deleted,
             Some(DeletedBranch {
                 tip: expected_tip.to_string(),
                 kept_local,
                 upstream,
+                session,
             }),
         ),
         Ok(RefDeleteAt::Moved { actual: Some(_) }) => (BranchCleanup::SparedMoved, None),
@@ -2742,11 +2772,11 @@ pub(crate) fn unfinished_operation(worktree_path: &str, on: Option<&str>) -> Opt
 }
 
 /// Refuses to keep a session whose folder isn't on the session's own branch: only what that
-/// one holds is kept. `act` = what the user asked for, "keep" or "resume".
+/// one holds is kept. `retry` = what to do once it is there again, such as "keep it".
 pub(crate) async fn refuse_off_session_branch(
     worktree_path: &str,
     branch: &str,
-    act: &str,
+    retry: &str,
 ) -> AppResult<()> {
     let on = crate::git::branches::current_branch_name(worktree_path).await?;
     if on.as_deref() == Some(branch) {
@@ -2760,48 +2790,202 @@ pub(crate) async fn refuse_off_session_branch(
     };
     let on = on.map_or("no branch".to_string(), |on| format!("the branch {on}"));
     Err(AppError::Command(format!(
-        "This session's folder is on {on}, not on {branch}. {way_out}, then {act} it."
+        "This session's folder is on {on}, not on {branch}. {way_out}, then {retry}."
     )))
 }
 
-/// Makes one commit of all of a session's since `base`, and leaves the branch where it was
-/// when that fails. Returns the new commit; `None` = nothing to squash: the branch is at `base`,
-/// whatever is staged there, or nothing differs from it. Refuses off `branch`, when that is named.
-pub(crate) async fn worktree_squash(
+/// The ref of this name that only the session `session` has. It goes with the session.
+pub(crate) fn hidden_ref(session: &str, name: &str) -> AppResult<String> {
+    crate::sessions::validate_id(session)?;
+    Ok(format!("refs/gitdesktop/checkpoints/{session}/{name}"))
+}
+
+/// The hidden refs a join sets before it moves the branch, so that whoever finds it cut off can
+/// tell: the branch's old tip, and the commit the new one stands on.
+fn joining_refs(session: &str) -> AppResult<[String; 2]> {
+    Ok([
+        hidden_ref(session, "joining")?,
+        hidden_ref(session, "joining-from")?,
+    ])
+}
+
+/// Several changes of refs that are GitDesktop's own business, all or none. No hook hears of them.
+pub(crate) async fn change_hidden_refs(checkout: &str, changes: &str) -> AppResult<()> {
+    let args = ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"];
+    let out = run_git_raw_input(Some(checkout), &args, Some(changes), DEFAULT_TIMEOUT).await?;
+    match out.code {
+        0 => Ok(()),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// Deletes what a join of the session's commits left to tell that it was cut off. `head` = the
+/// branch's last commit now. See [`end_of_join`].
+pub(crate) async fn forget_cut_off_squash(
+    checkout: &str,
+    session: &str,
+    head: &str,
+) -> AppResult<()> {
+    match end_of_join(checkout, session, head).await?.as_str() {
+        "" => Ok(()),
+        changes => change_hidden_refs(checkout, changes).await,
+    }
+}
+
+/// The changes of hidden refs that end a join, for one transaction; none when there is nothing to
+/// end. The branch's old tip stays under a ref of its own unless `head` is that commit: an earlier
+/// turn can be gone back to then, and somebody else's commit that reads like the join's takes
+/// nothing of the session away.
+pub(crate) async fn end_of_join(checkout: &str, session: &str, head: &str) -> AppResult<String> {
+    let [tip_ref, from_ref] = joining_refs(session)?;
+    let [tip, from] = cut_off_at(checkout, session).await?;
+    let mut changes = String::new();
+    if let Some(tip) = tip {
+        changes += &end_of_note(session, &tip_ref, &tip, "joined", tip == head)?;
+    }
+    if let Some(from) = from {
+        changes += &format!("delete {from_ref} {from}\n");
+    }
+    Ok(changes)
+}
+
+/// The changes that end the hidden ref `noted`, which has `tip`, a commit of the session's. That
+/// one stays under a ref of its own, `<kind>-<commit>`, unless the session's branch has it
+/// (`is_held`).
+pub(crate) fn end_of_note(
+    session: &str,
+    noted: &str,
+    tip: &str,
+    kind: &str,
+    is_held: bool,
+) -> AppResult<String> {
+    let mut changes = String::new();
+    if !is_held {
+        let short: String = tip.chars().take(12).collect();
+        let stays = hidden_ref(session, &format!("{kind}-{short}"))?;
+        changes += &format!("update {stays} {tip}\n");
+    }
+    changes += &format!("delete {noted} {tip}\n");
+    Ok(changes)
+}
+
+/// What the hidden refs of a join hold: the branch's old tip, and the commit the new one stands
+/// on. `None` = that ref isn't there.
+async fn cut_off_at(checkout: &str, session: &str) -> AppResult<[Option<String>; 2]> {
+    let names = joining_refs(session)?;
+    let args = [
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        &names[0],
+        &names[1],
+    ];
+    let listed = run_git(Some(checkout), &args, DEFAULT_TIMEOUT).await?;
+    let listed = listed.stdout_lossy();
+    Ok(names.map(|name| {
+        let mut lines = listed.lines().filter_map(|line| line.split_once(' '));
+        lines.find_map(|(at, id)| (at == name).then(|| id.to_string()))
+    }))
+}
+
+/// What a join that was cut off left to tell of it: the branch's old tip, and the commit that it
+/// began at. Only a look.
+pub(crate) async fn cut_off_squash(
+    checkout: &str,
+    session: &str,
+) -> AppResult<Option<(String, String)>> {
+    let [tip, from] = cut_off_at(checkout, session).await?;
+    Ok(tip.zip(from))
+}
+
+/// What [`worktree_squash`] made of a session's commits, each with the branch's tip.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Squashed {
+    Made(String),
+    /// There is one commit, it has these words already, and nothing else is staged.
+    Same(String),
+}
+
+/// What a join makes of a session's commits.
+#[derive(Debug, Clone)]
+pub(crate) struct OneCommit {
+    pub(crate) message: String,
+    /// The commits it was asked for.
+    pub(crate) of: JoinOf,
+}
+
+/// Makes one commit of those of a session's that nobody else has ([`join_facts`]), as `one`
+/// says, and leaves the branch where it was when that fails. Refuses off `branch`, when that is
+/// named, and over other commits than it was asked for ([`refuse_changed`]). `noted` gets the new
+/// commit before the hold ends, so that no turn is measured from an old one; when it fails, the
+/// commit stays.
+///
+/// No lock covers the agent's own git in a turn its CLI began by itself: a commit it makes
+/// between the reset and the commit here can end up off the branch. Its files don't get lost.
+pub(crate) async fn worktree_squash<F, Fut>(
     state: &AppState,
     worktree_path: &str,
     branch: Option<&str>,
+    session: &str,
     base: &str,
-    message: &str,
-) -> AppResult<Option<String>> {
-    // One hold across the HEAD check → soft-reset → commit → way back: between the reset
-    // and the commit the branch sits rewound with every turn's changes staged, so a
-    // concurrent commit or discard there either loses the session's work or folds foreign
-    // changes into the squash. Lock-free runners only while held (see `run_git_mutating`).
+    one: &OneCommit,
+    noted: F,
+) -> AppResult<Squashed>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
+    // One hold across the check → soft-reset → commit → way back: between the reset and the
+    // commit the branch sits rewound with every turn's changes staged, so a concurrent commit
+    // or discard there either loses the session's work or folds foreign changes into the
+    // squash. Lock-free runners only while held (see `run_git_mutating`).
     // Unbounded: Keep waits for work that runs rather than fail.
     let domain = state.working_tree_lock(worktree_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a session squash").await;
+    // A push or a fetch in between would give these commits to somebody, or show that they are
+    // there already.
+    let network = state.network_lock(worktree_path).await;
+    let _network = acquire_repo_lock_unbounded(&network, "a session squash").await;
 
-    if let Some(branch) = branch {
-        refuse_off_session_branch(worktree_path, branch, "keep").await?;
+    let on = match branch {
+        Some(branch) => {
+            refuse_off_session_branch(worktree_path, branch, "keep it").await?;
+            Some(branch.to_string())
+        }
+        None => crate::git::branches::current_branch_name(worktree_path).await?,
+    };
+    let facts = join_facts(&SessionAt {
+        repo_path: worktree_path,
+        path: worktree_path,
+        folder: Some(worktree_path),
+        branch: on.as_deref().unwrap_or_default(),
+        base,
+        session,
+    })
+    .await;
+    if let Some(why) = facts.why_not {
+        return Err(why.refusal());
     }
-    let head_args = ["rev-parse", "HEAD"];
-    let head = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
-    let head = head.stdout_lossy().trim().to_string();
-    if head == base.trim() {
-        return Ok(None);
+    // Under both locks, whose waits have no bound: a commit or a fetch can come meanwhile. And before
+    // any answer, since the first turn's commit can have the words of a join of them all.
+    let staged = refuse_changed(worktree_path, &facts, &one.of).await?;
+    let (tip, from, message) = (&facts.tip, &facts.from, one.message.as_str());
+    if facts.count == 1 && staged.is_none() && has_message(worktree_path, tip, message).await? {
+        return Ok(Squashed::Same(facts.tip));
     }
-    // Turns that undo each other leave nothing to commit, and git refuses an empty commit. What
-    // the commit would hold is what is staged, not what the last one has.
-    if is_staged(worktree_path, base.trim()).await? {
-        return Ok(None);
-    }
+    let [old_tip, stands_on] = joining_refs(session)?;
+    let noting = format!("update {old_tip} {tip}\nupdate {stands_on} {from}\n");
+    change_hidden_refs(worktree_path, &noting).await?;
     let squashed = async {
-        let reset = ["reset", "--soft", base];
+        let reset = ["reset", "--soft", from];
         run_git(Some(worktree_path), &reset, DEFAULT_TIMEOUT).await?;
+        // The words are the user's, whatever their config strips, a line with a `#` say.
+        let as_written = ["-c", "commit.cleanup=whitespace"];
         // Raw: a commit that refuses writes its whole report to stdout and leaves stderr empty
         // (measured, git 2.51.1).
-        let commit = ["commit", "-m", message];
+        let commit = [&as_written[..], &["commit", "-m", message]].concat();
         let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
         let run = run_git_raw(Some(worktree_path), &commit, WORKTREE_OP_TIMEOUT).await;
         let (commit, landed) = or_landed(run, worktree_path, landing.as_ref()).await?;
@@ -2815,21 +2999,28 @@ pub(crate) async fn worktree_squash(
         if let Some(landed) = landed {
             return Ok(landed);
         }
-        let made = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
+        let head = ["rev-parse", "HEAD"];
+        let made = run_git(Some(worktree_path), &head, DEFAULT_TIMEOUT).await?;
         Ok(made.stdout_lossy().trim().to_string())
     };
     let error = match squashed.await {
-        Ok(made) => return Ok(Some(made)),
+        Ok(made) => {
+            noted(made.clone()).await?;
+            // One that stays says nothing any more: the next undo finds this commit noted.
+            let _ = forget_cut_off_squash(worktree_path, session, &made).await;
+            return Ok(Squashed::Made(made));
+        }
         Err(e) => e,
     };
     // A soft reset needs neither the index nor the files, so what a killed commit left there
     // doesn't stop it.
-    let back = ["reset", "--soft", &head];
+    let back = ["reset", "--soft", tip];
     let Err(back) = run_git(Some(worktree_path), &back, DEFAULT_TIMEOUT).await else {
+        let _ = forget_cut_off_squash(worktree_path, session, tip).await;
         return Err(error);
     };
     let left = format!(
-        "The branch couldn't be put back either: {back}\nIts commits are safe, but no longer on it. To put it back, run this in {worktree_path}: git reset --soft {head}"
+        "The branch couldn't be put back either: {back}\nIts commits are safe, but no longer on it. To put it back, run this in {worktree_path}: git reset --soft {tip}"
     );
     Err(match error {
         AppError::Git { code, stderr } => AppError::Git {
@@ -2840,8 +3031,88 @@ pub(crate) async fn worktree_squash(
     })
 }
 
+/// [`worktree_squash`] as somebody asks for it who looked right before.
+#[cfg(test)]
+pub(crate) async fn squash_as_it_is<F, Fut>(
+    state: &AppState,
+    worktree_path: &str,
+    branch: Option<&str>,
+    session: &str,
+    base: &str,
+    message: &str,
+    noted: F,
+) -> AppResult<Squashed>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
+    let on = crate::git::branches::current_branch_name(worktree_path).await;
+    let on = on.ok().flatten();
+    let facts = join_facts(&SessionAt {
+        repo_path: worktree_path,
+        path: worktree_path,
+        folder: Some(worktree_path),
+        branch: on.as_deref().unwrap_or_default(),
+        base,
+        session,
+    })
+    .await;
+    let JoinFacts { tip, from, .. } = facts;
+    let staged = staged_beyond(worktree_path, &tip).await.unwrap_or(None);
+    let one = OneCommit {
+        message: message.to_string(),
+        of: JoinOf { tip, from, staged },
+    };
+    worktree_squash(state, worktree_path, branch, session, base, &one, noted).await
+}
+
+/// Refuses a join of other commits than `of`, and one that would take along anything else than was
+/// staged then. Nothing has changed by then. Nothing staged any more is no reason. Gives the id of
+/// what is staged ([`staged_beyond`]).
+///
+/// Our locks don't bind a terminal: what it stages between this look and the commit goes along.
+async fn refuse_changed(
+    worktree_path: &str,
+    facts: &JoinFacts,
+    of: &JoinOf,
+) -> AppResult<Option<String>> {
+    if facts.tip == of.tip && facts.from == of.from {
+        let staged = staged_beyond(worktree_path, &facts.tip).await?;
+        if staged.is_none() || staged == of.staged {
+            return Ok(staged);
+        }
+    }
+    Err(AppError::AgentSession {
+        code: AgentSessionRefusal::ChangedSince,
+        message: "This session's work changed since you opened this. Look at it, then try again."
+            .into(),
+    })
+}
+
+/// An id of what is staged beyond `commit`: of the names, modes and contents there. `None` = nothing.
+/// It writes nothing, which `write-tree` would.
+pub(crate) async fn staged_beyond(worktree_path: &str, commit: &str) -> AppResult<Option<String>> {
+    // Full object ids, whatever `core.abbrev` says (measured, git 2.51.1).
+    let args = [
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=none",
+        commit,
+        "--",
+    ];
+    let listed = run_git(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
+    if listed.stdout.is_empty() {
+        return Ok(None);
+    }
+    let hash = Sha256::digest(&listed.stdout);
+    Ok(Some(hash.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
 /// Whether the index holds exactly the files of `commit`.
-async fn is_staged(worktree_path: &str, commit: &str) -> AppResult<bool> {
+pub(crate) async fn is_staged(worktree_path: &str, commit: &str) -> AppResult<bool> {
     let args = [
         "diff-index",
         "--cached",
@@ -2860,45 +3131,388 @@ async fn is_staged(worktree_path: &str, commit: &str) -> AppResult<bool> {
     }
 }
 
-/// Undoes a squash that was cut off between its reset and its commit: the branch is at `base`
-/// then, and the index still holds exactly what its last commit, `last_sha`, does. Anything
-/// else stays as it is, a last commit with `base`'s own files too: no squash begins there.
+/// What was left of a join that was cut off.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CutOff {
+    Nothing,
+    /// The branch is at its old tip again.
+    PutBack,
+    /// Its commit is there, but the session's log doesn't know it. What tells so stays until
+    /// [`forget_cut_off_squash`], or the next undo, finds it noted.
+    Landed(String),
+    /// The branch is still where the join began, since another folder has it open, or it is gone.
+    /// What leads to its commits is there.
+    Left,
+}
+
+/// Undoes a join of the session's commits that was cut off between its reset and its commit, by
+/// what the join noted before it began. Whatever was staged since stays staged. `logged_head` = the
+/// last commit the session's log knows, `retry`: see [`refuse_off_session_branch`].
 pub(crate) async fn undo_cut_off_squash(
     state: &AppState,
     worktree_path: &str,
     branch: &str,
-    base: &str,
-    last_sha: &str,
-) -> AppResult<()> {
+    session: &str,
+    logged_head: &str,
+    retry: &str,
+) -> AppResult<CutOff> {
     let domain = state.working_tree_lock(worktree_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a session squash").await;
-    refuse_off_session_branch(worktree_path, branch, "keep").await?;
-    let now = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
-    if now.stdout_lossy().trim() != base.trim() || last_sha == base.trim() {
-        return Ok(());
+    undo_cut_off_squash_held(worktree_path, branch, session, logged_head, retry).await
+}
+
+/// [`undo_cut_off_squash`] for a caller that holds the folder's working-tree lock.
+pub(crate) async fn undo_cut_off_squash_held(
+    worktree_path: &str,
+    branch: &str,
+    session: &str,
+    logged_head: &str,
+    retry: &str,
+) -> AppResult<CutOff> {
+    // On another branch a reset would move that one.
+    refuse_off_session_branch(worktree_path, branch, retry).await?;
+    let Some([tip, from]) = noted_join(worktree_path, session).await? else {
+        return Ok(CutOff::Nothing);
+    };
+    // An error where it names no commit: the hidden refs are all that is left of the work then.
+    let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
+    let head = head.stdout_lossy().trim().to_string();
+    if head != from {
+        return came_past(worktree_path, session, [tip, from], head, logged_head).await;
     }
-    let commit = format!("{last_sha}^{{commit}}");
-    // An error is a commit that is gone.
-    if is_staged(worktree_path, &commit).await.unwrap_or(false)
-        && !is_staged(worktree_path, base.trim()).await?
-    {
-        let back = ["reset", "--soft", &commit];
-        run_git(Some(worktree_path), &back, DEFAULT_TIMEOUT).await?;
+    let changed = names_that_differ(worktree_path, &[&from, &tip], &[]).await?;
+    let staged = names_that_differ(worktree_path, &["--cached", &from], &[]).await?;
+    if !changed.is_empty() && changed.is_disjoint(&staged) {
+        // No join begins with an index like that: the folder was made anew here, or only the index
+        // was emptied and the files never left.
+        refuse_staged_in_the_way(worktree_path, &from, &changed, retry).await?;
+        bring_files(worktree_path, &from, &tip, retry).await?;
+        // That can take minutes, and a terminal can switch the folder meanwhile.
+        refuse_off_session_branch(worktree_path, branch, retry).await?;
     }
+    let back = ["reset", "--soft", &tip];
+    run_git(Some(worktree_path), &back, DEFAULT_TIMEOUT).await?;
+    forget_cut_off_squash(worktree_path, session, &tip).await?;
+    Ok(CutOff::PutBack)
+}
+
+/// Refuses where a file staged since `from` stands in the place of one in `changed`: git deletes it
+/// without a word, one that only `add -N` named too (measured, git 2.51.1).
+async fn refuse_staged_in_the_way(
+    worktree_path: &str,
+    from: &str,
+    changed: &HashSet<String>,
+    retry: &str,
+) -> AppResult<()> {
+    let listed = ["--cached", "--ita-visible-in-index", from];
+    let staged = names_that_differ(worktree_path, &listed, &[]).await?;
+    let folds_case = repo_ignorecase(worktree_path).await;
+    match in_the_place_of(&staged, changed, folds_case).as_slice() {
+        [] => Ok(()),
+        names => {
+            let are_own = names.iter().all(|name| changed.contains(name));
+            let why = staged_in_the_way(names, are_own, retry);
+            Err(AppError::Command(why))
+        }
+    }
+}
+
+/// The names in `staged` that are in `changed` too, or a folder of one there, or the other way round.
+/// Where git takes letter cases for the same (`folds_case`, of ASCII letters, as git's index does)
+/// also in other letters. Nothing that is really staged has a name of `changed` here, so one that
+/// has is what `add -N` or `reset -N` left, and git goes on over none of those.
+fn in_the_place_of(
+    staged: &HashSet<String>,
+    changed: &HashSet<String>,
+    folds_case: bool,
+) -> Vec<String> {
+    fn folders(name: &str) -> impl Iterator<Item = &str> {
+        name.match_indices('/').map(|(at, _)| &name[..at])
+    }
+    let read = |name: &String| match folds_case {
+        true => name.to_ascii_lowercase(),
+        false => name.clone(),
+    };
+    let places: HashSet<String> = changed.iter().map(read).collect();
+    let above: HashSet<&str> = places.iter().flat_map(|name| folders(name)).collect();
+    let stands = |name: &&String| {
+        let place = read(name);
+        above.contains(&*place)
+            || places.contains(&place)
+            || folders(&place).any(|folder| places.contains(folder))
+    };
+    let mut found: Vec<String> = staged.iter().filter(stands).cloned().collect();
+    found.sort_unstable();
+    found
+}
+
+/// Both steps: a file that left the folder is still staged, and git drops that as well. Where
+/// `are_own`, the names of the session's own files, the folder can have all of them: without the
+/// entries the undo goes on, and would stop over the rest once some are moved out.
+fn staged_in_the_way(names: &[String], are_own: bool, retry: &str) -> String {
+    let (are, them) = match names.len() {
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let and_move = match are_own {
+        true => String::new(),
+        false => format!(" and move {them} out of the folder"),
+    };
+    format!(
+        "{} in this session's folder {are} in the way of files from its last commit. Unstage {them}{and_move}, then {retry}.",
+        name_paths(names)
+    )
+}
+
+/// The files that `git diff` lists with `args`, a rename as both of its names.
+async fn names_that_differ(
+    worktree_path: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> AppResult<HashSet<String>> {
+    let names = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+    ];
+    let args = [&names[..], args, &["--"]].concat();
+    let out = run_git_raw_env(Some(worktree_path), &args, env, WORKTREE_OP_TIMEOUT).await?;
+    let listed = out.exit_verdict()?.stdout_lossy();
+    let names = listed.split('\0').filter(|name| !name.is_empty());
+    Ok(names.map(String::from).collect())
+}
+
+/// Moves the index and the files of a folder from `from` to `tip`, and not the branch. Where it has
+/// all the files of `tip` already, only the index moves. Cut off after this, the next undo finds the
+/// index of a join that was. `retry`: see [`refuse_off_session_branch`].
+///
+/// A `read-tree -m` of both commits keeps what else is staged and what the user hid from git there
+/// (measured, git 2.51.1).
+async fn bring_files(worktree_path: &str, from: &str, tip: &str, retry: &str) -> AppResult<()> {
+    let ignored = ignored_files_in_the_way(worktree_path, tip, DEFAULT_TIMEOUT).await;
+    let mut ignored =
+        ignored.map_err(|e| check_failed("Putting this session's commits back", e))?;
+    let mut has_all = false;
+    if !ignored.is_empty() {
+        let there = There::look(worktree_path, from, tip).await?;
+        has_all = there.is_all;
+        // Git writes over these without a word.
+        ignored.retain(|name| !there.same.contains(name));
+        if !has_all && !ignored.is_empty() {
+            return Err(AppError::Command(format!(
+                "Git ignores {} in this session's folder, and its last commit has another version. Move yours out of the folder, then {retry}.",
+                name_paths(&ignored)
+            )));
+        }
+    }
+    if !has_all {
+        let moved = async {
+            let files = Writes::Move {
+                to: tip,
+                recurses: true,
+            };
+            junction_guard::refuse_elsewhere(worktree_path, "Keep", &[files]).await?;
+            // It refuses over an edit in a file that differs.
+            let both = ["read-tree", "-m", "-u", from, tip];
+            run_git(Some(worktree_path), &both, WORKTREE_OP_TIMEOUT).await
+        };
+        let Err(refused) = moved.await else {
+            return Ok(());
+        };
+        // Also where there is nothing to move.
+        let there = There::look(worktree_path, from, tip).await;
+        if !there.is_ok_and(|there| there.is_all) {
+            return Err(refused);
+        }
+    }
+    // With `-i` no file is looked at.
+    let index = ["read-tree", "-i", "-m", from, tip];
+    run_git(Some(worktree_path), &index, DEFAULT_TIMEOUT).await?;
     Ok(())
+}
+
+/// What a folder has of the files that differ between two commits, as git reads them and whatever
+/// the index says.
+struct There {
+    /// Those it has as the second commit does.
+    same: HashSet<String>,
+    /// That is all of them, and what the second one lacks isn't there.
+    is_all: bool,
+}
+
+impl There {
+    async fn look(worktree_path: &str, from: &str, tip: &str) -> AppResult<Self> {
+        let dir = off_thread(tempfile::tempdir).await?;
+        let looked = Self::look_by(&dir.path().join("index"), worktree_path, from, tip).await;
+        let dropped = move || {
+            drop(dir);
+            Ok(())
+        };
+        let _ = off_thread(dropped).await;
+        looked
+    }
+
+    /// Compares through an index of its own, `index`.
+    async fn look_by(index: &Path, worktree_path: &str, from: &str, tip: &str) -> AppResult<Self> {
+        let index = index.to_string_lossy();
+        let env = [("GIT_INDEX_FILE", &*index)];
+        let named = async |args: &[&str]| names_that_differ(worktree_path, args, &env).await;
+        let fill = ["read-tree", tip];
+        let filled = run_git_raw_env(Some(worktree_path), &fill, &env, WORKTREE_OP_TIMEOUT).await?;
+        filled.exit_verdict()?;
+        let (edited, mut moved) = (named(&[]).await?, named(&[from, tip]).await?);
+        let deleted = named(&["--diff-filter=D", from, tip]).await?;
+        let has_edit = !edited.is_disjoint(&moved);
+        moved.retain(|name| !edited.contains(name) && !deleted.contains(name));
+        let folder = worktree_path.to_string();
+        let are_gone = off_thread(move || {
+            for name in &deleted {
+                if !is_gone(&folder, name)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        Ok(Self {
+            same: moved,
+            is_all: !has_edit && are_gone.await?,
+        })
+    }
+}
+
+/// Whether `folder` itself has no file `name`. A real folder there isn't one, and what it holds has
+/// names of its own. A link on the way there leads out of `folder`, and isn't followed: a commit can
+/// have put one there.
+fn is_gone(folder: &str, name: &str) -> std::io::Result<bool> {
+    if linked_component(folder, name, false)? {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(Path::new(folder).join(name)) {
+        Ok(there) => Ok(there.is_dir()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a join noted: the branch's old tip, and the commit the new one stands on. Only under a
+/// lock that keeps one from beginning.
+async fn noted_join(checkout: &str, session: &str) -> AppResult<Option<[String; 2]>> {
+    match cut_off_at(checkout, session).await? {
+        [Some(tip), Some(from)] => Ok(Some([tip, from])),
+        [None, None] => Ok(None),
+        // Both are written at once, so one alone is no join's.
+        _ => {
+            forget_cut_off_squash(checkout, session, "").await?;
+            Ok(None)
+        }
+    }
+}
+
+/// What a branch says of a join when it isn't where that began: its commit landed, or nothing.
+async fn came_past(
+    checkout: &str,
+    session: &str,
+    [tip, from]: [String; 2],
+    head: String,
+    logged_head: &str,
+) -> AppResult<CutOff> {
+    let parent = commit_at(checkout, &format!("{head}^1")).await?;
+    if head != tip && head != logged_head && parent == Some(from) {
+        return Ok(CutOff::Landed(head));
+    }
+    forget_cut_off_squash(checkout, session, &head).await?;
+    Ok(CutOff::Nothing)
+}
+
+/// [`undo_cut_off_squash`] for a session that has no folder, or only a rest of one: only the
+/// branch moves. It comes before the folder is made anew: that one would be made without the
+/// session's files, which the next turn would then commit as deleted. On an error nothing moved
+/// and what the join noted is there.
+pub(crate) async fn undo_cut_off_squash_without_folder(
+    state: &AppState,
+    at: &SessionAt<'_>,
+    logged_head: &str,
+) -> AppResult<CutOff> {
+    let (repo_path, session) = (at.repo_path, at.session);
+    // Before the locks, so that a busy repository is in nobody's way who has nothing to undo.
+    if cut_off_at(repo_path, session).await? == [None, None] {
+        return Ok(CutOff::Nothing);
+    }
+    let holder = "a session squash";
+    // It keeps a `worktree add` from opening the branch meanwhile.
+    let admin = state.worktree_admin_lock(repo_path).await;
+    let _admin = acquire_repo_lock(&admin, LOCK_WAIT_TIMEOUT, holder).await?;
+    let domain = state.working_tree_lock(repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder).await?;
+    let Some([tip, from]) = noted_join(repo_path, session).await? else {
+        return Ok(CutOff::Nothing);
+    };
+    // Without its branch what the join noted is all that leads to the work.
+    let Some(now) = exact_branch_tip(repo_path, at.branch).await? else {
+        return Ok(CutOff::Left);
+    };
+    if now != from {
+        return came_past(repo_path, session, [tip, from], now, logged_head).await;
+    }
+    if open_elsewhere(at).await?.is_some() {
+        return Ok(CutOff::Left);
+    }
+    move_session_branch(at, &from, &tip).await?;
+    forget_cut_off_squash(repo_path, session, &tip).await?;
+    Ok(CutOff::PutBack)
+}
+
+/// A folder that has a session's branch open and isn't the session's own.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OpenElsewhere {
+    pub(crate) path: String,
+    /// The repository's own folder.
+    pub(crate) is_main: bool,
+    /// It is in the middle of a rebase or a bisect that the branch is part of, and git switches
+    /// nowhere until that is over.
+    pub(crate) is_busy: bool,
+}
+
+/// Also one that is in the middle of a rebase of it, which git lists without the branch, and one that
+/// has it under another spelling ([`holds_branch_checked`]). Not one that git calls prunable: its
+/// folder is gone.
+pub(crate) async fn open_elsewhere(at: &SessionAt<'_>) -> AppResult<Option<OpenElsewhere>> {
+    let own = canonical_gone_wt_path(at.path);
+    let records = list_worktree_records(at.repo_path).await?;
+    let busy = checkouts_busy_with(at.repo_path, &records, at.branch).await?;
+    for (place, one) in records.iter().enumerate() {
+        // The session's own can be gone and not prunable: git keeps a locked entry.
+        if one.prunable.is_some() || canonical_gone_wt_path(&one.path) == own {
+            continue;
+        }
+        let is_busy = busy.contains(&one.path);
+        if is_busy || holds_branch_checked(at.repo_path, one.branch_name(), at.branch).await? {
+            return Ok(Some(OpenElsewhere {
+                path: one.path.clone(),
+                is_main: place == 0,
+                is_busy,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Re-creates a worktree for a previously *kept* session on its EXISTING branch
 /// (not a fresh `-b`), so the user resumes where they left off. Prunes first in case
 /// a stale admin entry lingers from the prior removal; the branch must not be checked
 /// out elsewhere (Keep removes the worktree first). `base` is unchanged frontend-side
-/// so the cumulative `base..HEAD` diff still spans all turns. `contained`: see
-/// [`session_worktree_create`]. The answer: see [`add_session_worktree`].
+/// so the cumulative `base..HEAD` diff still spans all turns. The branch gets the mark of
+/// `session`. `contained`: see [`session_worktree_create`]. The answer: see
+/// [`add_session_worktree`].
 pub(crate) async fn resume_session_worktree(
     state: &AppState,
     repo_path: &str,
     path: &str,
     branch: &str,
+    session: &str,
     contained: bool,
 ) -> AppResult<Option<String>> {
     if contained {
@@ -2908,6 +3522,8 @@ pub(crate) async fn resume_session_worktree(
     let args = [&SEES_EDITS[..], &["worktree", "add", path, branch]].concat();
     let hook_failed = add_session_worktree(state, repo_path, path, &args, branch, None).await?;
     record_session(path, repo_path).await;
+    // As in `create_session_worktree`.
+    let _ = set_branch_session(repo_path, branch, session).await;
     Ok(hook_failed)
 }
 
@@ -4095,7 +4711,7 @@ pub(crate) async fn checkout_pre_spawn_gate_on(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::TEST_GIT_HANG_GUARD;
+    use crate::git::runner::{delete_when_free, TEST_GIT_HANG_GUARD};
     // The module itself no longer calls the working-tree runner — the interleave
     // tests below drive it as an ordinary caller would.
     use crate::git::ops::parse_gitdir_pointer;
@@ -5325,7 +5941,8 @@ detached
         let listed = ["ls-files", "-v"];
         assert_eq!(run(&made.path, &listed).await.trim(), "H a.txt");
         run(&repo, &["worktree", "remove", &made.path]).await;
-        let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+        let resumed =
+            resume_session_worktree(&state, &repo, &made.path, &made.branch, &made.id, false);
         resumed.await.unwrap();
         assert_eq!(run(&made.path, &listed).await.trim(), "H a.txt");
         run(&repo, &["worktree", "remove", &made.path]).await;
@@ -5387,14 +6004,16 @@ detached
             assert_eq!(made.hook_failed.as_ref(), Some(&said));
             assert!(Path::new(&made.path).join("a.txt").is_file());
             run(&repo, &["worktree", "remove", &made.path]).await;
-            let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+            let resumed =
+                resume_session_worktree(&state, &repo, &made.path, &made.branch, &made.id, false);
             assert_eq!(resumed.await.unwrap(), Some(said));
             let on = run(&made.path, &["symbolic-ref", "--short", "HEAD"]).await;
             assert_eq!(on.trim(), made.branch);
             run(&repo, &["worktree", "remove", &made.path]).await;
             // One that isn't whole goes, and the branch that was there stays.
             after_checkout(&repo, "rm a.txt\nexit 3");
-            let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+            let resumed =
+                resume_session_worktree(&state, &repo, &made.path, &made.branch, &made.id, false);
             assert!(resumed.await.is_err());
             assert!(!Path::new(&made.path).exists());
             assert!(standing(&repo).await.contains(&made.branch));
@@ -9948,6 +10567,7 @@ detached
                     tip: unmoved_tip.clone(),
                     kept_local: false,
                     upstream: None,
+                    session: None,
                 })
             )
         );
@@ -10003,6 +10623,7 @@ detached
                     tip: tip.clone(),
                     kept_local: false,
                     upstream: None,
+                    session: None,
                 })
             )
         );
@@ -10746,6 +11367,7 @@ detached
                 branch_tip: deleted.map(|(tip, _, _)| tip.clone()),
                 branch_kept_local: deleted.map(|(_, kept, _)| kept),
                 branch_upstream: deleted.map(|(_, _, upstream)| upstream.to_string()),
+                branch_session: deleted.map(|_| "s1".to_string()),
                 tip_moved,
             })
             .unwrap()
@@ -10754,7 +11376,7 @@ detached
             (
                 outcome(BranchCleanup::Deleted, Some((&a, true, "origin/x")), None),
                 format!(
-                    r#"{{"branchCleanup":"deleted","branchTip":"{a}","branchKeptLocal":true,"branchUpstream":"origin/x","tipMoved":null}}"#
+                    r#"{{"branchCleanup":"deleted","branchTip":"{a}","branchKeptLocal":true,"branchUpstream":"origin/x","branchSession":"s1","tipMoved":null}}"#
                 ),
             ),
             (
@@ -10767,7 +11389,7 @@ detached
                     }),
                 ),
                 format!(
-                    r#"{{"branchCleanup":"sparedMoved","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":{{"expected":"{a}","actual":"{b}"}}}}"#
+                    r#"{{"branchCleanup":"sparedMoved","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"branchSession":null,"tipMoved":{{"expected":"{a}","actual":"{b}"}}}}"#
                 ),
             ),
         ];
@@ -10779,7 +11401,7 @@ detached
             wires.push((
                 outcome(branch_cleanup, None, None),
                 format!(
-                    r#"{{"branchCleanup":"{tag}","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"tipMoved":null}}"#
+                    r#"{{"branchCleanup":"{tag}","branchTip":null,"branchKeptLocal":null,"branchUpstream":null,"branchSession":null,"tipMoved":null}}"#
                 ),
             ));
         }
@@ -10790,6 +11412,7 @@ detached
                 "branch_tip",
                 "branch_kept_local",
                 "branch_upstream",
+                "branch_session",
                 "tip_moved",
             ] {
                 assert!(!json.contains(snake), "{json}");
@@ -10834,6 +11457,7 @@ detached
                 branch_tip: Some(tip),
                 branch_kept_local: Some(false),
                 branch_upstream: None,
+                branch_session: None,
                 tip_moved: None,
             }
         );
@@ -10869,6 +11493,7 @@ detached
                 branch_tip: None,
                 branch_kept_local: None,
                 branch_upstream: None,
+                branch_session: None,
                 tip_moved: Some(WorktreeTipMoved {
                     expected: tip,
                     actual: actual.clone(),
@@ -10884,6 +11509,47 @@ detached
             validated_branch_tip(&repo_s, "pin-stale").await,
             Some(actual)
         );
+    }
+
+    /// The mark is the one the branch had when it was deleted, and one that stays says none.
+    #[tokio::test]
+    async fn a_removal_answers_with_the_mark_its_delete_read() {
+        use crate::git::branches::{DeletePhase, DeletePhaseHook, DELETE_PHASE_HOOK};
+        let state = AppState::default();
+        let key = "branch.feat.gitdesktopSession";
+        let sets = |id: &'static str| ["config", key, id];
+        let unsets = ["config", "--unset", key];
+        for (before, meanwhile, pinned, expected) in [
+            (Some("s1"), None, None, Some("s1")),
+            (Some("s1"), Some(sets("s2")), None, Some("s2")),
+            (None, Some(sets("s2")), None, Some("s2")),
+            (Some("s1"), Some(unsets), None, None),
+            (Some("s1"), None, Some("a".repeat(40)), None),
+        ] {
+            let case = format!("{before:?} {meanwhile:?} {pinned:?}");
+            let (_dir, repo, wt, _tip) = pinned_removal_fixture("mark-read", "feat").await;
+            if let Some(id) = before {
+                run(&repo, &sets(id)).await;
+            }
+            let hook: DeletePhaseHook = {
+                let repo = repo.clone();
+                std::sync::Arc::new(move |phase| {
+                    let repo = repo.clone();
+                    Box::pin(async move {
+                        if let Some(args) = meanwhile.filter(|_| phase == DeletePhase::BeforeDelete)
+                        {
+                            run(&repo, &args).await;
+                        }
+                    })
+                })
+            };
+            let is_pinned = pinned.is_some();
+            let removal = remove_worktree(&state, &repo, &wt, Some("feat".into()), false, pinned);
+            let outcome = DELETE_PHASE_HOOK.scope(hook, removal).await.unwrap();
+            let is_deleted = outcome.branch_cleanup == BranchCleanup::Deleted;
+            assert_eq!(is_deleted, !is_pinned, "{case}");
+            assert_eq!(outcome.branch_session.as_deref(), expected, "{case}");
+        }
     }
 
     /// `branchKeptLocal` is set exactly when the branch was deleted, on every outcome a
@@ -10966,6 +11632,7 @@ detached
 
         for outcome in &outcomes {
             let deleted = outcome.branch_cleanup == BranchCleanup::Deleted;
+            assert_eq!(outcome.branch_session, None, "{outcome:?}");
             assert_eq!(outcome.branch_kept_local.is_some(), deleted, "{outcome:?}");
             assert_eq!(outcome.branch_tip.is_some(), deleted, "{outcome:?}");
             if !deleted {
@@ -13959,28 +14626,1187 @@ detached
         hook
     }
 
+    async fn unnoted(_: String) -> AppResult<()> {
+        Ok(())
+    }
+
+    const JOINING: &str = "refs/gitdesktop/checkpoints/s1/joining";
+
+    /// What a join of the session `s1` noted: the old tip and the commit it starts from.
+    async fn joining(wt: &str) -> [Option<String>; 2] {
+        cut_off_at(wt, "s1").await.unwrap()
+    }
+
+    async fn head_in(wt: &str) -> String {
+        run(wt, &["rev-parse", "HEAD"]).await.trim().to_string()
+    }
+
+    /// Runs a join until its commit is in the user's hook, then ends it with its git, as the
+    /// end of the app does.
+    async fn cut_off<T>(base: &tempfile::TempDir, repo: &str, join: impl Future<Output = T>) {
+        let there = base.path().join("there");
+        let spelled = there.to_string_lossy().replace('\\', "/");
+        let hook = pre_commit(repo, &format!("touch '{spelled}'\nsleep 600"));
+        let reached = async {
+            while !there.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = join => panic!("the join ended by itself"),
+            reached = tokio::time::timeout(TEST_GIT_HANG_GUARD, reached) => reached.unwrap(),
+        }
+        std::fs::remove_file(hook).unwrap();
+        std::fs::remove_file(there).unwrap();
+    }
+
+    /// The branch is on `origin` as `feat`, where it was at `tip`.
+    async fn pushed(repo: &str, branch: &str, tip: &str) {
+        run(repo, &["remote", "add", "origin", repo]).await;
+        run(repo, &["update-ref", "refs/remotes/origin/feat", tip]).await;
+        let [remote, merge] = ["remote", "merge"].map(|key| format!("branch.{branch}.{key}"));
+        run(repo, &["config", &remote, "origin"]).await;
+        run(repo, &["config", &merge, "refs/heads/feat"]).await;
+    }
+
+    #[tokio::test]
+    async fn a_join_from_the_remotes_tip_goes_on_after_it_was_cut_off() {
+        let (dir, repo, wt, [base, remote]) = two_turns("join-remote").await;
+        pushed(&repo, "linked-b", &remote).await;
+        for name in ["three", "four"] {
+            std::fs::write(Path::new(&wt).join(name), "x\n").unwrap();
+            run(&wt, &["add", "-A"]).await;
+            run(&wt, &["commit", "-qm", name]).await;
+        }
+        let head = head_in(&wt).await;
+        let state = AppState::default();
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join()).await;
+        assert_eq!(head_in(&wt).await, remote, "between the two");
+        let noted = [Some(head.clone()), Some(remote.clone())];
+        assert_eq!(joining(&wt).await, noted);
+
+        // Whatever was staged since is no reason to leave the commits off the branch.
+        std::fs::write(Path::new(&wt).join("mine"), "x\n").unwrap();
+        run(&wt, &["add", "mine"]).await;
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &head, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, head);
+        assert_eq!(joining(&wt).await, [None, None]);
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "A  mine\n");
+
+        let made = join().await.unwrap();
+        assert_eq!(made, Squashed::Made(head_in(&wt).await));
+        let since = format!("{remote}..linked-b");
+        let log = run(&wt, &["log", "--format=%s %P", &since]).await;
+        assert_eq!(log, format!("all {remote}\n"));
+        for name in ["three", "four", "mine"] {
+            let file = format!("HEAD:{name}");
+            assert_eq!(run(&wt, &["show", &file]).await, "x\n");
+        }
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+        assert_eq!(joining(&wt).await, [None, None]);
+    }
+
+    #[tokio::test]
+    async fn the_id_of_what_is_staged_changes_with_that_alone() {
+        let (_dir, _repo, wt, [_, head]) = two_turns("staged-id").await;
+        let id = async || staged_beyond(&wt, &head).await.unwrap();
+        let writes = |name: &str, text: &str| {
+            std::fs::write(Path::new(&wt).join(name), text).unwrap();
+        };
+        assert_eq!(id().await, None);
+        for name in ["one", "new"] {
+            writes(name, "edited\n");
+        }
+        assert_eq!(id().await, None, "only edited");
+        run(&wt, &["add", "one"]).await;
+        let first = id().await.expect("something is staged");
+        assert!(first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit()));
+        for same in [
+            &["status"][..],
+            &["config", "core.abbrev", "7"],
+            &["config", "diff.renames", "copies"],
+            &["update-index", "-q", "--refresh"],
+        ] {
+            run(&wt, same).await;
+            assert_eq!(id().await.as_ref(), Some(&first), "{same:?}");
+        }
+        let mut seen = HashSet::from([first]);
+        for more in [
+            &["add", "new"][..],
+            &["update-index", "--chmod=+x", "new"],
+            &["rm", "--cached", "-q", "two"],
+        ] {
+            run(&wt, more).await;
+            assert!(seen.insert(id().await.unwrap()), "{more:?}");
+        }
+        writes("new", "again\n");
+        run(&wt, &["add", "new"]).await;
+        assert!(seen.insert(id().await.unwrap()), "other content");
+        run(&wt, &["reset", "-q"]).await;
+        assert_eq!(id().await, None);
+        assert!(staged_beyond(&wt, &"1".repeat(40)).await.is_err());
+    }
+
+    /// It can wait behind a push for as long as that takes.
+    #[tokio::test]
+    async fn a_join_compares_the_work_once_it_has_both_locks() {
+        for makes_commit in [false, true] {
+            let (_dir, _repo, wt, [base, head]) = two_turns("join-waits").await;
+            let state = AppState::default();
+            let one = OneCommit {
+                message: "all".into(),
+                of: JoinOf {
+                    tip: head.clone(),
+                    from: base.clone(),
+                    staged: None,
+                },
+            };
+            let network = state.network_lock(&wt).await.lock();
+            let held = network.lock().await;
+            let tree = state.working_tree_lock(&wt).await.lock();
+            let join = worktree_squash(&state, &wt, Some("linked-b"), "s1", &base, &one, unnoted);
+            let meanwhile = async {
+                while tree.try_lock().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                std::fs::write(Path::new(&wt).join("mine"), "x\n").unwrap();
+                run(&wt, &["add", "mine"]).await;
+                if makes_commit {
+                    run(&wt, &["commit", "-qm", "by hand"]).await;
+                }
+                let now = head_in(&wt).await;
+                drop(held);
+                now
+            };
+            let both = async { tokio::join!(join, meanwhile) };
+            let both = tokio::time::timeout(TEST_GIT_HANG_GUARD, both).await;
+            let (joined, now) = both.expect("the join ends once it may");
+            let Err(AppError::AgentSession { code, .. }) = joined else {
+                panic!("{joined:?}");
+            };
+            assert_eq!(code, AgentSessionRefusal::ChangedSince);
+            assert_eq!(head_in(&wt).await, now);
+            assert_eq!(joining(&wt).await, [None, None]);
+            let left = if makes_commit { "" } else { "A  mine\n" };
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, left);
+        }
+    }
+
+    /// Without them a join that dies right after its reset would be lost.
+    #[tokio::test]
+    async fn a_join_notes_the_old_tip_before_the_branch_moves() {
+        let (dir, repo, wt, [base, head]) = two_turns("join-refs").await;
+        let heard = dir.path().join("heard");
+        let spelled = heard.to_string_lossy().replace('\\', "/");
+        let hook = pre_commit(&repo, "").with_file_name("reference-transaction");
+        let body = format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n\
+             while read -r _ new name; do\n\
+             tip=$(git rev-parse --verify --quiet {JOINING} || echo none)\n\
+             echo \"$name $new $tip\" >> '{spelled}'\n\
+             done\n"
+        );
+        crate::test_exec::write_executable(&hook, &body);
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let Squashed::Made(made) = join.await.unwrap() else {
+            panic!("nothing was joined");
+        };
+        let heard = std::fs::read_to_string(heard).unwrap();
+        let of_branch = heard.lines().filter(|l| l.starts_with("refs/heads/"));
+        let moves: Vec<&str> = of_branch.collect();
+        let expected = [&base, &made].map(|to| format!("refs/heads/linked-b {to} {head}"));
+        assert_eq!(moves, expected);
+        assert!(!heard.contains("refs/gitdesktop/"), "{heard}");
+    }
+
+    #[tokio::test]
+    async fn the_commits_are_looked_at_again_inside_the_joins_hold() {
+        let (_dir, _repo, wt, [base, head]) = two_turns("join-again").await;
+        let at = SessionAt {
+            repo_path: &wt,
+            path: &wt,
+            folder: Some(&wt),
+            branch: "linked-b",
+            base: &base,
+            session: "s1",
+        };
+        assert!(join_facts(&at).await.can_join);
+        let state = AppState::default();
+        let domain = state.working_tree_lock(&wt).await;
+        let held = acquire_repo_lock_unbounded(&domain, "a test").await;
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        let shared = async {
+            // Long enough for a look that didn't wait for the lock.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            run(&wt, &["branch", "somebodys"]).await;
+            drop(held);
+        };
+        let (refused, ()) = tokio::join!(join, shared);
+        assert_eq!(head_in(&wt).await, head);
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "These commits stay as they are, since some of them are on a remote already or came from another branch."
+        );
+        assert_eq!(joining(&wt).await, [None, None]);
+    }
+
+    #[tokio::test]
+    async fn one_commit_is_made_anew_only_for_other_words_or_more_files() {
+        let (_dir, _repo, wt, [_, base]) = two_turns("join-one").await;
+        std::fs::write(Path::new(&wt).join("three"), "x\n").unwrap();
+        run(&wt, &["add", "-A"]).await;
+        run(&wt, &["commit", "-qm", "three"]).await;
+        run(&wt, &["branch", "below", &base]).await;
+        let state = AppState::default();
+        let join = |message: &'static str| {
+            squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, message, unnoted)
+        };
+        let before = head_in(&wt).await;
+        let reworded = join("all\n\nmore").await.unwrap();
+        let tip = head_in(&wt).await;
+        assert_ne!(tip, before);
+        assert_eq!(reworded, Squashed::Made(tip.clone()));
+        let log = ["log", "-1", "--format=%B%P"];
+        let expected = format!("all\n\nmore\n{base}\n");
+        assert_eq!(run(&wt, &log).await, expected);
+
+        let moves = run(&wt, &["reflog", "linked-b"]).await;
+        assert_eq!(
+            join("all\n\nmore").await.unwrap(),
+            Squashed::Same(tip.clone())
+        );
+        assert_eq!(run(&wt, &["reflog", "linked-b"]).await, moves);
+
+        std::fs::write(Path::new(&wt).join("mine"), "x\n").unwrap();
+        run(&wt, &["add", "mine"]).await;
+        let with_more = join("all\n\nmore").await.unwrap();
+        assert_eq!(run(&wt, &["show", "HEAD:mine"]).await, "x\n");
+        assert_eq!(with_more, Squashed::Made(head_in(&wt).await));
+        assert_eq!(run(&wt, &log).await, expected);
+    }
+
+    #[tokio::test]
+    async fn the_users_words_stay_whatever_their_config_strips() {
+        let (_dir, repo, wt, [base, _]) = two_turns("join-words").await;
+        run(&repo, &["config", "commit.cleanup", "strip"]).await;
+        let description = "# Why\r\n\r\n\r\nit matters  \r\n#12 too\r\n";
+        let message = crate::git::branches::cleaned_message("#7: all ", description).unwrap();
+        let state = AppState::default();
+        let join = || {
+            squash_as_it_is(
+                &state,
+                &wt,
+                Some("linked-b"),
+                "s1",
+                &base,
+                &message,
+                unnoted,
+            )
+        };
+        let made = join().await.unwrap();
+        let text = run(&wt, &["log", "-1", "--format=%B"]).await;
+        assert_eq!(text, "#7: all\n\n# Why\n\nit matters\n#12 too\n\n");
+        let Squashed::Made(made) = made else {
+            panic!("nothing was joined");
+        };
+        assert_eq!(join().await.unwrap(), Squashed::Same(made));
+    }
+
+    /// The commit is there then, and nobody else would say so.
+    #[tokio::test]
+    async fn a_join_that_couldnt_be_noted_is_found_landed() {
+        let (_dir, _repo, wt, [base, head]) = two_turns("join-unnoted").await;
+        let state = AppState::default();
+        let heard = std::sync::Mutex::new(String::new());
+        let failing = |made: String| {
+            *heard.lock().unwrap() = made;
+            async { Err(AppError::Command("no log".into())) }
+        };
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
+        assert_eq!(join.await.unwrap_err().to_string(), "no log");
+        let made = head_in(&wt).await;
+        assert_eq!(*heard.lock().unwrap(), made);
+        let undo = |logged: String| {
+            let (state, wt) = (&state, &wt);
+            async move { undo_cut_off_squash(state, wt, "linked-b", "s1", &logged, "keep it").await }
+        };
+        for _ in 0..2 {
+            let found = undo(head.clone()).await.unwrap();
+            assert_eq!(found, CutOff::Landed(made.clone()));
+            assert_eq!(joining(&wt).await, [Some(head.clone()), Some(base.clone())]);
+        }
+        assert_eq!(undo(made.clone()).await.unwrap(), CutOff::Nothing);
+        assert_eq!(joining(&wt).await, [None, None]);
+        assert_eq!(head_in(&wt).await, made);
+    }
+
+    /// Everything but a branch at the commit the join starts from leaves the branch alone.
+    #[tokio::test]
+    async fn an_undo_moves_no_branch_that_no_join_left() {
+        let (_dir, _repo, wt, [base, head]) = two_turns("undo-nothing").await;
+        let state = AppState::default();
+        let mark = |name: &'static str, to: String| {
+            let wt = wt.clone();
+            async move { run(&wt, &["update-ref", &format!("{JOINING}{name}"), &to]).await }
+        };
+        let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &head, "try again");
+        for (case, refs) in [
+            ("no refs", [false, false]),
+            ("before the reset", [true, true]),
+            ("the tip alone", [true, false]),
+            ("the start alone", [false, true]),
+            ("a commit since", [true, true]),
+        ] {
+            if refs[0] {
+                mark("", head.clone()).await;
+            }
+            if refs[1] {
+                mark("-from", base.clone()).await;
+            }
+            if case == "a commit since" {
+                run(&wt, &["commit", "-q", "--allow-empty", "-m", "since"]).await;
+            } else if case != "before the reset" {
+                run(&wt, &["reset", "-q", "--soft", &base]).await;
+            }
+            let before = head_in(&wt).await;
+            assert_eq!(undo().await.unwrap(), CutOff::Nothing, "{case}");
+            assert_eq!(head_in(&wt).await, before, "{case}");
+            assert_eq!(joining(&wt).await, [None, None], "{case}");
+            run(&wt, &["reset", "-q", "--soft", &head]).await;
+        }
+
+        mark("", head.clone()).await;
+        mark("-from", base.clone()).await;
+        run(&wt, &["checkout", "-q", "-b", "other", &base]).await;
+        let refused = undo().await.unwrap_err().to_string();
+        assert!(refused.contains("is on the branch other"), "{refused}");
+        assert!(refused.ends_with(", then try again."), "{refused}");
+        assert_eq!(head_in(&wt).await, base);
+        let noted = [Some(head.clone()), Some(base)];
+        assert_eq!(joining(&wt).await, noted);
+
+        // Only they still lead to the work once the branch is gone.
+        run(&wt, &["checkout", "-q", "linked-b"]).await;
+        run(&wt, &["update-ref", "-d", "refs/heads/linked-b"]).await;
+        assert!(undo().await.is_err());
+        assert_eq!(joining(&wt).await, noted);
+    }
+
+    /// A join cut off after its reset, whose folder was made anew after that: the worktree, the
+    /// branch's old tip and the commit the join starts from.
+    async fn made_anew(state: &AppState) -> (tempfile::TempDir, String, String, String) {
+        let (dir, repo, wt, [base, _]) = two_turns("undo-anew").await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "turn\n").unwrap();
+        run(&wt, &["commit", "-qam", "three"]).await;
+        let tip = head_in(&wt).await;
+        let join = squash_as_it_is(state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        delete_when_free(&wt).await;
+        run(&repo, &["worktree", "prune"]).await;
+        run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+        assert!(!Path::new(&wt).join("one").exists());
+        (dir, wt, tip, base)
+    }
+
+    /// Nothing says there that the session's files are missing, not deleted.
+    #[tokio::test]
+    async fn an_undo_brings_the_files_of_a_folder_made_anew() {
+        let state = AppState::default();
+        let (_dir, wt, tip, _) = made_anew(&state).await;
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+        assert_eq!(head_in(&wt).await, tip);
+        for (name, text) in [("one", "x\n"), ("two", "x\n"), ("a.txt", "turn\n")] {
+            let read = std::fs::read_to_string(Path::new(&wt).join(name)).unwrap();
+            assert_eq!(read, text, "{name}");
+        }
+        assert_eq!(joining(&wt).await, [None, None]);
+    }
+
+    #[tokio::test]
+    async fn an_undo_writes_over_no_edit_in_a_folder_made_anew() {
+        let state = AppState::default();
+        let (_dir, wt, tip, base) = made_anew(&state).await;
+        std::fs::write(Path::new(&wt).join("a.txt"), "mine\n").unwrap();
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert!(undone.is_err());
+        assert_eq!(head_in(&wt).await, base);
+        assert_eq!(joining(&wt).await, [Some(tip), Some(base)]);
+        let read = std::fs::read_to_string(Path::new(&wt).join("a.txt")).unwrap();
+        assert_eq!(read, "mine\n");
+    }
+
+    /// Somebody took everything off the index, or a git that moved the files died: the files are
+    /// the session's, and nothing says so.
+    #[tokio::test]
+    async fn an_undo_leaves_files_that_are_the_sessions_already() {
+        let (dir, repo, wt, [base, _]) = two_turns("undo-unstaged").await;
+        run(&wt, &["rm", "-q", "a.txt"]).await;
+        run(&wt, &["commit", "-qm", "three"]).await;
+        let tip = head_in(&wt).await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        run(&wt, &["reset", "-q"]).await;
+        let at = |name: &str| Path::new(&wt).join(name);
+        let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+        let noted = [Some(tip.clone()), Some(base.clone())];
+        for case in ["an edit", "a missing file", "a file that is back"] {
+            let (name, text) = match case {
+                "an edit" => ("one", "mine\n"),
+                "a missing file" => ("one", ""),
+                _ => ("a.txt", "mine\n"),
+            };
+            match text {
+                "" => std::fs::remove_file(at(name)).unwrap(),
+                text => std::fs::write(at(name), text).unwrap(),
+            }
+            let refused = undo().await.unwrap_err().to_string();
+            let over = match name {
+                "one" => "would be overwritten by merge",
+                _ => "Entry 'a.txt' not uptodate. Cannot merge.",
+            };
+            assert!(refused.contains(over), "{case}: {refused}");
+            assert_eq!(head_in(&wt).await, base, "{case}");
+            assert_eq!(joining(&wt).await, noted, "{case}");
+            assert!(is_staged(&wt, &base).await.unwrap(), "{case}");
+            match name {
+                "one" => std::fs::write(at(name), "x\n").unwrap(),
+                _ => std::fs::remove_file(at(name)).unwrap(),
+            }
+        }
+
+        // Git reads these line ends as the ones it has.
+        run(&wt, &["config", "core.autocrlf", "true"]).await;
+        std::fs::write(at("one"), "x\r\n").unwrap();
+        std::fs::write(at("new"), "mine\n").unwrap();
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        assert_eq!(joining(&wt).await, [None, None]);
+        let status = ["status", "--porcelain"];
+        assert_eq!(run(&wt, &status).await, "?? new\n");
+        assert_eq!(std::fs::read_to_string(at("one")).unwrap(), "x\r\n");
+    }
+
+    /// Anything staged on top hides neither a folder made anew nor an emptied index.
+    #[tokio::test]
+    async fn an_undo_brings_the_files_back_beside_what_was_staged_since() {
+        for is_anew in [true, false] {
+            for (name, now, left) in [
+                ("mine", Some("mine\n"), "A  mine\n"),
+                ("mine", Some("edited\n"), "AM mine\n"),
+                ("mine", None, "AD mine\n"),
+                ("a.txt", Some("mine\n"), "M  a.txt\n"),
+                ("a.txt", Some("edited\n"), "MM a.txt\n"),
+                ("a.txt", None, "MD a.txt\n"),
+            ] {
+                let case = format!("{is_anew} {name} {now:?}");
+                let (dir, repo, wt, [base, tip]) = two_turns("undo-beside").await;
+                let state = AppState::default();
+                let branch = Some("linked-b");
+                let join = squash_as_it_is(&state, &wt, branch, "s1", &base, "all", unnoted);
+                cut_off(&dir, &repo, join).await;
+                if is_anew {
+                    delete_when_free(&wt).await;
+                    run(&repo, &["worktree", "prune"]).await;
+                    run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+                } else {
+                    run(&wt, &["reset", "-q"]).await;
+                }
+                let file = Path::new(&wt).join(name);
+                std::fs::write(&file, "mine\n").unwrap();
+                run(&wt, &["add", name]).await;
+                match now {
+                    Some(text) => std::fs::write(&file, text).unwrap(),
+                    None => std::fs::remove_file(&file).unwrap(),
+                }
+
+                let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+                assert_eq!(undone.await.unwrap(), CutOff::PutBack, "{case}");
+                assert_eq!(head_in(&wt).await, tip, "{case}");
+                assert_eq!(joining(&wt).await, [None, None], "{case}");
+                assert_eq!(run(&wt, &["status", "--porcelain"]).await, left, "{case}");
+                let staged = run(&wt, &["show", &format!(":{name}")]).await;
+                assert_eq!(staged, "mine\n", "{case}");
+                let has_all = || {
+                    for (file, text) in [("one", Some("x\n")), ("two", Some("x\n")), (name, now)] {
+                        let read = std::fs::read_to_string(Path::new(&wt).join(file)).ok();
+                        assert_eq!(read.as_deref(), text, "{case}: {file}");
+                    }
+                };
+                has_all();
+                if now.is_none() {
+                    continue;
+                }
+
+                // As the next turn does, and then a join.
+                run(&wt, &["add", "-A"]).await;
+                run(&wt, &["commit", "-qm", "three"]).await;
+                let join = squash_as_it_is(&state, &wt, branch, "s1", &base, "all", unnoted);
+                assert!(matches!(join.await.unwrap(), Squashed::Made(_)), "{case}");
+                has_all();
+                let taken = ["show", "--format=", "--name-only", "HEAD"];
+                let mut expected = [name, "one", "two"];
+                expected.sort_unstable();
+                let taken = run(&wt, &taken).await;
+                assert_eq!(taken.lines().collect::<Vec<_>>(), expected, "{case}");
+                assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            }
+        }
+    }
+
+    /// Only the branch is left to move then, as after an end of the app right there.
+    #[tokio::test]
+    async fn an_undo_that_moved_only_the_files_is_finished_by_the_next() {
+        let state = AppState::default();
+        let (_dir, wt, tip, base) = made_anew(&state).await;
+        let at = |name: &str| Path::new(&wt).join(name);
+        std::fs::write(at("mine"), "mine\n").unwrap();
+        run(&wt, &["add", "mine"]).await;
+        std::fs::write(at("mine"), "edited\n").unwrap();
+        let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+        let common = git_common_dir(&wt).await.unwrap();
+        let lock = Path::new(&common).join("refs/heads/linked-b.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(undo().await.is_err());
+        assert_eq!(head_in(&wt).await, base);
+        assert_eq!(joining(&wt).await, [Some(tip.clone()), Some(base)]);
+        let brought = || {
+            for (name, text) in [("one", "x\n"), ("a.txt", "turn\n"), ("mine", "edited\n")] {
+                let read = std::fs::read_to_string(at(name)).unwrap();
+                assert_eq!(read, text, "{name}");
+            }
+        };
+        brought();
+
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        assert_eq!(joining(&wt).await, [None, None]);
+        brought();
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "AM mine\n");
+        assert_eq!(run(&wt, &["show", ":mine"]).await, "mine\n");
+    }
+
+    /// Git would delete it, and what is staged of it.
+    #[tokio::test]
+    async fn an_undo_deletes_no_staged_file_in_the_place_of_a_sessions() {
+        let state = AppState::default();
+        let (add, only_named) = (&["add"][..], &["add", "-N"][..]);
+        for (mine, theirs, how, text) in [
+            ("s", "s/t", add, "mine\n"),
+            ("x/new", "x", add, "mine\n"),
+            ("S", "s/t", add, "mine\n"),
+            ("ONE", "one", add, "mine\n"),
+            ("X/new", "x", add, "edited\n"),
+            ("X/new", "x", only_named, "mine\n"),
+        ] {
+            let case = format!("{how:?} {mine} beside {theirs}, now {text:?}");
+            let (dir, repo) = setup_repo("undo-in-the-way").await;
+            let wt = add_linked(&dir, &repo).await;
+            let base = head_in(&wt).await;
+            let at = |name: &str| Path::new(&wt).join(name);
+            let puts = |name: &str, text: &str| {
+                std::fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+                std::fs::write(at(name), text).unwrap();
+            };
+            puts(theirs, "x\n");
+            run(&wt, &["add", "-A"]).await;
+            run(&wt, &["commit", "-qm", "one"]).await;
+            let tip = head_in(&wt).await;
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            cut_off(&dir, &repo, join).await;
+            delete_when_free(&wt).await;
+            run(&repo, &["worktree", "prune"]).await;
+            run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+
+            puts(mine, "mine\n");
+            run(&wt, &[how, &[mine]].concat()).await;
+            puts(mine, text);
+            let status = run(&wt, &["status", "--porcelain"]).await;
+            let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+            let in_other_letters = mine.chars().any(char::is_uppercase);
+            if in_other_letters && !repo_ignorecase(&wt).await {
+                assert_eq!(undo().await.unwrap(), CutOff::PutBack, "{case}");
+                assert_eq!(std::fs::read_to_string(at(mine)).unwrap(), text, "{case}");
+                assert_eq!(
+                    std::fs::read_to_string(at(theirs)).unwrap(),
+                    "x\n",
+                    "{case}"
+                );
+                continue;
+            }
+            let says = format!("{mine} in this session's folder is in the way of files from its last commit. Unstage it and move it out of the folder, then keep it.");
+            let noted = [Some(tip.clone()), Some(base.clone())];
+            assert_eq!(undo().await.unwrap_err().to_string(), says, "{case}");
+            assert_eq!(std::fs::read_to_string(at(mine)).unwrap(), text, "{case}");
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, status, "{case}");
+            assert_eq!(head_in(&wt).await, base, "{case}");
+            assert_eq!(joining(&wt).await, noted, "{case}");
+
+            // Out of the folder alone: what is staged would still go, or keep the session's file away.
+            let out = dir.path().join("out");
+            std::fs::rename(at(mine), &out).unwrap();
+            assert_eq!(undo().await.unwrap_err().to_string(), says, "{case}");
+            assert_eq!(joining(&wt).await, noted, "{case}");
+
+            run(&wt, &["reset", "-q", "--", mine]).await;
+            assert_eq!(undo().await.unwrap(), CutOff::PutBack, "{case}");
+            assert_eq!(head_in(&wt).await, tip, "{case}");
+            assert_eq!(joining(&wt).await, [None, None], "{case}");
+            assert_eq!(
+                std::fs::read_to_string(at(theirs)).unwrap(),
+                "x\n",
+                "{case}"
+            );
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            assert_eq!(std::fs::read_to_string(out).unwrap(), text, "{case}");
+        }
+    }
+
+    /// A file of the session's own can stay where it is.
+    #[tokio::test]
+    async fn an_undo_asks_to_move_a_file_out_only_beside_somebody_elses() {
+        let (_dir, _repo, wt, [_, head]) = two_turns("undo-entries").await;
+        std::fs::write(Path::new(&wt).join("new"), "x\n").unwrap();
+        run(&wt, &["add", "-N", "new"]).await;
+        for (changed, steps) in [
+            (&["new"][..], "Unstage it, then keep it."),
+            (
+                &["new/file"],
+                "Unstage it and move it out of the folder, then keep it.",
+            ),
+        ] {
+            let changed = changed.iter().map(|name| name.to_string()).collect();
+            let refused = refuse_staged_in_the_way(&wt, &head, &changed, "keep it").await;
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.ends_with(steps), "{refused}");
+        }
+        std::fs::write(Path::new(&wt).join("s"), "x\n").unwrap();
+        run(&wt, &["add", "s"]).await;
+        let both = ["new", "s/t"].map(String::from).into();
+        let refused = refuse_staged_in_the_way(&wt, &head, &both, "keep it").await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "new, s in this session's folder are in the way of files from its last commit. Unstage them and move them out of the folder, then keep it."
+        );
+    }
+
+    /// Git goes on over no such entry, whatever is in the folder, and says nothing of a way out.
+    #[tokio::test]
+    async fn an_undo_says_what_to_do_about_an_entry_without_a_file() {
+        let state = AppState::default();
+        for is_anew in [true, false] {
+            let (dir, repo, wt, [base, _]) = two_turns("undo-entry").await;
+            std::fs::write(Path::new(&wt).join("a.txt"), "turn\n").unwrap();
+            run(&wt, &["commit", "-qam", "three"]).await;
+            let tip = head_in(&wt).await;
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            cut_off(&dir, &repo, join).await;
+            let one = Path::new(&wt).join("one");
+            let (says, names) = if is_anew {
+                delete_when_free(&wt).await;
+                run(&repo, &["worktree", "prune"]).await;
+                run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+                std::fs::write(&one, "mine\n").unwrap();
+                run(&wt, &["add", "-N", "one"]).await;
+                ("one in this session's folder is in the way of files from its last commit. Unstage it, then keep it.", &["one"][..])
+            } else {
+                run(&wt, &["reset", "-q", "-N"]).await;
+                ("one, two in this session's folder are in the way of files from its last commit. Unstage them, then keep it.", &["one", "two"][..])
+            };
+            let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+            assert_eq!(undo().await.unwrap_err().to_string(), says);
+            assert_eq!(head_in(&wt).await, base, "{is_anew}");
+            let noted = [Some(tip.clone()), Some(base.clone())];
+            assert_eq!(joining(&wt).await, noted, "{is_anew}");
+
+            run(&wt, &[&["reset", "-q", "--"], names].concat()).await;
+            if is_anew {
+                // Git names this one itself.
+                let refused = undo().await.unwrap_err().to_string();
+                let over = "Untracked working tree file 'one' would be overwritten by merge";
+                assert!(refused.contains(over), "{refused}");
+                assert_eq!(std::fs::read_to_string(&one).unwrap(), "mine\n");
+                std::fs::rename(&one, dir.path().join("out")).unwrap();
+            }
+            assert_eq!(undo().await.unwrap(), CutOff::PutBack, "{is_anew}");
+            assert_eq!(head_in(&wt).await, tip, "{is_anew}");
+            assert_eq!(std::fs::read_to_string(&one).unwrap(), "x\n");
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{is_anew}");
+        }
+    }
+
+    /// The filter does what a terminal can do while git writes the files.
+    #[tokio::test]
+    async fn an_undo_moves_no_branch_that_the_folder_was_switched_to_meanwhile() {
+        let state = AppState::default();
+        let (_dir, wt, tip, base) = made_anew(&state).await;
+        run(&wt, &["branch", "other", &base]).await;
+        let info = Path::new(&git_common_dir(&wt).await.unwrap()).join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "one filter=switches\n").unwrap();
+        let switches = "git symbolic-ref HEAD refs/heads/other && cat";
+        run(&wt, &["config", "filter.switches.smudge", switches]).await;
+        let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+        assert_eq!(
+            undo().await.unwrap_err().to_string(),
+            "This session's folder is on the branch other, not on linked-b. Switch it back, then keep it."
+        );
+        let at = async |name: &str| run(&wt, &["rev-parse", name]).await.trim().to_string();
+        for name in ["refs/heads/other", "refs/heads/linked-b"] {
+            assert_eq!(at(name).await, base, "{name}");
+        }
+        assert_eq!(joining(&wt).await, [Some(tip.clone()), Some(base)]);
+
+        run(&wt, &["switch", "-q", "linked-b"]).await;
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+        assert_eq!(at("refs/heads/linked-b").await, tip);
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+    }
+
+    #[test]
+    fn a_name_stands_in_the_place_of_one_above_or_below_it() {
+        let set = |names: &[&str]| -> HashSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let changed = set(&["a/b/c", "x", "Both"]);
+        let staged = set(&[
+            "a", "a/b", "a/b/d", "a/bc", "ab", "x/y/z", "x.y", "X/q", "A/B", "both", "Both",
+        ]);
+        let found = |folds_case| in_the_place_of(&staged, &changed, folds_case);
+        assert_eq!(found(false), ["Both", "a", "a/b", "x/y/z"]);
+        let folded = ["A/B", "Both", "X/q", "a", "a/b", "both", "x/y/z"];
+        assert_eq!(found(true), folded);
+        assert_eq!(
+            staged_in_the_way(&found(false)[1..3], false, "try again"),
+            "a, a/b in this session's folder are in the way of files from its last commit. Unstage them and move them out of the folder, then try again."
+        );
+    }
+
+    /// What the user took off the index of a join that was stays off it.
+    #[tokio::test]
+    async fn an_undo_stages_nothing_again_where_a_part_still_is() {
+        let (dir, repo, wt, [base, tip]) = two_turns("undo-partly").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        run(&wt, &["reset", "-q", "--", "one"]).await;
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        let status = run(&wt, &["status", "--porcelain"]).await;
+        assert_eq!(status, "D  one\n?? one\n");
+    }
+
+    const HIDDEN: &str = "secret.txt";
+
+    /// A join that was cut off, of a commit that has a file which git ignores.
+    async fn ignored_half_way(marker: &str) -> (tempfile::TempDir, String, String, [String; 2]) {
+        let (dir, repo, wt, [base, _]) = two_turns(marker).await;
+        let info = Path::new(&repo).join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("exclude"), format!("{HIDDEN}\n")).unwrap();
+        std::fs::write(Path::new(&wt).join(HIDDEN), "turn\n").unwrap();
+        run(&wt, &["add", "-f", HIDDEN]).await;
+        run(&wt, &["commit", "-qm", "three"]).await;
+        let tip = head_in(&wt).await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        (dir, repo, wt, [base, tip])
+    }
+
+    const OVER_HIDDEN: &str = "Git ignores secret.txt in this session's folder, and its last commit has another version. Move yours out of the folder, then keep it.";
+
+    /// Git writes over such a file without a word.
+    #[tokio::test]
+    async fn an_undo_writes_over_no_file_that_git_ignores() {
+        let state = AppState::default();
+        for is_anew in [true, false] {
+            let (_dir, repo, wt, [base, tip]) = ignored_half_way("undo-ignored").await;
+            if is_anew {
+                delete_when_free(&wt).await;
+                run(&repo, &["worktree", "prune"]).await;
+                run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+            } else {
+                run(&wt, &["reset", "-q"]).await;
+            }
+            let at = |name: &str| Path::new(&wt).join(name);
+            let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+            std::fs::write(at(HIDDEN), "mine\n").unwrap();
+            assert_eq!(undo().await.unwrap_err().to_string(), OVER_HIDDEN);
+            let read = || std::fs::read_to_string(at(HIDDEN)).unwrap();
+            assert_eq!(read(), "mine\n", "{is_anew}");
+            assert_eq!(head_in(&wt).await, base);
+            assert_eq!(joining(&wt).await, [Some(tip.clone()), Some(base.clone())]);
+            assert!(is_staged(&wt, &base).await.unwrap());
+
+            // The commit's own version is in nobody's way, and the rest is for git to say.
+            std::fs::write(at(HIDDEN), "turn\n").unwrap();
+            std::fs::write(at("one"), "mine\n").unwrap();
+            let refused = undo().await.unwrap_err().to_string();
+            let over = "Untracked working tree file 'one' would be overwritten by merge";
+            assert!(refused.contains(over), "{is_anew}: {refused}");
+            match is_anew {
+                true => std::fs::remove_file(at("one")).unwrap(),
+                false => std::fs::write(at("one"), "x\n").unwrap(),
+            }
+            assert_eq!(undo().await.unwrap(), CutOff::PutBack, "{is_anew}");
+            assert_eq!(head_in(&wt).await, tip);
+            assert_eq!(read(), "turn\n");
+            assert_eq!(std::fs::read_to_string(at("two")).unwrap(), "x\n");
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+        }
+    }
+
+    /// The commit's own version comes in its place.
+    #[tokio::test]
+    async fn an_undo_goes_on_once_the_ignored_file_is_out_of_the_way() {
+        let (_dir, repo, wt, [_, tip]) = ignored_half_way("undo-moved-out").await;
+        delete_when_free(&wt).await;
+        run(&repo, &["worktree", "prune"]).await;
+        run(&repo, &["worktree", "add", "-q", &wt, "linked-b"]).await;
+        let (state, mine) = (AppState::default(), Path::new(&wt).join(HIDDEN));
+        let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+        std::fs::write(&mine, "mine\n").unwrap();
+        assert!(undo().await.is_err());
+        std::fs::remove_file(&mine).unwrap();
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "turn\n");
+        assert_eq!(head_in(&wt).await, tip);
+    }
+
+    /// The file isn't in the folder, whatever is behind the link.
+    #[tokio::test]
+    async fn an_undo_looks_for_no_file_behind_a_link() {
+        let (dir, repo, wt, _) = two_turns("undo-link").await;
+        let at = |name: &str| Path::new(&wt).join(name);
+        std::fs::create_dir(at("docs")).unwrap();
+        std::fs::write(at("docs/f"), "x\n").unwrap();
+        run(&wt, &["add", "-A"]).await;
+        run(&wt, &["commit", "-qm", "three"]).await;
+        let base = head_in(&wt).await;
+        run(&wt, &["rm", "-qr", "docs"]).await;
+        run(&wt, &["commit", "-qm", "four"]).await;
+        let tip = head_in(&wt).await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        run(&wt, &["reset", "-q"]).await;
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), "theirs\n").unwrap();
+        crate::git::init_folder::test_support::link(&at("docs"), &outside);
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        assert_eq!(joining(&wt).await, [None, None]);
+        assert!(at("docs").symlink_metadata().unwrap().is_symlink());
+        let read = std::fs::read_to_string(outside.join("f")).unwrap();
+        assert_eq!(read, "theirs\n");
+    }
+
+    /// Git refuses over the one that became a folder, which has everything.
+    #[tokio::test]
+    async fn an_undo_goes_on_where_a_file_and_a_folder_changed_places() {
+        let state = AppState::default();
+        for [before, after] in [["x", "x/y"], ["x/y", "x"]] {
+            let (dir, repo, wt, _) = two_turns("undo-places").await;
+            let puts = async |gone: &str, name: &str| {
+                let top = Path::new(&wt);
+                let _ = std::fs::remove_file(top.join(gone));
+                let _ = std::fs::remove_dir(top.join("x"));
+                std::fs::create_dir_all(top.join(name).parent().unwrap()).unwrap();
+                std::fs::write(top.join(name), format!("{name}\n")).unwrap();
+                run(&wt, &["add", "-A"]).await;
+                run(&wt, &["commit", "-qm", name]).await;
+                head_in(&wt).await
+            };
+            let base = puts("none", before).await;
+            let tip = puts(before, after).await;
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            cut_off(&dir, &repo, join).await;
+            run(&wt, &["reset", "-q"]).await;
+            let at = Path::new(&wt).join(after);
+            let undo = || undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it");
+            std::fs::write(&at, "mine\n").unwrap();
+            assert!(undo().await.is_err(), "{after}");
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), "mine\n");
+            assert_eq!(head_in(&wt).await, base);
+            std::fs::write(&at, format!("{after}\n")).unwrap();
+            assert_eq!(undo().await.unwrap(), CutOff::PutBack, "{after}");
+            assert_eq!(head_in(&wt).await, tip);
+            assert_eq!(joining(&wt).await, [None, None]);
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+        }
+    }
+
+    /// Else what the user hid there shows, and the next turn commits it.
+    #[tokio::test]
+    async fn an_undo_keeps_what_the_user_hid_from_git() {
+        let (dir, repo, wt, [_, base]) = two_turns("undo-hidden").await;
+        // Git finds another file there than the one it goes from.
+        std::fs::write(Path::new(&wt).join("one"), "turn\n").unwrap();
+        run(&wt, &["commit", "-qam", "three"]).await;
+        let tip = head_in(&wt).await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        run(&wt, &["reset", "-q"]).await;
+        for hides in ["--skip-worktree", "--assume-unchanged"] {
+            run(&wt, &["update-index", hides, "a.txt"]).await;
+        }
+        let hidden = ["ls-files", "-v", "a.txt"];
+        let flags = run(&wt, &hidden).await;
+        assert_eq!(flags, "s a.txt\n");
+        std::fs::write(Path::new(&wt).join("a.txt"), "mine\n").unwrap();
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &tip, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, tip);
+        assert_eq!(run(&wt, &hidden).await, flags);
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+        let read = std::fs::read_to_string(Path::new(&wt).join("a.txt"));
+        assert_eq!(read.unwrap(), "mine\n");
+    }
+
+    fn away<'a>(repo: &'a str, wt: &'a str, base: &'a str) -> SessionAt<'a> {
+        SessionAt {
+            repo_path: repo,
+            path: wt,
+            folder: None,
+            branch: "linked-b",
+            base,
+            session: "s1",
+        }
+    }
+
+    /// Where a session's folder can be while it has none to work in.
+    #[tokio::test]
+    async fn a_branch_is_put_back_without_a_folder() {
+        for case in ["whole", "deleted", "deleted and pruned"] {
+            let (dir, repo, wt, [base, head]) = two_turns("undo-away").await;
+            let state = AppState::default();
+            let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+            cut_off(&dir, &repo, join).await;
+            if case != "whole" {
+                delete_when_free(&wt).await;
+            }
+            if case == "deleted and pruned" {
+                run(&repo, &["worktree", "prune"]).await;
+            }
+            let at = away(&repo, &wt, &base);
+            let undone = undo_cut_off_squash_without_folder(&state, &at, &head).await;
+            assert_eq!(undone.unwrap(), CutOff::PutBack, "{case}");
+            assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), head);
+            assert_eq!(joining(&repo).await, [None, None], "{case}");
+            if case == "whole" {
+                // Its index has the files of the old tip.
+                assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+            }
+        }
+    }
+
+    /// Whoever comes next tries again, so nothing that leads to the commits may go.
+    #[tokio::test]
+    async fn a_branch_that_cant_be_put_back_keeps_what_leads_to_its_commits() {
+        let (dir, repo, wt, [base, head]) = two_turns("undo-elsewhere").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        let moved = format!("{wt}-moved");
+        run(&repo, &["worktree", "move", &wt, &moved]).await;
+        let at = away(&repo, &wt, &base);
+        let undo = || undo_cut_off_squash_without_folder(&state, &at, &head);
+        let noted = [Some(head.clone()), Some(base.clone())];
+        assert_eq!(undo().await.unwrap(), CutOff::Left);
+        let open = open_elsewhere(&at).await.unwrap().unwrap();
+        assert_eq!(canonical_wt_path(&open.path), canonical_wt_path(&moved));
+        assert!(!open.is_main && !open.is_busy);
+
+        run(&repo, &["worktree", "remove", "--force", &moved]).await;
+        assert_eq!(open_elsewhere(&at).await.unwrap(), None);
+        let lock = Path::new(&repo).join(".git/refs/heads/linked-b.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(undo().await.is_err());
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), base);
+        assert_eq!(joining(&repo).await, noted);
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+
+        run(&repo, &["update-ref", JOINING, &head]).await;
+        let from = format!("{JOINING}-from");
+        run(&repo, &["update-ref", &from, &base]).await;
+        run(&repo, &["branch", "-D", "linked-b"]).await;
+        assert_eq!(undo().await.unwrap(), CutOff::Left);
+        assert_eq!(joining(&repo).await, noted, "nothing else leads to them");
+    }
+
+    /// Where the disk folds letter case such a folder's HEAD names another ref than the branch has.
+    /// Elsewhere that is a branch of its own, and nobody has the session's.
+    #[tokio::test]
+    async fn a_branch_that_another_folder_has_under_another_spelling_isnt_moved() {
+        use crate::git::branches::tests::is_aliased;
+        let (dir, repo, wt, [base, head]) = two_turns("undo-spelling").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        delete_when_free(&wt).await;
+        let main = run(&repo, &["branch", "--show-current"]).await;
+        let twin = "LINKED-B";
+        let folds = is_aliased(&repo, twin).await;
+        if !folds {
+            run(&repo, &["branch", twin]).await;
+        }
+        run(&repo, &["switch", "-q", twin]).await;
+        let at = away(&repo, &wt, &base);
+        let undo = || undo_cut_off_squash_without_folder(&state, &at, &head);
+        let has_it = undo().await.unwrap();
+        let (left, tip, noted) = match folds {
+            true => (
+                CutOff::Left,
+                &base,
+                [Some(head.clone()), Some(base.clone())],
+            ),
+            false => (CutOff::PutBack, &head, [None, None]),
+        };
+        assert_eq!(has_it, left);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), tip);
+        assert_eq!(head_in(&repo).await, base);
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await, "");
+        assert_eq!(joining(&repo).await, noted);
+        let open = open_elsewhere(&at).await.unwrap();
+        assert_eq!(open.map(|open| open.is_main), folds.then_some(true));
+
+        run(&repo, &["switch", "-q", main.trim()]).await;
+        let again = match folds {
+            true => CutOff::PutBack,
+            false => CutOff::Nothing,
+        };
+        assert_eq!(undo().await.unwrap(), again);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), head);
+    }
+
+    #[tokio::test]
+    async fn a_symbolic_ref_in_the_branchs_place_moves_no_other_branch() {
+        let (dir, repo, wt, [base, head]) = two_turns("undo-symbolic").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        delete_when_free(&wt).await;
+        let branch = "refs/heads/linked-b";
+        let main = run(&repo, &["symbolic-ref", "HEAD"]).await;
+        run(&repo, &["symbolic-ref", branch, main.trim()]).await;
+        let at = away(&repo, &wt, &base);
+        let undone = undo_cut_off_squash_without_folder(&state, &at, &head).await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&repo).await, base);
+        assert_eq!(run(&repo, &["status", "--porcelain"]).await, "");
+        let listed = ["for-each-ref", "--format=%(objectname) %(symref)", branch];
+        assert_eq!(run(&repo, &listed).await.trim(), head);
+    }
+
+    /// Git lists such a worktree without its branch, and ends the rebase only where that is still
+    /// at the commit it began with.
+    #[tokio::test]
+    async fn a_branch_that_another_folder_rebases_isnt_moved() {
+        let (dir, repo, wt, [base, head]) = two_turns("undo-rebased").await;
+        let state = AppState::default();
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", unnoted);
+        cut_off(&dir, &repo, join).await;
+        let rebases = |admin: &str| {
+            let stands = Path::new(&repo).join(".git/worktrees").join(admin);
+            let stands = stands.join("rebase-merge");
+            std::fs::create_dir(&stands).unwrap();
+            std::fs::write(stands.join("head-name"), "refs/heads/linked-b\n").unwrap();
+            stands
+        };
+        let own = run(&wt, &["rev-parse", "--git-dir"]).await;
+        let own = Path::new(own.trim()).file_name().unwrap();
+        rebases(own.to_str().unwrap());
+        delete_when_free(&wt).await;
+        let other = dir.path().join("other").to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", "--detach", &other, "linked-b"];
+        run(&repo, &add).await;
+        let stands = rebases("other");
+        let at = away(&repo, &wt, &base);
+        let undo = || undo_cut_off_squash_without_folder(&state, &at, &head);
+        assert_eq!(undo().await.unwrap(), CutOff::Left);
+        let open = open_elsewhere(&at).await.unwrap().unwrap();
+        assert_eq!(canonical_wt_path(&open.path), canonical_wt_path(&other));
+        assert!(open.is_busy);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), base);
+
+        std::fs::remove_dir_all(stands).unwrap();
+        // The rebase of a folder that is gone holds nothing.
+        assert_eq!(undo().await.unwrap(), CutOff::PutBack);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), head);
+    }
+
+    #[tokio::test]
+    async fn a_join_that_landed_is_found_without_a_folder() {
+        let (_dir, repo, wt, [base, head]) = two_turns("undo-landed").await;
+        let state = AppState::default();
+        let failing = |_| async { Err(AppError::Command("no log".into())) };
+        let join = squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &base, "all", failing);
+        assert!(join.await.is_err());
+        let made = head_in(&wt).await;
+        std::fs::remove_dir_all(&wt).unwrap();
+        let at = away(&repo, &wt, &base);
+        let undone = undo_cut_off_squash_without_folder(&state, &at, &head).await;
+        assert_eq!(undone.unwrap(), CutOff::Landed(made.clone()));
+        assert_eq!(joining(&repo).await, [Some(head), Some(base.clone())]);
+        let undone = undo_cut_off_squash_without_folder(&state, &at, &made).await;
+        assert_eq!(undone.unwrap(), CutOff::Nothing);
+        assert_eq!(joining(&repo).await, [None, None]);
+        assert_eq!(run(&repo, &["rev-parse", "linked-b"]).await.trim(), made);
+    }
+
+    #[tokio::test]
+    async fn a_sessions_branch_carries_its_mark_from_the_start() {
+        let (base, repo) = setup_repo("session-mark").await;
+        let state = AppState::default();
+        let root = base.path().join("worktrees");
+        let made = create_session_worktree(&state, &root, &repo, None, false);
+        let made = made.await.unwrap();
+        let key = format!("branch.{}.gitdesktopSession", made.branch);
+        let mark = ["config", "--get", &key];
+        assert_eq!(run(&repo, &mark).await.trim(), made.id);
+        run(&repo, &["config", "--unset", &key]).await;
+        std::fs::remove_dir_all(&made.path).unwrap();
+        resume_session_worktree(&state, &repo, &made.path, &made.branch, "s9", false)
+            .await
+            .unwrap();
+        assert_eq!(run(&repo, &mark).await.trim(), "s9");
+    }
+
     #[tokio::test]
     async fn a_squash_makes_one_commit_or_leaves_the_branch() {
         let (_base, repo, wt, [from, head]) = two_turns("squash").await;
         let state = AppState::default();
         let hook = pre_commit(&repo, "echo 'not today'\nexit 1");
-        let error = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
-            .await
-            .unwrap_err();
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
+        let error = join().await.unwrap_err();
         assert!(error.to_string().contains("not today"), "{error}");
         assert_eq!(run(&wt, &["rev-parse", "linked-b"]).await.trim(), head);
         assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
 
         std::fs::remove_file(hook).unwrap();
-        let made = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
-            .await
-            .unwrap();
+        assert_eq!(joining(&wt).await, [None, None]);
+        let made = join().await.unwrap();
         let tip = run(&wt, &["rev-parse", "linked-b"]).await;
-        assert_eq!(made.as_deref(), Some(tip.trim()));
+        assert_eq!(made, Squashed::Made(tip.trim().to_string()));
         let log = run(&wt, &["log", "--format=%s", &format!("{from}..HEAD")]).await;
         assert_eq!(log, "all\n");
-        let again = worktree_squash(&state, &wt, None, tip.trim(), "all").await;
-        assert_eq!(again.unwrap(), None, "nothing to squash");
+        let again = squash_as_it_is(&state, &wt, None, "s1", tip.trim(), "all", unnoted).await;
+        assert_eq!(
+            again.unwrap_err().to_string(),
+            "This session has no commits of its own to make one of."
+        );
     }
 
     /// A squash whose commit timed out: done when that commit provably landed, else back at
@@ -14002,11 +15828,13 @@ detached
                 (expiry, Some(hold))
             };
             let state = AppState::default();
-            let squash = worktree_squash(&state, &wt, Some("linked-b"), &from, "all\n\nmore");
+            let (branch, message) = (Some("linked-b"), "all\n\nmore");
+            let squash = squash_as_it_is(&state, &wt, branch, "s1", &from, message, unnoted);
             let result = GIT_RUN_EXPIRY.scope(expiry, squash).await;
             let tip = run(&wt, &["rev-parse", "linked-b"]).await;
             if case == "landed" {
-                assert_eq!(result.unwrap().as_deref(), Some(tip.trim()));
+                let made = Squashed::Made(tip.trim().to_string());
+                assert_eq!(result.unwrap(), made);
                 let past = format!("{from}..linked-b");
                 assert_eq!(run(&wt, &["log", "--format=%s", &past]).await, "all\n");
             } else {
@@ -14033,8 +15861,9 @@ detached
                 run(&wt, &["checkout", "-q", "--detach"]).await;
             }
             let index = run(&wt, &["ls-files", "-s"]).await;
-            let squashed = worktree_squash(&state, &wt, Some("linked-b"), &from, "all").await;
-            let error = squashed.unwrap_err().to_string();
+            let branch = Some("linked-b");
+            let squash = squash_as_it_is(&state, &wt, branch, "s1", &from, "all", unnoted);
+            let error = squash.await.unwrap_err().to_string();
             assert!(
                 error.contains(&format!("is on {place}, not on linked-b")),
                 "{error}"
@@ -14057,16 +15886,18 @@ detached
             &repo,
             &format!("echo 'not today'\ntouch '{spelled}'\nexit 1"),
         );
-        let error = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
-            .await
-            .unwrap_err();
+        let join = || squash_as_it_is(&state, &wt, Some("linked-b"), "s1", &from, "all", unnoted);
+        let error = join().await.unwrap_err();
         let error = error.to_string();
         let way = format!("git reset --soft {head}");
         for part in ["not today", "couldn't be put back either", &way, &wt] {
             assert!(error.contains(part), "{part}: {error}");
         }
         std::fs::remove_file(lock).unwrap();
-        run(&wt, &["reset", "--soft", &head]).await;
+        assert_eq!(joining(&wt).await, [Some(head.clone()), Some(from.clone())]);
+        let undone = undo_cut_off_squash(&state, &wt, "linked-b", "s1", &head, "keep it").await;
+        assert_eq!(undone.unwrap(), CutOff::PutBack);
+        assert_eq!(head_in(&wt).await, head);
         assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
     }
 }

@@ -58,6 +58,7 @@ import {
   gitFindCommitsByPrefix,
   gitObjectsPresent,
   gitSetBranchArchived,
+  gitSetBranchSession,
   gitStatus,
 } from "@/lib/git/api";
 import {
@@ -80,6 +81,8 @@ import {
   useWorktreeRemovalStore,
   type WorktreeRemoval,
 } from "@/lib/stores/worktree-removal";
+import { listSessions } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
 // The api module is the seam: the content-check hook, its limiter, the
@@ -100,6 +103,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitCreateBranch: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
+  gitSetBranchSession: vi.fn(async () => undefined),
 }));
 // A push starting mid-batch is staged through this one read.
 vi.mock("@/lib/git/queries", async (importOriginal) => {
@@ -304,6 +308,7 @@ beforeEach(() => {
     tip: "a".repeat(40),
     keptLocal: false,
     upstream: null,
+    session: null,
   }));
   vi.mocked(listWorktrees).mockResolvedValue([]);
   vi.mocked(gitBranchTips).mockImplementation(async (_repo, names) =>
@@ -664,6 +669,7 @@ describe("the list is the union of the enabled criteria", () => {
     await setCriteria(user, { merged: true, closed: true, idle: false });
     const thirty = screen.getByRole("button", { name: "30" });
     expect(thirty).toBeEnabled();
+    expect(thirty).not.toHaveAttribute("aria-disabled");
     await user.click(thirty);
     expect(pressed("Idle for")).toBe(true);
     expect(pressed("30")).toBe(true);
@@ -3497,6 +3503,7 @@ describe("a running batch", () => {
             tip: "a".repeat(40),
             keptLocal: false,
             upstream: null,
+            session: null,
           }),
         ),
     };
@@ -4314,6 +4321,7 @@ describe("Delete pins each branch to the tip this list read", () => {
     tip: tip ?? "a".repeat(40),
     keptLocal: false,
     upstream: null,
+    session: null,
   });
 
   async function enterDelete(user: ReturnType<typeof userEvent.setup>) {
@@ -4995,7 +5003,7 @@ describe("Delete pins each branch to the tip this list read", () => {
           branch: "deleted",
           deleted:
             name === "wd-tip"
-              ? { tip, keptLocal: false, upstream: null }
+              ? { tip, keptLocal: false, upstream: null, session: null }
               : null,
         }),
       );
@@ -5279,7 +5287,12 @@ describe("Delete pins each branch to the tip this list read", () => {
       removalCalls[0].resolve({
         ok: true,
         branch: "deleted",
-        deleted: { tip, keptLocal: true, upstream: "origin/wf-1" },
+        deleted: {
+          tip,
+          keptLocal: true,
+          upstream: "origin/wf-1",
+          session: null,
+        },
       }),
     );
     await waitFor(() =>
@@ -5825,5 +5838,244 @@ describe("agent-session branches", () => {
     });
     await waitFor(() => expect(listed()).toContain("s1-idle"));
     expect(listed()).toEqual(["s1-idle"]);
+  });
+
+  const marked = (name: string, days: number, session: string) => ({
+    ...branch(name, days),
+    session,
+  });
+  const KEPT = [summary("k1", { kept: true }), summary("k2", { kept: true })];
+  const showDelete = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("button", { name: /^delete$/i }));
+  const openConfirm = async (
+    user: ReturnType<typeof userEvent.setup>,
+    name: string,
+  ) => {
+    await user.click(primary());
+    return screen.findByRole("dialog", { name });
+  };
+
+  it("leaves an open session's branch out of both modes", async () => {
+    listSessions([summary("o1"), ...KEPT]);
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-open",
+      branches: [
+        marked("o-merged", OLD, "o1"),
+        marked("o-idle", OLD, "o1"),
+        marked("o-kept", OLD, "k1"),
+        marked("o-unknown", OLD, "nowhere"),
+      ],
+      merged: ["o-merged"],
+    });
+    await waitFor(() => expect(listed()).toEqual(["o-kept", "o-unknown"]));
+    await showDelete(user);
+    expect(listed()).toEqual(["o-kept", "o-unknown"]);
+  });
+
+  it("never starts a kept session's branch ticked, and lets the user tick it", async () => {
+    listSessions(KEPT);
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-kept",
+      branches: [
+        marked("k-merged", OLD, "k1"),
+        marked("k-clean", OLD, "k2"),
+        marked("k-unknown", OLD, "nowhere"),
+        branch("k-plain", OLD),
+      ],
+      merged: ["k-merged", "k-unknown"],
+    });
+    const ticks = () =>
+      ["k-merged", "k-clean", "k-unknown", "k-plain"].map(isChecked);
+    await landVerdicts({ "k-clean": "clean", "k-plain": "clean" });
+    await waitFor(() => expect(ticks()).toEqual([false, false, false, true]));
+    await showDelete(user);
+    await waitFor(() => expect(ticks()).toEqual([false, false, false, true]));
+    await user.click(boxOf("k-clean"));
+    expect(ticks()).toEqual([false, true, false, true]);
+    expect(await openConfirm(user, "Delete branches?")).toHaveTextContent(
+      "They can be restored from Recover lost work. An agent session you kept works on k-clean. Without it the session can't be resumed.",
+    );
+  });
+
+  it("Select all ticks them by the user's hand, and the confirm counts them", async () => {
+    listSessions(KEPT);
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-all",
+      branches: [
+        marked("a-one", OLD, "k1"),
+        marked("a-two", OLD, "k2"),
+        branch("a-plain", OLD),
+      ],
+    });
+    await showDelete(user);
+    await user.click(await screen.findByRole("button", { name: /Select all/ }));
+    expect(["a-one", "a-two", "a-plain"].map(isChecked)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    expect(await openConfirm(user, "Delete branches?")).toHaveTextContent(
+      "Agent sessions you kept work on 2 of these branches. Without them those sessions can't be resumed.",
+    );
+  });
+
+  it("calls a kept session's branch this branch when it is the only one", async () => {
+    listSessions(KEPT);
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-single",
+      branches: [marked("s-kept", OLD, "k1"), branch("s-plain", OLD)],
+    });
+    await showDelete(user);
+    await user.click(boxOf("s-kept"));
+    expect(await openConfirm(user, "Delete branch?")).toHaveTextContent(
+      "An agent session you kept works on this branch. Without it the session can't be resumed.",
+    );
+  });
+
+  it("says nothing of sessions when none of the branches is a kept one's", async () => {
+    listSessions(KEPT);
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-none",
+      branches: [marked("n-kept", OLD, "k1"), branch("n-merged", OLD)],
+      merged: ["n-merged"],
+    });
+    await showDelete(user);
+    await waitFor(() => expect(isChecked("n-merged")).toBe(true));
+    const confirm = await openConfirm(user, "Delete branch?");
+    expect(confirm).not.toHaveTextContent(/session/);
+  });
+
+  // No list is read while AI features are hidden, so the mark alone has to count.
+  it("starts no marked branch ticked while no list of sessions was read", async () => {
+    listSessions(KEPT, "loading");
+    const { user } = renderDialog({
+      repoPath: "C:/repos/session-late",
+      branches: [
+        marked("l-merged", OLD, "k1"),
+        marked("l-clean", OLD, "k2"),
+        marked("l-hand", OLD, "k2"),
+        branch("l-plain", OLD),
+      ],
+      merged: ["l-merged"],
+    });
+    const ticks = () => ["l-merged", "l-clean", "l-hand"].map(isChecked);
+    await landVerdicts({
+      "l-clean": "clean",
+      "l-hand": "changes",
+      "l-plain": "clean",
+    });
+    await waitFor(() => expect(isChecked("l-plain")).toBe(true));
+    expect(ticks()).toEqual([false, false, false]);
+    await user.click(boxOf("l-hand"));
+    listSessions(KEPT);
+    await waitFor(() => expect(ticks()).toEqual([false, false, true]));
+  });
+
+  it("drops its own tick, never the user's, once a read shows the mark", async () => {
+    const repoPath = "C:/repos/session-mark-late";
+    const plain = ["m-merged", "m-hand"].map((name) => branch(name, OLD));
+    const { user, rerender } = renderDialog({
+      repoPath,
+      branches: plain,
+      merged: ["m-merged"],
+    });
+    const ticks = () => ["m-merged", "m-hand"].map(isChecked);
+    await landVerdicts({ "m-hand": "changes" });
+    await waitFor(() => expect(ticks()).toEqual([true, false]));
+    await user.click(boxOf("m-hand"));
+    rerender({ branches: plain.map((b) => ({ ...b, session: "k1" })) });
+    await waitFor(() => expect(ticks()).toEqual([false, true]));
+  });
+
+  it("records the session each delete answered with, never the listed one, and Restore all marks them again", async () => {
+    listSessions(KEPT);
+    const repoPath = "C:/repos/session-undo";
+    const marksSet = () =>
+      vi
+        .mocked(gitSetBranchSession)
+        .mock.calls.map(([, name, session]) => [name, session] as const);
+    // What each removal answers; the list has another mark for both.
+    const removed: Record<string, string | null> = {
+      "u-tree": "from-the-removal",
+      "u-unmarked": null,
+    };
+    for (const name of Object.keys(removed))
+      statusByPath.set(`C:/wt/${name}`, "clean");
+    const tip = "5".repeat(40);
+    vi.mocked(gitDeleteBranch).mockImplementation(async (_r, _n, at) => ({
+      status: "deleted",
+      tip: at ?? tip,
+      keptLocal: false,
+      upstream: null,
+      session: "from-the-delete",
+    }));
+    vi.mocked(recordDeletedBranches).mockResolvedValue(true);
+    const { user } = renderDialog({
+      repoPath,
+      branches: [
+        marked("u-row", OLD, "k1"),
+        marked("u-tree", OLD, "k2"),
+        marked("u-unmarked", OLD, "k2"),
+      ],
+      worktrees: {
+        "u-tree": { path: "C:/wt/u-tree" },
+        "u-unmarked": { path: "C:/wt/u-unmarked" },
+      },
+    });
+    await showDelete(user);
+    await user.click(optIn());
+    await user.click(boxOf("u-row"));
+    for (const name of Object.keys(removed)) {
+      await waitFor(() =>
+        expect(boxOf(name)).not.toHaveAttribute("aria-disabled"),
+      );
+      await user.click(boxOf(name));
+    }
+    const confirm = await openConfirm(user, "Delete branches?");
+    await user.click(within(confirm).getByRole("button", { name: /^Delete/ }));
+    for (let i = 0; i < 2; i++) {
+      await waitFor(() => expect(removalCalls).toHaveLength(i + 1));
+      const { args, resolve } = removalCalls[i];
+      await act(async () =>
+        resolve({
+          ok: true,
+          branch: "deleted",
+          deleted: {
+            tip,
+            keptLocal: false,
+            upstream: null,
+            session: removed[args.name],
+          },
+        }),
+      );
+    }
+    await waitFor(() => expect(recordDeletedBranches).toHaveBeenCalledTimes(3));
+    const sessions = vi
+      .mocked(recordDeletedBranches)
+      .mock.calls.map(([, [e]]) => [e.name, e.session]);
+    expect(Object.fromEntries(sessions)).toEqual({
+      "u-row": "from-the-delete",
+      "u-tree": "from-the-removal",
+      "u-unmarked": null,
+    });
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    const [, options] = vi.mocked(toast.success).mock.calls[0] as unknown as [
+      string,
+      { action: { onClick: (e: unknown) => void } },
+    ];
+    vi.mocked(gitBranchTips).mockResolvedValue({});
+    vi.mocked(gitObjectsPresent).mockResolvedValue(true);
+    vi.mocked(gitCreateBranch).mockResolvedValue(undefined);
+    act(() =>
+      options.action.onClick({ currentTarget: { blur: () => undefined } }),
+    );
+    await waitFor(() =>
+      expect(new Map(marksSet())).toEqual(
+        new Map([
+          ["u-row", "from-the-delete"],
+          ["u-tree", "from-the-removal"],
+        ]),
+      ),
+    );
   });
 });

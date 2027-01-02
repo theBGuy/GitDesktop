@@ -117,6 +117,7 @@ import { toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import { CreatePrDialog } from "./CreatePrDialog";
+import { forgeCreateHold } from "./create-pr-hold";
 import { LocalPrContextMenu } from "./LocalPrContextMenu";
 import { PendingPrRow } from "./PendingPrRow";
 import { useReconcileLocalPrs } from "./useReconcileLocalPrs";
@@ -172,11 +173,6 @@ const PR_STATE_GROUP_LABEL: Record<PrNoun, string> = {
   "pull request": "Pull request state",
   "merge request": "Merge request state",
 };
-
-/** The New menu forge item's reason in a repository with no remote at all: it
- *  can have no forge, so the probe has nothing to say about it. */
-const NO_REMOTE_PR_REASON =
-  "Add a GitHub, GitLab, or Bitbucket remote to open a pull request here.";
 
 /** The saved team filter couldn't be validated, so the list ran without it — a
  *  WIDER scope than the one saved, which the rows themselves can't show. */
@@ -447,25 +443,13 @@ export function PullRequestsPanel({
   // Creating a remote PR/MR follows its per-action write flag — ready GitHub AND
   // GitLab repos both get the create dialog (provider-aware copy; the head branch
   // is pushed first either way). The dialog picks the head/base branches itself.
-  const canCreateGhPr = forgeFeatureReady(gh.data, "mrCreate") && !noRemote;
-  const ghCreateReason = (() => {
-    switch (true) {
-      case canCreateGhPr:
-        return null;
-      case noRemote:
-        return NO_REMOTE_PR_REASON;
-      case probe !== null:
-        return forgeProbeReason(probe, `open a ${prNoun}`);
-      case isGitLab && Boolean(gh.data?.installed):
-        return "Sign in to GitLab (glab auth login) to work with merge requests here.";
-      case isGitLab:
-        return "Install the GitLab CLI (glab) to work with merge requests here.";
-      case provider === "bitbucket":
-        return "Connect your Bitbucket account in Settings → Accounts to create pull requests here.";
-      default:
-        return "Connect this repository to GitHub to open a pull request here.";
-    }
-  })();
+  const ghCreateHold = forgeCreateHold({
+    status: gh.data,
+    probe,
+    noRemote,
+    prNoun,
+  });
+  const canCreateGhPr = ghCreateHold === null;
   const pendingCreate = useUiStore((s) => s.pendingCreate);
   const clearPendingCreate = useUiStore((s) => s.clearPendingCreate);
   const openLocalPrCreate = useUiStore((s) => s.openLocalPrCreate);
@@ -1312,7 +1296,7 @@ export function PullRequestsPanel({
         newMenu={{
           ghLabel: newPrLabel(shown, hostName, noRemote),
           ghDisabled: !canCreateGhPr,
-          ghReason: ghCreateReason ?? undefined,
+          ghReason: ghCreateHold?.reason,
           onGh: () => setGhCreateOpen(true),
           localLabel: "Local pull request…",
           onLocal: () => openLocalPrCreate(),

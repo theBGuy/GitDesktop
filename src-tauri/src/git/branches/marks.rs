@@ -1,14 +1,18 @@
 use super::*;
+use std::collections::HashMap;
 
 /// The per-branch flags the branch list reads from git config.
 #[derive(Debug, Default)]
 pub(super) struct BranchFlags {
     pub(super) archived: HashSet<String>,
     pub(super) keep_local: HashSet<String>,
+    /// The agent session each marked branch belongs to.
+    pub(super) session: HashMap<String, String>,
 }
 
 /// The branches the user has archived (`branch.<name>.gitdesktopArchived true`) and
-/// marked Keep local ([`keep_local_key`]), in one config read. git keeps both in sync
+/// marked Keep local ([`keep_local_key`]), and those of agent sessions
+/// (`branch.<name>.gitdesktopSession <id>`), in one config read. git keeps them in sync
 /// across renames and removes them on delete, so they never go stale. A failed read
 /// fails the list ([`branch_flags_answer`]): it must not show a marked branch unmarked
 /// while the push guard refuses it.
@@ -17,8 +21,9 @@ pub(super) async fn read_branch_flags(repo_path: &str) -> AppResult<BranchFlags>
         Some(repo_path),
         &[
             "config",
+            "--null",
             "--get-regexp",
-            r"^branch\..*\.gitdesktop(archived|localonly)$",
+            r"^branch\..*\.gitdesktop(archived|localonly|session)$",
         ],
         DEFAULT_TIMEOUT,
     )
@@ -39,16 +44,17 @@ fn branch_flags_answer(out: &GitOutput) -> AppResult<BranchFlags> {
     }
 }
 
-/// Parses `--get-regexp` lines: `key value`, `key ` for an empty value, bare `key` for
-/// a valueless one. Archived keeps its literal `true` rule; Keep local is marked unless
-/// git reads the last entry as a definite false, so junk reads marked like the guard.
+/// Parses `--null --get-regexp` records, each ended by a NUL: the key and its value on the
+/// next line, or the bare key of a valueless one. Archived keeps its literal `true` rule; Keep
+/// local is marked unless git reads the last entry as a definite false, so junk reads marked
+/// like the guard. The last session wins, and an empty one is none.
 fn parse_branch_flags(text: &str) -> BranchFlags {
     let mut flags = BranchFlags::default();
-    let mut keep_local = std::collections::HashMap::new();
-    for line in text.lines() {
-        let (key, value) = match line.split_once(' ') {
+    let mut keep_local = HashMap::new();
+    for record in text.split_terminator('\0') {
+        let (key, value) = match record.split_once('\n') {
             Some((key, value)) => (key, Some(value)),
-            None => (line, None),
+            None => (record, None),
         };
         let Some(rest) = key.strip_prefix("branch.") else {
             continue;
@@ -60,6 +66,11 @@ fn parse_branch_flags(text: &str) -> BranchFlags {
         } else if let Some(name) = rest.strip_suffix(".gitdesktoplocalonly") {
             let marked = crate::git::diff::git_config_bool(value) != Some(false);
             keep_local.insert(name, marked);
+        } else if let Some(name) = rest.strip_suffix(".gitdesktopsession") {
+            match value.filter(|id| !id.is_empty()) {
+                Some(id) => flags.session.insert(name.to_string(), id.to_string()),
+                None => flags.session.remove(name),
+            };
         }
     }
     flags.keep_local = keep_local
@@ -242,6 +253,33 @@ pub(crate) async fn set_branch_keep_local_core(
     }
 }
 
+/// Marks `name` as the branch of `session` again, after a restore made it anew. Another
+/// session's mark stays, and a branch that is gone again gets none. Both are read under the mutex
+/// that the write holds, so no mark set in this process meanwhile is lost.
+#[tauri::command]
+pub async fn git_set_branch_session(
+    repo_path: String,
+    name: String,
+    session: String,
+) -> AppResult<()> {
+    validate_branch_name(&name)?;
+    refuse_session_branch_name(&name)?;
+    crate::sessions::validate_id(&session)?;
+    let repo = repo_path.as_str();
+    with_config_write_lock(repo, |held| async move {
+        if exact_branch_tip(repo, &name).await?.is_none() {
+            return Ok(());
+        }
+        match branch_session(repo, &name).await? {
+            Some(of) if of != session => Err(AppError::InvalidArgument(format!(
+                "{name} belongs to another agent session."
+            ))),
+            _ => set_branch_session_held(&held, repo, &name, &session).await,
+        }
+    })
+    .await
+}
+
 #[cfg(not(test_half = "1"))]
 #[cfg(test)]
 mod tests {
@@ -401,18 +439,18 @@ mod tests {
         let marked = ["true", "yes", "on", "1", "TRUE", "maybe"];
         let unmarked = ["false", "no", "off", "0", ""];
         for value in marked {
-            let text = format!("{} {value}\n", key("rel/1.2"));
+            let text = format!("{}\n{value}\0", key("rel/1.2"));
             assert!(
                 parse_branch_flags(&text).keep_local.contains("rel/1.2"),
                 "{value:?}"
             );
         }
         for value in unmarked {
-            let text = format!("{} {value}\n", key("rel/1.2"));
+            let text = format!("{}\n{value}\0", key("rel/1.2"));
             assert!(parse_branch_flags(&text).keep_local.is_empty(), "{value:?}");
         }
         // A valueless key is git's true.
-        assert!(parse_branch_flags(&format!("{}\n", key("x")))
+        assert!(parse_branch_flags(&format!("{}\0", key("x")))
             .keep_local
             .contains("x"));
         // The last entry wins, a junk-first pair included (the named asymmetry: the
@@ -423,7 +461,7 @@ mod tests {
             ("maybe", "true", true),
             ("maybe", "false", false),
         ] {
-            let text = format!("{k} {first}\n{k} {last}\n", k = key("x"));
+            let text = format!("{k}\n{first}\0{k}\n{last}\0", k = key("x"));
             assert_eq!(
                 parse_branch_flags(&text).keep_local.contains("x"),
                 expect,
@@ -432,13 +470,113 @@ mod tests {
         }
         // Archived keeps its literal rule, beside a Keep local entry for another name.
         let text = format!(
-            "branch.a.gitdesktoparchived true\nbranch.b.gitdesktoparchived yes\n\
-             branch.c.gitdesktoparchived\n{} true\n",
+            "branch.a.gitdesktoparchived\ntrue\0branch.b.gitdesktoparchived\nyes\0\
+             branch.c.gitdesktoparchived\0{}\ntrue\0",
             key("d")
         );
         let flags = parse_branch_flags(&text);
         assert_eq!(flags.archived, HashSet::from(["a".to_string()]));
         assert_eq!(flags.keep_local, HashSet::from(["d".to_string()]));
+        assert!(flags.session.is_empty());
+        // The last session counts, and an empty value or none takes the mark away.
+        let mark = |name: &str, value: &str| format!("branch.{name}.gitdesktopsession{value}\0");
+        let text = [
+            mark("A b.c", "\ns1"),
+            mark("A b.c", "\ns2"),
+            mark("d", "\ns3"),
+            mark("d", "\n"),
+            mark("e", "\ns4"),
+            mark("e", ""),
+        ]
+        .concat();
+        let session = parse_branch_flags(&text).session;
+        let expected = ("A b.c".to_string(), "s2".to_string());
+        assert_eq!(session, std::collections::HashMap::from([expected]));
+    }
+
+    #[tokio::test]
+    async fn a_restored_mark_goes_only_on_a_free_branch_that_is_there() {
+        use super::{branch_session, git_set_branch_session, set_branch_session};
+        let (_guard, _base, repo_s) = keep_local_repo("session-again").await;
+        for name in ["free", "taken", "gd/session/x"] {
+            run(&repo_s, &["branch", name]).await;
+        }
+        set_branch_session(&repo_s, "taken", "s2").await.unwrap();
+        let sets =
+            |name: &str, id: &str| git_set_branch_session(repo_s.clone(), name.into(), id.into());
+        for _ in 0..2 {
+            sets("free", "s1").await.expect("a second time too");
+        }
+        sets("gone", "s1").await.expect("nothing to mark");
+        for (name, id, why) in [
+            ("taken", "s1", "taken belongs to another agent session."),
+            ("free", "a b", "invalid session id"),
+            ("free~0", "s1", "invalid branch name: free~0"),
+            ("gd/session/x", "s1", "reserved for agent sessions"),
+        ] {
+            let err = sets(name, id).await.unwrap_err();
+            assert!(
+                matches!(&err, AppError::InvalidArgument(m) if m.contains(why)),
+                "{name} {id}: {err:?}"
+            );
+        }
+        for (name, of) in [
+            ("free", Some("s1")),
+            ("taken", Some("s2")),
+            ("gd/session/x", None),
+        ] {
+            let mark = branch_session(&repo_s, name).await.unwrap();
+            assert_eq!(mark.as_deref(), of, "{name}");
+        }
+        assert_eq!(branch_section(&repo_s, "gone").await, "");
+    }
+
+    /// A session takes the branch for its own while the restore waits for git's settings.
+    #[tokio::test]
+    async fn a_restored_mark_replaces_none_that_came_while_it_waited() {
+        use super::{branch_session, git_set_branch_session};
+        use crate::git::branches::tests::{hold_config_mutex, on_first_waiting};
+        use crate::git::runner::CONFIG_WRITE_LOCK_EVENTS;
+        let (_guard, _base, repo) = keep_local_repo("session-waits").await;
+        run(&repo, &["branch", "feat"]).await;
+        let (holder, release) = hold_config_mutex(&repo).await;
+        let (events, waiting) = on_first_waiting();
+        let restore = git_set_branch_session(repo.clone(), "feat".into(), "s1".into());
+        let restore = tokio::spawn(CONFIG_WRITE_LOCK_EVENTS.scope(events, restore));
+        waiting.await.expect("the restore reached the mutex");
+        run(&repo, &["config", "branch.feat.gitdesktopSession", "s2"]).await;
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        let answer = tokio::time::timeout(TEST_GIT_HANG_GUARD, restore);
+        let answer = answer.await.expect("the restore ends once it may").unwrap();
+        assert!(
+            matches!(&answer, Err(AppError::InvalidArgument(m))
+                if m == "feat belongs to another agent session."),
+            "{answer:?}"
+        );
+        let mark = branch_session(&repo, "feat").await.unwrap();
+        assert_eq!(mark.as_deref(), Some("s2"));
+    }
+
+    /// The list says which session a branch belongs to, whatever its name became.
+    #[tokio::test]
+    async fn the_list_names_the_session_of_a_marked_branch() {
+        let (_guard, _base, repo_s) = keep_local_repo("session-mark").await;
+        run(&repo_s, &["branch", "gd/session/s1"]).await;
+        for name in ["gd/session/s1", "no-branch"] {
+            let key = format!("branch.{name}.gitdesktopSession");
+            run(&repo_s, &["config", &key, "s1"]).await;
+        }
+        run(&repo_s, &["branch", "-m", "gd/session/s1", "Feat/x.y"]).await;
+        super::set_branch_keep_local_core(&repo_s, "Feat/x.y", true)
+            .await
+            .unwrap();
+        let listed = git_branches(repo_s).await.unwrap();
+        let listed = listed.iter();
+        let marks = listed.map(|b| (b.name.as_str(), b.session.as_deref(), b.keep_local));
+        let marks: Vec<_> = marks.collect();
+        let expected = [("Feat/x.y", Some("s1"), true), ("main", None, false)];
+        assert_eq!(marks, expected);
     }
 
     /// The guard's read and the list agree on every value git can hold, except the named
@@ -558,7 +696,7 @@ mod tests {
             code,
         };
         let trace = "11:32:43.283829 git.c:502         trace: built-in: git config --get-regexp\n";
-        let marked = out(0, "branch.x.gitdesktoplocalonly true\n", "");
+        let marked = out(0, "branch.x.gitdesktoplocalonly\ntrue\0", "");
         let flags = super::branch_flags_answer(&marked).unwrap();
         assert_eq!(
             flags.keep_local,
@@ -823,6 +961,7 @@ mod tests {
             upstream_remote: None,
             upstream_remote_ref: None,
             keep_local: true,
+            session: Some("s1".into()),
             upstream_is_remote_default: true,
             renamed_from_upstream: true,
             named_push_remote: Some("origin".into()),
@@ -831,6 +970,7 @@ mod tests {
         };
         let value = serde_json::to_value(&branch).unwrap();
         for (key, expected) in [
+            ("session", serde_json::json!("s1")),
             ("renamedFromUpstream", serde_json::json!(true)),
             ("namedPushRemote", serde_json::json!("origin")),
             ("namedPushBranch", serde_json::json!("x")),

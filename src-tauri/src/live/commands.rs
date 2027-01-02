@@ -6,9 +6,9 @@ use tauri::State;
 
 use super::actor::Page;
 use super::contract::{
-    Access, Agent, Attachment, Capabilities, ConfigurePatch, ConfigureResult, Delivery, ForkInput,
-    Isolation, NewSchedule, NewSession, NewWorkspace, Prompt, QueueOp, Replied, Reply, ScheduleOp,
-    Seen, Sent, Snapshot, ToldGone,
+    Access, Agent, Attachment, BranchDone, BranchWish, Capabilities, ConfigurePatch,
+    ConfigureResult, Delivery, ForkInput, Isolation, NewSchedule, NewSession, NewWorkspace, Prompt,
+    QueueOp, Replied, Reply, ScheduleOp, Seen, Sent, SessionCommits, Snapshot, ToldGone,
 };
 use super::ignored::{Ignored, Told};
 use super::manager::{DiscardOutcome, LiveHost, Manager, Source};
@@ -161,10 +161,34 @@ pub async fn agent_session_fork(sessions: Sessions<'_>, input: ForkInput) -> App
 pub async fn agent_session_keep(
     sessions: Sessions<'_>,
     id: String,
-    squash: bool,
+    how: BranchWish,
     told: Option<Told>,
-) -> AppResult<()> {
-    Box::pin(sessions.keep(&id, squash, told)).await
+) -> AppResult<BranchDone> {
+    Box::pin(sessions.keep_as(&id, how, told)).await
+}
+
+/// Names the session's branch and makes one of its commits while the session stays as it is.
+#[tauri::command]
+pub async fn agent_session_branch(
+    sessions: Sessions<'_>,
+    id: String,
+    how: BranchWish,
+) -> AppResult<BranchDone> {
+    Box::pin(sessions.branch(&id, how)).await
+}
+
+#[tauri::command]
+pub async fn agent_session_commits(
+    sessions: Sessions<'_>,
+    id: String,
+) -> AppResult<SessionCommits> {
+    Box::pin(sessions.commits(&id)).await
+}
+
+/// The name of the session's branch now, wherever it was renamed.
+#[tauri::command]
+pub async fn agent_session_find_branch(sessions: Sessions<'_>, id: String) -> AppResult<String> {
+    Box::pin(sessions.find_branch(&id)).await
 }
 
 /// `seen` = how far the session was, and `told` = what the user was told that goes with its

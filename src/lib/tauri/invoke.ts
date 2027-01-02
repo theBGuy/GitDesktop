@@ -34,7 +34,8 @@ export type AgentSessionRefusal =
   | "attachmentTooLarge"
   | "noFileRestore"
   | "changedSince"
-  | "ignoredLeft";
+  | "ignoredLeft"
+  | "branchName";
 
 /** Mirrors Rust's `AppError` — a union on `kind`, so a payload is only in reach
  *  once the kind that carries it has been narrowed. */

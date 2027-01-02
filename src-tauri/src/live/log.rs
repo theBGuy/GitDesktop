@@ -128,6 +128,16 @@ impl LogEnd {
     }
 }
 
+/// Whether there is a session `id` in `sessions`, the folder of them all. In doubt there is.
+pub(crate) async fn has_session(sessions: &Path, id: &str) -> bool {
+    if crate::sessions::validate_id(id).is_err() {
+        return false;
+    }
+    let log = sessions.join(id).join(LOG_FILE);
+    let is_there = crate::fsops::off_thread(move || log.try_exists()).await;
+    is_there.unwrap_or(true)
+}
+
 fn to_append(dir: &Path) -> AppResult<File> {
     let file = OpenOptions::new().append(true).open(dir.join(LOG_FILE));
     Ok(file?)

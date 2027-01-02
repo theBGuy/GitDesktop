@@ -7,6 +7,7 @@ import { RemotePrView } from "@/features/pulls/RemotePrView";
 import {
   forgePrView,
   forgeStatus,
+  gitBranches,
   gitPrCheckoutPlan,
   gitRemotes,
   gitStatus,
@@ -15,15 +16,19 @@ import {
 import { CHECKING_BRANCH_REASON } from "@/lib/git/checkout-route";
 import { repoKeys } from "@/lib/git/queries";
 import type {
+  Branch,
   ForgeStatus,
   PrCheckoutPlan,
   PrDetails,
   RepoStatus,
 } from "@/lib/git/types";
+import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import { lensKey } from "@/lib/repo-lens/queries";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { listSessions, openSentence } from "./branch-sessions";
+import { summary } from "./fixtures/agent/summaries";
 
 // The header shows "Checked out" or Checkout by the engine's checkout plan alone, over
 // the real status and lens reads.
@@ -227,6 +232,7 @@ beforeEach(() => {
   vi.mocked(gitStatus).mockResolvedValue(status("feat", "origin/feat"));
   vi.mocked(gitPrCheckoutPlan).mockResolvedValue(plan());
   vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+  vi.mocked(gitBranches).mockResolvedValue([]);
   vi.mocked(nativePrCheckout).mockResolvedValue("alice/feat");
   useUiStore.setState({
     repoPath: REPO,
@@ -262,6 +268,48 @@ describe("the pull request header's checkout state", () => {
     expect(nativePrCheckout).toHaveBeenCalledWith(REPO, 7, "origin");
     await chip("alice/feat");
     expect(screen.queryByRole("button", { name: "Checkout" })).toBeNull();
+  });
+
+  describe("onto an agent session's branch", () => {
+    const row = (name: string, session: string) =>
+      ({ name, session }) as Branch;
+    const palette = () => getAvailableSnapshot().has("pr-checkout-worktree");
+
+    it("holds both halves and the palette while the session is open, and frees them once it is kept", async () => {
+      vi.mocked(gitBranches).mockResolvedValue([row("alice/feat", "s1")]);
+      listSessions([summary("s1", { title: "Fix the login" })]);
+      const waiting = deferred<PrCheckoutPlan>();
+      vi.mocked(gitPrCheckoutPlan).mockReturnValue(waiting.promise);
+      const user = userEvent.setup();
+      mount();
+      await heldForThePlan();
+      await act(async () => waiting.resolve(plan()));
+      const sentence = openSentence("alice/feat", "Fix the login");
+      await waitFor(() =>
+        expect(checkoutButton()).toHaveAccessibleDescription(sentence),
+      );
+      expect(checkoutButton()).toHaveAttribute("aria-disabled", "true");
+      expect(caret()).toHaveAttribute("aria-disabled", "true");
+      expect(caret()).toHaveAccessibleDescription(sentence);
+      expect(palette()).toBe(false);
+      await user.click(checkoutButton());
+      expect(nativePrCheckout).not.toHaveBeenCalled();
+      listSessions([summary("s1", { kept: true })]);
+      await liveCheckout();
+      expect(caret()).not.toHaveAttribute("aria-disabled", "true");
+      expect(palette()).toBe(true);
+    });
+
+    it.each<[string, string, string]>([
+      ["a mark the list doesn't hold", "alice/feat", "s2"],
+      ["an open session on another branch", "feat", "s1"],
+    ])("%s holds nothing", async (_name, name, mark) => {
+      vi.mocked(gitBranches).mockResolvedValue([row(name, mark)]);
+      listSessions([summary("s1")]);
+      mount();
+      await liveCheckout();
+      expect(caret()).not.toHaveAttribute("aria-disabled", "true");
+    });
   });
 
   it("holds Checkout until the status has read the branch it moved to", async () => {

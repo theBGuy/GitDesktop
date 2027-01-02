@@ -4,7 +4,7 @@
 use super::again::{hook, last_commit, slow_commits, tip};
 use super::end::{folder_of, side_chat};
 use super::*;
-use crate::git::worktree::{list_worktree_records, BranchCleanup};
+use crate::git::worktree::{list_worktree_records, BranchCleanup, CutOff};
 use crate::live::contract::RemovingBy;
 
 /// Marks the session as `begins` does, and ends its actor as a kill would.
@@ -325,11 +325,32 @@ async fn nothing_is_kept_without_its_branch() {
 
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
-    rig.manager.keep(&id, false, None).await.unwrap();
+    delete_when_free(&folder.path).await;
+    git(&rig.repo, &["worktree", "prune"]).await;
     git(&rig.repo, &["branch", "-D", &folder.branch]).await;
+    assert_eq!(why(rig.manager.keep(&id, false, None).await), NO_BRANCH);
     assert_eq!(why(rig.manager.resume(&id).await), NO_BRANCH);
+}
+
+/// Recover lost work makes it again, and nobody asked to keep anything.
+#[tokio::test]
+async fn a_kept_session_says_how_to_bring_its_branch_back() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let before = tip(&rig, &folder).await;
+    rig.manager.keep(&id, false, None).await.unwrap();
+    let branch = &folder.branch;
+    git(&rig.repo, &["branch", "-D", branch]).await;
+    let refused = why(rig.manager.resume(&id).await);
+    assert_eq!(refused, format!("This session's branch {branch} is gone from this repository. If you deleted it in GitDesktop, bring it back with Recover lost work. Otherwise make it again, or delete the session."));
     let record = rig.logged(&id).record;
     assert!(record.kept && record.removing_since.is_none());
+
+    git(&rig.repo, &["branch", branch, &before]).await;
+    rig.manager.resume(&id).await.unwrap();
+    assert_eq!(tip(&rig, &folder).await, before);
+    assert!(Path::new(&folder.path).join("b.txt").exists());
 }
 
 // ------------------------------------------------------------- a squash
@@ -341,7 +362,7 @@ async fn a_keep_goes_on_after_a_squash_that_was_killed() {
     let hook = Path::new(&rig.repo).join(".git/hooks/pre-commit");
     let aside = hook.with_extension("aside");
     for squash in [true, false] {
-        let (id, _) = rig.finished(json!({}), "b.txt").await;
+        let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
         let folder = folder_of(&rig, &id).await;
         let logged = last_commit(&rig, &id).unwrap();
         let _ = std::fs::remove_file(&there);
@@ -351,25 +372,69 @@ async fn a_keep_goes_on_after_a_squash_that_was_killed() {
         assert_eq!(tip(&rig, &folder).await, folder.base, "between the two");
         std::fs::rename(&hook, &aside).unwrap();
 
-        // An edit since then makes it somebody's work in progress.
+        // What was staged since then stays on top of the turns, which are put back.
         let extra = Path::new(&folder.path).join("extra.txt");
         std::fs::write(&extra, "").unwrap();
         git(&folder.path, &["add", "-A"]).await;
         let refused = why(rig.manager.keep(&id, false, None).await);
-        assert!(refused.contains("2 files aren't committed"), "{refused}");
-        assert_eq!(tip(&rig, &folder).await, folder.base);
+        assert!(refused.contains("1 file isn't committed"), "{refused}");
+        assert_eq!(tip(&rig, &folder).await, logged);
         git(&folder.path, &["rm", "-f", "extra.txt"]).await;
 
         // Made within the same second by the same author they would be one commit.
         git(&rig.repo, &["config", "user.name", "Later"]).await;
         rig.manager.keep(&id, squash, None).await.unwrap();
         let now = tip(&rig, &folder).await;
-        assert_eq!(now == logged, !squash, "the turn's own commit or a new one");
-        let file = format!("{}:b.txt", folder.branch);
-        assert_eq!(git(&rig.repo, &["show", &file]).await, "new");
+        assert_eq!(
+            now == logged,
+            !squash,
+            "the turns' own commits or a new one"
+        );
+        let range = format!("{}..{}", folder.base, folder.branch);
+        let commits = git(&rig.repo, &["rev-list", "--count", &range]).await;
+        assert_eq!(commits, if squash { "1" } else { "2" });
+        for file in ["b.txt", "c.txt"] {
+            let file = format!("{}:{file}", folder.branch);
+            assert_eq!(git(&rig.repo, &["show", &file]).await, "new");
+        }
         assert_eq!(last_commit(&rig, &id), Some(now));
         std::fs::rename(&aside, &hook).unwrap();
     }
+}
+
+/// The app died after the join's commit and before the log took it.
+#[tokio::test]
+async fn a_keep_logs_the_commit_of_a_squash_that_landed_unseen() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let logged = last_commit(&rig, &id).unwrap();
+    let hidden = |name: &str| format!("refs/gitdesktop/checkpoints/{id}/{name}");
+    for (name, to) in [("joining", &logged), ("joining-from", &folder.base)] {
+        git(&rig.repo, &["update-ref", &hidden(name), to]).await;
+    }
+    git(&folder.path, &["reset", "--soft", &folder.base]).await;
+    git(&folder.path, &["commit", "-m", "Do it"]).await;
+    let landed = tip(&rig, &folder).await;
+    rig.manager.keep(&id, true, None).await.unwrap();
+    assert_eq!(tip(&rig, &folder).await, landed);
+    assert_eq!(last_commit(&rig, &id), Some(landed));
+    let refs = ["for-each-ref", "--format=%(refname)", &hidden("joining*")];
+    assert_eq!(git(&rig.repo, &refs).await, "");
+}
+
+/// A commit that has another name too would stay there as it was, beside its copy.
+#[tokio::test]
+async fn commits_that_somebody_else_has_are_kept_as_they_are() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let before = tip(&rig, &folder).await;
+    git(&rig.repo, &["tag", "somebodys", &before]).await;
+    rig.manager.keep(&id, true, None).await.unwrap();
+    assert_eq!(tip(&rig, &folder).await, before);
+    assert_eq!(last_commit(&rig, &id), Some(before));
+    assert!(rig.logged(&id).record.kept);
 }
 
 #[tokio::test]
@@ -411,9 +476,8 @@ async fn staged_work_is_squashed_although_the_turns_undo_each_other() {
     let state = rig.host.state();
     let last = last_commit(&rig, &id).unwrap();
     let undo = crate::git::worktree::undo_cut_off_squash;
-    undo(state, &folder.path, &folder.branch, &folder.base, &last)
-        .await
-        .unwrap();
+    let undone = undo(state, &folder.path, &folder.branch, &id, &last, "keep it").await;
+    assert_eq!(undone.unwrap(), CutOff::Nothing);
     assert_eq!(
         tip(&rig, &folder).await,
         folder.base,
@@ -435,7 +499,7 @@ async fn staged_work_is_squashed_although_the_turns_undo_each_other() {
 #[tokio::test]
 async fn a_file_that_a_squashs_hook_left_is_not_deleted() {
     let rig = Rig::new().await.watched().await;
-    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
     git(&rig.repo, &["config", "status.showUntrackedFiles", "no"]).await;
     hook(&rig, "post-commit", "echo left > left.txt");
@@ -451,7 +515,7 @@ async fn a_file_that_a_squashs_hook_left_is_not_deleted() {
 #[tokio::test]
 async fn whatever_fails_after_a_squash_says_that_the_commits_are_one() {
     let rig = Rig::new().await.watched().await;
-    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
     let lock = ["worktree", "lock", "--reason", "mine", &folder.path];
     git(&rig.repo, &lock).await;

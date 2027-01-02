@@ -754,6 +754,7 @@ fn base_record(
         kept: false,
         removing_since: None,
         removing_by: None,
+        renaming_to: None,
         pinned: false,
         settled_at: None,
         snoozed_until: None,

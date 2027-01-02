@@ -270,6 +270,7 @@ const PLACE_KEYS = [
 const TRANSIENT_KEYS = [
   "commitPicks",
   "localPrCreate",
+  "forgePrCreate",
   "commitDialogOpen",
   "pendingPrSection",
   "pendingReviewId",
@@ -292,8 +293,8 @@ const TRANSIENT_KEYS = [
 ] as const;
 
 describe("AC2: the reset is closed and classed", () => {
-  it("an untabbed open resets exactly the 36 fields beside the landing's own", () => {
-    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(36);
+  it("an untabbed open resets exactly the 37 fields beside the landing's own", () => {
+    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(37);
     expect(
       PLACE_KEYS.filter((k) =>
         (TRANSIENT_KEYS as readonly string[]).includes(k),
@@ -862,6 +863,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     pendingPrAlign: true,
     pendingIssueAlign: true,
     localPrCreate: { head: "x" },
+    forgePrCreate: { head: "x" },
     commitDialogOpen: true,
     pendingIssueDraft: { title: "t" },
     pendingCreate: "issue",
@@ -907,6 +909,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
       expect(st().previousView).toBe("repo");
       for (const key of KEPT) expect(st()[key], key).toEqual(before[key]);
       expect(st().localPrCreate).toBeNull();
+      expect(st().forgePrCreate).toBeNull();
       expect(st().commitDialogOpen).toBe(false);
       expect(st().pendingIssueDraft).toBeNull();
       expect(st().pendingCreate).toBeNull();

@@ -22,6 +22,16 @@ pub(super) fn refuse_session_rename(old_name: &str, new_name: &str) -> AppResult
     refuse_session_branch_name(new_name)
 }
 
+/// Whose branch a rename moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of<'a> {
+    /// Never one that has a name of ours, which only its session's engine moves. One of a session's
+    /// that the user named goes this way too.
+    TheUser,
+    /// The one of the session with this id.
+    ASession(&'a str),
+}
+
 #[tauri::command]
 pub async fn git_rename_branch(
     state: State<'_, AppState>,
@@ -38,6 +48,35 @@ pub(crate) async fn git_rename_branch_core(
     old_name: String,
     new_name: String,
 ) -> AppResult<RenameBranchOutcome> {
+    rename(state, repo_path, old_name, new_name, Of::TheUser).await
+}
+
+/// [`git_rename_branch_core`] for the branch of an agent session, by whoever holds that session:
+/// the old name may be one of ours, the new one may not. `repo_path` is the repository's own
+/// folder; one that has the branch open follows by itself. What leads to the commits while git has
+/// neither name is noted before it: see [`note_renaming`].
+pub(crate) async fn rename_session_branch(
+    state: &AppState,
+    repo_path: String,
+    session: &str,
+    old_name: String,
+    new_name: String,
+) -> AppResult<RenameBranchOutcome> {
+    rename(state, repo_path, old_name, new_name, Of::ASession(session)).await
+}
+
+/// What a rename says when the open local pull requests may not have followed it.
+pub(crate) fn local_prs_left_at(old_name: &str) -> String {
+    format!("Some local pull requests may still point at {old_name}.")
+}
+
+async fn rename(
+    state: &AppState,
+    repo_path: String,
+    old_name: String,
+    new_name: String,
+    of: Of<'_>,
+) -> AppResult<RenameBranchOutcome> {
     // git stores and renames a branch literally named `@`, and this is its only in-app exit,
     // so the old name passes it; `@{…}`, which git expands to another branch, is refused.
     validate_ref_name(&old_name)?;
@@ -45,7 +84,10 @@ pub(crate) async fn git_rename_branch_core(
         validate_branch_name(&old_name)?;
     }
     validate_branch_name(&new_name)?;
-    refuse_session_rename(&old_name, &new_name)?;
+    match of {
+        Of::TheUser => refuse_session_rename(&old_name, &new_name)?,
+        Of::ASession(_) => refuse_session_branch_name(&new_name)?,
+    }
     refuse_while_publishing(&repo_path, &old_name).await?;
     // `branch -m` does NOT refuse a branch checked out elsewhere — it retargets that
     // worktree's HEAD silently, which under a running update means renaming the branch
@@ -75,25 +117,59 @@ pub(crate) async fn git_rename_branch_core(
     let repo = repo_path.as_str();
     let (old_section, new_section) = (format!("branch.{old_name}"), format!("branch.{new_name}"));
     let mode = rename_mode(repo, &old_name, &new_name).await?;
-    let renamed = run_minting_write(
-        state,
-        repo,
-        &["branch", mode, "--", &old_name, &new_name],
-        &new_name,
-        Some(&old_name),
-        |out, held| async move {
-            if out.code == 0 || !out.stderr.contains(RENAMED_CONFIG_LEFT_BEHIND) {
-                return Ok(out);
+    let args = ["branch", mode, "--", &old_name, &new_name];
+    let replaced = Some(old_name.as_str());
+    let repair = |out: GitOutput, held| async move {
+        if out.code == 0 || !out.stderr.contains(RENAMED_CONFIG_LEFT_BEHIND) {
+            return Ok(out);
+        }
+        let moved = ["config", "--rename-section", &old_section, &new_section];
+        if repair_branch_section(&held, repo, &moved).await {
+            return Ok(GitOutput { code: 0, ..out });
+        }
+        Ok(out)
+    };
+    let (renamed, session) = {
+        let domain = state.working_tree_lock(repo).await;
+        let label = holder_label(subcommand_of(&args));
+        let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+        let _network = match of {
+            Of::TheUser => None,
+            // A push of the old name that still runs would set its upstream under that name.
+            Of::ASession(_) => {
+                let network = state.network_lock(repo).await;
+                Some(acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, label).await?)
             }
-            let moved = ["config", "--rename-section", &old_section, &new_section];
-            if repair_branch_section(&held, repo, &moved).await {
-                return Ok(GitOutput { code: 0, ..out });
+        };
+        let session = match of {
+            Of::TheUser => branch_session(repo, &old_name).await?,
+            Of::ASession(session) => Some(session.to_string()),
+        };
+        // A mark that somebody typed can name no session.
+        let session = session.filter(|id| crate::sessions::validate_id(id).is_ok());
+        if let Some(session) = &session {
+            // Without one git refuses by itself.
+            if let Some(tip) = exact_branch_tip(repo, &old_name).await? {
+                note_renaming(repo, session, &old_name, &tip).await?;
             }
-            Ok(out)
-        },
-    )
-    .await?;
-    full_failure_verdict(renamed)?;
+        }
+        let renamed = run_minting_write_held(repo, &args, &new_name, replaced, repair).await;
+        (renamed.and_then(full_failure_verdict), session)
+    };
+    if let Some(session) = &session {
+        let has_old = || async { matches!(exact_branch_tip(repo, &old_name).await, Ok(Some(_))) };
+        let name = match (&renamed, of) {
+            (Ok(_), _) => Some(&new_name),
+            // The log tells what came of the other kind.
+            (Err(_), Of::TheUser) if has_old().await => Some(&old_name),
+            (Err(_), _) => None,
+        };
+        if let Some(name) = name {
+            // One that stays says nothing beside a branch that is there.
+            let _ = forget_renaming(repo, session, name).await;
+        }
+    }
+    renamed?;
     #[cfg(test)]
     rename_phase(RenamePhase::BeforeMoves).await;
     // Carry the branch's reviewer note over to the new name, keyed by the same identity
@@ -128,9 +204,7 @@ pub(crate) async fn git_rename_branch_core(
         Ok(_) => None,
         Err(e) => {
             eprintln!("gitdesktop: local-PR rename migration failed (branch renamed anyway): {e}");
-            Some(format!(
-                "Some local pull requests may still point at {old_name}."
-            ))
+            Some(local_prs_left_at(&old_name))
         }
     };
     Ok(RenameBranchOutcome { warning })
@@ -140,7 +214,7 @@ pub(crate) async fn git_rename_branch_core(
 /// directory's spelling, so a directory change keeps `-m` and git's refusal), where ref
 /// names can alias ([`refs_can_alias_strict`]; a failed probe keeps `-m`) and no exact ref
 /// [`exact_branch_tip`] has the new name: git reads the old loose ref under the new spelling
-/// and `-m` refuses it. [`run_minting_write`] re-reads the exact ref inside its hold and
+/// and `-m` refuses it. [`run_minting_write_held`] re-reads the exact ref inside its hold and
 /// falls back to `-m`, so a branch of the new spelling created since this read is refused.
 async fn rename_mode(repo_path: &str, old_name: &str, new_name: &str) -> AppResult<&'static str> {
     let (old_dir, new_dir) = (old_name.rsplit_once('/'), new_name.rsplit_once('/'));
@@ -374,6 +448,89 @@ mod tests {
             ("feat/x", "feat/y"),
         ] {
             assert!(refuse_session_rename(old, new).is_ok(), "{old} -> {new}");
+        }
+    }
+
+    /// By whoever holds the session: from a name of ours, never to one.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_sessions_branch_gets_a_name_while_its_folder_has_it_open() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_base, base) = temp_base("rename-a-sessions");
+        let repo = base.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "r.txt").await;
+        const OWN: &str = "gd/session/rename-s1";
+        const NEW: &str = "rename-a-sessions/new";
+        let folder = base.join("wt").to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", OWN, &folder]).await;
+        crate::git::branches::set_branch_session(&repo, OWN, "s1")
+            .await
+            .unwrap();
+        let state = AppState::default();
+        let rename = |to: &'static str| {
+            rename_session_branch(&state, repo.clone(), "s1", OWN.into(), to.into())
+        };
+        for reserved in ["gd/session/other", "GD/Session/other"] {
+            let refused = rename(reserved).await.expect_err(reserved);
+            assert!(matches!(refused, AppError::InvalidArgument(_)), "{refused}");
+        }
+        // The other entry takes neither.
+        for to in [NEW, "gd/session/other"] {
+            let refused = git_rename_branch_core(&state, repo.clone(), OWN.into(), to.into()).await;
+            assert!(refused.is_err(), "{to}");
+        }
+        assert!(branch_exists(&repo, OWN).await);
+
+        let renamed = rename(NEW).await.unwrap();
+        assert_eq!(renamed.warning, None);
+        assert!(!branch_exists(&repo, OWN).await);
+        let head = run(&folder, &["symbolic-ref", "--short", "HEAD"]).await;
+        assert_eq!(head.trim(), NEW);
+        let key = format!("branch.{NEW}.gitdesktopSession");
+        assert_eq!(run(&repo, &["config", "--get", &key]).await.trim(), "s1");
+    }
+
+    /// One that no session has is renamed by the gits it always took, and one read of its mark.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn only_a_sessions_branch_is_noted_for_a_rename() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_base, base) = temp_base("rename-noted");
+        let repo = base.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, "r.txt").await;
+        let state = AppState::default();
+        for (mark, notes) in [("", 0), ("not an id", 0), ("s1", 2)] {
+            run(&repo, &["branch", "noted-src"]).await;
+            if !mark.is_empty() {
+                let key = "branch.noted-src.gitdesktopSession";
+                run(&repo, &["config", key, mark]).await;
+            }
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = {
+                let seen = seen.clone();
+                Arc::new(move |args: &[&str]| seen.lock().unwrap().push(args.join(" ")))
+            };
+            let rename = git_rename_branch_core(
+                &state,
+                repo.clone(),
+                "noted-src".into(),
+                "noted-dst".into(),
+            );
+            crate::git::runner::GIT_SPAWN_LOG
+                .scope(log, rename)
+                .await
+                .unwrap();
+            let seen = seen.lock().unwrap();
+            let count = |word: &str| seen.iter().filter(|args| args.contains(word)).count();
+            assert_eq!(count("update-ref"), notes, "{mark}: {seen:?}");
+            assert_eq!(count("gitdesktop(archived"), 1, "{mark}: {seen:?}");
+            run(&repo, &["branch", "-D", "noted-dst"]).await;
         }
     }
 

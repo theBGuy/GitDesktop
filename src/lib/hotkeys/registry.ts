@@ -1294,25 +1294,6 @@ export const ACTIONS = [
     category: "Agent",
     defaultBinding: null,
   },
-  // These two stand in for the one above while the session has several commits.
-  {
-    id: "agent-keep-one-commit",
-    label: "Keep agent session as one commit",
-    category: "Agent",
-    defaultBinding: null,
-  },
-  {
-    id: "agent-keep-all-commits",
-    label: "Keep agent session with all its commits",
-    category: "Agent",
-    defaultBinding: null,
-  },
-  {
-    id: "agent-keep-discard-others",
-    label: "Keep agent session and discard the others",
-    category: "Agent",
-    defaultBinding: null,
-  },
   {
     id: "agent-discard-session",
     label: "Discard agent session",
@@ -1333,7 +1314,25 @@ export const ACTIONS = [
   },
   {
     id: "agent-create-pr",
-    label: "Create local PR from agent session",
+    label: "Create pull request from agent session",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-push-branch",
+    label: "Push agent session's branch",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-rename-branch",
+    label: "Rename agent session's branch",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-open-pr",
+    label: "Open agent session's pull request",
     category: "Agent",
     defaultBinding: null,
   },

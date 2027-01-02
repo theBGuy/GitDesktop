@@ -1334,6 +1334,20 @@ fn require_repo_dir(repo: &str) -> AppResult<()> {
     )))
 }
 
+/// `path` canonicalized through its nearest existing ancestor, the missing tail
+/// re-joined as spelled.
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = dunce::canonicalize(at) {
+            return Some(tail.iter().rev().fold(found, |acc, part| acc.join(part)));
+        }
+        tail.push(at.file_name()?);
+        at = at.parent()?;
+    }
+}
+
 /// Only ancestors are opened, so platform restrictions never apply to the leaf.
 /// The chosen repo root may be linked; directories below it must be real.
 fn nearest_existing_dir(repo: &str, rel: &str) -> AppResult<PathBuf> {

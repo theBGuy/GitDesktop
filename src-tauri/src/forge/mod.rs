@@ -6227,7 +6227,8 @@ pub(crate) async fn forge_publish_repo_core(
 /// GitHub then delegates to `gh pr create`; GitLab POSTs the MR with draft mapped to
 /// the `Draft:` title prefix; Bitbucket POSTs after a duplicate-PR pre-guard (a
 /// duplicate create silently overwrites there). Returns `{number, url,
-/// failedAttachments, followupError}`.
+/// failedAttachments, followupError}`. `creates`: the page found no branch named `head` on
+/// origin, so the push refuses to move one; absent reads false.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn forge_pr_create(
@@ -6243,6 +6244,7 @@ pub async fn forge_pr_create(
     assignees: Option<Vec<String>>,
     lens: Option<String>,
     attachments: Option<crate::attachments::AttachmentRefs>,
+    creates: Option<bool>,
 ) -> AppResult<crate::attachments::PrCreateOutcome> {
     // Deref the managed `State` and delegate to the dispatch core, which takes a plain
     // `&AppState` so the MCP server can reach it through `forge_pr_create_core`.
@@ -6259,6 +6261,7 @@ pub async fn forge_pr_create(
         assignees,
         lens,
         attachments,
+        creates.unwrap_or(false),
     )
     .await
 }
@@ -6283,6 +6286,7 @@ pub(crate) async fn forge_pr_create_core(
 ) -> AppResult<crate::attachments::PrCreateOutcome> {
     forge_pr_create_with_attachments(
         state, repo_path, base, head, title, body, draft, reviewers, labels, assignees, lens, None,
+        false,
     )
     .await
 }
@@ -6304,6 +6308,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
     assignees: Option<Vec<String>>,
     lens: Option<String>,
     attachments: Option<crate::attachments::AttachmentRefs>,
+    creates: bool,
 ) -> AppResult<crate::attachments::PrCreateOutcome> {
     // Every arm pushes `head` to origin, so it is refused before any network call. A head
     // failing validation skips the guard and gets its provider's own wording.
@@ -6372,6 +6377,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
                 &labels,
                 &assignees,
                 attachments,
+                creates,
             )
             .await
         }
@@ -6385,6 +6391,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
                 &body,
                 draft,
                 reviewers.as_deref().unwrap_or(&[]),
+                creates,
             )
             .await
         }
@@ -6401,6 +6408,7 @@ pub(crate) async fn forge_pr_create_with_attachments(
                 assignees,
                 lens,
                 attachments,
+                creates,
             )
             .await;
         }
@@ -8772,6 +8780,106 @@ mod tests {
         keep_local_git(p, &["branch", "gd/session/x"]);
         let repo = p.to_string_lossy().into_owned();
         (dir, repo)
+    }
+
+    /// Every address is one that can't exist (a reserved host, an owner longer than GitHub
+    /// allows), so a create whose push isn't refused still opens nothing.
+    #[tokio::test]
+    async fn a_create_that_found_no_branch_leaves_one_that_is_there_alone() {
+        use crate::git::remote::older_branch::OlderBranch;
+        let state = crate::state::AppState::default();
+        let text = |text: &str| text.to_string();
+        let gitlab = OlderBranch::new("ssh://git@gitlab.invalid/group/project.git").await;
+        let created = gitlab::create_mr(
+            &state,
+            &gitlab.work,
+            "main",
+            "feat",
+            "title",
+            "",
+            false,
+            &[],
+            &[],
+            None,
+            true,
+        );
+        let created = created.await.map(|made| made.url);
+        gitlab.assert_refused(created, "GitLab").await;
+        let url = format!("ssh://git@github.invalid/{}/r.git", "o".repeat(60));
+        let github = OlderBranch::new(&url).await;
+        for lens in [None, Some("upstream")] {
+            let created = crate::github::pr::gh_pr_create_core(
+                &state,
+                github.work.clone(),
+                text("main"),
+                text("feat"),
+                text("title"),
+                String::new(),
+                false,
+                Vec::new(),
+                Vec::new(),
+                lens.map(text),
+                None,
+                true,
+            );
+            let row = format!("GitHub, {lens:?}");
+            let created = created.await.map(|made| made.pr.url);
+            github.assert_refused(created, &row).await;
+        }
+    }
+
+    /// `creates` reaches the push of every forge, and the MCP's own entry never claims it.
+    #[test]
+    fn every_create_hands_creates_to_its_push() {
+        use crate::github::repo_meta::tests::wiring_body;
+        const PUSH: &str = "leased_run_git_mutating_with_creds_for_branch";
+        const THREADED: &str = "forge_pr_create_with_attachments";
+        let (forge, pr) = (include_str!("mod.rs"), include_str!("../github/pr.rs"));
+        let (gitlab, bitbucket) = (include_str!("gitlab.rs"), include_str!("bitbucket.rs"));
+        // The function, the call in it, how many there are, and which argument from the end.
+        let rows = [
+            (gitlab, "create_mr", PUSH, 1, 1, "creates"),
+            (bitbucket, "create_pr", PUSH, 1, 1, "creates"),
+            (pr, "gh_pr_create_core", PUSH, 2, 1, "creates"),
+            (forge, THREADED, "create_mr", 1, 0, "creates"),
+            (forge, THREADED, "create_pr", 1, 0, "creates"),
+            (forge, THREADED, "gh_pr_create_core", 1, 0, "creates"),
+            (
+                forge,
+                "forge_pr_create",
+                THREADED,
+                1,
+                0,
+                "creates.unwrap_or(false)",
+            ),
+            (forge, "forge_pr_create_core", THREADED, 1, 0, "false"),
+        ];
+        for (source, name, call, count, from_end, word) in rows {
+            let body = wiring_body(source, name);
+            let scan = Scan::body(name, &body);
+            let handed = |s: &Scan| -> Result<(), String> {
+                let calls = s.calls(call);
+                if calls.len() != count {
+                    return Err(format!("{} `{call}` calls, want {count}", calls.len()));
+                }
+                for (nth, call) in calls.iter().enumerate() {
+                    let at = call.args().len() - 1 - from_end;
+                    if !call.arg(at).is_some_and(|arg| arg.is(word)) {
+                        return Err(format!("call {nth} doesn't hand over `{word}`"));
+                    }
+                }
+                Ok(())
+            };
+            assert_eq!(handed(&scan), Ok(()), "{name}: {call}");
+            for nth in 0..count {
+                let found = scan.calls(call).iter().nth(nth).unwrap();
+                let at = found.arg(found.args().len() - 1 - from_end).unwrap().at();
+                let other = if word == "false" { "true" } else { "false" };
+                let mutant = spliced(&open_text(&scan), at, other);
+                let clause = format!("call {nth} doesn't hand over `{word}`");
+                flips(&handed, &scan, &mutant, call, &clause);
+            }
+        }
     }
 
     /// GitHub with an EMPTY name: `gh_publish_repo` refuses it as its first statement.

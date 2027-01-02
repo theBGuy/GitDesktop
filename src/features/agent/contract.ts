@@ -143,6 +143,8 @@ export interface SessionRecord {
   removingSince?: number;
   /** Why; there exactly while `removingSince` is. */
   removingBy?: RemovingBy;
+  /** The name GitDesktop is giving its branch, from before git does it until the record has it. */
+  renamingTo?: string;
   pinned: boolean;
   settledAt?: number;
   /** 0 = until it needs you. */
@@ -841,6 +843,69 @@ export interface SessionSummary {
   goal?: GoalSummary;
   unread: boolean;
   heldElsewhere: boolean;
+}
+
+// ---------------------------------------------------------------- the session's branch
+
+/** What a commit says: its first line, and what stands under it. */
+export interface CommitWords {
+  title: string;
+  description: string;
+}
+
+/** What the commits of a session were when somebody was asked about them. */
+export type JoinOf = Pick<SessionCommits, "tip" | "from" | "staged">;
+
+/** The one commit that a session's commits become. */
+export interface JoinWish extends CommitWords {
+  /** What these words were written for. The engine refuses a join of anything else with
+   *  `changedSince`, as far as GitDesktop's own locks reach. Commits that can't become one at all
+   *  it refuses before it compares, without that code. */
+  of: JoinOf;
+}
+
+/** What Keep, Create PR and Push want of a session's branch. */
+export interface BranchWish {
+  /** The name it gets. */
+  branch?: string;
+  /** Absent = its commits stay as they are. */
+  join?: JoinWish;
+}
+
+export interface BranchDone {
+  /** Its name now. */
+  branch: string;
+  head: string;
+  joined: boolean;
+  warning: string | null;
+}
+
+/** The commits on a session's branch. Every id is a full one. */
+export interface SessionCommits {
+  branch: string;
+  /** Empty where the branch is gone or can't be called the session's. */
+  tip: string;
+  /** Where those begin that nobody else has: the session's base, or its upstream's tip. The base
+   *  where `tip` is empty. */
+  from: string;
+  /** From `from` to `tip`. */
+  count: number;
+  /** They can become one. */
+  canJoin: boolean;
+  /** Null while they can. */
+  whyNot: "nothing" | "shared" | "unknown" | null;
+  /** An id of what is staged that no commit has, which the one commit would also take along.
+   *  Another one once anything else is staged; null = nothing is. */
+  staged: string | null;
+  /** Of the one commit, when `count` is 1 and `canJoin`. Null too where the app named it. */
+  words: CommitWords | null;
+  /** From the session's base to `tip`. */
+  all: number;
+  /** Of the branch's one commit, when `all` is 1. Null too where the app named it. */
+  only: CommitWords | null;
+  /** These are the commits of an interrupted "One commit", and the branch is still where that
+   *  began: it doesn't have them now. */
+  setAside: boolean;
 }
 
 // ---------------------------------------------------------------- capabilities

@@ -28,6 +28,7 @@ mod refs;
 mod remote_branch;
 mod rename;
 mod renamed_copy;
+mod session;
 mod spelling;
 mod unpushed;
 mod update;
@@ -47,6 +48,7 @@ pub(crate) use refs::*;
 pub use remote_branch::*;
 pub use rename::*;
 pub(crate) use renamed_copy::*;
+pub(crate) use session::*;
 pub(crate) use spelling::*;
 pub use unpushed::*;
 pub use update::*;
@@ -59,7 +61,7 @@ type TestHook = std::sync::Arc<
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Awaited inside [`run_minting_write`] after the leftover-settings cleanup, before git.
+    /// Awaited inside [`run_minting_write_held`] after the leftover-settings cleanup, before git.
     static MINT_CLEANUP_HOOK: TestHook;
     /// Awaited in [`git_branches`] after its `for-each-ref` read, before any reflog spawn.
     static LISTING_REFLOG_HOOK: TestHook;

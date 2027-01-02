@@ -22,6 +22,9 @@ export const forgePrCreate = (
   assignees: string[] | undefined,
   lens: RemoteLens,
   attachments?: AttachmentRefs,
+  /** Refuse the push when the remote has a branch named `head` at another
+   *  commit. */
+  creates?: boolean,
 ) =>
   invoke<CreatedRef>("forge_pr_create", {
     repoPath,
@@ -39,6 +42,7 @@ export const forgePrCreate = (
     assignees: assignees ?? null,
     lens,
     attachments: attachments ?? null,
+    creates: creates ?? false,
   });
 
 /** Edits a PR's title/body, and — when `base` is supplied — retargets it. An

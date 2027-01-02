@@ -43,11 +43,52 @@ export function createPrParentBranchesOptions(repoPath: string) {
   });
 }
 
-/** The parent's default base: its default branch, else its first branch. */
+/** The parent's default base: `wanted` where the parent has it, else its default
+ *  branch, else its first branch. */
 export function parentDefaultBase(
   parent: { names: readonly string[]; defaultBase: string } | undefined,
+  wanted?: string,
 ): string {
+  if (wanted !== undefined && parent?.names.includes(wanted)) return wanted;
   return parent?.defaultBase || parent?.names[0] || "";
+}
+
+/** The parent's branches as the base rule reads them. */
+export interface ParentSide {
+  pending: boolean;
+  names: readonly string[];
+  base: string;
+  /** What the last read says of the wanted base: a clean one has it, or a
+   *  failed fetch left it unseen. Absent: none wanted, or neither is so. */
+  wanted?: "found" | "missed";
+}
+
+export function parentSideOf(
+  parent:
+    | { names: string[]; defaultBase: string; fetchError: string | null }
+    | undefined,
+  pending: boolean,
+  wanted: string | undefined,
+): ParentSide {
+  const side = {
+    pending,
+    names: parent?.names ?? [],
+    base: parentDefaultBase(parent, wanted),
+  };
+  if (!parent || wanted === undefined) return side;
+  const isListed = parent.names.includes(wanted);
+  const isFetched = parent.fetchError === null;
+  if (isListed === isFetched)
+    return { ...side, wanted: isListed ? "found" : "missed" };
+  return side;
+}
+
+/** Base's value while it is the dialog's own proposal, not the user's pick. */
+export interface BaseProposal {
+  /** The target it was made for. */
+  lens: RemoteLens;
+  /** It stands in for a wanted one that a failed fetch left unseen. */
+  isFallback: boolean;
 }
 
 /** The parent target's re-seed: the parent's default when the current base is
@@ -123,14 +164,21 @@ export interface CreatePrIdentityInput {
   head: string;
   draft: number;
   /** The parent's branch read; a failed read answers with no names. */
-  parent: { pending: boolean; names: readonly string[]; base: string };
+  parent: ParentSide;
+  /** Null while Base is the user's pick, or the opener wants none on the parent. */
+  proposal: BaseProposal | null;
+  /** Something is being or was made of the base that stands, so a stand-in
+   *  doesn't give way to the wanted one. */
+  isBaseHeld: boolean;
   /** The fork side's branches, and the base it gives an unfitting one. */
   forkNames: readonly string[];
   forkBase: () => string;
   presetBase: { name: string; ref: string } | null;
 }
 
-/** A Create dialog's content identity with its base reconcile applied. The
+/** A Create dialog's content identity with its base reconcile applied. A
+ *  proposal made for the other target gives way to this one's, even where it
+ *  fits here, and a stand-in to the wanted one once a clean read has it. The
  *  dialog's reconcile writes `reseed`, and a generation run and each of its
  *  deliveries compare identities, so the base a result describes and the base
  *  the dialog settles on come from one rule and can't drift. */
@@ -141,13 +189,21 @@ export function createPrIdentity(input: CreatePrIdentityInput): {
   /** The reconcile's write; null while the base stands. */
   reseed: string | null;
 } {
-  const { lens, base, parent, presetBase } = input;
+  const { lens, parent, presetBase, proposal } = input;
+  const isOthers = proposal !== null && proposal.lens !== lens;
+  const base = (() => {
+    if (!isOthers) return input.base;
+    return lens === "upstream" ? "" : input.forkBase();
+  })();
   const activeRefOf = (b: string) =>
     presetBase !== null && b === presetBase.name ? presetBase.ref : null;
   let reseed: string | null = null;
   if (lens === "upstream") {
+    const isDue =
+      proposal?.isFallback && !input.isBaseHeld && parent.wanted === "found";
     // Without the parent's refs the seed stands rather than clearing mid-read.
-    if (!parent.pending)
+    if (isDue) reseed = parent.base;
+    else if (!parent.pending)
       reseed = parentTargetBase({
         base,
         parentNames: parent.names,
@@ -161,6 +217,7 @@ export function createPrIdentity(input: CreatePrIdentityInput): {
   ) {
     reseed = input.forkBase();
   }
+  if (isOthers) reseed ??= base;
   const settled = reseed ?? base;
   return {
     identity: {

@@ -7,6 +7,8 @@ import type {
   Access,
   Agent,
   Attachment,
+  BranchDone,
+  BranchWish,
   Capabilities,
   ConfigurePatch,
   ConfigureResult,
@@ -25,6 +27,7 @@ import type {
   Reply,
   ScheduleOp,
   Sent,
+  SessionCommits,
   Snapshot,
   SummaryEvent,
 } from "./contract";
@@ -176,10 +179,27 @@ export interface IgnoredFiles {
 /** What the user was told of an earlier look. */
 export type ToldIgnored = Omit<IgnoredFiles, "more">;
 
-/** `told` = the ignored files the question was about; left out when nobody could look. Others
- *  than those refuse with `ignoredLeft`. */
-export const keepSession = (id: string, squash: boolean, told?: ToldIgnored) =>
-  invoke<void>("agent_session_keep", { id, squash, told });
+/** Keeps the session, with its branch as `how` wants it. `told` = the ignored files the
+ *  question was about; left out when nobody could look. Others than those refuse with
+ *  `ignoredLeft`; the branch can have its name and its one commit by then. */
+export const keepSessionAs = (
+  id: string,
+  how: BranchWish,
+  told?: ToldIgnored,
+) => invoke<BranchDone>("agent_session_keep", { id, how, told });
+
+/** Names the branch and joins its commits while the session stays as it is. An empty wish
+ *  commits what is left over and finds the branch; a kept session takes only a name. */
+export const setSessionBranch = (id: string, how: BranchWish) =>
+  invoke<BranchDone>("agent_session_branch", { id, how });
+
+/** Looks for the branch first, and may note another name it finds. */
+export const sessionCommits = (id: string) =>
+  invoke<SessionCommits>("agent_session_commits", { id });
+
+/** The name of the session's branch now, wherever it was renamed. */
+export const findSessionBranch = (id: string) =>
+  invoke<string>("agent_session_find_branch", { id });
 
 /** What a discard did with the worktree's branch and folder. */
 export interface DiscardOutcome {
@@ -187,6 +207,8 @@ export interface DiscardOutcome {
   /** The folder at the session's path when it isn't the session's worktree any more, so it
    *  wasn't deleted. The session is gone all the same. */
   folderStayed: string | null;
+  /** The session's branch when it has a name of the user's, so it wasn't deleted. */
+  branchStayed: string | null;
 }
 
 /** `turns` and `lastTurnId` of the summary the user was asked about. */

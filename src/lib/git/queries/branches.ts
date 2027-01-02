@@ -155,12 +155,13 @@ export function useDefaultBranch(repo: string) {
 }
 
 /** What a landed local rename owes the app's own stores: both rename hooks call
- *  it, so a remote rename that renamed the branch here moves the same state. */
-function followLocalRename(
+ *  it, so a remote rename that renamed the branch here moves the same state, and
+ *  so does any other command that renamed it. */
+export function followLocalRename(
   queryClient: QueryClient,
   repo: string,
   args: { oldName: string; newName: string },
-) {
+): void {
   // Re-key the branch's commit draft before the status refetch reports the new
   // name, so the draft (and any generation streaming into it) survives.
   // Renames from outside the app (MCP, a terminal `git branch -m`) have no such

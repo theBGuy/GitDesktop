@@ -3,6 +3,7 @@ import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { FileEntry } from "@/lib/git/types";
+import type { CommittedNameBase } from "./committed-name-source";
 import type {
   BranchNameGenerator,
   BranchNameSource,
@@ -54,6 +55,7 @@ export function useBranchNameGenerateAction({
   nameTarget,
   committedFallback,
   committedRev,
+  base,
   onName,
 }: {
   gen: BranchNameGenerator;
@@ -69,6 +71,9 @@ export function useBranchNameGenerateAction({
   /** The ref being named, in rev form; null when the host suppresses its
    *  committed work. */
   committedRev: string | null;
+  /** What the committed work is compared with, in place of the default branch.
+   *  `committedFallback` must come from a lookup given the same base. */
+  base?: CommittedNameBase;
   onName: (name: string, source: BranchNameSource) => void;
 }): BranchNameGenerateAction {
   const useWorkingTree = usesWorkingTree(nameTarget);
@@ -84,6 +89,7 @@ export function useBranchNameGenerateAction({
         entries,
         useWorkingTree,
         committedRev,
+        base,
         // Only when naming the very branch those commits sit on.
         subjectsDescribeTree: nameTarget === "checked-out-branch",
         onName,
@@ -114,6 +120,7 @@ export function GenerateBranchNameButton({
   committedFallback,
   committedStatus,
   basedElsewhere,
+  noSourceReason,
   heldReason = null,
   onSetupAi,
 }: {
@@ -130,9 +137,10 @@ export function GenerateBranchNameButton({
   headExists: boolean;
   /** What the name must describe — see {@link BranchNameTarget}. */
   nameTarget: BranchNameTarget;
-  /** The committed work of the branch being named, vs the default branch. Null
-   *  when it has none, when no default branch resolves, or when the host dialog
-   *  suppresses it (a create whose base isn't the branch you're on). */
+  /** The committed work of the branch being named, vs the default branch or the
+   *  host's own base. Null when it has none, when no base resolves, or when the
+   *  host dialog suppresses it (a create whose base isn't the branch you're
+   *  on). */
   committedFallback: CommittedNameSource | null;
   /** How the committed-work lookup stands. Only `"ready"` makes a null
    *  `committedFallback` mean "there is none" — while it's `"pending"` or
@@ -143,6 +151,9 @@ export function GenerateBranchNameButton({
    *  none of that work), and the disabled state must say THAT rather than
    *  claim there's no committed work. Null whenever the fallback does apply. */
   basedElsewhere: string | null;
+  /** The whole reason shown when there is no committed work to name from, in
+   *  place of the two that speak of the default branch. */
+  noSourceReason?: string;
   /** The host's own hold, outranking the button's: set while the dialog's
    *  submit is in flight, since the name a generation would revise has already
    *  been sent. The host's chord gates on the same flag. */
@@ -165,23 +176,26 @@ export function GenerateBranchNameButton({
             ? "Couldn't check this branch's committed work"
             : basedElsewhere
               ? `Branching from ${basedElsewhere} — a name can only come from your in-progress changes`
-              : useWorkingTree
-                ? "No in-progress changes and no committed work vs the default branch — nothing to name a branch after"
-                : "This branch has no commits the default branch doesn't — nothing to name it after";
+              : (noSourceReason ??
+                (useWorkingTree
+                  ? "No in-progress changes and no committed work vs the default branch — nothing to name a branch after"
+                  : "This branch has no commits the default branch doesn't — nothing to name it after"));
   return (
     <div className="flex justify-end">
       {!aiConfigured ? (
-        <Button
+        <DisabledReasonButton
           type="button"
           variant="ghost"
           size="xs"
           className="text-muted-foreground"
           title="Connect an AI provider to generate branch names"
+          disabled={heldReason !== null}
+          reason={heldReason}
           onClick={onSetupAi}
         >
           <SparkleIcon data-icon="inline-start" />
           Set up AI to name branches
-        </Button>
+        </DisabledReasonButton>
       ) : gen.generating ? (
         <Button
           type="button"

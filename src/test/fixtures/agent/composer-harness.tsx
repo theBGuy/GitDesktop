@@ -258,7 +258,7 @@ export const sent = (name: string) => callsOf(name).map(({ args }) => args);
 /** What reached the backend to change a session, by name. */
 const WRITES = new Set([
   "forkSession",
-  "keepSession",
+  "keepSessionAs",
   "createSession",
   "sendToSession",
   "replyToRequest",
