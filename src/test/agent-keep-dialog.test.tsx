@@ -1,7 +1,14 @@
 // The Keep dialog in the host that mounts it, over the real store and the api that answers
 // when told.
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
@@ -43,7 +50,9 @@ import {
   commitsAre,
   fake,
   freshFake,
+  holdFade,
   OF,
+  saidIn,
   settle,
   settledAs,
 } from "./fixtures/agent/store-harness";
@@ -303,7 +312,9 @@ const answer = (at: number, how: "resolve" | "reject", value: unknown) =>
 const isOver = () => waitFor(() => expect(dialog()).toBeNull());
 
 describe("what it sends", () => {
-  it.each<[string, Partial<SessionSummary>, object | undefined, object]>([
+  it.each<
+    [string, Partial<SessionSummary>, object | undefined, object, string?]
+  >([
     ["one commit as it is", {}, undefined, {}],
     [
       "one commit beside uncommitted work, joined",
@@ -312,20 +323,48 @@ describe("what it sends", () => {
       { join: { ...WORDS, of: OF } },
     ],
     [
-      "several as one, untouched",
+      "several as one",
       {},
-      { count: 3, all: 3, words: null, subject: "Retry the uploads" },
-      { join: { title: "Retry the uploads", description: "", of: OF } },
+      { count: 3, all: 3, words: null },
+      { join: { title: "Retry", description: "", of: OF } },
+      "Retry",
     ],
-  ])("%s", async (_, change, counted, join) => {
+    [
+      "one commit that nobody gave words, with its new ones",
+      {},
+      { words: null, only: null },
+      { join: { title: "Retry", description: "", of: OF } },
+      "Retry",
+    ],
+  ])("%s", async (_, change, counted, join, typed) => {
     if (counted) commitsAre(counted);
     const user = await open(session(change));
     expect(nameField()).toHaveValue("retry-failed-uploads");
+    if (typed) await user.type(await title(), typed);
     await press(user);
     expect(keeps()).toEqual([
       ["a", { branch: "retry-failed-uploads", ...join }, NONE],
     ]);
   });
+
+  it.each([1, 3])(
+    "asks for a title that nobody wrote, once it is pressed: %s",
+    async (count) => {
+      commitsAre({ count, all: count, words: null, only: null });
+      const user = await open(session());
+      expect(await title()).toHaveValue("");
+      await waitFor(() => expect(nameField()).toHaveFocus());
+      await waitFor(() =>
+        expect(button("Keep")).toHaveAccessibleDescription("Required"),
+      );
+      expect(await title()).toBeValid();
+      expect(await title()).not.toHaveAccessibleDescription();
+      await user.type(nameField(), "{Enter}");
+      await waitFor(async () => expect(await title()).toHaveFocus());
+      expect(await title()).toHaveAccessibleDescription("Required");
+      expect(keeps()).toEqual([]);
+    },
+  );
 
   it("all commits as they are, by the other choice", async () => {
     commitsAre({ count: 3, all: 3, words: null });
@@ -772,6 +811,166 @@ describe("while the press runs", () => {
   });
 });
 
+describe("what a Keep does to what the dialog reads", () => {
+  const UNREAD =
+    "GitDesktop couldn't read this session's commits, so they stay as they are.";
+  const readAnew = () =>
+    act(async () => {
+      await queryClient.invalidateQueries();
+      // A query tells the page in a task of its own.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+  const noCommitsRead = () => commitsAre(null);
+  const noFolder = () =>
+    act(() => useGoneFolders.setState({ paths: new Set(["C:/worktrees/a"]) }));
+  const newName = () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      { name: "main" },
+      { name: "retry-failed-uploads" },
+    ] as never);
+    vi.mocked(gitBranchAhead).mockResolvedValue([]);
+  };
+  const nameGenerate = () =>
+    screen.getByRole("button", { name: "Generate from changes" });
+  const nameGenerateIsFree = () =>
+    waitFor(() =>
+      expect(nameGenerate()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+  /** Open with the choice, which is made, and nothing held. */
+  async function choose(pick: string) {
+    commitsAre({ words: null, only: null });
+    const user = await open(session());
+    await user.type(await title(), "Retry");
+    await user.click(screen.getByRole("radio", { name: pick }));
+    await ready();
+    await nameGenerateIsFree();
+    return user;
+  }
+
+  const moves: [string, (() => void)[]][] = [
+    ["the commits can't be read", [noCommitsRead]],
+    ["the folder is gone", [noFolder]],
+    ["the list has the new name", [newName]],
+    ["all of it", [noCommitsRead, noFolder, newName]],
+  ];
+  it.each(
+    ["With a new title", "As it is"].flatMap((pick) =>
+      moves.map(([name, move]) => [pick, name, move] as const),
+    ),
+  )(
+    "doesn't show while it runs, nor in the fade: %s, %s",
+    async (pick, _, move) => {
+      const user = await choose(pick);
+      const before = saidIn(dialog());
+      await press(user);
+      const running = saidIn(dialog());
+      for (const one of move) one();
+      await readAnew();
+      expect(saidIn(dialog())).toEqual(running);
+      expect(screen.getByRole("radio", { name: pick })).toBeChecked();
+      const endFade = holdFade();
+      await answer(0, "resolve", KEPT);
+      expect(useAgentDialogs.getState().dialog).toBeNull();
+      expect(saidIn(dialog())).toEqual(before);
+      endFade();
+      await isOver();
+    },
+  );
+
+  const REFUSED = { kind: "command", message: "It is on another branch." };
+  it.each<[string, () => void, boolean]>([
+    ["the commits can't be read", noCommitsRead, true],
+    ["the folder is gone", noFolder, false],
+  ])("shows once the press failed: %s", async (_, move, isSaid) => {
+    const user = await choose("With a new title");
+    await press(user);
+    const running = saidIn(dialog());
+    move();
+    newName();
+    await readAnew();
+    expect(saidIn(dialog())).toEqual(running);
+    await answer(0, "reject", REFUSED);
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Commit title")).toBeNull(),
+    );
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(dialog()?.textContent?.includes(UNREAD)).toBe(isSaid);
+    expect(button("Keep")).toHaveAccessibleDescription(
+      "A branch named retry-failed-uploads already exists.",
+    );
+    await user.type(nameField(), "-2");
+    // Nothing of what it showed before goes into the next one.
+    await press(user, "Keep", 2);
+    expect(keeps()[1][1]).toEqual({ branch: "retry-failed-uploads-2" });
+  });
+
+  it("says nothing new in the fade of a Cancel either", async () => {
+    const user = await open(session());
+    await ready();
+    await nameGenerateIsFree();
+    const before = saidIn(dialog());
+    const endFade = holdFade();
+    await user.keyboard("{Escape}");
+    expect(useAgentDialogs.getState().dialog).toBeNull();
+    expect(saidIn(dialog())).toEqual(before);
+    // It runs nothing any more.
+    fireEvent.click(nameGenerate());
+    await settle();
+    expect(createAiClient).not.toHaveBeenCalled();
+    endFade();
+    await isOver();
+  });
+});
+
+describe("the commit's Generate, by the keyboard", () => {
+  const start = () =>
+    // jsdom leaves the space between its two parts out of the name.
+    screen.getByRole("button", {
+      name: /^Generate from changes ?for the commit$/,
+    });
+  // The spinner is named too.
+  const stop = () => screen.findByRole("button", { name: /Generating…$/ });
+  async function run(key: string) {
+    const user = await open(session());
+    await ready();
+    act(() => start().focus());
+    await user.keyboard(key);
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    expect(await stop()).toHaveFocus();
+    return user;
+  }
+
+  it.each(["[Space]", "{Enter}"])(
+    "keeps the focus until it is done: %s",
+    async (key) => {
+      await run(key);
+      await act(async () => {
+        feeds[0].push("feat: retry\n\nWhy.");
+        feeds[0].end();
+      });
+      await waitFor(async () =>
+        expect(await title()).toHaveValue("feat: retry"),
+      );
+      expect(start()).toHaveFocus();
+    },
+  );
+
+  it("keeps the focus once it is cancelled", async () => {
+    const user = await run("[Space]");
+    await user.keyboard("[Space]");
+    await waitFor(() => expect(start()).toHaveFocus());
+    expect(await title()).toHaveValue("Retry uploads");
+  });
+
+  it("isn't cancelled by the Enter that started it", async () => {
+    await run("{Enter}");
+    // False = its click won't come.
+    expect(
+      fireEvent.keyDown(await stop(), { key: "Enter", repeat: true }),
+    ).toBe(false);
+  });
+});
+
 describe("a press that kept nothing", () => {
   it("puts the engine's name refusal under the field", async () => {
     const user = await open(session());
@@ -811,6 +1010,37 @@ describe("a press that kept nothing", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it("leaves a commit that nobody gave words as it is once Git refused the new title", async () => {
+    commitsAre({ words: null, only: null });
+    const user = await open(session());
+    expect(await title()).toHaveValue("");
+    expect(
+      screen.getByRole("radio", { name: "With a new title" }),
+    ).toBeChecked();
+    await user.type(await title(), "Retry");
+    await press(user);
+    await answer(0, "reject", {
+      kind: "git",
+      code: 1,
+      message: "hook: refused",
+      stderr: "hook: refused",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("hook: refused");
+    await user.click(screen.getByRole("radio", { name: "As it is" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    await press(user, "Keep", 2);
+    expect(keeps()[1]).toEqual(["a", { branch: "retry-failed-uploads" }, NONE]);
+    await answer(1, "resolve", KEPT);
+    await isOver();
+  });
+
+  it("offers no such choice for a commit with words", async () => {
+    await open(session());
+    await title();
+    expect(screen.queryByRole("radio")).toBeNull();
+  });
+
   it("stops nothing when git is certain to refuse", async () => {
     refusal.mockResolvedValue({ kind: "git", message: "It is locked." });
     const user = await open(session());
@@ -848,16 +1078,16 @@ describe("a press over work that isn't what the dialog showed", () => {
   const released = () => fake.log.filter((line) => line.startsWith("release"));
   /** What the user typed, and the tick on the other one. */
   async function typed() {
-    commitsAre({ count: 2, all: 2, words: null, subject: "Retry" });
+    commitsAre({ count: 2, all: 2, words: null });
     const user = await open(session(arm), summary("b", arm));
-    await user.type(await title(), " uploads");
+    await user.type(await title(), "Retry uploads");
     await ready();
     await user.click(box());
     return user;
   }
   /** What the engine answers of the branch from here on. */
   const changes = () => {
-    commitsAre({ count: 3, all: 3, words: null, subject: "Retry", ...now });
+    commitsAre({ count: 3, all: 3, words: null, ...now });
     fake.settles = async () => settled;
   };
   const settled = { ...settledAs("gd/session/a"), head: now.tip };
@@ -904,7 +1134,7 @@ describe("a press over work that isn't what the dialog showed", () => {
   ])("stops nothing where %s", async (_, moved) => {
     const user = await typed();
     fake.settles = async () => {
-      commitsAre({ count: 3, all: 3, words: null, subject: "Retry", ...moved });
+      commitsAre({ count: 3, all: 3, words: null, ...moved });
       return settledAs("gd/session/a");
     };
     await user.click(button("Keep and discard"));
@@ -981,7 +1211,7 @@ describe("a press over commits that are read again", () => {
   it("ends once they are there", async () => {
     commitsAre({ count: 2, all: 2, words: null });
     const user = await open(session());
-    await title();
+    await user.type(await title(), "Retry");
     await ready();
     commitsAre({ count: 3, all: 3, words: null, tip: "d".repeat(40) });
     const now = fake.answers.sessionCommits;

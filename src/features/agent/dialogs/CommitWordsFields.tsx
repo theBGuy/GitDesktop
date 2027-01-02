@@ -1,20 +1,23 @@
 import { SparkleIcon } from "@phosphor-icons/react";
-import { type ReactNode, useId } from "react";
+import { type ReactNode, useId, useState } from "react";
+import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  AS_IT_IS,
   allCommits,
+  COMMIT,
   COMMIT_DESCRIPTION,
   COMMIT_TITLE,
   COMMITS,
   GENERATE,
   GENERATE_FOR_COMMIT,
   GENERATE_WORDS,
+  NEW_TITLE,
   ONE_COMMIT,
   SET_UP_AI_WORDS,
   STAGED_TOO,
@@ -23,13 +26,14 @@ import {
 import {
   asksWords,
   type CommitsPart,
+  offersPick,
   shownWords,
   type WordsForm,
 } from "./branch-form";
 import { type DialogGenerate, GENERATES_ATTR } from "./use-dialog-generate";
 
 /** What a dialog says of the session's commits: one line why they stay as they are, or the
- *  words of the one commit, with the choice above them when there are several. */
+ *  words of the one commit, with the choice above them where there is one. */
 export function CommitWordsFields({
   titleId,
   part,
@@ -55,11 +59,16 @@ export function CommitWordsFields({
   children?: ReactNode;
 }) {
   const ids = useId();
+  // A choice that was made stays in sight, whatever the commits are by now, and for good: a pick
+  // that took it away would take the focus along.
+  const [wasLeft, setWasLeft] = useState(false);
+  if (form.pick === "all" && !wasLeft) setWasLeft(true);
   if (part.type === "none") return null;
   if (part.type === "line")
     return <p className="text-pretty text-muted-foreground">{part.text}</p>;
   const { commits } = part;
   const { title, description } = shownWords(form, commits);
+  const isSeveral = commits.count > 1;
   const isMissing =
     title.trim() === "" && (form.title !== null || wasPressed) && !readOnly;
   const notes = [
@@ -71,9 +80,9 @@ export function CommitWordsFields({
       className="flex min-w-0 flex-col gap-4"
       {...{ [GENERATES_ATTR]: "words" }}
     >
-      {commits.count > 1 && (
+      {(wasLeft || offersPick(commits)) && (
         <div className="flex flex-col gap-1.5">
-          <Label id={`${ids}-pick`}>{COMMITS}</Label>
+          <Label id={`${ids}-pick`}>{isSeveral ? COMMITS : COMMIT}</Label>
           <RadioGroup
             aria-labelledby={`${ids}-pick`}
             value={form.pick}
@@ -82,11 +91,11 @@ export function CommitWordsFields({
           >
             <label className="flex items-center gap-2">
               <Radio value="one" />
-              {ONE_COMMIT}
+              {isSeveral ? ONE_COMMIT : NEW_TITLE}
             </label>
             <label className="flex items-center gap-2">
               <Radio value="all" />
-              {allCommits(commits.count)}
+              {isSeveral ? allCommits(commits.count) : AS_IT_IS}
             </label>
           </RadioGroup>
         </div>
@@ -156,6 +165,8 @@ export function GenerateWords({
     variant: "ghost",
     size: "xs",
     className: "text-muted-foreground",
+    // Start and stop are one button, which a held Enter would press in turns.
+    onKeyDown: ignoreHeldEnter,
   } as const;
   const isReady = words.action.enabled && heldReason === null;
   return (
@@ -171,10 +182,11 @@ export function GenerateWords({
           {SET_UP_AI_WORDS}
         </DisabledReasonButton>
       ) : words.isGenerating ? (
-        <Button {...look} onClick={words.cancel}>
+        // The same component as the two others, so that the focus stays on it.
+        <DisabledReasonButton {...look} onClick={words.cancel}>
           <Spinner data-icon="inline-start" />
           Generating…
-        </Button>
+        </DisabledReasonButton>
       ) : (
         <DisabledReasonButton
           {...look}

@@ -34,7 +34,7 @@ import {
   gitRemotes,
   readRepoInstructions,
 } from "@/lib/git/api";
-import { branchesOptions } from "@/lib/git/queries";
+import { branchesOptions, remoteBranchesOptions } from "@/lib/git/queries";
 import type { ForgeStatus } from "@/lib/git/types";
 import { hasEligibleHandler } from "@/lib/hotkeys/handler-registry";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
@@ -50,7 +50,9 @@ import {
   fake,
   freshFake,
   commitsAre as harnessCommitsAre,
+  holdFade,
   OF,
+  saidIn,
   settle,
   settledAs,
 } from "./fixtures/agent/store-harness";
@@ -711,6 +713,38 @@ describe("a branch that has its name", () => {
     expect(namings()).toEqual([]);
   });
 
+  const NOT_BACK =
+    "This session's commits aren't back on its branch yet, so no pull request was started. Resume the session first.";
+  it.each([GITHUB, LOCAL])(
+    "opens nothing while its commits aren't back on it, and says why: %s",
+    async (way) => {
+      commitsAre({ setAside: true });
+      const user = await draw(named({ kept: true }));
+      await pick(user, way);
+      await waitFor(() => expect(toast.error).toHaveBeenCalled());
+      await wait();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([[NOT_BACK]]);
+      expect([forgeSeed(), localSeed(), namings()]).toEqual([null, null, []]);
+      commitsAre({ setAside: false });
+      await pick(user, way);
+      await opened(way === LOCAL ? localSeed : forgeSeed);
+      expect(toast.error).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("opens nothing for those after it got its name either", async () => {
+    const user = await openName(session({ kept: true }));
+    await goOn(user);
+    const branch = "retry-failed-uploads";
+    branchesAre({ name: branch, upstream: null, upstreamGone: false });
+    commitsAre({ branch, setAside: true });
+    await answer(0, "resolve", done(branch));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await wait();
+    expect(vi.mocked(toast.error).mock.calls).toEqual([[NOT_BACK]]);
+    expect([dialog(), forgeSeed()]).toEqual([null, null]);
+  });
+
   it("says why it couldn't be prepared, and opens nothing", async () => {
     const user = await draw(named());
     await pick(user, GITHUB);
@@ -1117,6 +1151,9 @@ describe("what the create dialog starts with", () => {
     ["one of a remote with a slash", "team/fork/a/b", undefined, "a/b"],
     ["one here with a slash", "upstream/own", undefined, "upstream/own"],
     ["one that isn't here any more", "old", undefined, "old"],
+    ["one that only origin has", "next", "next", "next"],
+    ["the same by its remote's name", "origin/next", "next", "next"],
+    ["the session's own name on origin", `origin/${NAMED}`, undefined, NAMED],
     ["another session's own branch", "gd/session/b"],
     ["a commit", undefined],
   ])(
@@ -1130,6 +1167,8 @@ describe("what the create dialog starts with", () => {
       ]);
       vi.mocked(gitRemoteBranches).mockResolvedValue([
         { remote: "origin", name: "main" },
+        { remote: "origin", name: "next" },
+        { remote: "origin", name: NAMED },
         { remote: "upstream", name: "release" },
       ] as never);
       branchesAre(row(null), { ...row(null), name: "upstream/own" });
@@ -1144,12 +1183,39 @@ describe("what the create dialog starts with", () => {
     },
   );
 
+  it("proposes no branch of origin's alone for a local one", async () => {
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      { remote: "origin", name: "next" },
+    ] as never);
+    await queryClient.prefetchQuery(remoteBranchesOptions(REPO));
+    const workspace = { ...named().workspace, startedFrom: "next" };
+    const user = await draw(named({ kept: true, workspace }));
+    await pick(user, LOCAL);
+    await opened(localSeed);
+    expect(localSeed()).toMatchObject({
+      defaultHead: NAMED,
+      defaultBase: undefined,
+    });
+  });
+
   it("has no words where several commits are sent", async () => {
     commitsAre({ all: 2, count: 2, words: null, only: null });
     const seed = await seeds();
     expect(seed).toMatchObject({ head: NAMED });
     expect([seed?.title, seed?.body]).toEqual([undefined, undefined]);
   });
+
+  it.each([GITHUB, LOCAL])(
+    "has no words where nobody wrote any for its one commit: %s",
+    async (way) => {
+      commitsAre({ words: null, only: null });
+      const user = await draw(named({ kept: true }));
+      await pick(user, way);
+      await opened(way === LOCAL ? localSeed : forgeSeed);
+      const seed = way === LOCAL ? localSeed() : forgeSeed();
+      expect([seed?.title, seed?.body]).toEqual([undefined, undefined]);
+    },
+  );
 
   it("stays on the session after a local pull request", async () => {
     const user = await draw(named({ kept: true }));
@@ -1264,7 +1330,7 @@ describe("the dialog that names the branch", () => {
     expect(useConfirm.getState().request).toBeNull();
   });
 
-  it.each<[string, Partial<SessionSummary>, object, object]>([
+  it.each<[string, Partial<SessionSummary>, object, object, string?]>([
     ["one commit as it is", {}, {}, {}],
     [
       "one beside uncommitted work, joined",
@@ -1273,20 +1339,58 @@ describe("the dialog that names the branch", () => {
       { join: { ...WORDS, of: OF } },
     ],
     [
-      "several as one, untouched",
+      "several as one",
       {},
-      { count: 3, all: 3, words: null, subject: "Retry the uploads" },
-      { join: { title: "Retry the uploads", description: "", of: OF } },
+      { count: 3, all: 3, words: null },
+      { join: { title: "Retry", description: "", of: OF } },
+      "Retry",
+    ],
+    [
+      "one that nobody gave words, with its new ones",
+      {},
+      { words: null, only: null },
+      { join: { title: "Retry", description: "", of: OF } },
+      "Retry",
     ],
     ["nothing of them for a kept one", { kept: true }, { count: 3 }, {}],
-  ])("sends %s", async (_, change, commits, join) => {
+  ])("sends %s", async (_, change, commits, join, typed) => {
     commitsAre({ words: WORDS, only: WORDS, ...commits });
     const user = await openName(session(change));
+    if (typed) await user.type(await title(), typed);
     await goOn(user);
     expect(namings()).toEqual([
       ["a", { branch: "retry-failed-uploads", ...join }],
     ]);
   });
+
+  it("sends all of several as they are, without a title", async () => {
+    commitsAre({ count: 3, all: 3, words: null, only: null });
+    const user = await openName();
+    await user.click(
+      await screen.findByRole("radio", { name: "All 3 commits" }),
+    );
+    await goOn(user);
+    expect(namings()).toEqual([["a", { branch: "retry-failed-uploads" }]]);
+  });
+
+  it.each([1, 3])(
+    "asks for a title that nobody wrote, once it is pressed: %s",
+    async (count) => {
+      commitsAre({ count, all: count, words: null, only: null });
+      const user = await openName();
+      expect(await title()).toHaveValue("");
+      await waitFor(() => expect(nameField()).toHaveFocus());
+      await waitFor(() =>
+        expect(button("Continue")).toHaveAccessibleDescription("Required"),
+      );
+      expect(await title()).toBeValid();
+      expect(await title()).not.toHaveAccessibleDescription();
+      await user.type(nameField(), "{Enter}");
+      await waitFor(async () => expect(await title()).toHaveFocus());
+      expect(await title()).toHaveAccessibleDescription("Required");
+      expect(namings()).toEqual([]);
+    },
+  );
 
   it("moves what the app keeps for the branch, only for another name", async () => {
     const moves = vi.fn();
@@ -1342,6 +1446,53 @@ describe("the dialog that names the branch", () => {
     for (const one of screen.getAllByRole("button", { name: /^Generate from/ }))
       expect(one).toHaveAccessibleDescription("The branch is being named.");
   });
+
+  it.each([true, false])(
+    "shows what it showed at the press until it is over: it worked %s",
+    async (works) => {
+      commitsAre({ words: null, only: null });
+      const user = await openName();
+      await user.type(await title(), "Retry");
+      for (const name of ["Continue", "Generate from changes"])
+        await waitFor(() =>
+          expect(button(name)).not.toHaveAttribute("aria-disabled", "true"),
+        );
+      const before = saidIn(dialog());
+      await goOn(user);
+      const running = saidIn(dialog());
+      commitsAre(null);
+      branchesAre({ name: "retry-failed-uploads", upstream: null });
+      vi.mocked(gitBranchAhead).mockResolvedValue([]);
+      await act(async () => {
+        await queryClient.invalidateQueries();
+        // A query tells the page in a task of its own.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+      expect(saidIn(dialog())).toEqual(running);
+      if (works) {
+        const endFade = holdFade();
+        await answer(0, "resolve", done("retry-failed-uploads"));
+        expect(useAgentDialogs.getState().dialog).toBeNull();
+        expect(saidIn(dialog())).toEqual(before);
+        endFade();
+        await opened(forgeSeed);
+        return;
+      }
+      await answer(0, "reject", {
+        kind: "command",
+        message: "It is on another branch.",
+      });
+      await waitFor(() =>
+        expect(dialog()).toHaveTextContent(
+          "GitDesktop couldn't read this session's commits, so they stay as they are.",
+        ),
+      );
+      expect(screen.queryByLabelText("Commit title")).toBeNull();
+      expect(button("Continue")).toHaveAccessibleDescription(
+        "A branch named retry-failed-uploads already exists.",
+      );
+    },
+  );
 
   it("keeps the Name dialog through its own rename", async () => {
     const user = await openName();
@@ -1414,11 +1565,40 @@ describe("the dialog that names the branch", () => {
     expect(nameField()).toHaveValue("retry-failed-uploads");
   });
 
+  it("leaves a commit that nobody gave words as it is once Git refused the new title", async () => {
+    commitsAre({ words: null, only: null });
+    const user = await openName();
+    expect(await title()).toHaveValue("");
+    expect(
+      screen.getByRole("radio", { name: "With a new title" }),
+    ).toBeChecked();
+    await user.type(await title(), "Retry");
+    await goOn(user);
+    await answer(0, "reject", HOOK);
+    await screen.findByRole("alert");
+    await user.click(screen.getByRole("radio", { name: "As it is" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    await goOn(user, 2);
+    const branch = "retry-failed-uploads";
+    expect(namings()[1]).toEqual(["a", { branch }]);
+    branchesAre({ name: branch, upstream: null, upstreamGone: false });
+    commitsAre({ branch, words: null, only: null });
+    await answer(1, "resolve", done(branch));
+    await opened(forgeSeed);
+  });
+
+  it("offers no such choice for a commit with words", async () => {
+    await openName();
+    await title();
+    expect(screen.queryByRole("radio")).toBeNull();
+  });
+
   it("names nothing where its work isn't what it showed, until it shows that", async () => {
-    commitsAre({ count: 2, all: 2, words: null, subject: "Retry" });
+    commitsAre({ count: 2, all: 2, words: null });
     const user = await openName();
     await user.type(nameField(), "-2");
-    await user.type(await title(), " uploads");
+    await user.type(await title(), "Retry uploads");
     await goOn(user);
     const branch = "retry-failed-uploads-2";
     const join = { title: "Retry uploads", description: "" };
@@ -1807,6 +1987,15 @@ describe("a branch renamed here alone", () => {
     );
   });
 
+  it("keeps it while its session still has the old name on record", async () => {
+    branchesAre({ ...tracks(), session: "a" });
+    audits.set(OLD, pull(128));
+    await draw(named({ workspace: { ...worktree("a"), branch: OLD } }));
+    await wait();
+    expect(screen.getByText("#128 open")).toBeVisible();
+    noTrigger();
+  });
+
   it("looks for that one in the fork's parent too, and only then", async () => {
     branchesAre(tracks());
     await draw(named());
@@ -2077,6 +2266,61 @@ describe("a session whose name another session has by now", () => {
       noTrigger();
     },
   );
+
+  const renamed = () => {
+    audits.set(NAMED, PULL);
+    branchesAre(
+      { ...theirs, name: NAMED },
+      { ...theirs, name: "moved", session: "a" },
+    );
+  };
+
+  it.each([false, true])(
+    "shows its own branch's, by the name that has now, kept: %s",
+    async (kept) => {
+      renamed();
+      audits.set("moved", { ...PULL, label: "#200" });
+      await draw(named({ kept }));
+      await wait();
+      screen.getByText("#200 open");
+      expect(isLive("agent-open-pr")).toBe(true);
+      expect(asked).toContainEqual([REPO, true, { parentOf: "moved" }]);
+      noTrigger();
+    },
+  );
+
+  it.each([false, true])(
+    "offers to create one where only the other session's branch has one, kept: %s",
+    async (kept) => {
+      renamed();
+      await draw(named({ kept }));
+      await wait();
+      expect(screen.queryByText("#128 open")).toBeNull();
+      expect(isLive("agent-open-pr")).toBe(false);
+      trigger();
+    },
+  );
+
+  it.each<[string, string[]]>([
+    ["its own branch's", ["#200"]],
+    ["none where that has none", []],
+  ])("shows %s in the list of sessions", async (_, labels) => {
+    renamed();
+    for (const label of labels) audits.set("moved", { ...PULL, label });
+    useAgentStore.setState({ listState: "ready" });
+    upsert(named({ kept: true }));
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentSidebar repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    await wait();
+    screen.getByText("Retry failed uploads");
+    const shown = ["#128", "#200"].filter((label) =>
+      screen.queryByText(new RegExp(label)),
+    );
+    expect(shown).toEqual(labels);
+  });
 
   it("still shows the one of a name that is nobody else's", async () => {
     audits.set(NAMED, PULL);

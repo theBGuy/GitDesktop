@@ -819,7 +819,7 @@ impl Rig {
 }
 
 impl Manager<TestHost> {
-    /// A Keep as the page asks for it: `squash` = with one commit named after the first message,
+    /// A Keep as the page asks for it: `squash` = with one commit, named as the first message is,
     /// where the session's own can become one.
     async fn keep(&self, id: &str, squash: bool, told: Option<Told>) -> AppResult<()> {
         let mut how = BranchWish::default();
@@ -827,7 +827,7 @@ impl Manager<TestHost> {
             let commits = self.commits(id).await;
             let commits = commits.ok().filter(|commits| commits.can_join);
             how.join = commits.map(|commits| JoinWish {
-                title: commits.subject.clone(),
+                title: "Do it".into(),
                 description: String::new(),
                 of: shown_in(commits),
             });

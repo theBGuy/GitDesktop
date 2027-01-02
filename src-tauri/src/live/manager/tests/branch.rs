@@ -239,6 +239,89 @@ async fn a_resume_names_the_folder_that_has_the_branch_open() {
     rig.manager.resume(&id).await.unwrap();
 }
 
+/// Sessions whose folders are under a link, as the temp folder of macOS is: git lists them without it.
+async fn under_a_link() -> Rig {
+    let Rig { root, repo, .. } = Rig::new().await;
+    let (real, link) = (root.path().join("real"), root.path().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    #[cfg(windows)]
+    crate::test_junction::make_junction(&link, &real);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let host = TestHost::over(root.path(), link.join("worktrees"), "w");
+    Rig::with(root, repo, host).watched().await
+}
+
+/// Git's entry for the session's worktree.
+fn entry_of(rig: &Rig, id: &str) -> PathBuf {
+    Path::new(&rig.repo).join(".git/worktrees").join(id)
+}
+
+/// The end of the app in the middle of a build: the folder is gone, and git's entry for it stays
+/// locked, so that no list calls it prunable.
+async fn goes_with_its_entry_locked(rig: &Rig, id: &str, path: &str) {
+    marked(rig, id, RemovingBy::Resume).await;
+    std::fs::write(entry_of(rig, id).join("locked"), "initializing").unwrap();
+    delete_when_free(path).await;
+    let listed = list_worktree_records(&rig.repo).await.unwrap();
+    let own = listed.iter().find(|one| one.path.contains(id)).unwrap();
+    assert!(own.prunable.is_none() && own.path != path, "{own:?}");
+}
+
+#[tokio::test]
+async fn a_folder_that_is_gone_under_a_link_is_still_the_sessions() {
+    let rig = under_a_link().await;
+    for ends_in in [RemovingBy::Resume, RemovingBy::Keep, RemovingBy::Discard] {
+        let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+        let folder = folder_of(&rig, &id).await;
+        let logged = joins_half_way(&rig, &id, &folder).await;
+        goes_with_its_entry_locked(&rig, &id, &folder.path).await;
+        match ends_in {
+            RemovingBy::Keep => rig.manager.keep(&id, false, None).await.unwrap(),
+            RemovingBy::Discard => {
+                let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
+                assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
+                assert!(!entry_of(&rig, &id).exists() && !rig.dir(&id).exists());
+                assert_eq!(joining(&rig, &id).await, "");
+                continue;
+            }
+            _ => {
+                rig.manager.resume(&id).await.unwrap();
+                for file in ["a.txt", "b.txt", "c.txt"] {
+                    assert!(Path::new(&folder.path).join(file).exists(), "{file}");
+                }
+                assert!(!entry_of(&rig, &id).join("locked").exists());
+                assert_eq!(git(&folder.path, &["status", "--porcelain"]).await, "");
+            }
+        }
+        assert_eq!(tip(&rig, &folder).await, logged, "{ends_in:?}");
+        assert_eq!(joining(&rig, &id).await, "", "{ends_in:?}");
+        let is_built = Path::new(&folder.path).exists();
+        assert_eq!(is_built, ends_in == RemovingBy::Resume);
+        assert_eq!(entry_of(&rig, &id).exists(), is_built, "{ends_in:?}");
+    }
+}
+
+/// Also one that is gone itself.
+#[tokio::test]
+async fn another_folder_under_a_link_still_has_the_branch_open() {
+    let rig = under_a_link().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    Gone::Moved.goes(&rig, &id, &folder).await;
+    for is_gone in [false, true] {
+        if is_gone {
+            goes_with_its_entry_locked(&rig, &id, &moved(&folder)).await;
+        }
+        let refused = why(rig.manager.resume(&id).await);
+        let said = format!("{} is open in ", folder.branch);
+        assert!(refused.starts_with(&said), "{is_gone}: {refused}");
+        let way_out = "-moved. Switch that folder to another branch, then resume.";
+        assert!(refused.ends_with(way_out), "{is_gone}: {refused}");
+        assert!(!Path::new(&folder.path).exists(), "{is_gone}");
+    }
+}
+
 /// Where the disk folds letter case git lets a second folder have the branch then. Elsewhere that
 /// is a branch of its own.
 #[tokio::test]

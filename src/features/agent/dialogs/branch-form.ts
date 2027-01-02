@@ -18,7 +18,8 @@ import {
 import type { NameProblem } from "@/lib/git/session-branch-name";
 
 export interface WordsForm {
-  /** Of several commits. */
+  /** Of several commits, or of one that the app named: one with words of its own, or all of them
+   *  as they are. */
   pick: "one" | "all";
   title: string | null;
   description: string | null;
@@ -36,13 +37,12 @@ export const BRANCH_FORM: BranchForm = {
   description: null,
 };
 
-/** What the fields start with. */
-function givenWords(commits: SessionCommits | undefined): CommitWords {
-  if (!commits) return { title: "", description: "" };
-  return commits.count === 1 && commits.words
-    ? commits.words
-    : { title: commits.subject, description: "" };
-}
+const NO_WORDS: CommitWords = { title: "", description: "" };
+
+/** What the fields start with: the one commit's words where somebody wrote them, else nothing,
+ *  since a message of the chat makes no title. */
+const givenWords = (commits: SessionCommits | undefined): CommitWords =>
+  (commits?.count === 1 ? commits.words : null) ?? NO_WORDS;
 
 /** What the fields show. */
 export function shownWords(
@@ -57,7 +57,7 @@ export function shownWords(
 }
 
 /** What stands for the commits in a dialog: "words" = the fields for the one commit, with the
- *  choice above them when there are several. */
+ *  choice above them where `offersPick` says so. */
 export type CommitsPart =
   | { type: "none" }
   | { type: "line"; text: string }
@@ -81,12 +81,17 @@ export function commitsPart({
     : { type: "none" };
 }
 
+/** Whether the commits can be left as they are by choice. One that somebody gave words stays so by
+ *  itself. */
+export const offersPick = (commits: SessionCommits): boolean =>
+  commits.count > 1 || !commits.words;
+
 /** Whether the fields for the one commit show. */
 export const asksWords = (
   pick: WordsForm["pick"],
   part: CommitsPart,
 ): part is Extract<CommitsPart, { type: "words" }> =>
-  part.type === "words" && (part.commits.count === 1 || pick === "one");
+  part.type === "words" && pick === "one";
 
 const trimmed = ({ title, description }: CommitWords): CommitWords => ({
   title: title.trim(),
@@ -94,15 +99,16 @@ const trimmed = ({ title, description }: CommitWords): CommitWords => ({
 });
 
 /** The one place that decides whether commits are joined. Undefined = they stay as they are.
- *  One commit keeps its own words only while nothing waits to be committed: the engine commits
- *  that first, which makes two. `commits` is undefined where the dialog says nothing of them. */
+ *  One commit keeps its own words only where somebody wrote them and nothing waits to be
+ *  committed: the engine commits that first, which makes two. `commits` is undefined where the
+ *  dialog says nothing of them. */
 export function joinOf(
   form: WordsForm,
   commits: SessionCommits | undefined,
   summary: SessionSummary,
 ): JoinWish | undefined {
   if (!commits?.canJoin || commits.count === 0) return undefined;
-  if (commits.count > 1 && form.pick === "all") return undefined;
+  if (form.pick === "all") return undefined;
   const words = trimmed(shownWords(form, commits));
   const { tip, from, staged } = commits;
   const join = { ...words, of: { tip, from, staged } };

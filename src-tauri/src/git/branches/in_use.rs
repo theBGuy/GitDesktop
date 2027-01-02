@@ -706,14 +706,14 @@ pub(super) async fn update_holder_refusal(
 }
 
 /// Whether `path` is an agent session's folder: one in the app's own data, where only the
-/// hidden checkouts (`gd-…`) are something else.
+/// hidden checkouts (`gd-…`) are something else. It can be gone, and all of them with it.
 pub(super) fn is_session_folder(path: &str) -> bool {
-    use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
+    use crate::git::worktree::{canonical_gone_wt_path, normalize_wt_path};
     let Some(data) = crate::git::container_worktree::base_dir() else {
         return false;
     };
     let worktrees = data.join("worktrees").to_string_lossy().into_owned();
-    [canonical_wt_path, normalize_wt_path]
+    [canonical_gone_wt_path, normalize_wt_path]
         .iter()
         .any(|spelled| {
             let above = format!("{}/", spelled(&worktrees));
@@ -945,6 +945,27 @@ mod tests {
 
     fn is_publish_busy<T: std::fmt::Debug>(result: Result<T, AppError>) -> bool {
         matches!(result, Err(AppError::Busy { holder }) if holder == "a repository publish")
+    }
+
+    /// Git lists it without the link, and nothing of the app's folder is there to resolve.
+    #[test]
+    fn a_sessions_folder_is_known_under_a_link_once_all_of_them_are_gone() {
+        use crate::git::container_worktree::use_test_base;
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        crate::git::init_folder::test_support::link(&link, &real);
+        use_test_base(Some(link));
+        let real = dunce::canonicalize(real).unwrap();
+        let listed = |above: &str| {
+            real.join(above)
+                .join("0123/s1")
+                .to_string_lossy()
+                .into_owned()
+        };
+        let found = ["worktrees", "mine"].map(|above| is_session_folder(&listed(above)));
+        use_test_base(None);
+        assert_eq!(found, [true, false]);
     }
 
     /// While a publish holds `feat`, every route that would rename, delete or archive it

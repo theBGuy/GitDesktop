@@ -22,7 +22,7 @@ use crate::git::worktree::{
     remove_worktree_after, staged_beyond, undo_cut_off_squash, undo_cut_off_squash_without_folder,
     Answered, BranchCleanup, CutOff, OneCommit, OpenElsewhere,
 };
-use crate::live::actor::{first_prompt, new_id, not_offered, refusal, use_start_editing, Lent};
+use crate::live::actor::{is_named_by_us, new_id, not_offered, refusal, use_start_editing, Lent};
 use crate::live::checkpoint::{self, BranchNote};
 use crate::live::contract::{
     BranchDone, BranchWish, CommitWords, ForkInput, ForkKind, ForkWorkspace, Link, NewSession,
@@ -983,16 +983,20 @@ impl<O: Outside> Manager<O> {
             Ok(false) => join_facts(&at).await,
             _ => JoinFacts::unknown(at.base),
         };
+        let mut set_aside = false;
         if let Ok(Some((tip, from))) = cut_off_squash(folder, id).await {
             if facts.tip == from {
                 facts = join_facts_from(&at, Some(tip)).await;
+                set_aside = true;
             }
         }
         let (is_one, is_only) = (facts.can_join && facts.count == 1, facts.all == 1);
         let mut words = None;
         if is_one || is_only {
             let message = message_of(folder, &facts.tip).await.ok().flatten();
-            words = message.map(|message| {
+            let is_imported = record.imported_from.is_some();
+            let theirs = |message: &String| !is_named_by_us(&session.turns, is_imported, message);
+            words = message.filter(theirs).map(|message| {
                 let (title, description) = split_message(&message);
                 CommitWords { title, description }
             });
@@ -1013,9 +1017,9 @@ impl<O: Outside> Manager<O> {
             words: words.clone().filter(|_| is_one),
             all: facts.all,
             only: words.filter(|_| is_only),
-            subject: checkpoint::subject(&first_prompt(&session.turns), "Agent session"),
             tip: facts.tip,
             from: facts.from,
+            set_aside,
         })
     }
 

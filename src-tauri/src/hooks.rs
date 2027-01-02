@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::fsops::{refuse_linked_folder, refuse_off_thread};
+use crate::fsops::{canonicalize_existing_prefix, refuse_linked_folder, refuse_off_thread};
 use crate::git::runner::{run_git, run_git_raw, DEFAULT_TIMEOUT};
 
 /// The client-side hooks GitDesktop surfaces, with a short description each.
@@ -261,20 +261,6 @@ fn root_prefix_len(root: &Path, hooks: &Path) -> Option<usize> {
         .skip(root.len())
         .any(|c| matches!(c, std::path::Component::ParentDir));
     (matched && !climbs).then_some(root.len())
-}
-
-/// `path` canonicalized through its nearest existing ancestor, the missing tail
-/// re-joined as spelled.
-fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
-    let mut tail = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(found) = dunce::canonicalize(at) {
-            return Some(tail.iter().rev().fold(found, |acc, part| acc.join(part)));
-        }
-        tail.push(at.file_name()?);
-        at = at.parent()?;
-    }
 }
 
 #[tauri::command]

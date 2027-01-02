@@ -4,6 +4,7 @@ import * as api from "@/features/agent/api";
 import type { SessionCommits } from "@/features/agent/contract";
 import {
   NAME_LEAD,
+  PULL_NOT_BACK,
   PULL_UNSURE,
   pushCommits,
   RENAME_UNSURE,
@@ -83,7 +84,7 @@ const remotesOf = (repoPath: string) =>
   queryClient.getQueryData<string[]>(remotesOptions(repoPath).queryKey);
 
 /** The branch here that the session was started from, never its own `branch`, which can carry
- *  that name by now. Undefined = the create dialog proposes what it always does. */
+ *  that name by now. */
 function baseOf(
   id: string,
   repoPath: string,
@@ -200,6 +201,10 @@ export async function openPullCreate(
       remotesRead,
     ]);
     if (!canOpen(id, repoPath)) return;
+    if (commits?.setAside) {
+      toast.error(PULL_NOT_BACK);
+      return;
+    }
     const head = row?.name ?? named;
     // Another session's by now, or one of several with the mark.
     const isDoubtful = rows?.some(
@@ -217,7 +222,15 @@ export async function openPullCreate(
     // The host refuses a base that it doesn't have only after the push of the head.
     const isOnlyHere =
       from !== undefined && remoteHasBranch(remotes, "origin", from) === false;
-    const base = isOnlyHere ? undefined : from;
+    const parentBase = startName(id, repoPath, known);
+    // Without a branch here to merge into, origin's own of that name will do for the host.
+    const isOnOrigin =
+      parentBase !== undefined &&
+      parentBase !== head &&
+      remoteHasBranch(remotes, "origin", parentBase) === true;
+    const there = isOnOrigin ? parentBase : undefined;
+    // Undefined = the create dialog proposes what it always does.
+    const base = from === undefined || isOnlyHere ? there : from;
     const title = commits?.only?.title;
     const body = commits?.only?.description;
     const ui = useUiStore.getState();
@@ -235,7 +248,7 @@ export async function openPullCreate(
       head,
       base,
       // The dialog asks the parent itself whether it has that one.
-      parentBase: startName(id, repoPath, known),
+      parentBase,
       title,
       body,
       // Unknown counts as the first push, which overwrites nothing on the remote.
@@ -308,10 +321,16 @@ export async function askRename(
   renaming.add(id);
   try {
     if (!(await pastPrompts(canPress))) return;
-    const { row } = await lookForBranch(id, repoPath, recorded);
+    const { commits, rows, row } = await lookForBranch(id, repoPath, recorded);
     const isShown = useAgentStore.getState().activeId === id;
     if (!isShown || !canPress() || !canOpen(id, repoPath)) return;
-    if (!row) {
+    // Without the engine's word, a branch that has only the name isn't the session's beside one
+    // that has its mark.
+    const isGuess =
+      !commits &&
+      row?.session !== id &&
+      rows?.some(({ session }) => session === id);
+    if (!row || isGuess) {
       toast.error(RENAME_UNSURE);
       return;
     }

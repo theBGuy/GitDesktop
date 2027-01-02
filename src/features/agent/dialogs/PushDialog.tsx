@@ -30,7 +30,7 @@ import {
   branchHold,
   readBranchesAnew,
 } from "@/features/agent/store/branch-press";
-import { branchRowOf } from "@/features/agent/store/branch-row";
+import { branchRowOf, usePullNames } from "@/features/agent/store/branch-row";
 import {
   closeAgentDialog,
   setDialogLead,
@@ -39,12 +39,13 @@ import {
 } from "@/features/agent/store/dialogs";
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { cutOffBy } from "@/features/agent/store/groups";
-import { rereadCommits, useCommits } from "@/features/agent/store/use-commits";
+import { rereadCommits } from "@/features/agent/store/use-commits";
 import {
   COUNTING_COMMITS,
   GENERATE_HELD,
   PUSH,
   PUSH_CHANGED,
+  PUSH_ELSEWHERE,
   PUSH_FAILED_AFTER_JOIN,
   PUSH_REFUSED,
   PUSH_UNREAD,
@@ -66,6 +67,7 @@ import type { Branch } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
+import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import type { AgentDialogProps } from "./AgentDialogs";
 import { landOnField } from "./BranchNameField";
@@ -86,11 +88,19 @@ import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
+  useDialogCommits,
   useDialogSession,
   usePressFailure,
   useSessionReturn,
 } from "./dialog-session";
 import { useDialogGenerate } from "./use-dialog-generate";
+
+/** Whether the row's upstream is on another remote than `shown`, the one that the user saw. One
+ *  without any isn't: why that can't be pushed is said by itself. */
+function goesElsewhere(row: Branch, shown: string): boolean {
+  const remote = upstreamRemoteOf(row);
+  return remote !== null && remote !== shown;
+}
 
 /** Writes the commits' words, if there are any, and then sends the branch as it is after that.
  *  Null = it was sent. Else why not, "" where that was said already or its repository was left.
@@ -99,6 +109,7 @@ async function send({
   id,
   repoPath,
   join,
+  remote,
   push,
   isHere,
   onJoined,
@@ -106,6 +117,8 @@ async function send({
   id: string;
   repoPath: string;
   join: JoinWish | undefined;
+  /** As the dialog showed it. */
+  remote: string;
   push: ReturnType<typeof usePushBranch>["push"];
   isHere: () => boolean;
   onJoined: (words: CommitWords) => void;
@@ -131,6 +144,8 @@ async function send({
   if (join && !isHere()) return "";
   const row = rows?.find((one) => one.name === name);
   if (!row || (row.session && row.session !== id)) return PUSH_UNREAD;
+  // The remote alone: the engine can know the branch by another name than the dialog did.
+  if (goesElsewhere(row, remote)) return PUSH_ELSEWHERE;
   // Somebody else sent them.
   if (row.upstream && !row.upstreamGone && row.upstreamAhead === 0) return null;
   const done = () => pushedText(row.upstreamAhead, row.name);
@@ -160,10 +175,6 @@ function PushForm({
   const queryClient = useQueryClient();
   const forge = useForgeStatus(repoPath);
   const { push, holdOf } = usePushBranch(repoPath);
-  const audit = usePrAuditByBranch(repoPath, true, {
-    parentOf: workspace.branch,
-  }).get(workspace.branch);
-
   const list = useQuery({
     ...branchesOptions(repoPath),
     refetchOnMount: "always",
@@ -172,6 +183,14 @@ function PushForm({
   // As it was at the press while that runs, like the session.
   const [row, setRow] = useState<Branch | undefined>(listed);
   if (open && !isSubmitting && listed && listed !== row) setRow(listed);
+  const remote = (row && upstreamRemoteOf(row)) ?? "origin";
+  // Like the row, as it was at the press while that runs.
+  const pullName = useRetained(
+    usePullNames(repoPath, [summary], true)[id],
+    open && !isSubmitting,
+  );
+  const audits = usePrAuditByBranch(repoPath, true, { parentOf: pullName });
+  const audit = pullName === null ? undefined : audits.get(pullName);
   // Another window kept it, or what there was to send was sent.
   const isOver =
     open &&
@@ -188,13 +207,7 @@ function PushForm({
   const [settled, setSettled] = useState<CommitsPart | null>(null);
   const isGone = useIsFolderGone(id);
   const asksCommits = settled === null && !isGone && cutOffBy(summary) === null;
-  const asked = useCommits(summary, {
-    anew: true,
-    isAsked: asksCommits && open,
-  });
-  const read = asksCommits
-    ? asked
-    : { commits: undefined, isReading: false, isFailed: false, inTurns: 0 };
+  const read = useDialogCommits(summary, { isAsked: asksCommits, open });
   const part = settled ?? commitsPart(read);
   const commits = part.type === "words" ? part.commits : undefined;
 
@@ -233,12 +246,15 @@ function PushForm({
           isGenerating: generate.isGenerating,
         })
       : null;
-  const hold =
+  // A dialog that is closing says no new reason.
+  const hold = useRetained(
     (busy && busyText(busy)) ??
-    fieldHold?.reason ??
-    (why && END_HOLD_REASON[why].long) ??
-    (list.isFetchedAfterMount ? null : COUNTING_COMMITS) ??
-    (row ? holdOf(row) : null);
+      fieldHold?.reason ??
+      (why && END_HOLD_REASON[why].long) ??
+      (list.isFetchedAfterMount ? null : COUNTING_COMMITS) ??
+      (row ? holdOf(row) : null),
+    open && !isSubmitting,
+  );
 
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);
@@ -275,9 +291,14 @@ function PushForm({
         [],
       summary,
     );
-    const held = now ? holdOf(now) : PUSH_UNREAD;
+    const held = (() => {
+      if (!now) return PUSH_UNREAD;
+      return (
+        holdOf(now) ?? (goesElsewhere(now, remote) ? PUSH_ELSEWHERE : null)
+      );
+    })();
     if (held !== null) {
-      failure.show(held);
+      failure.show(held, () => void toast.error(held));
       return;
     }
     const join = settled ? undefined : joinOf(values, commits, summary);
@@ -292,6 +313,7 @@ function PushForm({
         id,
         repoPath,
         join,
+        remote,
         push,
         isHere,
         onJoined: ({ title, description }) => {
@@ -357,7 +379,6 @@ function PushForm({
     row !== undefined && (row.upstream === null || row.upstreamGone);
   const title = row && !hasNoPlace ? pushCommits(row.upstreamAhead) : PUSH;
   useEffect(() => setDialogLead(dialog, title), [dialog, title]);
-  const remote = (row && upstreamRemoteOf(row)) ?? "origin";
   const isOpenThere =
     // Its head is on origin, also of one that was opened to the fork's parent.
     remote === "origin" &&

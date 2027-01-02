@@ -19,9 +19,14 @@ import {
   closeAgentDialog,
   useAgentDialogs,
 } from "@/features/agent/store/dialogs";
+import {
+  type CommitsRead,
+  useCommits,
+} from "@/features/agent/store/use-commits";
 import { SESSION_GONE } from "@/features/agent/words/copy";
 import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { hasChordModifier, isImeKeydown } from "@/lib/hotkeys/binding";
+import { useRetained } from "@/lib/use-retained";
 
 /** The session as the dialog shows it: as it is now, but as it was at the press while that
  *  runs and while the dialog fades, since the press itself names and keeps it. Closes the
@@ -44,6 +49,31 @@ export function useDialogSession(
     closeAgentDialog(dialog);
   }, [hasGone, dialog]);
   return isLive && now ? now : last;
+}
+
+const NOT_ASKED: CommitsRead = {
+  commits: undefined,
+  isReading: false,
+  isFailed: false,
+  inTurns: 0,
+};
+
+/** The session's commits as the dialog shows them, held through a press and the fade like the
+ *  session. `isAsked` false = the dialog says nothing of them. */
+export function useDialogCommits(
+  summary: SessionSummary,
+  { isAsked, open }: { isAsked: boolean; open: boolean },
+): CommitsRead {
+  const isLive = useAgentDialogs((s) => !s.isSubmitting) && open;
+  const asked = useCommits(summary, { anew: true, isAsked: isAsked && open });
+  const now = isAsked ? asked : NOT_ASKED;
+  // One by one: the object around them is new at each render.
+  return {
+    commits: useRetained(now.commits, isLive),
+    isReading: useRetained(now.isReading, isLive),
+    isFailed: useRetained(now.isFailed, isLive),
+    inTurns: useRetained(now.inTurns, isLive),
+  };
 }
 
 /** Why the last press of a dialog failed, for the line over its buttons. `isOver` = it has nothing

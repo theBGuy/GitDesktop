@@ -859,7 +859,8 @@ export type JoinOf = Pick<SessionCommits, "tip" | "from" | "staged">;
 /** The one commit that a session's commits become. */
 export interface JoinWish extends CommitWords {
   /** What these words were written for. The engine refuses a join of anything else with
-   *  `changedSince`, as far as GitDesktop's own locks reach. */
+   *  `changedSince`, as far as GitDesktop's own locks reach. Commits that can't become one at all
+   *  it refuses before it compares, without that code. */
   of: JoinOf;
 }
 
@@ -879,11 +880,13 @@ export interface BranchDone {
   warning: string | null;
 }
 
-/** The commits on a session's branch. Every id is a full one, and empty where the branch is gone. */
+/** The commits on a session's branch. Every id is a full one. */
 export interface SessionCommits {
   branch: string;
+  /** Empty where the branch is gone or can't be called the session's. */
   tip: string;
-  /** Where those begin that nobody else has: the session's base, or its upstream's tip. */
+  /** Where those begin that nobody else has: the session's base, or its upstream's tip. The base
+   *  where `tip` is empty. */
   from: string;
   /** From `from` to `tip`. */
   count: number;
@@ -894,14 +897,15 @@ export interface SessionCommits {
   /** An id of what is staged that no commit has, which the one commit would also take along.
    *  Another one once anything else is staged; null = nothing is. */
   staged: string | null;
-  /** Of the one commit, when `count` is 1 and `canJoin`. */
+  /** Of the one commit, when `count` is 1 and `canJoin`. Null too where the app named it. */
   words: CommitWords | null;
   /** From the session's base to `tip`. */
   all: number;
-  /** Of the branch's one commit, when `all` is 1. */
+  /** Of the branch's one commit, when `all` is 1. Null too where the app named it. */
   only: CommitWords | null;
-  /** The title that one commit of several starts with. */
-  subject: string;
+  /** These are the commits of an interrupted "One commit", and the branch is still where that
+   *  began: it doesn't have them now. */
+  setAside: boolean;
 }
 
 // ---------------------------------------------------------------- capabilities

@@ -27,6 +27,7 @@ import { FULL_OID_RE } from "@/lib/git/oid";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { useRetained } from "@/lib/use-retained";
 import { closeUnlessRunning } from "./dialog-session";
 
 /** On the sections that have a generator: the shortcut runs the one that holds the focus. */
@@ -89,6 +90,18 @@ export function useDialogGenerate({
     },
   });
 
+  // A press moves the branch these read, and a close stops asking about it: the button keeps
+  // what it said, and runs nothing.
+  const isLive = useAgentDialogs((s) => !s.isSubmitting) && open;
+  const shownNames = {
+    source: useRetained(source, isLive),
+    status: useRetained(status, isLive),
+    action: {
+      enabled: useRetained(nameAction.enabled || names.generating, isLive),
+      run: () => undefined,
+    },
+  };
+
   const words = useGenerateSquashMessage(repoPath, (text) => {
     if (!takes.current.words || !takesText(opening)) return;
     const { title, body } = splitCommitMessage(text);
@@ -123,9 +136,7 @@ export function useDialogGenerate({
     aiConfigured,
     names: {
       gen: names,
-      action: nameAction,
-      source,
-      status,
+      ...(isLive ? { action: nameAction, source, status } : shownNames),
       noSourceReason: from && NO_COMMITS_TO_NAME,
     },
     words: {

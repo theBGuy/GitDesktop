@@ -2911,7 +2911,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`src/features/pulls/create-pr-hold.ts`): a `kind` to key on and the sentence
   to show. A surface that offers Create shows the forge's item held with that
   reason, never silently the local one in its place; only `noRemote` leaves the
-  local one alone.
+  local one alone, and for a session also a provider the app names whose
+  `mrCreate` isn't implemented (`isForgeUnable`,
+  `src/features/agent/conversation/use-end-actions.ts`).
 - **Record-scoped pending** — a detail view or strip that one mounted instance
   reuses across records (the roster is the guard's `MEMBERS` list, below; a new
   reused view joins it in the same change) never reads a mutation observer's

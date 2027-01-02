@@ -877,8 +877,11 @@ pub(crate) async fn name_in_the_way(
         let rest = one.strip_prefix(of);
         rest.is_some_and(|rest| rest.starts_with('/'))
     };
-    // The branch itself leaves its place first.
-    let others: Vec<String> = names.into_iter().filter(|name| name != old).collect();
+    // The branch itself leaves its place first. A hidden one counts all the same: the next session's
+    // goes where it was.
+    let is_hidden = is_session_branch_name(old);
+    let others = names.into_iter().filter(|name| is_hidden || name != old);
+    let others: Vec<String> = others.collect();
     let other = others
         .iter()
         .find(|name| is_within(name, new) || is_within(new, name));
@@ -1954,11 +1957,20 @@ mod tests {
             ("a//b", Some(InTheWay::Invalid)),
             ("feature", None),
             ("fix/ab", None),
-            // Where only the branch itself is.
-            ("gd", None),
+            // The next session's branch goes beside this one.
+            ("gd", folder(OWN)),
+            ("gd/session", folder(OWN)),
+            ("gd/foo", None),
+            ("topic", None),
         ] {
             assert_eq!(look(new).await, expected, "{new}");
         }
+        // One with a name of its own leaves its place.
+        let named = "gd/foo";
+        run(&session.repo, &["branch", "-m", OWN, named]).await;
+        let found = name_in_the_way(&session.repo, "gd", named).await;
+        assert_eq!(found.unwrap(), None);
+        run(&session.repo, &["branch", "-m", named, OWN]).await;
         let twin = look("Feat").await;
         match refs_can_alias(&session.repo).await {
             true => assert!(matches!(twin, Some(InTheWay::Twin(why))
@@ -2053,20 +2065,28 @@ mod tests {
             ("feat", folder("Feat/x")),
             ("team/sub", folder("Team/Sub/z")),
             ("solo/y", folder("Solo")),
-            // Only the branch itself is there, and it leaves its place first.
-            ("GD/Session/mine", None),
+            ("GD/foo", under("gd", "GD", "gd/foo")),
+            ("GD", folder(OWN)),
+            (
+                "gd/Session/mine",
+                under("gd/session", "gd/Session", "gd/session/mine"),
+            ),
             ("Feat/y", None),
             ("Team/other/y", None),
             ("feature/y", None),
         ] {
-            let others = ["Feat/x", "Solo", "Team/Sub/z", "main"].map(String::from);
+            let others = ["Feat/x", "Solo", "Team/Sub/z", OWN, "main"].map(String::from);
             assert_eq!(in_other_letters(new, &others), expected, "{new}");
             let found = name_in_the_way(&session.repo, new, OWN).await.unwrap();
             let expected = expected.filter(|_| can_alias);
             assert_eq!(found, expected, "{new}");
         }
-        let new = "GD/Session/mine";
-        run(&session.repo, &["branch", "-m", OWN, new]).await;
+        // Only the branch itself is there then, and it leaves its place first.
+        let (named, new) = ("gd/foo", "GD/mine");
+        run(&session.repo, &["branch", "-m", OWN, named]).await;
+        let found = name_in_the_way(&session.repo, new, named).await;
+        assert_eq!(found.unwrap(), None);
+        run(&session.repo, &["branch", "-m", named, new]).await;
         let stored = stored_branch_names(&session.repo).await.unwrap();
         assert!(stored.iter().any(|name| name == new), "{stored:?}");
     }

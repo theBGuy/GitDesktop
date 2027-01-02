@@ -8,7 +8,11 @@ import { branchNameError } from "@/lib/branch-rules/match";
 import { useEffectiveBranchRules } from "@/lib/branch-rules/queries";
 import { presentError } from "@/lib/error-summary";
 import { useBranches, useRemoteBranches } from "@/lib/git/queries";
-import { refNameWarning, sanitizeRefName } from "@/lib/git/ref-name";
+import {
+  isSessionBranchName,
+  refNameWarning,
+  sanitizeRefName,
+} from "@/lib/git/ref-name";
 import {
   branchNameFromTitle,
   branchNameProblem,
@@ -50,7 +54,7 @@ export function useBranchName({
   isShown,
 }: {
   repoPath: string;
-  /** The session's own, which its new name can't clash with. */
+  /** The session's own. */
   branch: string;
   title: string;
   typed: string | null;
@@ -65,10 +69,11 @@ export function useBranchName({
     text: string;
   } | null>(null);
   const facts: NameFacts = {
-    // The hidden ones too: a branch named `gd` can't stand beside `gd/session/…`.
+    // The hidden ones too: a branch named `gd` can't stand beside `gd/session/…`. The session's
+    // own also, though it goes, since the next session's comes to the same place.
     locals: (branches.data ?? [])
       .map(({ name }) => name)
-      .filter((name) => name !== branch),
+      .filter((name) => name !== branch || isSessionBranchName(name)),
     // Unread is no claim: the first push is guarded by itself.
     originNames: remote.isSuccess
       ? remote.data

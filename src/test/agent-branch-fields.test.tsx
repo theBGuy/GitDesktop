@@ -147,9 +147,11 @@ const commits = (change: Partial<SessionCommits> = {}): SessionCommits => ({
   words: { title: "Retry uploads", description: "Three times." },
   all: 1,
   only: { title: "Retry uploads", description: "Three times." },
-  subject: "Retry the uploads that fail",
+  setAside: false,
   ...change,
 });
+/** One that only a message of the chat would name. */
+const UNNAMED = commits({ words: null, only: null });
 const THREE = commits({ count: 3, words: null, all: 3, only: null });
 const CLEAN = summary("a", {
   title: "Retry failed uploads",
@@ -157,10 +159,6 @@ const CLEAN = summary("a", {
   workspace: { ...worktree("a"), base: BASE },
 });
 const DIRTY: SessionSummary = { ...CLEAN, notCommitted: "It can't commit." };
-const WORDS: CommitWords = {
-  title: "Retry the uploads that fail",
-  description: "",
-};
 const form = (change: Partial<BranchForm> = {}): BranchForm => ({
   ...BRANCH_FORM,
   ...change,
@@ -363,12 +361,18 @@ describe("the join rule", () => {
   >([
     [
       "one of several with a file staged",
-      {},
+      { title: "T" },
       { ...THREE, staged: "s1" },
       CLEAN,
-      WORDS,
+      { title: "T", description: "" },
     ],
-    ["one of several, untouched", {}, THREE, CLEAN, WORDS],
+    [
+      "one commit that nobody gave words",
+      { title: "T" },
+      UNNAMED,
+      CLEAN,
+      { title: "T", description: "" },
+    ],
     [
       "one of several, typed",
       { title: " T ", description: "D\n" },
@@ -400,11 +404,25 @@ describe("the join rule", () => {
       { title: "Retry uploads", description: "Three times." },
     ],
     [
-      "one commit after All was picked for several",
+      "one commit with words after All was picked for several",
       { pick: "all", title: "Other" },
       commits(),
+      DIRTY,
+      undefined,
+    ],
+    [
+      "one commit that nobody gave words, as it is",
+      { pick: "all", title: "T" },
+      UNNAMED,
       CLEAN,
-      { title: "Other", description: "Three times." },
+      undefined,
+    ],
+    [
+      "that one beside uncommitted work",
+      { pick: "all" },
+      UNNAMED,
+      DIRTY,
+      undefined,
     ],
     [
       "commits that can't be joined",
@@ -441,6 +459,20 @@ describe("whether the press takes staged files along", () => {
     ["one of several", {}, SEVERAL, CLEAN, true],
     ["one of several with nothing staged", {}, THREE, CLEAN, false],
     ["all of several", { pick: "all" }, SEVERAL, CLEAN, false],
+    [
+      "one commit that nobody gave words",
+      { title: "T" },
+      { ...UNNAMED, staged: "s1" },
+      CLEAN,
+      true,
+    ],
+    [
+      "that one as it is",
+      { pick: "all" },
+      { ...UNNAMED, staged: "s1" },
+      CLEAN,
+      false,
+    ],
     ["one commit, untouched", {}, ONE, CLEAN, false],
     ["one commit, other words", { title: "Other" }, ONE, CLEAN, true],
     ["one commit beside uncommitted work", {}, ONE, DIRTY, true],
@@ -501,13 +533,19 @@ describe("what stands for the commits", () => {
       formHold(form(), { ...rest, read: read({ isReading: true }) })?.reason,
     ).toBe("Counting the session's commits.");
     const three = { ...rest, read: read({ commits: THREE }) };
-    expect(formHold(form(), three)).toBeNull();
-    const blank = form({ title: " " });
-    expect(formHold(blank, three)).toEqual({
-      reason: "Required",
-      field: "title",
-    });
-    expect(formHold({ ...blank, pick: "all" }, three)).toBeNull();
+    const one = { ...rest, read: read({ commits: UNNAMED }) };
+    for (const given of [three, one]) {
+      expect(formHold(form({ title: "T" }), given)).toBeNull();
+      for (const title of [null, " "])
+        expect(formHold(form({ title }), given)).toEqual({
+          reason: "Required",
+          field: "title",
+        });
+    }
+    for (const given of [three, one])
+      expect(formHold(form({ pick: "all" }), given)).toBeNull();
+    const worded = { ...rest, read: read({ commits: commits() }) };
+    expect(formHold(form(), worded)).toBeNull();
   });
 
   it("holds a text only when it differs from what was given", () => {
@@ -521,6 +559,11 @@ describe("what stands for the commits", () => {
     expect(isHeld({ name: "other" })).toBe(true);
     expect(isHeld({ title: "" })).toBe(true);
     expect(isHeld({ description: "More" })).toBe(true);
+    const isHeldOver = (typed: Partial<BranchForm>) =>
+      holdsTyping(form(typed), "retry-uploads", UNNAMED);
+    expect(isHeldOver({})).toBe(false);
+    expect(isHeldOver({ title: " ", description: "" })).toBe(false);
+    expect(isHeldOver({ title: "T" })).toBe(true);
   });
 });
 
@@ -550,7 +593,7 @@ describe("the name field", () => {
       "fix/upload/x",
       "fix/upload/x can't be used while a branch named Fix/Upload exists.",
     ],
-    ["gd", "gd can't be used while a branch named gd/session/b exists."],
+    ["gd", "gd can't be used while a branch named gd/session/a exists."],
     ["release", "origin already has a branch named release."],
   ])("says why %j can't be used", async (typed, problem) => {
     locals("Fix/Upload", "gd/session/b");
@@ -566,6 +609,34 @@ describe("the name field", () => {
     await go();
     expect(sent).not.toHaveBeenCalled();
     expect(await nameField()).toHaveFocus();
+  });
+
+  it.each(["gd", "gd/session"])(
+    "can't be %s for the only session of a repository either, since the next one's goes there",
+    async (typed) => {
+      locals("main");
+      show();
+      await isReady();
+      await userEvent.clear(await nameField());
+      await userEvent.type(await nameField(), typed);
+      expect(await nameField()).toHaveAccessibleDescription(
+        `${typed} can't be used while a branch named ${OWN} exists.`,
+      );
+      expect(await nameField()).toBeInvalid();
+    },
+  );
+
+  it("can be a folder of the name that the branch has from the user", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([row("main"), row("gd/foo")]);
+    show({
+      ...CLEAN,
+      workspace: { ...CLEAN.workspace, branch: "gd/foo" },
+    });
+    await isReady();
+    await userEvent.clear(await nameField());
+    await userEvent.type(await nameField(), "gd");
+    expect(await nameField()).toBeValid();
+    await isReady();
   });
 
   it("holds to the repository's rules, which the started name may break", async () => {
@@ -618,10 +689,92 @@ describe("the name field", () => {
 });
 
 describe("the commit words", () => {
-  it("offers one commit or all of several, with the title it would get", async () => {
+  const STAGED =
+    "Files that are staged in this session's folder go into this commit too.";
+
+  it.each([
+    ["one", UNNAMED],
+    ["several", THREE],
+  ])(
+    "start empty and call nothing missing before a press, where nobody wrote them: %s",
+    async (_, given) => {
+      vi.mocked(sessionCommits).mockResolvedValue(given);
+      show();
+      expect(await titleField()).toHaveValue("");
+      expect(screen.getByLabelText("Description (optional)")).toHaveValue("");
+      await screen.findByText("Required");
+      expect(await titleField()).toBeValid();
+      expect(await titleField()).not.toHaveAccessibleDescription();
+      await go();
+      expect(sent).not.toHaveBeenCalled();
+      expect(await titleField()).toHaveFocus();
+      expect(await titleField()).toBeInvalid();
+      expect(await titleField()).toHaveAccessibleDescription("Required");
+      await userEvent.type(await titleField(), "T");
+      await isReady();
+      await go();
+      expect(sent.mock.calls[0][0].join).toMatchObject({
+        title: "T",
+        description: "",
+      });
+    },
+  );
+
+  const group = () => screen.queryByRole("radiogroup");
+  /** The commits are read again, as after a turn. */
+  const endTurn = (rerender: (now: SessionSummary) => void, endedAt: number) =>
+    rerender({ ...CLEAN, last: { outcome: "done", endedAt, access: "edit" } });
+
+  it("offers to leave a commit that nobody gave words as it is, which needs no title", async () => {
+    vi.mocked(sessionCommits).mockResolvedValue({ ...UNNAMED, staged: "s1" });
+    show();
+    await titleField();
+    expect(group()).toHaveAccessibleName("Commit");
+    expect(group()).toHaveTextContent("With a new titleAs it is");
+    expect(radio("With a new title")).toBeChecked();
+    await userEvent.click(radio("As it is"));
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    expect(screen.queryByText(STAGED)).toBeNull();
+    expect(screen.queryByRole("button", { name: /for the commit/ })).toBeNull();
+    await isReady();
+    await go();
+    expect(sent.mock.calls[0][0].join).toBeUndefined();
+  });
+
+  it("offers no choice for a commit with words", async () => {
+    show();
+    await titleField();
+    expect(group()).toBeNull();
+  });
+
+  it("keeps the pick of leaving them, in sight, whatever the commits become", async () => {
+    vi.mocked(sessionCommits).mockResolvedValue(UNNAMED);
+    const { rerender } = show();
+    await titleField();
+    await userEvent.click(radio("As it is"));
+    vi.mocked(sessionCommits).mockResolvedValue(THREE);
+    endTurn(rerender, 5);
+    await waitFor(() => expect(radio("All 3 commits")).toBeChecked());
+    expect(group()).toHaveAccessibleName("Commits");
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    vi.mocked(sessionCommits).mockResolvedValue(commits());
+    endTurn(rerender, 6);
+    await waitFor(() => expect(radio("As it is")).toBeChecked());
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    await userEvent.click(radio("With a new title"));
+    expect(await titleField()).toHaveValue("Retry uploads");
+    // The choice doesn't go from under the focus.
+    expect(radio("With a new title")).toHaveFocus();
+    await userEvent.click(radio("As it is"));
+    await isReady();
+    await go();
+    expect(sent.mock.calls[0][0].join).toBeUndefined();
+  });
+
+  it("offers one commit or all of several, which need no title", async () => {
     vi.mocked(sessionCommits).mockResolvedValue(THREE);
     show();
-    expect(await titleField()).toHaveValue("Retry the uploads that fail");
+    expect(await titleField()).toHaveValue("");
     const group = screen.getByRole("radiogroup", { name: "Commits" });
     expect(group).toHaveTextContent("One commitAll 3 commits");
     await userEvent.click(radio("All 3 commits"));
@@ -656,13 +809,12 @@ describe("the commit words", () => {
     expect(await titleField()).toHaveFocus();
   });
 
-  const STAGED =
-    "Files that are staged in this session's folder go into this commit too.";
   it("says under the one commit's words that staged files go along", async () => {
     vi.mocked(sessionCommits).mockResolvedValue({ ...THREE, staged: "s1" });
     show();
     expect(await titleField()).toHaveAccessibleDescription(STAGED);
     expect(screen.getByText(STAGED)).toBeVisible();
+    await userEvent.type(await titleField(), "T");
     await userEvent.clear(await titleField());
     expect(await titleField()).toHaveAccessibleDescription(
       `Required ${STAGED}`,

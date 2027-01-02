@@ -573,9 +573,14 @@ export function CreatePrDialog({
   const lastPick = useRef<{ base: string } | null>(null);
 
   const targetItems = targetIsParent ? parentItems : items;
-  const baseItems = presetBase
-    ? { ...targetItems, [presetBase.name]: presetBase.name }
-    : targetItems;
+  // A seed can name a base that origin has and no branch here does.
+  const addedBase =
+    presetBase?.name ??
+    (seed !== undefined && !targetIsParent ? defaultBase : undefined);
+  const baseItems =
+    addedBase === undefined
+      ? targetItems
+      : { ...targetItems, [addedBase]: addedBase };
   // The preset's row reads the remote ref, so a same-named local branch's
   // worktree or archived chip there would describe a different branch.
   const baseAnnotations = (() => {
@@ -1499,7 +1504,8 @@ export function CreatePrDialog({
   // The refs to compare, both spelled in full: a bare name resolves to a same-named
   // tag first. On the parent target the picked base is an upstream branch name, so
   // it is `refs/remotes/upstream/<base>` — a local `main` would be a stale proxy for
-  // the parent's branch; on the fork target both pickers offer only local branches.
+  // the parent's branch; on the fork target both pickers offer local branches, and
+  // Base also a seeded one that only origin has.
   // While the parent fetch is in flight `base` is still the fork-seeded local name
   // and the upstream ref may not exist yet → yield null so the compare query stays
   // idle rather than erroring. A selected preset base reads its own ref instead.

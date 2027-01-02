@@ -2001,7 +2001,8 @@ pub struct JoinWish {
     pub title: String,
     pub description: String,
     /// What these words were written for. A join of anything else is refused, as far as
-    /// GitDesktop's own locks reach.
+    /// GitDesktop's own locks reach: with `changedSince` unless these commits can't become one at
+    /// all by now. That nothing is staged any more is no reason.
     pub of: JoinOf,
 }
 
@@ -2040,7 +2041,8 @@ pub enum WhyNot {
     Unknown,
 }
 
-/// The commits on a session's branch. Every id is a full one, and empty where the branch is gone.
+/// The commits on a session's branch, each id a full one. `tip` is empty where the branch is gone or
+/// can't be called the session's, and `from` is the session's base then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCommits {
@@ -2056,14 +2058,17 @@ pub struct SessionCommits {
     /// An id of what is staged that no commit has, which the one commit would also take along. Another
     /// one once anything else is staged; `None` = nothing is.
     pub staged: Option<String>,
-    /// Of the one commit, when `count` is 1 and it can be written anew.
+    /// Of the one commit, when `count` is 1 and it can be written anew. As in `only`, `None` also
+    /// where GitDesktop named the commit itself, as far as this session's own turns tell: a fork can
+    /// begin at a commit that a later turn of its parent's made, and shows that one's title.
     pub words: Option<CommitWords>,
     /// From the session's base to `tip`.
     pub all: u32,
     /// Of the branch's one commit, when `all` is 1.
     pub only: Option<CommitWords>,
-    /// The title that one commit of several starts with.
-    pub subject: String,
+    /// A join was cut off, and these commits aren't on the branch yet: until a command puts them
+    /// back, whoever reads the branch itself finds it at the commit the join began at.
+    pub set_aside: bool,
 }
 
 /// What the user was told that a discard deletes with the session's folder. The TS mirror is
@@ -2864,18 +2869,18 @@ mod tests {
             words: Some(one()),
             all: 2,
             only: None,
-            subject: "S".into(),
+            set_aside: false,
         };
         let mut expected = json!({
             "branch": "feat/x", "tip": "t", "from": "f", "count": 1, "canJoin": true,
             "whyNot": null, "staged": "i", "words": words, "all": 2, "only": null,
-            "subject": "S",
+            "setAside": false,
         });
         assert_eq!(serde_json::to_value(&commits).unwrap(), expected);
         (commits.can_join, commits.why_not) = (false, Some(WhyNot::Shared));
         (commits.words, commits.only) = (None, Some(one()));
-        commits.staged = None;
-        expected["staged"] = json!(null);
+        (commits.staged, commits.set_aside) = (None, true);
+        (expected["staged"], expected["setAside"]) = (json!(null), json!(true));
         expected["canJoin"] = json!(false);
         expected["whyNot"] = json!("shared");
         (expected["words"], expected["only"]) = (json!(null), words);

@@ -58,6 +58,7 @@ import type {
   RemoteBranch,
   RepoStatus,
 } from "@/lib/git/types";
+import { listUserWorktrees } from "@/lib/git/worktree";
 import { createLocalPr } from "@/lib/pulls/local";
 import { reviewNoteKey } from "@/lib/review-notes/queries";
 import { getReviewNote } from "@/lib/review-notes/store";
@@ -1363,6 +1364,102 @@ describe("the forge dialog's base on a fork, by the branch a session started fro
     },
   );
 
+  describe("one that origin has and nobody has here", () => {
+    const onOrigin = (...parents: string[]) => {
+      const at = (remote: string) => (name: string) => ({
+        name,
+        remote,
+        lastCommitDate: "",
+      });
+      vi.mocked(gitRemoteBranches).mockResolvedValue([
+        ...["main", "release"].map(at("origin")),
+        ...parents.map(at("upstream")),
+      ]);
+    };
+    const seed = { ...FEAT, base: "release", parentBase: "release" };
+    const offered = async (user: User, label: string) => {
+      await user.click(screen.getByRole("combobox", { name: label }));
+      await screen.findByRole("option", { name: "main" });
+      const names = screen
+        .getAllByRole("option")
+        .map(({ textContent }) => textContent ?? "");
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("option")).toBeNull());
+      return names;
+    };
+    const countedAgainst = () =>
+      vi.mocked(gitBranchAhead).mock.calls.at(-1)?.slice(1);
+
+    it("is shown, offered as a base alone, and what is counted, described and sent", async () => {
+      onOrigin();
+      vi.mocked(listUserWorktrees).mockResolvedValueOnce([
+        { path: "C:/wt", branch: "release", isMain: false },
+        { path: "C:/wt2", branch: "dev", isMain: false },
+      ] as never);
+      const finish = heldDraft();
+      const { user } = await mount();
+      await openForge(seed);
+      expect(shownBase()).toBe("release");
+      const [feat, dev, ...rest] = await offered(user, "Base");
+      expect([feat, ...rest]).toEqual(["feat", "main", "release"]);
+      // What is checked out under that name here isn't origin's.
+      expect(dev).toMatch(/^dev./);
+      expect(await offered(user, "Merge")).toEqual(["feat", dev, "main"]);
+      await waitFor(() =>
+        expect(countedAgainst()).toEqual([
+          "refs/remotes/origin/release",
+          "refs/heads/feat",
+        ]),
+      );
+      await generate(user);
+      await finish();
+      await waitFor(() => expect(titleBox()).toHaveValue("Written words"));
+      expect(diffedAgainst()).toEqual(["refs/remotes/origin/release"]);
+      await create(user);
+      await waitFor(() => expect(forgePrCreate).toHaveBeenCalled());
+      expect(forgePrCreate.mock.calls[0]).toContain("release");
+    });
+
+    it("comes back after a look at the parent, which doesn't have it", async () => {
+      vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+      onOrigin("main", "next");
+      const { user } = await mountRead();
+      await openForge(seed);
+      await waitFor(() => expect(shownBase()).toBe("main"));
+      expect(await offered(user, "Base")).toEqual(["main", "next"]);
+      expect(await press(user, "Fork")).toBe("release");
+      await settle();
+      expect(shownBase()).toBe("release");
+      expect(await press(user, "Parent")).toBe("main");
+      expect(await press(user, "Fork")).toBe("release");
+      await waitFor(() =>
+        expect(countedAgainst()?.[0]).toBe("refs/remotes/origin/release"),
+      );
+    });
+
+    it("gives way to the user's own pick, which stays", async () => {
+      vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+      onOrigin("main", "next");
+      const { user } = await mountRead();
+      await openForge(seed);
+      await waitFor(() => expect(shownBase()).toBe("main"));
+      expect(await press(user, "Fork")).toBe("release");
+      await pickBase(user, "main");
+      await settle();
+      expect(shownBase()).toBe("main");
+      expect(await press(user, "Parent")).toBe("main");
+      expect(await press(user, "Fork")).toBe("main");
+    });
+
+    it("isn't offered where no start branch was handed in", async () => {
+      onOrigin();
+      const { user } = await mount();
+      await openForge({ ...FEAT, base: undefined, parentBase: undefined });
+      expect(shownBase()).toBe("main");
+      expect(await offered(user, "Base")).toEqual(["feat", "dev", "main"]);
+    });
+  });
+
   it("names none until the parent's branches are read", async () => {
     onParent("main", "release");
     const gate = deferred<undefined>();
@@ -1566,6 +1663,19 @@ const SESSION_LOCAL = {
 const COMPARE_LOCAL = { defaultHead: "feat", defaultBase: "main" };
 
 describe("the local dialog's seeds", () => {
+  it("leave the title and the description empty where none are handed in", async () => {
+    await mount();
+    await open(() =>
+      ui().openLocalPrCreate({
+        ...SESSION_LOCAL,
+        title: undefined,
+        body: undefined,
+      }),
+    );
+    expect(titleBox()).toHaveValue("");
+    expect(bodyBox()).toHaveValue("");
+  });
+
   it("start the title and the description, and only an edit asks", async () => {
     const { user } = await mount();
     await open(() => ui().openLocalPrCreate(SESSION_LOCAL));

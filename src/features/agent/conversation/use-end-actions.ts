@@ -38,7 +38,7 @@ import {
   branchHold,
   createPull,
 } from "@/features/agent/store/branch-press";
-import { useBranchRow, useNamesTaken } from "@/features/agent/store/branch-row";
+import { useBranchRow, usePullNames } from "@/features/agent/store/branch-row";
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { holdsWork, needsResume } from "@/features/agent/store/groups";
 import { useCommits } from "@/features/agent/store/use-commits";
@@ -187,8 +187,8 @@ export function useEndActions(
     summary,
     isNamed || kept,
   );
-  const isPullOfAnother =
-    useNamesTaken(repoPath, [summary], isNamed || kept).length > 0;
+  // The record can be behind a rename, and its name another session's.
+  const ownName = usePullNames(repoPath, [summary], isNamed || kept)[id];
   // A branch renamed here alone: its pull request still goes by the name on origin. Any other
   // upstream can be the branch this one was started from, whose requests aren't this one's.
   const onOrigin =
@@ -197,23 +197,20 @@ export function useEndActions(
     row.upstreamRemote === "origin"
       ? upstreamBranchName(row.upstreamRemoteRef)
       : null;
-  const otherName = onOrigin === workspace.branch ? null : onOrigin;
+  const otherName = onOrigin === ownName ? null : onOrigin;
   const others = usePrAuditByBranch(repoPath, otherName !== null, {
     parentOf: otherName,
   });
   const own = usePrAuditByBranch(repoPath, kept || isNamed, {
-    parentOf: workspace.branch || null,
+    parentOf: ownName || null,
   });
-  const ofOwn = own.get(workspace.branch);
+  const ofOwn = ownName === null ? undefined : own.get(ownName);
   const ofOther = otherName === null ? undefined : others.get(otherName);
   // As one name's do, and its own name's on a tie.
   const isOthers =
     ofOther?.pull?.kind === "remote" &&
     (!ofOwn || PR_RANK[ofOther.state] > PR_RANK[ofOwn.state]);
-  const audit = (() => {
-    if (isPullOfAnother) return undefined;
-    return isOthers ? ofOther : ofOwn;
-  })();
+  const audit = isOthers ? ofOther : ofOwn;
   const creates = usePrCreates(repoPath);
   const openAudited = useOpenAuditedPr(repoPath);
   const pushes = usePushBranch(repoPath);

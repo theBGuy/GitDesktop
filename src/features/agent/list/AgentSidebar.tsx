@@ -35,7 +35,7 @@ import {
   useAgentStore,
   useSessionGroups,
 } from "@/features/agent/store";
-import { useNamesTaken } from "@/features/agent/store/branch-row";
+import { usePullNames } from "@/features/agent/store/branch-row";
 import { openNewSession } from "@/features/agent/store/entry";
 import {
   askedBy,
@@ -150,7 +150,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
     rows.filter(({ kept, workspace }) => kept && workspace.branch !== ""),
   );
   const audits = usePrAuditByBranch(repoPath, audited.length > 0);
-  const taken = useNamesTaken(repoPath, audited, audited.length > 0);
+  const pullNames = usePullNames(repoPath, audited, audited.length > 0);
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -318,6 +318,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
                 const beside = sideChats.get(summary.id);
                 const askedSince = waitingAsked(beside)?.since;
                 const inPlace = found.get(summary.id);
+                const pullName = summary.kept ? pullNames[summary.id] : null;
                 return (
                   <SessionRow
                     key={summary.id}
@@ -326,11 +327,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
                     askedSince={askedSince}
                     foundId={inPlace?.id}
                     foundIn={inPlace && whereFound(inPlace)}
-                    audit={
-                      summary.kept && !taken.includes(summary.id)
-                        ? audits.get(summary.workspace.branch)
-                        : undefined
-                    }
+                    audit={pullName ? audits.get(pullName) : undefined}
                     side={sideNewsOf(beside)}
                     asked={askedName(beside)}
                     active={summary.id === activeId}

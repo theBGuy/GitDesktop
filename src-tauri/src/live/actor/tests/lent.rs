@@ -46,7 +46,6 @@ async fn a_lent_session_does_nothing_until_it_is_given_back() {
     rig.page.checkpointed(1).await;
     rig.page.phase(Phase::Idle).await;
     let lent = lend().await.unwrap();
-    assert_eq!(first_prompt(&rig.logged().turns), "First words");
     assert_eq!(lent.head, "base");
     assert_eq!(rig.script.names().last(), Some(&"close"));
     assert!(DriverLock::probe(&rig.root.path().join("s1")).await);
@@ -270,47 +269,6 @@ async fn a_borrowed_session_is_free_once_the_command_is_gone() {
         rig.page.phase(Phase::Idle).await;
         rig.started("two").await;
     }
-}
-
-/// The commit that a session is kept as is named after the first message that wasn't blocked.
-#[tokio::test]
-async fn a_blocked_message_names_no_commit() {
-    for (next, first_prompt, subject) in [
-        (Some("Second words"), "Second words", "Second words"),
-        (None, "", "Agent session"),
-    ] {
-        let rig = Rig::new(EDIT).await;
-        rig.ends_held_back(plain_prompt("First words"), 1).await;
-        if let Some(next) = next {
-            rig.started(next).await;
-            rig.emit(turn_done(Outcome::Done)).await;
-            rig.page.checkpointed(2).await;
-            rig.page.phase(Phase::Idle).await;
-        }
-        let first = super::first_prompt(&rig.logged().turns);
-        assert_eq!(first, first_prompt);
-        // As the manager names it.
-        let named = checkpoint::subject(&first, "Agent session");
-        assert_eq!(named, subject);
-    }
-}
-
-/// The words GitDesktop sends for a turn that was cut off are nobody's message.
-#[tokio::test]
-async fn going_on_after_a_blocked_message_names_no_commit() {
-    let rig = Rig::new(EDIT).await;
-    rig.started("First words").await;
-    for event in held_back(Outcome::Interrupted) {
-        rig.emit(event).await;
-    }
-    rig.page.ended(1).await;
-    rig.page.phase(Phase::Idle).await;
-    rig.handle.go_on().await.unwrap();
-    rig.asked(2).await;
-    rig.emit(turn_done(Outcome::Done)).await;
-    rig.page.checkpointed(2).await;
-    rig.page.phase(Phase::Idle).await;
-    assert_eq!(first_prompt(&rig.logged().turns), "");
 }
 
 /// The page keeps the text when the change is refused, and drops it when it isn't.

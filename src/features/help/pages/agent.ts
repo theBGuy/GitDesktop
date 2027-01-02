@@ -402,16 +402,18 @@ Once you name a session's branch, it is in the branch menu like any other (see *
   or a **Local pull request**, from an open session or one you kept. If you haven't named
   the branch yet, **Name the branch first** asks for it. The pull request is proposed for
   the branch the session started from, or for the default branch where the repository it
-  goes to has no branch of that name. When there is one commit, it begins with that
-  commit's title and description. You stay on the session's page.
+  goes to has no branch of that name. When there is one commit and you or the agent wrote
+  its message, it begins with that title and description. You stay on the session's page.
 - **The name** starts from the session's title. **Generate from changes** under it
   suggests one from the session's commits. A commit's title and description have a
-  **Generate from changes** of their own.
+  **Generate from changes** of their own. They start empty unless you or the agent already
+  wrote a message for the commit.
 - **The commits** are in the same dialog while the session is open. With several, **One
   commit** joins them under your title and description, and **All … commits** leaves them
   as they are. One commit also takes the files that are staged in the session's worktree.
-  If some of the commits are on a remote already or came from another branch, they all
-  stay as they are. **Push** only asks about the new ones.
+  A single commit that GitDesktop named has the same choice: **With a new title** or **As
+  it is**. If some of the commits are on a remote already or came from another branch, they
+  all stay as they are. **Push** only asks about the new ones.
 - **Push … commits** shows at the top of an open session when its branch is on a remote
   and has new commits. It asks about the commits in the same way, and an open pull
   request updates with them. When the remote has commits the session doesn't, it says so

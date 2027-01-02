@@ -30,7 +30,6 @@ import {
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { cutOffBy } from "@/features/agent/store/groups";
 import { promptAhead } from "@/features/agent/store/prompt-closed";
-import { useCommits } from "@/features/agent/store/use-commits";
 import {
   CONTINUE,
   GENERATE_HELD,
@@ -47,6 +46,7 @@ import { savedProvider, shownProvider } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useSettings } from "@/lib/settings/queries";
+import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import type { AgentDialogProps } from "./AgentDialogs";
 import {
@@ -71,6 +71,7 @@ import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
+  useDialogCommits,
   useDialogSession,
   usePressFailure,
   useSessionReturn,
@@ -105,13 +106,7 @@ function NameForm({
   // Without its folder there is no place to make one commit in.
   const isGone = useIsFolderGone(id);
   const asksCommits = !kept && !isGone && cutOffBy(summary) === null;
-  const asked = useCommits(summary, {
-    anew: true,
-    isAsked: asksCommits && open,
-  });
-  const read = asksCommits
-    ? asked
-    : { commits: undefined, isReading: false, isFailed: false, inTurns: 0 };
+  const read = useDialogCommits(summary, { isAsked: asksCommits, open });
   const part = commitsPart(read);
   const commits = part.type === "words" ? part.commits : undefined;
 
@@ -162,7 +157,11 @@ function NameForm({
     read,
     isGenerating: generate.isGenerating,
   });
-  const hold = sessionHold ?? fieldHold?.reason ?? null;
+  // A dialog that is closing says no new reason.
+  const hold = useRetained(
+    sessionHold ?? fieldHold?.reason ?? null,
+    open && !isSubmitting,
+  );
 
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);

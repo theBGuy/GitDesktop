@@ -69,6 +69,7 @@ pub(super) use configure::{changes_the_row_alone, configured_at_rest, use_start_
 use configure::{Has, Marks};
 use events::is_running;
 pub(crate) use fork::Forked;
+pub(super) use goal::is_named_by_us;
 use moves::{moves_on, NativeMove};
 use requests::{
     answer_prompt, as_native, closed, declines, effect, flagged_in, is_blocking, native_id,
@@ -2233,14 +2234,6 @@ impl<H: Host> Actor<H> {
             seq: session.seq,
         }
     }
-}
-
-/// What a commit of all the session's work is named after: an agent reads in git's log what this
-/// becomes, so no message that was held back.
-pub(super) fn first_prompt(turns: &[Turn]) -> String {
-    let mut shown = turns.iter().filter(|turn| !turn.hidden);
-    let first = shown.find(|turn| turn.withheld.is_none() && turn.trigger != Trigger::Continue);
-    first.map_or_else(String::new, |turn| turn.prompt.text.clone())
 }
 
 fn plain_prompt(text: &str) -> Prompt {

@@ -1,10 +1,14 @@
 // Which row of the branch list is a session's: a name can be another branch's by now, and a copy
 // has the mark too.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { describe, expect, it } from "vitest";
-import { branchRowOf, useBranchRow } from "@/features/agent/store/branch-row";
+import {
+  branchRowOf,
+  useBranchRow,
+  usePullNames,
+} from "@/features/agent/store/branch-row";
 import { branchesOptions } from "@/lib/git/queries";
 import type { Branch } from "@/lib/git/types";
 import { REPO, summary, worktree } from "./fixtures/agent/summaries";
@@ -61,6 +65,68 @@ it.each<[string, Branch[], string | undefined]>([
     expect(nameOf(rows, false)).toBe("topic");
   },
 );
+
+describe("the names that pull requests are looked up by", () => {
+  const session = (id: string, branch: string) =>
+    summary(id, { kept: true, workspace: { ...worktree(id), branch } });
+  const draw = (rows?: Branch[]) => {
+    const client = new QueryClient();
+    const key = branchesOptions(REPO).queryKey;
+    if (rows) client.setQueryData(key, rows);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+    const { result, rerender } = renderHook(
+      () =>
+        usePullNames(
+          REPO,
+          [session("a", "topic"), session("b", "own"), session("c", "gone")],
+          false,
+        ),
+      { wrapper },
+    );
+    return { client, key, result, rerender };
+  };
+
+  it("are each row's, the one on record without a row, and none for another session's", () => {
+    const rows = [row("topic", "b"), row("moved", "a")];
+    expect(draw(rows).result.current).toEqual({
+      a: "moved",
+      b: "topic",
+      c: "gone",
+    });
+    expect(draw([row("topic", "x")]).result.current.a).toBeNull();
+  });
+
+  it("are the ones on record before the list is read, and when it failed since", async () => {
+    const recorded = { a: "topic", b: "own", c: "gone" };
+    expect(draw().result.current).toEqual(recorded);
+    const { client, key, result } = draw([row("moved", "a")]);
+    expect(result.current.a).toBe("moved");
+    await act(async () => {
+      await client
+        .fetchQuery({
+          queryKey: key,
+          queryFn: () => Promise.reject(new Error("no list")),
+          retry: false,
+        })
+        .catch(() => undefined);
+    });
+    await waitFor(() => expect(result.current).toEqual(recorded));
+  });
+
+  it("stay the same object while nothing changed", async () => {
+    const rows = () => [row("main"), row("moved", "a")];
+    const { client, key, result, rerender } = draw(rows());
+    const was = result.current;
+    rerender();
+    await act(async () => {
+      client.setQueryData(key, [...rows(), row("new")]);
+      await new Promise((resolve) => setTimeout(resolve));
+    });
+    rerender();
+    expect(result.current).toBe(was);
+  });
+});
 
 describe("whether the branch is gone", () => {
   const isGone = (rows: Branch[] | undefined, kept: boolean) => {

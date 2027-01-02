@@ -41,10 +41,6 @@ import {
 import { useIsFolderGone } from "@/features/agent/store/folders";
 import { cutOffBy, endReason, heldFor } from "@/features/agent/store/groups";
 import {
-  type CommitsRead,
-  useCommits,
-} from "@/features/agent/store/use-commits";
-import {
   discardOthersLabel,
   GENERATE_HELD,
   KEEP_BUTTON,
@@ -61,6 +57,7 @@ import { endHoldText } from "@/features/agent/words/timeline";
 import { useAppForm } from "@/lib/form";
 import { isSessionBranchName, sanitizeRefName } from "@/lib/git/ref-name";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
+import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import type { AgentDialogProps } from "./AgentDialogs";
 import {
@@ -85,18 +82,12 @@ import { CommitWordsFields, GenerateWords } from "./CommitWordsFields";
 import { DialogButtons } from "./DialogButtons";
 import {
   isEnterInField,
+  useDialogCommits,
   useDialogSession,
   usePressFailure,
   useSessionReturn,
 } from "./dialog-session";
 import { useDialogGenerate } from "./use-dialog-generate";
-
-const NOT_ASKED: CommitsRead = {
-  commits: undefined,
-  isReading: false,
-  isFailed: false,
-  inTurns: 0,
-};
 
 /** One look at what would go, and whether the others in it are ticked. */
 interface Look {
@@ -173,11 +164,7 @@ function KeepForm({
   const isGone = useIsFolderGone(id);
   const asksCommits =
     beganUnnamed && !filesOnly && !isGone && cutOffBy(summary) === null;
-  const asked = useCommits(summary, {
-    anew: true,
-    isAsked: asksCommits && open,
-  });
-  const read = asksCommits ? asked : NOT_ASKED;
+  const read = useDialogCommits(summary, { isAsked: asksCommits, open });
   const part = commitsPart(read);
   const commits = part.type === "words" ? part.commits : undefined;
 
@@ -227,10 +214,13 @@ function KeepForm({
     read,
     isGenerating: generate.isGenerating,
   });
-  const hold =
+  // A dialog that is closing says no new reason.
+  const hold = useRetained(
     sessionHold ??
-    fieldHold?.reason ??
-    (isLooking ? LOOKING_FOR_IGNORED : null);
+      fieldHold?.reason ??
+      (isLooking ? LOOKING_FOR_IGNORED : null),
+    open && !isSubmitting,
+  );
 
   const [missed, setMissed] = useState<Pick<FormHold, "field"> | null>(null);
   const landed = useRef(missed);

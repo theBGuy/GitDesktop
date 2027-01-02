@@ -58,7 +58,9 @@ import {
   fake,
   freshFake,
   commitsAre as harnessCommitsAre,
+  holdFade,
   OF,
+  saidIn,
   settle,
   settledAs,
 } from "./fixtures/agent/store-harness";
@@ -318,10 +320,15 @@ const answer = (at: number, how: "resolve" | "reject", value: unknown) =>
   });
 /** Opens the Push dialog, once it has counted. */
 async function openPush(one = session()) {
+  const user = await openPushHeld(one);
+  await ready();
+  return user;
+}
+/** The same where the press waits for what the user does first. */
+async function openPushHeld(one = session()) {
   const user = await draw(one);
   await user.click(button(/^Push \d/));
   await waitFor(() => expect(dialog()).not.toBeNull());
-  await ready();
   return user;
 }
 const ready = () =>
@@ -688,9 +695,55 @@ describe("a press on Push", () => {
     },
   );
 
+  it.each([1, 3])(
+    "asks for a title that nobody wrote, and sends it then: %s",
+    async (count) => {
+      branchesAre(row(count));
+      commitsAre({ count, all: count, words: null, only: null });
+      const user = await openPushHeld();
+      await waitFor(async () => expect(await titleField()).toHaveFocus());
+      expect(await titleField()).toHaveValue("");
+      await waitFor(() =>
+        expect(button("Push")).toHaveAccessibleDescription("Required"),
+      );
+      expect(await titleField()).toBeValid();
+      expect(await titleField()).not.toHaveAccessibleDescription();
+      await user.keyboard("{Enter}");
+      await waitFor(async () =>
+        expect(await titleField()).toHaveAccessibleDescription("Required"),
+      );
+      expect(await titleField()).toHaveFocus();
+      expect([writes(), pushSpy.mock.calls]).toEqual([[], []]);
+      await user.keyboard("Retry");
+      await ready();
+      await send(user);
+      branchesAre(row(1));
+      await answer(0, "resolve", done());
+      await isOver();
+      expect(writes()).toEqual([
+        ["a", { join: { title: "Retry", description: "", of: OF } }],
+      ]);
+      expect(pushSpy).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("drops empty words without a question, and asks over typed ones", async () => {
+    commitsAre({ words: null, only: null });
+    const user = await openPushHeld();
+    await titleField();
+    await user.click(button("Cancel"));
+    await isOver();
+    expect(useConfirm.getState().request).toBeNull();
+    await user.click(button(/^Push \d/));
+    await user.type(await titleField(), "Retry");
+    await user.click(button("Cancel"));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    expect(shown()).not.toBeNull();
+  });
+
   it("writes the one commit first, then sends what the branch has by then", async () => {
     branchesAre(row(3));
-    commitsAre({ count: 3, all: 3, words: null, subject: "Retry" });
+    commitsAre({ count: 3, all: 3, words: null });
     let land = () => undefined as undefined;
     pushSpy.mockImplementation(
       () =>
@@ -698,8 +751,9 @@ describe("a press on Push", () => {
           land = () => void resolve(undefined) as undefined;
         }),
     );
-    const user = await openPush();
-    await user.type(await titleField(), " uploads");
+    const user = await openPushHeld();
+    await user.type(await titleField(), "Retry uploads");
+    await ready();
     const seen: unknown[] = [];
     const stop = useAgentStore.subscribe(({ busy }, was) => {
       if (busy !== was.busy) seen.push(busy.a ?? null);
@@ -784,6 +838,39 @@ describe("a press on Push", () => {
     expect(await titleField()).not.toHaveAttribute("readonly");
   });
 
+  it("leaves a commit that nobody gave words as it is once Git refused the new title", async () => {
+    commitsAre({ words: null, only: null });
+    const user = await openPushHeld();
+    await waitFor(async () => expect(await titleField()).toHaveFocus());
+    expect(
+      screen.getByRole("radio", { name: "With a new title" }),
+    ).toBeChecked();
+    await user.keyboard("Retry");
+    await ready();
+    await send(user);
+    await answer(0, "reject", {
+      kind: "git",
+      code: 1,
+      message: "hook: refused",
+      stderr: "hook: refused",
+    });
+    await screen.findByRole("alert");
+    await user.click(screen.getByRole("radio", { name: "As it is" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByLabelText("Commit title")).toBeNull();
+    await ready();
+    await send(user);
+    await isOver();
+    expect(writes()).toHaveLength(1);
+    expect(pushSpy.mock.calls).toEqual([PUSHED]);
+  });
+
+  it("offers no such choice for a commit with words", async () => {
+    await openPush();
+    await titleField();
+    expect(screen.queryByRole("radio")).toBeNull();
+  });
+
   it("says first that nothing was pushed when Git refuses the one commit", async () => {
     const user = await openPush();
     await user.type(await titleField(), " again");
@@ -845,9 +932,10 @@ describe("a press on Push", () => {
   };
   it("sends nothing where its work isn't what it showed, until it shows that", async () => {
     branchesAre(row(3));
-    commitsAre({ count: 3, all: 3, words: null, subject: "Retry" });
-    const user = await openPush();
-    await user.type(await titleField(), " uploads");
+    commitsAre({ count: 3, all: 3, words: null });
+    const user = await openPushHeld();
+    await user.type(await titleField(), "Retry uploads");
+    await ready();
     await send(user);
     const join = { title: "Retry uploads", description: "" };
     expect(writes()).toEqual([["a", { join: { ...join, of: OF } }]]);
@@ -920,7 +1008,7 @@ describe("a press on Push", () => {
     branchesAre(row(2));
     commitsAre({ count: 2, all: 2, words: null });
     fake.settles = undefined;
-    const user = await openPush();
+    const user = await openPushHeld();
     await user.click(
       await screen.findByRole("radio", { name: "All 2 commits" }),
     );
@@ -943,7 +1031,7 @@ describe("a press on Push", () => {
   async function openAll() {
     branchesAre(row(2));
     commitsAre({ count: 2, all: 2, words: null });
-    const user = await openPush();
+    const user = await openPushHeld();
     await user.click(
       await screen.findByRole("radio", { name: "All 2 commits" }),
     );
@@ -1139,6 +1227,136 @@ describe("a press on Push", () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
+  const ELSEWHERE =
+    "This branch's remote changed since you opened this. Look at it, then push again.";
+  const places = () =>
+    pushSpy.mock.calls.map(([, , , name, remote]) => [name, remote]);
+  const isOn = (place: string) =>
+    waitFor(() =>
+      expect(dialog()).toHaveAccessibleDescription(
+        expect.stringContaining(`${NAMED} on ${place}.`),
+      ),
+    );
+
+  it.each([
+    ["one", 1],
+    ["all", 2],
+  ])(
+    "sends nothing to another remote than it showed, until it shows that: %s",
+    async (pick, ahead) => {
+      const user = pick === "all" ? await openAll() : await openPush();
+      await isOn("GitHub");
+      branchesAre(row(ahead, ON_FORK));
+      await send(user);
+      expect((await screen.findByRole("alert")).textContent).toBe(ELSEWHERE);
+      expect(places()).toEqual([]);
+      await isOn("fork");
+      await ready();
+      await send(user);
+      await isOver();
+      expect(places()).toEqual([[NAMED, "fork"]]);
+      expect(writes()).toEqual([]);
+    },
+  );
+
+  it.each(["one", "all"])(
+    "doesn't take them for sent where another remote has them: %s",
+    async (pick) => {
+      const user = pick === "all" ? await openAll() : await openPush();
+      branchesAre(row(0, ON_FORK));
+      await send(user);
+      // There is nothing left to send from here.
+      await isOver();
+      expect(places()).toEqual([]);
+      expect(vi.mocked(toast.error).mock.calls).toEqual([[ELSEWHERE]]);
+    },
+  );
+
+  it("says that the one commit is made when its remote changed meanwhile", async () => {
+    const user = await openPush();
+    await user.type(await titleField(), " again");
+    await send(user);
+    branchesAre(row(1, ON_FORK));
+    await answer(0, "resolve", done());
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      `The commit has its new words, but the push didn't work. ${ELSEWHERE}`,
+    );
+    expect(places()).toEqual([]);
+    await isOn("fork");
+    await ready();
+    await send(user);
+    await isOver();
+    expect(writes()).toHaveLength(1);
+    expect(places()).toEqual([[NAMED, "fork"]]);
+  });
+
+  it.each([1, 0])(
+    "rewrites nothing where the list has another remote that it doesn't show yet, and says so: %s ahead",
+    async (ahead) => {
+      const user = await openPush();
+      await user.type(await titleField(), " again");
+      const push = button("Push");
+      await act(async () => {
+        queryClient.setQueryData(branchesOptions(REPO).queryKey, [
+          row(ahead, ON_FORK),
+        ]);
+        fireEvent.click(push);
+        await settle();
+      });
+      expect([writes(), places()]).toEqual([[], []]);
+      if (ahead > 0) {
+        expect((await screen.findByRole("alert")).textContent).toBe(ELSEWHERE);
+        return;
+      }
+      await isOver();
+      expect(vi.mocked(toast.error).mock.calls).toEqual([[ELSEWHERE]]);
+    },
+  );
+
+  it("names the pull request that it named at the press while that runs", async () => {
+    audits.set(NAMED, pull("open", "#128"));
+    audits.set("moved", pull("open", "#200"));
+    let land = () => undefined as undefined;
+    pushSpy.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          land = () => void resolve(undefined) as undefined;
+        }),
+    );
+    const user = await openPush();
+    await send(user);
+    await waitFor(() => expect(pushSpy).toHaveBeenCalled());
+    await act(async () => {
+      queryClient.setQueryData(branchesOptions(REPO).queryKey, [
+        row(1, { session: "b" }),
+        moved(1),
+      ]);
+      await settle();
+    });
+    await wait();
+    expect(dialog()).toHaveAccessibleDescription(
+      `Sends it to ${NAMED} on GitHub. Pull request #128 updates with it.`,
+    );
+    await act(async () => void land());
+    await isOver();
+  });
+
+  it.each<[string, PrAudit | null, string]>([
+    ["none", null, ""],
+    ["one", pull("open", "#200"), " Pull request #200 updates with it."],
+  ])(
+    "names its own pull request, not that of the session that has its old name: %s",
+    async (_, own, text) => {
+      audits.set(NAMED, pull());
+      if (own) audits.set("moved", own);
+      branchesAre(row(1, { session: "b" }), moved(1));
+      await openPush();
+      expect(dialog()).toHaveAccessibleDescription(
+        `Sends it to moved on GitHub.${text}`,
+      );
+    },
+  );
+
   it("pushes the name that the engine found", async () => {
     const user = await openPush();
     await user.type(await titleField(), " again");
@@ -1171,6 +1389,34 @@ describe("a press on Push", () => {
       ["The commit has its new words, but the push didn't work."],
     ]);
     expect(told()).toEqual([]);
+  });
+
+  it("shows the commits as they were at the press until it is over", async () => {
+    const user = await openPush();
+    await titleField();
+    const before = saidIn(dialog());
+    let sent = () => undefined as void;
+    pushSpy.mockReturnValue(
+      new Promise<void>((resolve) => {
+        sent = resolve;
+      }),
+    );
+    await user.click(button("Push"));
+    await waitFor(() => expect(pushSpy).toHaveBeenCalledOnce());
+    const running = saidIn(dialog());
+    commitsAre(null);
+    await act(() => queryClient.invalidateQueries());
+    await wait();
+    expect(saidIn(dialog())).toEqual(running);
+    const endFade = holdFade();
+    await act(async () => {
+      sent();
+      await settle();
+    });
+    await waitFor(() => expect(shown()).toBeNull());
+    expect(saidIn(dialog())).toEqual(before);
+    endFade();
+    await waitFor(() => expect(dialog()).toBeNull());
   });
 
   it("closes nothing and keeps the fields while it runs", async () => {
@@ -1419,6 +1665,37 @@ describe("the rename", () => {
       }
     },
   );
+
+  it.each(["button", "key"])(
+    "opens nothing on a name alone while the engine can't tell and another branch has its mark: %s",
+    async (how) => {
+      commitsAre(null);
+      branchesAre(row(0, { session: null }), row(0, { name: "moved" }));
+      const user = await draw();
+      if (how === "button") await user.click(button(PENCIL));
+      else await key("agent-rename-branch");
+      await wait();
+      expect(failed()).toEqual([[UNSURE]]);
+      expect(shown()).toBeNull();
+    },
+  );
+
+  it("opens on the branch with its mark while the engine can't tell", async () => {
+    commitsAre(null);
+    const user = await draw();
+    await user.click(button(PENCIL));
+    await waitFor(() => expect(renameHost.props?.branch).toBe(NAMED));
+    expect(failed()).toEqual([]);
+  });
+
+  it("opens on a name alone where no branch has its mark", async () => {
+    commitsAre(null);
+    branchesAre(row(0, { session: null }));
+    const user = await draw();
+    await user.click(button(PENCIL));
+    await waitFor(() => expect(renameHost.props?.branch).toBe(NAMED));
+    expect(failed()).toEqual([]);
+  });
 
   it("opens on the name that the engine and the list have for it now", async () => {
     const user = await draw();

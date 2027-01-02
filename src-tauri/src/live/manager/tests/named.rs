@@ -896,6 +896,12 @@ async fn a_join_that_was_cut_off_is_made_by_the_first_press() {
 
 // ------------------------------------------------------------- without a folder
 
+/// The page reads the commits up to `tip`, and whether the branch lacks them.
+async fn is_set_aside(rig: &Rig, id: &str, tip: &str, expected: bool) {
+    let seen = rig.manager.commits(id).await.unwrap();
+    assert_eq!((&*seen.tip, seen.set_aside), (tip, expected), "{id}");
+}
+
 #[tokio::test]
 async fn a_name_without_a_folder_puts_the_commits_back_first() {
     let _store = own_store();
@@ -907,7 +913,9 @@ async fn a_name_without_a_folder_puts_the_commits_back_first() {
             let logged = joins_half_way(&rig, &id, &folder).await;
             gone.goes(&rig, &id, &folder).await;
             let name = format!("feat/{id}");
+            is_set_aside(&rig, &id, &logged, true).await;
             let done = by.asks(&rig, &id, named(&name)).await.unwrap();
+            is_set_aside(&rig, &id, &logged, gone == Gone::Moved).await;
             // Nobody moves a branch that another folder has open.
             let (at, left) = match gone {
                 Gone::Moved => (&folder.base, BOTH),
@@ -939,8 +947,10 @@ async fn a_kept_session_gets_its_commits_back_with_its_name() {
     let done = By::Branch.asks(&rig, &id, nothing).await.unwrap();
     assert_eq!(done, plain_done(&folder.branch, &folder.base));
     assert_eq!(joining(&rig, &id).await, BOTH);
+    is_set_aside(&rig, &id, &logged, true).await;
     std::fs::remove_file(lock).unwrap();
     let done = By::Branch.asks(&rig, &id, named(NEW)).await.unwrap();
+    is_set_aside(&rig, &id, &logged, false).await;
     assert_eq!(done, plain_done(NEW, &logged));
     assert_eq!(joining(&rig, &id).await, "");
     assert!(rig.logged(&id).record.kept);
@@ -1045,11 +1055,15 @@ async fn the_page_hears_which_commits_there_are() {
         words: None,
         all: 2,
         only: None,
-        subject: "Do it".into(),
+        set_aside: false,
     };
     assert_eq!(read().await, both);
     // As the next press finds them.
     joins_half_way(&rig, &id, &folder).await;
+    let both = SessionCommits {
+        set_aside: true,
+        ..both
+    };
     assert_eq!(read().await, both);
     assert_eq!(joining(&rig, &id).await, BOTH, "it only looked");
     Gone::HalfRemoved.goes(&rig, &id, &folder).await;
@@ -1079,7 +1093,7 @@ async fn the_page_hears_the_words_of_a_single_commit() {
         words: Some(words("T", "D")),
         all: 1,
         only: Some(words("T", "D")),
-        subject: "Do it".into(),
+        set_aside: false,
     };
     let read = async || rig.manager.commits(&id).await.unwrap();
     assert_eq!(read().await, one);
@@ -1100,6 +1114,146 @@ async fn the_page_hears_the_words_of_a_single_commit() {
     assert_eq!((none.words, none.only), (None, None));
     let (id, _) = rig.finished(plan(), "").await;
     assert!(rig.manager.commits(&id).await.is_err());
+}
+
+/// What the page hears of the session's commits, which `count` counts.
+async fn hears(rig: &Rig, id: &str, count: u32, expected: Option<CommitWords>, case: &str) {
+    let seen = rig.manager.commits(id).await.unwrap();
+    let heard = (seen.count, seen.can_join, seen.words, seen.only);
+    assert_eq!(heard, (count, true, expected.clone(), expected), "{case}");
+}
+
+async fn title_of(folder: &Workspace) -> String {
+    git(&folder.path, &["log", "-1", "--format=%B"]).await
+}
+
+/// A message of the chat is nobody's title for a commit.
+#[tokio::test]
+async fn the_page_hears_no_title_that_gitdesktop_chose() {
+    let rig = Rig::new().await.watched().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    assert_eq!(title_of(&folder).await, "Do it");
+    hears(&rig, &id, 1, None, "a turn's").await;
+    for (message, expected) in [
+        (&["-m", "Do it now"][..], Some(words("Do it now", ""))),
+        (&["-m", "Do it", "-m", "Why"], Some(words("Do it", "Why"))),
+        // The very same words say nothing of who chose them.
+        (&["-m", "Do it"], None),
+    ] {
+        git(&folder.path, &[&["commit", "--amend"], message].concat()).await;
+        hears(&rig, &id, 1, expected, &format!("amended: {message:?}")).await;
+    }
+
+    let (id, _) = rig.finished_twice(json!({}), "b.txt").await;
+    hears(&rig, &id, 2, None, "two turns'").await;
+    let how = as_shown(&rig, &id, joined("Do it twice")).await;
+    assert!(By::Branch.asks(&rig, &id, how).await.unwrap().joined);
+    hears(&rig, &id, 1, Some(words("Do it twice", "")), "a joined one").await;
+
+    // What a turn that was cut off left over is committed by the press.
+    let (id, _) = rig.started(json!({})).await;
+    let folder = folder_of(&rig, &id).await;
+    std::fs::write(Path::new(&folder.path).join("b.txt"), "new\n").unwrap();
+    rig.shut_down().await;
+    let next = rig.another();
+    next.host.world(|world| world.continues = false);
+    next.watch().await;
+    let pressed = By::Branch.asks(&next, &id, BranchWish::default()).await;
+    assert_eq!(pressed.unwrap().head, tip(&next, &folder).await);
+    assert_eq!(title_of(&folder).await, "Do it");
+    hears(&next, &id, 1, None, "what was left over").await;
+}
+
+#[tokio::test]
+async fn the_page_hears_the_title_of_a_commit_the_agent_made() {
+    let rig = Rig::new().await.watched().await;
+    for (title, expected) in [("Add b", Some(words("Add b", ""))), ("Do it", None)] {
+        let (id, script) = rig.started(json!({})).await;
+        let folder = folder_of(&rig, &id).await;
+        std::fs::write(Path::new(&folder.path).join("b.txt"), "new\n").unwrap();
+        git(&folder.path, &["add", "-A"]).await;
+        git(&folder.path, &["commit", "-m", title]).await;
+        script.emit(said("t", "It is done.")).await;
+        ends(&rig, &id, &script).await;
+        hears(&rig, &id, 1, expected, title).await;
+    }
+}
+
+/// Neither the goal's text nor a plan's title is in the message of the turn that made the commit.
+#[tokio::test]
+async fn the_page_hears_no_title_of_a_goal_or_a_plan() {
+    let rig = Rig::new().await.watched().await;
+    let (id, script) = rig.started(json!({ "goal": true })).await;
+    let folder = folder_of(&rig, &id).await;
+    script.emit(said("m1", "GOAL NOT MET: more")).await;
+    script.emit(done()).await;
+    script.called("startTurn", 2).await;
+    std::fs::write(Path::new(&folder.path).join("b.txt"), "new\n").unwrap();
+    script.emit(said("m2", "GOAL MET")).await;
+    ends(&rig, &id, &script).await;
+    assert_ne!(rig.logged(&id).turns[1].prompt.text, "Do it\nplease");
+    assert_eq!(title_of(&folder).await, "Do it");
+    hears(&rig, &id, 1, None, "a goal's").await;
+
+    let (id, script) = rig.started(json!({ "access": "plan" })).await;
+    let folder = folder_of(&rig, &id).await;
+    let plan = json!({ "type": "plan", "id": "p", "title": "Add the b", "markdown": "m",
+        "state": "ready", "missingPaths": [] });
+    script
+        .emit(driver(json!({ "kind": "item", "item": plan })))
+        .await;
+    ends(&rig, &id, &script).await;
+    let edits = serde_json::from_value(json!({ "access": "edit" })).unwrap();
+    rig.manager.configure(&id, edits).await.unwrap();
+    rig.send(&id, "Go ahead with the plan.").await.unwrap();
+    script.called("startTurn", 2).await;
+    std::fs::write(Path::new(&folder.path).join("b.txt"), "new\n").unwrap();
+    ends(&rig, &id, &script).await;
+    assert_eq!(title_of(&folder).await, "Add the b");
+    hears(&rig, &id, 1, None, "a plan's").await;
+}
+
+/// The release before cut a message at another place.
+#[tokio::test]
+async fn the_page_hears_no_title_of_an_imported_session() {
+    let rig = Rig::new().await;
+    let (crab, main) = ("\u{1f980}", branch_at(&rig, "main").await);
+    let title = crab.repeat(36);
+    for (id, is_imported) in [("old", true), ("own", false)] {
+        let folder = rig.root.path().join(id).to_string_lossy().into_owned();
+        let branch = format!("gd/session/{id}");
+        git(&rig.repo, &["worktree", "add", "-b", &branch, &folder]).await;
+        std::fs::write(Path::new(&folder).join("b.txt"), "new\n").unwrap();
+        git(&folder, &["add", "-A"]).await;
+        git(&folder, &["commit", "-m", &title]).await;
+        let mut record = json!({
+            "repoPath": rig.repo, "access": "edit",
+            "workspace": { "mode": "worktree", "path": folder, "branch": branch, "base": main },
+        });
+        if is_imported {
+            record["importedFrom"] = json!({ "store": "delegate", "at": 1 });
+        }
+        let turn = json!({
+            "id": "t", "index": 0, "startedAt": 1, "trigger": "user",
+            "prompt": prompt(&crab.repeat(50)), "agent": "claude", "model": "", "effort": "",
+            "access": "edit", "permission": "editFreely", "items": [],
+        });
+        let started = serde_json::from_value(json!({ "kind": "turnStarted", "turn": turn }));
+        let ended = json!({ "kind": "turnEnded", "turnId": "t", "outcome": "done" });
+        let events = [started.unwrap(), serde_json::from_value(ended).unwrap()];
+        write_session(&rig.dir(id), record, &events);
+    }
+    rig.watch().await;
+    hears(&rig, "old", 1, None, "the release's").await;
+    hears(
+        &rig,
+        "own",
+        1,
+        Some(words(&title, "")),
+        "nobody imported it",
+    )
+    .await;
 }
 
 /// What the join takes along is told, and nothing else of the folder.

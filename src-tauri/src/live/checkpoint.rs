@@ -52,7 +52,7 @@ use crate::state::AppState;
 /// How old an `index.lock` must be before a session's own worktree is freed of it.
 pub(crate) const STALE_INDEX_LOCK: Duration = Duration::from_secs(60);
 
-const SUBJECT_CHARS: usize = 72;
+pub(crate) const SUBJECT_CHARS: usize = 72;
 
 /// GitDesktop's own words about a checkpoint, for the actor to add as a `note` item.
 #[derive(Debug, Clone, PartialEq)]

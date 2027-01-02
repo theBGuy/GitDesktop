@@ -2,7 +2,7 @@
 // mocks the modules itself, since `vi.mock` is hoisted per file:
 //   vi.mock("@/features/agent/api", async () =>
 //     (await import("./fixtures/agent/store-harness")).fakeApi);
-import { vi } from "vitest";
+import { onTestFinished, vi } from "vitest";
 import type {
   BranchDone,
   BranchWish,
@@ -111,7 +111,7 @@ export function commitsAre(change: Partial<SessionCommits> | null) {
     words,
     all: 1,
     only: words,
-    subject: "Work",
+    setAside: false,
     ...change,
   };
   Object.defineProperty(fake.answers, "sessionCommits", {
@@ -121,6 +121,28 @@ export function commitsAre(change: Partial<SessionCommits> | null) {
       change === null ? Promise.reject(new Error("no answer")) : commits,
   });
 }
+
+/** What closes from here on stays on screen, as in its fade, until the answer is called. */
+export function holdFade(): () => void {
+  const { promise, resolve } = deferred<void>();
+  const animations = vi
+    .spyOn(Element.prototype, "getAnimations")
+    .mockReturnValue([{ finished: promise }] as never);
+  const end = () => {
+    animations.mockRestore();
+    resolve();
+  };
+  onTestFinished(end);
+  return end;
+}
+
+/** All that a dialog says, the reasons for assistive technology too, and what its fields hold. */
+export const saidIn = (dialog: HTMLElement | null) => [
+  dialog?.textContent,
+  ...[...(dialog?.querySelectorAll("input, textarea") ?? [])].map(
+    (field) => (field as HTMLInputElement).value,
+  ),
+];
 
 /** Lets every promise that can go on do so. */
 export async function settle() {

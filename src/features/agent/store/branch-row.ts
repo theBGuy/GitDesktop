@@ -27,13 +27,19 @@ export function branchRowOf(
 
 type Session = Pick<SessionSummary, "id" | "workspace" | "kept">;
 
-/** Whether the branch name that a session has on record is another session's by now, and it has
- *  no branch of its own. A branch that was only deleted isn't that. */
-const isNameTaken = (rows: readonly Branch[], session: Session): boolean =>
-  rows.some(
+/** The branch name that a session's pull request is looked up by: its row's, else the one on
+ *  record. Null = that one is another session's by now, and it has no row of its own. A branch
+ *  that was only deleted isn't that. */
+function pullNameOf(rows: readonly Branch[], session: Session): string | null {
+  const row = branchRowOf(rows, session);
+  if (row) return row.name;
+  const { branch } = session.workspace;
+  const isTaken = rows.some(
     ({ name, session: mark }) =>
-      name === session.workspace.branch && !!mark && mark !== session.id,
-  ) && branchRowOf(rows, session) === undefined;
+      name === branch && !!mark && mark !== session.id,
+  );
+  return isTaken ? null : branch;
+}
 
 /** `branchRowOf`, live. `isGone` = the session has no branch any more: only a list that was read
  *  says so, never one that failed since. That can be behind an open session's folder, so there
@@ -48,7 +54,7 @@ export function useBranchRow(
     enabled,
     select: (rows) => ({
       row: session && branchRowOf(rows, session),
-      isTaken: session !== undefined && isNameTaken(rows, session),
+      isTaken: session !== undefined && pullNameOf(rows, session) === null,
     }),
   });
   return {
@@ -61,21 +67,46 @@ export function useBranchRow(
   };
 }
 
-const NONE: readonly string[] = [];
+/** The rows that can be a session's, by its name on record or its mark: for a long list of
+ *  sessions, none of which then walks the whole branch list. */
+function rowsNear(rows: readonly Branch[]): (session: Session) => Branch[] {
+  const named = new Map(rows.map((row) => [row.name, row]));
+  const marked = new Map<string, Branch[]>();
+  for (const row of rows) {
+    if (!row.session) continue;
+    const same = marked.get(row.session);
+    if (same) same.push(row);
+    else marked.set(row.session, [row]);
+  }
+  return ({ id, workspace }) => {
+    const own = marked.get(id) ?? [];
+    const row = named.get(workspace.branch);
+    return row && row.session !== id ? [row, ...own] : own;
+  };
+}
 
-/** The ids of those of `sessions` whose name is another session's: what is known by that name, a
- *  pull request for one, isn't about them. Only a list that was read says so, never one that
- *  failed since. */
-export function useNamesTaken(
+type PullNames = Readonly<Record<string, string | null>>;
+
+const namesBy = (
+  sessions: readonly Session[],
+  nameOf: (session: Session) => string | null,
+): PullNames =>
+  Object.fromEntries(sessions.map((one) => [one.id, nameOf(one)]));
+
+/** `pullNameOf` each of `sessions`, by id. While the list isn't read, and when it failed since,
+ *  the names on record. */
+export function usePullNames(
   repoPath: string,
   sessions: readonly Session[],
   enabled: boolean,
-): readonly string[] {
+): PullNames {
   const { data, isSuccess } = useQuery({
     ...branchesOptions(repoPath),
     enabled,
-    select: (rows) =>
-      sessions.filter((one) => isNameTaken(rows, one)).map(({ id }) => id),
+    select: (rows) => {
+      const near = rowsNear(rows);
+      return namesBy(sessions, (one) => pullNameOf(near(one), one));
+    },
   });
-  return isSuccess ? data : NONE;
+  return isSuccess ? data : namesBy(sessions, (one) => one.workspace.branch);
 }

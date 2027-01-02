@@ -190,11 +190,17 @@ export const HAS_NAME = (branch: string) =>
 /** The same in the Push dialog. */
 export const PUSH_CHANGED =
   "This session's work changed since you opened this. Look at it, then push again.";
+/** The branch goes to another remote than the dialog named. */
+export const PUSH_ELSEWHERE =
+  "This branch's remote changed since you opened this. Look at it, then push again.";
 export const PUSH_UNREAD =
   "GitDesktop couldn't read this branch, so nothing was pushed.";
 /** Said in place of the create dialog. */
 export const PULL_UNSURE =
   "GitDesktop couldn't tell which branch is this session's, so no pull request was started.";
+/** The same, while an interrupted "One commit" still has the branch where it began. */
+export const PULL_NOT_BACK =
+  "This session's commits aren't back on its branch yet, so no pull request was started. Resume the session first.";
 /** Said in place of the rename dialog. */
 export const RENAME_UNSURE =
   "GitDesktop couldn't tell which branch is this session's, so nothing was renamed.";
@@ -249,6 +255,10 @@ export const NO_COMMITS_TO_NAME =
 export const COMMITS = "Commits";
 export const ONE_COMMIT = "One commit";
 export const allCommits = (count: number) => `All ${count} commits`;
+/** The same choice over a single commit that the app named. */
+export const COMMIT = "Commit";
+export const NEW_TITLE = "With a new title";
+export const AS_IT_IS = "As it is";
 export const COMMIT_TITLE = "Commit title";
 export const COMMIT_DESCRIPTION = "Description (optional)";
 export const TITLE_REQUIRED = REQUIRED;
