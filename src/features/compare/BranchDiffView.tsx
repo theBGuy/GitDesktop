@@ -143,9 +143,9 @@ export function BranchDiffView({
     : placeholderPaneView(cmpKey);
   const diffSlots = useFileSlots(diffTarget);
   // The diff is three-dot, so its old side is the fork point, not `base`'s tip.
-  // The new side, and Blame, read at `compareRev`, the rev the backend resolved
-  // `compare` to: the bare name would read a same-named tag's files instead. The
-  // query's own placeholder flag proves both revs belong to this (base, compare);
+  // The new side, the viewer and Blame read at `compareRev`: a local branch's full
+  // ref, so a tag made later can't take the name (as given when the branch can't be
+  // looked up). The query's own placeholder flag proves both revs belong to this (base, compare);
   // the converse — a stale DIFF paired with fresh revs — is DiffContent's refusal
   // via `dataIsPlaceholder`.
   const mergeBase = useMergeBase(repoPath, baseRev, compare);
@@ -456,8 +456,8 @@ function BranchFileDiffSlot({
   compare: string;
   path: string;
   enabled: boolean;
-  /** The fork point and the rev `compare` resolved to, once they belong to
-   *  this pair. */
+  /** The fork point and the rev the compared side is read at, once they belong
+   *  to this pair. */
   sides: { mergeBase: string; compareRev: string } | null;
   reportRead: (read: SlotRead) => void;
   revealInScrollHost: boolean;

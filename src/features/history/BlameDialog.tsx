@@ -33,9 +33,9 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { diffLang } from "@/features/diff/diff-lang";
 import { HighlightedLine } from "@/features/diff/HighlightedLine";
+import { versionLabel } from "@/features/files/version-label";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
-import { FULL_OID_RE } from "@/lib/git/oid";
 import { useBlame } from "@/lib/git/queries";
 import type { BlameLine } from "@/lib/git/types";
 import { createCardLatch } from "@/lib/hover-card-latch";
@@ -87,18 +87,8 @@ export function BlameDialog({
   const lines = blame.data ?? [];
   const name = path.split("/").pop() ?? path;
   const lang = diffLang(path);
-  // Abbreviate a full commit id to 7 chars; show branch/tag names verbatim.
-  const shortRev = (() => {
-    const r = rev ?? "";
-    switch (true) {
-      case r === "":
-        return null;
-      case FULL_OID_RE.test(r):
-        return r.slice(0, 7);
-      default:
-        return r;
-    }
-  })();
+  // Callers pass a branch as its full ref, which reads by its short name here.
+  const shortRev = rev ? versionLabel(rev) : null;
   // Native scroll container held in STATE (not a ref) so attaching it
   // re-renders and the child's virtualizer re-initializes with the real node —
   // a plain ref stays null at the virtualizer's mount effect, so

@@ -51,11 +51,11 @@ const VIEW_HELD_HINT: Record<
  * `data-path` under the cursor) opens no menu — same as ChangesPanel falling back
  * to its global target, but here there's simply nothing to show.
  *
- * `blameRev` pins Blame at that revision (a commit sha or a branch name): the
- * dialog blames the file *as of* that rev and titles it `@ <rev>`. The one at the
- * right-click counts; when there is none then, the Blame item is hidden — a
- * worktree blame on these historical surfaces would show the wrong (current)
- * content.
+ * `blameRev` pins Blame at that revision (a commit id or a branch's full ref): the
+ * dialog blames the file *as of* that rev and its title shows the rev's short name.
+ * The one at the right-click counts; when there is none then, the Blame item is
+ * hidden — a worktree blame on these historical surfaces would show the wrong
+ * (current) content.
  *
  * `view` is the version **View file** opens. A ready one counts as of the
  * right-click; a held one shows the item disabled with its reason, and gives way
@@ -82,7 +82,7 @@ export function FileRowActions({
   openDialog: (dialog: FileRowDialog) => void;
   /** The version View file opens, or why it is held. Omit to hide the item. */
   view?: ViewOffer;
-  /** Revision to pin Blame at (commit sha or branch). Omit to hide Blame. */
+  /** Revision to pin Blame at (a commit id or a branch's full ref). Omit to hide Blame. */
   blameRev?: string;
   /** The diff's branch is the one checked out here, so today's file at this
    *  path is that branch's file. True shows the working-tree group; false or

@@ -102,7 +102,8 @@ export const gitFileBase64 = (
 /** What sits at a path, at a rev or in the working tree (null rev). Null: nothing does. */
 export interface PathAtRev {
   kind: "file" | "link" | "submodule" | "folder" | "behindLink";
-  /** A link's target as stored; null for every other kind, or when it isn't valid text. */
+  /** A link's target as stored; null for every other kind, when it isn't valid text, or
+   *  when a committed one is over 4,096 bytes. */
   target: string | null;
 }
 

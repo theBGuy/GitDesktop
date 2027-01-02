@@ -282,9 +282,10 @@ and **File history…** open on top, so closing them brings you back to the same
 
 An SVG opens on **Preview**, its picture, and **Raw** shows its source, where find, go to
 line and copying work. Most other picture files show as the picture. A link shows where it
-points; in a pull request whose commits aren't in your clone, it's shown as text (on
-Bitbucket, it can't be shown). A binary file, a submodule, or a file over 19 MB or
-1,500,000 lines (fewer when zoomed in or on a high-resolution screen) has no text here,
+points. Where Git checks links out as plain files, as it often does on Windows, a link in
+**Changes** is shown as text. So is a link in a pull request whose commits aren't in your
+clone (on Bitbucket, it can't be shown). A binary file, a submodule, or a file over 19 MB
+or 1,500,000 lines (fewer when zoomed in or on a high-resolution screen) has no text here,
 and the dialog says so. **View file** is for reading only: to change a file from
 **Changes**, use **Open in _your editor_** (once you've set one in **Settings**), or
 **Open with default program** under **More actions**.

@@ -196,6 +196,29 @@ test("a stretch that was only indented keeps its lines", () => {
     assert.equal(keptLine(old, next, i), i + 1, `line ${i}`);
 });
 
+test("a line whose outer spaces changed and whose length didn't is still itself", () => {
+  // A line is added above each: without one the line's own number is the right answer.
+  const check = (old, changed) => {
+    assert.deepEqual(
+      changed.map((line) => line.length),
+      old.map((line) => line.length),
+    );
+    assert.ok(changed.every((line, i) => line !== old[i]));
+    const next = ["added", ...changed];
+    assert.deepEqual(
+      old.map((_, i) => keptLine(old, next, i)),
+      old.map((_, i) => i + 1),
+    );
+  };
+  check(["\ta", "\tb", "\tc"], [" a", " b", " c"]);
+  const calls = Array.from({ length: 200 }, (_, i) => `call(${i});`);
+  check(
+    calls.map((call) => `\t${call}`),
+    calls.map((call) => ` ${call}`),
+  );
+  check(["a ", "b ", "c "], [" a", " b", " c"]);
+});
+
 test("a search with nothing to find ends after one look at the file", () => {
   let reads = 0;
   const counted = (word, length) =>
@@ -223,6 +246,13 @@ test("lines of very many spaces don't slow the search", () => {
         i % 17 === 0 ? "no" : `${spaces}x`,
       ),
       Array(60).fill(`${spaces} x`),
+      50,
+    ],
+    "many lines, against others as long": [
+      Array.from({ length: 51 }, (_, i) =>
+        i % 17 === 0 ? "no" : `${spaces}x`,
+      ),
+      Array(60).fill(`\t${spaces.slice(1)}x`),
       50,
     ],
   };

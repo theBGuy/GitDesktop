@@ -27,6 +27,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { focusGuarded, landFocus } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import {
@@ -51,7 +52,11 @@ import type { FileVersion } from "@/features/files/view-offer";
 import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { BlameDialog } from "@/features/history/BlameDialog";
 import { FileHistoryDialog } from "@/features/history/FileHistoryDialog";
-import { CLAIM_HOLD_SELECTOR, DIALOG_CLAIM_MS } from "@/lib/focus-lost";
+import {
+  CLAIM_HOLD_SELECTOR,
+  DIALOG_CLAIM_MS,
+  isRendered,
+} from "@/lib/focus-lost";
 import { type ConflictSides, conflictSides } from "@/lib/git/conflict";
 import { markNeedsConfirm } from "@/lib/git/conflict-parse";
 import { SIDES_READ_CHUNK } from "@/lib/git/conflict-prefilter";
@@ -378,6 +383,9 @@ function rowKeyOf(row: FlatRow): string {
   if (row.type === "folder") return `folder:${row.section}:${row.path}`;
   return keyOf(row.entry.path, row.staged);
 }
+
+/** The row whose file a just closed dialog was about. */
+type ClosedDialog = { path: string; staged: boolean };
 
 /** A file row a view flip plans focus for. */
 type FlipFile = { key: string; path: string; staged: boolean };
@@ -789,8 +797,8 @@ export function ChangesPanel({
   // Cleared whenever a status fetch completes, changed or not (a no-op stage
   // moves no row), and on a repo switch.
   const pendingLeaveKeys = useRef<Set<string>>(new Set());
-  // Bumped per status transition and repo switch: a deferred focus claim or
-  // announcement from an older one finds it moved and does nothing.
+  // Bumped per status transition, repo switch and hide of the tab: a deferred
+  // focus claim or announcement from an older one finds it moved and does nothing.
   const transitionGen = useRef(0);
   // The conflict-resolve walk was active for this repo at, or since, the last
   // status read: the walk closes before its last file's stage lands.
@@ -1363,6 +1371,88 @@ export function ChangesPanel({
     ) => focusAdvanceTarget(key, cursorAfter, fallbackSection),
   );
 
+  // The row of the file dialog the user just closed, until the commit that takes
+  // the dialog away.
+  const closedDialog = useRef<ClosedDialog | null>(null);
+  // The claim its landing armed, for a row not mounted yet: until that settles,
+  // the panel's other waits leave the focus to it.
+  const dialogLanding = useRef<object | null>(null);
+  // What every wait for a dialog's close asks before it takes the focus: a hidden
+  // panel takes none, and a closed file dialog's own landing goes first.
+  function claimWaitingFocus(): WaitingFocus {
+    const marker = markerLandingRef.current;
+    if (marker === null || !isRendered(marker)) return "other";
+    const landing = dialogLanding.current;
+    if (landing !== null && landing === pendingFocusToken.current)
+      return "other";
+    return waitingFocus();
+  }
+  const noteDialogClose = (path: string) => {
+    closedDialog.current = {
+      path,
+      staged: menuTarget?.kind === "row" && menuTarget.staged,
+    };
+  };
+  const landAfterDialog = useEffectEvent(({ path, staged }: ClosedDialog) => {
+    // The span above the list answers for the panel: one that is hidden by now
+    // has no landing that could be seen.
+    const marker = markerLandingRef.current;
+    if (marker === null || !isRendered(marker)) return;
+    const own = listRef.current?.querySelector(
+      `[data-row="${CSS.escape(keyOf(path, staged))}"]`,
+    );
+    const focused = document.activeElement;
+    if (own?.contains(focused)) {
+      // It stays there, but an Enter still held from the Close button would act
+      // on it, and the list may have scrolled it out of view.
+      landFocus(focused);
+      return;
+    }
+    const rowOn = (side: boolean) => {
+      const found =
+        sidePath(entries, path, side) ??
+        (side ? stagedEntries : unstagedEntries).find(
+          (e) => e.origPath === path,
+        )?.path;
+      return found === undefined ? null : keyOf(found, side);
+    };
+    // A row that is listed but hidden (a folded folder, the filter) is no place
+    // to go on from: the tab stop is.
+    const navRowKeys = navRows.map(rowKeyOf);
+    const shown = [rowOn(staged), rowOn(!staged)].find(
+      (key) =>
+        advanceLanding(key, navRowKeys, collapsedSections, null).kind !==
+        "landing",
+    );
+    // The claim for a row that mounts later takes only orphaned focus.
+    if (focused instanceof HTMLElement) focused.blur();
+    const pending = pendingFocusToken.current;
+    focusAdvanceTarget(shown ?? tabStopKey, cursorKey, null);
+    const armed = pendingFocusToken.current;
+    dialogLanding.current = armed === pending ? null : armed;
+    // While that row is on its way <body> has the focus, and its guard holds for
+    // the row as well: an Enter still held from the Close button does nothing.
+    focusGuarded(document.activeElement);
+  });
+  const openDialogPath = viewing?.path ?? historyPath ?? blamePath;
+  // Base UI returns focus in a microtask queued as the popup unmounts, ahead of
+  // this one, and with the row gone it picks an older opener anywhere in the app.
+  useLayoutEffect(() => {
+    const from = closedDialog.current;
+    closedDialog.current = null;
+    if (from === null || openDialogPath !== null || !focusIsOrphaned()) return;
+    queueMicrotask(() => landAfterDialog(from));
+  }, [openDialogPath]);
+  // A close that also hides the tab (a commit opened from Blame) lands nothing
+  // when the tab is shown again, and neither does an advance's waiting plan.
+  useLayoutEffect(
+    () => () => {
+      closedDialog.current = null;
+      transitionGen.current += 1;
+    },
+    [],
+  );
+
   // The status transition: a tracked row (the selection, and independently the
   // row focus sits on) that left its section opens the next file in its place —
   // a REACTIVE pick, so it writes through the non-bumping store routes. A layout
@@ -1675,13 +1765,14 @@ export function ChangesPanel({
         // A popup holds focus and will hand it back to the row that left: claim
         // once that return has orphaned it. Timed from the popup's close, not
         // the transition: a menu or confirm stays open as long as the user
-        // keeps it, and a newer transition or a repo switch retires the wait.
+        // keeps it, and a newer transition, a repo switch or a hide of the tab
+        // retires the wait.
         const plan = focusPlan;
         let deadline: number | null = null;
         const step = () => {
           if (transitionGen.current !== gen) return;
           if (useUiStore.getState().repoPath !== repo) return;
-          const waiting = waitingFocus();
+          const waiting = claimWaitingFocus();
           if (waiting === "dialog" && focusInOpenPopup()) {
             deadline = null;
             window.setTimeout(step, DIALOG_HOLD_POLL_MS);
@@ -1849,7 +1940,7 @@ export function ChangesPanel({
           folderClaimTarget.current = null;
           return;
         }
-        const waiting = waitingFocus();
+        const waiting = claimWaitingFocus();
         // Nothing can land while the dialog stays open, so poll slowly there.
         if (waiting === "dialog" && focusInOpenPopup()) {
           deadline = null;
@@ -2154,10 +2245,10 @@ export function ChangesPanel({
    *  lands whenever it comes. No deadline runs while the popup stays open; the
    *  one that starts at its close ends a wait with focus still in the closing
    *  popup, and bounds an armed claim's retries for a row mounting late.
-   *  Live focus elsewhere, a repo switch or a newer claim retires the loop on
-   *  any tick; each retirement clears only the claim it was started for. `armed`
-   *  is the token of the claim THIS flip armed (null: none), never a read of
-   *  whatever claim happens to be pending. */
+   *  Live focus elsewhere, a hidden panel, a repo switch or a newer claim retires
+   *  the loop on any tick; each retirement clears only the claim it was started
+   *  for. `armed` is the token of the claim THIS flip armed (null: none), never a
+   *  read of whatever claim happens to be pending. */
   function settleFlipFocusAfterDialog(armed: object | null) {
     const firedOn = repoPath;
     // Timed from the popup's close, not the flip: a menu or confirm stays open
@@ -2177,7 +2268,7 @@ export function ChangesPanel({
       if (useUiStore.getState().repoPath !== firedOn) return;
       if (armed !== null && !ownClaim()) return;
       if (armed === null && newerClaim()) return;
-      const waiting = waitingFocus();
+      const waiting = claimWaitingFocus();
       // Nothing can land while the popup stays open, so poll slowly there.
       if (waiting === "dialog" && focusInOpenPopup()) {
         deadline = null;
@@ -2191,8 +2282,9 @@ export function ChangesPanel({
       else if (armed === null) viewToggleRef.current?.focus();
       else if (!claimPendingFocusLatest()) {
         // The claimed row may mount, or the flipped layout render, a frame
-        // late; orphaned focus never makes dialogClaimStep drop, so the
-        // deadline bounds these retries.
+        // late; orphaned focus makes dialogClaimStep drop only under a hidden
+        // panel or a closed dialog's own landing, so the deadline bounds these
+        // retries.
         if (performance.now() < deadline) requestAnimationFrame(step);
         else drop();
       }
@@ -3519,7 +3611,9 @@ export function ChangesPanel({
             hasHistory={viewing.hasHistory}
             open
             onOpenChange={(o) => {
-              if (!o) setViewing(null);
+              if (o) return;
+              noteDialogClose(viewing.path);
+              setViewing(null);
             }}
           />
         )}
@@ -3529,7 +3623,9 @@ export function ChangesPanel({
             path={historyPath}
             open
             onOpenChange={(o) => {
-              if (!o) setHistoryPath(null);
+              if (o) return;
+              noteDialogClose(historyPath);
+              setHistoryPath(null);
             }}
           />
         )}
@@ -3539,7 +3635,9 @@ export function ChangesPanel({
             path={blamePath}
             open
             onOpenChange={(o) => {
-              if (!o) setBlamePath(null);
+              if (o) return;
+              noteDialogClose(blamePath);
+              setBlamePath(null);
             }}
           />
         )}

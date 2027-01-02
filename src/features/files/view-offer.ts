@@ -1,7 +1,7 @@
 // What a list of file rows hands the file viewer. Types only.
 import type { DiffContentSource } from "@/features/diff/content-source";
 
-/** Where a missing file went missing, which words the note over its older version. */
+/** Where the file was deleted; it picks the words of the note over its older version. */
 export type DeletedIn = "commit" | "changes" | "workingTree";
 
 /** The version a file row opens. `olderRev` is read when the file isn't at `rev`; null: nothing

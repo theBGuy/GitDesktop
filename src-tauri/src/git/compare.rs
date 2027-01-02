@@ -290,9 +290,9 @@ pub struct CompareSides {
     /// The fork point: the old side, rather than `base`'s tip, since the diff is
     /// three-dot and a read of `base` would map onto wrong lines.
     pub merge_base: String,
-    /// `compare` exactly as the diff commands resolve it: a local branch shadowed by
-    /// a same-named tag comes back as its full ref, which a read of the bare name
-    /// would lose to the tag.
+    /// Where the new side is read, now or later: a local branch comes back as its full ref,
+    /// so a tag made later can't take the name. Anything else, and a name whose branch can't
+    /// be looked up, comes back as given.
     pub compare_rev: String,
 }
 
@@ -312,9 +312,10 @@ pub async fn git_merge_base(
         DEFAULT_TIMEOUT,
     )
     .await?;
+    let compare_ref = crate::git::branches::local_branch_ref(&repo_path, &compare).await;
     Ok(CompareSides {
         merge_base: out.stdout_lossy().trim().to_string(),
-        compare_rev: compare,
+        compare_rev: compare_ref.unwrap_or(compare),
     })
 }
 
@@ -2660,6 +2661,7 @@ fn is_unknown_option(stderr: &str) -> bool {
 mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
+    use base64::Engine;
 
     async fn run(repo: &str, args: &[&str]) -> String {
         run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -3123,14 +3125,60 @@ mod tests {
         let sides = git_merge_base(repo.clone(), base_branch, "feature".into())
             .await
             .unwrap();
-        // Unshadowed, the new side reads at the name exactly as given.
-        assert_eq!(sides.compare_rev, "feature");
+        assert_eq!(sides.compare_rev, "refs/heads/feature");
         let merge_base = sides.merge_base;
         assert_eq!(merge_base, fork, "the two branches' fork point");
         assert_ne!(
             merge_base, base_tip,
             "the advanced base tip is NOT the old side of a three-dot diff"
         );
+    }
+
+    /// The new side is asked for BEFORE the tag exists and read after it, as an open dialog
+    /// does: the saved rev stays on the branch, whose bare name the tag has taken by then.
+    #[tokio::test]
+    async fn merge_base_names_a_branch_a_later_tag_cant_take() {
+        let (_base, repo) = seed_repo("merge-base-later-tag").await;
+        run(&repo, &["checkout", "-qb", "main"]).await;
+        let seed = commit_file(&repo, "f.txt", "main", "seed").await;
+        run(&repo, &["checkout", "-qb", "feature"]).await;
+        let tip = commit_file(&repo, "f.txt", "branch", "feature work").await;
+        let sides_of = |compare: &str| git_merge_base(repo.clone(), "main".into(), compare.into());
+        // The viewer's own read of the file.
+        let text_at = |rev: &str| {
+            let (repo, rev) = (repo.clone(), Some(rev.to_string()));
+            async move {
+                let read = crate::git::diff::git_file_base64(repo, rev, "f.txt".into(), None).await;
+                let base64 = read.unwrap().unwrap().base64.unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(base64)
+                    .unwrap();
+                String::from_utf8(bytes).unwrap().trim().to_string()
+            }
+        };
+
+        let saved = sides_of("feature").await.unwrap().compare_rev;
+        run(&repo, &["tag", "feature", &seed]).await;
+        assert_eq!(text_at(&saved).await, "branch");
+        assert_eq!(text_at("feature").await, "main");
+        assert_eq!(saved, "refs/heads/feature");
+
+        // What names no local branch goes through as given.
+        run(&repo, &["update-ref", "refs/remotes/origin/x", &tip]).await;
+        run(&repo, &["tag", "v1", &tip]).await;
+        for given in [
+            "refs/remotes/origin/x",
+            "origin/x",
+            &format!("{tip}^{{commit}}"),
+            &tip,
+            "HEAD",
+            "v1",
+            "refs/heads/feature",
+        ] {
+            let sides = sides_of(given).await.unwrap();
+            assert_eq!(sides.compare_rev, given);
+            assert_eq!(sides.merge_base, seed, "{given}");
+        }
     }
 
     /// The fork-point command shares `git_compare_branches`' guard: an option-shaped

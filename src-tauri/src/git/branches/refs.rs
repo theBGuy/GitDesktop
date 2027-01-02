@@ -83,22 +83,31 @@ pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
             return name.to_string();
         }
     }
-    let listed = run_git_raw(
+    local_branch_ref(repo_path, name)
+        .await
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// The full ref of the local branch named exactly `name`, for a caller whose rev is read
+/// again later: a tag made meanwhile takes the short name, never a full ref. `None` when no
+/// branch has the name or the read fails, and for `refs/...` or a name with a `^`, which
+/// [`branch_first_rev`] passes through too.
+pub(crate) async fn local_branch_ref(repo_path: &str, name: &str) -> Option<String> {
+    if name.starts_with("refs/") || name.contains('^') {
+        return None;
+    }
+    let out = run_git_raw(
         Some(repo_path),
         &["for-each-ref", "--format=%(refname)", "refs/heads/"],
         DEFAULT_TIMEOUT,
     )
-    .await;
-    let Ok(out) = listed else {
-        return name.to_string();
-    };
-    if out.code != 0 {
-        return name.to_string();
-    }
+    .await
+    .ok()
+    .filter(|out| out.code == 0)?;
     out.stdout_lossy()
         .lines()
         .find(|full| full.strip_prefix("refs/heads/") == Some(name))
-        .map_or_else(|| name.to_string(), str::to_string)
+        .map(str::to_string)
 }
 
 /// [`branch_first_rev`] for the start point of a command that CREATES a branch, which git

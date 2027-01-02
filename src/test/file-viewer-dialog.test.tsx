@@ -533,7 +533,10 @@ describe("what a file shows", () => {
     [
       "a link without a readable target",
       (shown) => ({ kind: "link", target: null, shown }),
-      ["This is a link", LINK],
+      [
+        "This is a link",
+        "GitDesktop can't show where it points, and doesn't follow it.",
+      ],
       [],
     ],
     [
@@ -747,6 +750,39 @@ describe("what a file shows", () => {
     expect(statusLine().textContent).toBe(note);
   });
 
+  describe("a Git LFS pointer", () => {
+    const POINTER =
+      "This is a Git LFS pointer. Git keeps the file itself outside the repository.";
+    const pointer = (shown: Shown): ViewedFile => ({
+      kind: "lfsPointer",
+      text: file("version x\n"),
+      size: 9,
+      shown,
+    });
+
+    it("says so under the note of an older version", async () => {
+      await open(pointer({ rev: PARENT, older: true }), { version: CHANGES });
+      const older =
+        "Deleted in these changes. This is the version before them, 9f8e7d6.";
+      expect(visible(older)).toHaveLength(1);
+      expect(visible(POINTER)).toHaveLength(1);
+      expect(
+        visible(older)[0].compareDocumentPosition(visible(POINTER)[0]),
+      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(statusLine().textContent).toBe(`${older} ${POINTER}`);
+    });
+
+    it("still says so once it is deleted, and then tells of that alone", async () => {
+      await open(pointer(HERE));
+      await answer({ kind: "absent" });
+      const gone =
+        "This file was deleted. This is the last text GitDesktop read.";
+      expect(visible(gone)).toHaveLength(1);
+      expect(visible(POINTER)).toHaveLength(1);
+      expect(statusLine().textContent).toBe(gone);
+    });
+  });
+
   it("tells of wrong characters that a later read finds in the same text", async () => {
     await open(text(file("x\n")));
     await answer(text(file("x\n", { lossy: true })));
@@ -949,6 +985,23 @@ describe("the status line", () => {
     watch.disconnect();
     expect(heard).toEqual([`Link to two. ${LINK}`]);
     expect(statusLine().textContent).toBe(`Link to two. ${LINK}`);
+  });
+
+  it("tells a link named null from one without a readable target", async () => {
+    const link = (target: string | null): ViewedFile => ({
+      kind: "link",
+      target,
+      shown: HERE,
+    });
+    const named = `Link to null. ${LINK}`;
+    const unreadable =
+      "This is a link. GitDesktop can't show where it points, and doesn't follow it.";
+    await open(link("null"));
+    expect(statusLine().textContent).toBe(named);
+    await answer(link(null));
+    expect(statusLine().textContent).toBe(unreadable);
+    await answer(link("null"));
+    expect(statusLine().textContent).toBe(named);
   });
 
   it.each<[string, ViewedFile, ViewedFile, string]>([

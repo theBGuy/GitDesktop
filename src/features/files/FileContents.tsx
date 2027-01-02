@@ -290,8 +290,8 @@ export function FileContents({
 
   // ------------------------------------------------------------ the notes
   const fallsBack = current.kind !== "absent" && current.shown.older;
-  /** At most one, told apart by what it is about: an older version's words change when its id
-   *  becomes known. */
+  /** At most one about the version, told apart by what it is about: an older version's words
+   *  change when its id becomes known. */
   const versionNote = (() => {
     switch (true) {
       case gone:
@@ -307,25 +307,27 @@ export function FileContents({
           about: "older",
           text: OLDER_NOTE[version.deletedIn](asked, versionLabel(olderId)),
         };
-      case view.kind === "lfsPointer":
-        return {
-          about: "pointer",
-          text: "This is a Git LFS pointer. Git keeps the file itself outside the repository.",
-        };
       default:
         return null;
     }
   })();
+  const pointerNote =
+    view.kind === "lfsPointer"
+      ? "This is a Git LFS pointer. Git keeps the file itself outside the repository."
+      : null;
   const lossyNote =
     drawsRows && shownText?.lossy ? LOSSY_NOTE[shownText.encoding] : null;
   // What the reader opened is said, then each change of it, once; nothing outlasts what it is about.
   const about = versionNote?.about ?? null;
   const kind =
-    state?.kind === "link" ? `link to ${state.target}` : (state?.kind ?? null);
+    state?.kind === "link" && state.target !== null
+      ? `link to ${state.target}`
+      : (state?.kind ?? null);
   const stated = words && spoken(words.title, words.detail);
   const [noted, setNoted] = useState<{
     side: SvgSide;
     about: string | null;
+    pointerNote: string | null;
     lossyNote: string | null;
     kind: string | null;
     /** A file that grows is read every few seconds: its new size only takes the old words away. */
@@ -335,14 +337,17 @@ export function FileContents({
   const changed =
     sideChanged ||
     noted?.about !== about ||
+    noted.pointerNote !== pointerNote ||
     noted.lossyNote !== lossyNote ||
     noted.kind !== kind ||
     noted.stated !== stated;
   if (changed) {
-    setNoted({ side: svgSide, about, lossyNote, kind, stated });
+    setNoted({ side: svgSide, about, pointerNote, lossyNote, kind, stated });
     if (sideChanged && kind !== "undrawable")
       news.push(showsRaw ? "Showing the source" : "Showing the picture");
     if (versionNote && noted?.about !== about) news.push(versionNote.text);
+    if (pointerNote && noted?.pointerNote !== pointerNote)
+      news.push(pointerNote);
     if (lossyNote && noted?.lossyNote !== lossyNote) news.push(lossyNote);
     if (stated && noted?.kind !== kind && !(sideChanged && kind === "image"))
       news.push(stated);
@@ -506,6 +511,7 @@ export function FileContents({
         copyHeld={copyHeld}
       />
       {versionNote ? <InfoNote>{versionNote.text}</InfoNote> : null}
+      {pointerNote ? <InfoNote>{pointerNote}</InfoNote> : null}
       {lossyNote ? <InfoNote>{lossyNote}</InfoNote> : null}
       {state === null && drawn !== null ? (
         <FileTextPane

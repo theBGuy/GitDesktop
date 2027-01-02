@@ -111,7 +111,11 @@ export function keptLine(
   const alike = (line: string, bare: string, at: number): boolean => {
     const other = next[at];
     if (line === other) return true;
-    if (other === undefined || line.length === other.length) return false;
+    if (other === undefined) return false;
+    // A line without spaces around it is its own text, so one as long that reads the same is the
+    // same line.
+    if (line.length === other.length && bare.length === line.length)
+      return false;
     return (
       bare ===
       (other.length < LONG_LINE

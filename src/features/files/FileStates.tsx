@@ -209,11 +209,17 @@ export function stateWords(
         detail: "It starts like a picture, but GitDesktop can't read it.",
       };
     case "link":
-      return {
-        title:
-          state.target === null ? "This is a link" : `Link to ${state.target}`,
-        detail: "GitDesktop shows where a link points and doesn't follow it.",
-      };
+      return state.target === null
+        ? {
+            title: "This is a link",
+            detail:
+              "GitDesktop can't show where it points, and doesn't follow it.",
+          }
+        : {
+            title: `Link to ${state.target}`,
+            detail:
+              "GitDesktop shows where a link points and doesn't follow it.",
+          };
     case "behindLink":
       return {
         title: "This path is inside a linked folder",

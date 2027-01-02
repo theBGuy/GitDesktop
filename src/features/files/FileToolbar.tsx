@@ -55,11 +55,10 @@ function LineField({
     if (!e.repeat && held === null) onGo();
   };
   return (
-    <span
-      className="flex shrink-0 items-center gap-2 text-muted-foreground"
-      title={wrapperTitle}
-    >
-      <span aria-hidden>Line</span>
+    <span className="flex shrink-0 items-center gap-2" title={wrapperTitle}>
+      <span aria-hidden className="text-muted-foreground">
+        Line
+      </span>
       <Input
         aria-label="Go to line"
         aria-describedby={describedBy}
@@ -70,9 +69,11 @@ function LineField({
         value={value}
         onChange={(e) => onType(digitsOf(e.target.value))}
         onKeyDown={onKeyDown}
-        className="h-7 w-18 px-2 text-foreground aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:focus-visible:opacity-100"
+        className="h-7 w-18 px-2 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:focus-visible:opacity-100"
       />
-      <span className="whitespace-nowrap">of {total}</span>
+      <span className="whitespace-nowrap text-muted-foreground">
+        of {total}
+      </span>
       {blockedReason ? (
         <span id={reasonId} className="sr-only">
           {blockedReason}
@@ -209,7 +210,7 @@ export function FileToolbar({
         reason={findHeld}
         onClick={() => dispatchAction("find-in-page")}
       >
-        <MagnifyingGlassIcon className="size-3.5" />
+        <MagnifyingGlassIcon />
       </DisabledReasonButton>
       {history || editor ? (
         // Folded, it stays in flow at no size: WebKit on macOS keeps the row's old width when a
@@ -275,7 +276,7 @@ export function FileToolbar({
             />
           }
         >
-          <DotsThreeIcon className="size-4" weight="bold" />
+          <DotsThreeIcon weight="bold" />
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="end"

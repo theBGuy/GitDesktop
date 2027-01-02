@@ -703,6 +703,85 @@ test("findInLines: one array searched with Match case off, on, then off", () => 
   assert.equal(engine.findInLines(["bar", "bar", "bar"], "foo", OFF).count, 0);
 });
 
+/** ASCII runs, empty ones too, between characters whose fold isn't the plain lower case of a run. */
+function mixedLines(count) {
+  let seed = 1;
+  const next = (below) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % below;
+  };
+  const ODD = [
+    DOTTED_I,
+    CAP_SIGMA,
+    FINAL,
+    SMALL_SIGMA,
+    cps(0xb5), // micro sign
+    cps(0x1e9b), // long s with dot above
+    cps(0x307), // combining dot above
+    cps(0x10400), // an astral capital
+    cps(0x212a), // Kelvin sign
+    cps(0xdf), // sharp s
+  ];
+  return Array.from({ length: count }, () => {
+    let line = "";
+    for (let part = next(8); part >= 0; part--) {
+      line += "aAkKsS I".slice(next(8), next(9));
+      for (let odd = next(3); odd > 0; odd--) line += ODD[next(ODD.length)];
+    }
+    return line;
+  });
+}
+
+/** Where findInLines and findMatches differ over `lines`, each searched for pieces of itself. */
+function differences(impl, lines) {
+  const wrong = [];
+  for (const line of lines) {
+    const points = [...line];
+    for (let at = 0; at < points.length; at += 2) {
+      const query = points.slice(at, at + 2).join("");
+      const inLines = lineSpans(impl.findInLines([line], query, OFF));
+      const spans = impl.findMatches(linePieces([line]), query, OFF);
+      if (JSON.stringify(inLines) !== JSON.stringify(spans))
+        wrong.push([line, query]);
+    }
+  }
+  return wrong;
+}
+
+test("findInLines folds a line of ASCII and other runs as findMatches does", () => {
+  assert.deepEqual(differences(engine, mixedLines(3_000)), []);
+});
+
+test("control: an engine lower-casing every run natively differs", async () => {
+  const native = await mutatedEngine((source) =>
+    replaceOnce(
+      source,
+      "NON_ASCII.test(run) ? fold(run) : run.toLowerCase()",
+      "run.toLowerCase()",
+    ),
+  );
+  assert.notEqual(differences(native, mixedLines(300)).length, 0);
+});
+
+test("one accent in a very long line costs its first search little", () => {
+  const line = `${"Ab".repeat(2_000_000)}${cps(0xe9)}`;
+  // The best of three, so that one pause of the machine isn't taken for the search. A new array
+  // each time: a searched one keeps its folded line.
+  const took = [1, 2, 3].map(() => {
+    const start = performance.now();
+    const found = engine.findInLines([line], `B${cps(0xc9)}`, OFF);
+    assert.equal(found.count, 1);
+    return performance.now() - start;
+  });
+  assert.ok(Math.min(...took) < 150, `${took} ms`);
+});
+
+test("a very long line without an ASCII character is searched too", () => {
+  const line = cps(0x416).repeat(9_000_000);
+  const found = engine.findInLines([line], `${cps(0x436)}x`, OFF);
+  assert.equal(found.count, 0);
+});
+
 test("control: an engine reading folded lines under Match case overcounts", async () => {
   const folding = await mutatedEngine((source) =>
     replaceOnce(source, "if (!options.matchCase) {", "{"),

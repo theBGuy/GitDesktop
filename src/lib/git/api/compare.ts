@@ -83,7 +83,7 @@ export const gitRangeFileDiff = (
 export const gitCommitRange = (repoPath: string, commits: readonly string[]) =>
   invoke<CommitRange>("git_commit_range", { repoPath, commits });
 
-/** The fork point of two refs, plus the rev the compare side resolved to. The
+/** The fork point of two refs, plus the rev the compare side is read at. The
  *  compare surfaces diff three-dot, so their old side must be read from the fork
  *  point rather than from `base`, and the new side from `compareRev`. */
 export const gitMergeBase = (repoPath: string, base: string, compare: string) =>

@@ -13,7 +13,7 @@ use crate::git::ops::{discard_rel_path, discard_shown, linked_component};
 use crate::git::pathspec::literal;
 use crate::git::runner::{run_git, run_git_raw, run_git_raw_env, GitOutput, DEFAULT_TIMEOUT};
 
-/// The longest link target that is read; a longer one is no usable path.
+/// A committed link's target is a blob of any size; one over this isn't read.
 const LINK_TARGET_MAX_BYTES: u64 = 4_096;
 
 const OUTSIDE: &str = "it isn't a path inside this repository";
@@ -37,7 +37,7 @@ pub enum PathKind {
 #[serde(rename_all = "camelCase")]
 pub struct PathAtRev {
     pub kind: PathKind,
-    /// A link's target as stored; `None` when it isn't UTF-8 or is over
+    /// A link's target as stored; `None` when it isn't valid text, when a committed one is over
     /// [`LINK_TARGET_MAX_BYTES`], and for every other kind.
     pub target: Option<String>,
 }

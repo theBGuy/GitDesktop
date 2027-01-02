@@ -194,9 +194,13 @@ export function useFileColors({
     if (lang === null) return;
     const settle = (tokens: FileTokens | null) =>
       setStored({ path, text, lines, lang, engine: engineName, sent, tokens });
-    if (customLanguages.length > 0) ensureCustomLanguages(customLanguages);
+    ensureCustomLanguages(customLanguages);
 
-    if (!isShiki && !engine.registered(lang)) return;
+    if (!isShiki && !engine.registered(lang)) {
+      // An earlier answer is from a language that has been removed since.
+      if (stored !== null) setStored(null);
+      return;
+    }
     // The long lines whole where they fit, so that what they open or close counts
     // for the lines after them. Else highlight.js gets an empty line for each: a
     // string that a cut one leaves open would color the lines after it.

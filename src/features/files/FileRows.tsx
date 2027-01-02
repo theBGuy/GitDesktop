@@ -146,6 +146,10 @@ const samePlaces = (a: Places, b: Places) =>
   comparePositions(a.anchor, b.anchor) === 0 &&
   comparePositions(a.focus, b.focus) === 0;
 
+/** Which end comes first: 0 for a caret. */
+const orderOf = ({ anchor, focus }: Places) =>
+  Math.sign(comparePositions(anchor, focus));
+
 /** The lines the keys selected: where they began, and the one the next press moves. */
 interface KeyedLines {
   near: number;
@@ -639,7 +643,15 @@ export function FileRows({
     const copied = isCaret ? text : textBetween(text, lines, from, to);
     if (copied === "") return;
     e.preventDefault();
-    writeClipboard(copied).catch(() => toast.error(COPY_FAILED));
+    writeClipboard(copied).then(
+      () => {
+        if (copied.includes("\0"))
+          toast.success(
+            "Copied. Some programs stop pasting at the first NUL character.",
+          );
+      },
+      () => toast.error(COPY_FAILED),
+    );
   });
 
   const onLeave = useEffectEvent(() => {
@@ -832,7 +844,8 @@ export function FileRows({
       const was = { anchor: selection.anchor.at, focus: selection.focus.at };
       const anchor = moved(was.anchor);
       const focus = moved(was.focus);
-      if (anchor && focus) {
+      // Between ends that traded places lies other text than was selected.
+      if (anchor && focus && orderOf({ anchor, focus }) === orderOf(was)) {
         select({ anchor, focus });
         if (isKeyed(held, was, old))
           keyed.current = { near: anchor.line, far: focus.line };

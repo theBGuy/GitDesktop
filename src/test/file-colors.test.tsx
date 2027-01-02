@@ -1,6 +1,7 @@
-import { highlighter } from "@git-diff-view/core";
+import { _cacheMap, highlighter } from "@git-diff-view/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook } from "@testing-library/react";
+import hljs, { type HLJSApi } from "highlight.js";
 import type { ReactNode } from "react";
 import {
   afterEach,
@@ -19,6 +20,7 @@ import type {
   FileWorkRequest,
 } from "@/features/diff/highlight-worker-shared";
 import { ensureBuiltinShikiLang } from "@/features/diff/shiki-highlighter";
+import { ensureCustomLanguages } from "@/features/diff/syntax";
 import { FILE_WORKER_MAX_CHARS } from "@/features/diff/use-worker-highlight";
 import { displayLine, type LineRun } from "@/features/files/line-runs";
 import {
@@ -128,10 +130,9 @@ function fileOf(text: string): FileText {
   return { text, lines, lossy: false, encoding: "utf-8", bom: false };
 }
 
-const clientWrapper = () => {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+const newClient = () =>
+  new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const clientWrapper = (client = newClient()) => {
   return ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
@@ -641,6 +642,171 @@ describe("the user's languages", () => {
     expect(requests().map((r) => r.lang)).toEqual(["rust", "toml"]);
     await answer(early);
     expect(plainLines(result.current, RUST)).toEqual([true, true, true]);
+  });
+});
+
+describe("an id that a custom language took", () => {
+  const magic = (id: string) =>
+    customLanguage({ id, name: id, keywords: "magic" });
+  beforeEach(() => ensureCustomLanguages([]));
+  afterEach(() => ensureCustomLanguages([]));
+
+  it("is the built-in's again in a repository without that language", async () => {
+    vi.stubGlobal("Worker", undefined);
+    vi.mocked(readRepoSyntax).mockImplementation(async (repo) =>
+      repo === "C:/a"
+        ? JSON.stringify({ customLanguages: [magic("css")] })
+        : null,
+    );
+    const file = fileOf("magic {}\na { color: red }\n".repeat(20_000));
+    expect(file.text.length).toBeGreaterThan(HIGHLIGHT_MAX_CHARS_HLJS);
+    const wrapper = clientWrapper();
+    const seen: unknown[] = [];
+    for (const repoPath of ["C:/b", "C:/a", "C:/b", "C:/a"]) {
+      const { result, unmount } = renderHook(
+        () => useFileColors({ repoPath, path: "x.css", file }),
+        { wrapper },
+      );
+      await arrivals();
+      await afterPaint();
+      const [magicRun] = result.current.runsFor(0);
+      seen.push([
+        magicRun.className ?? "plain",
+        // CSS's own colors on the next line: a pass has come, so plain is its word.
+        !isPlain(result.current.runsFor(1)),
+      ]);
+      unmount();
+    }
+    const inB = ["plain", true];
+    const inA = ["hljs-keyword", false];
+    expect(seen).toEqual([inB, inA, inB, inA]);
+  });
+
+  it.each([
+    ["the worker's tokens", FakeWorker],
+    ["no worker", undefined],
+  ])(
+    "leaves an open file plain when its language is removed, with %s",
+    async (_name, worker) => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.stubGlobal("Worker", worker);
+      const syntaxMap = { spl: "spells" };
+      vi.mocked(loadSettings).mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        syntaxMap,
+        customLanguages: [magic("spells")],
+      });
+      const client = newClient();
+      const file = fileOf("magic\nmagic");
+      const { result } = renderHook(
+        () => useFileColors({ repoPath: "C:/repo", path: "a.spl", file }),
+        { wrapper: clientWrapper(client) },
+      );
+      await arrivals();
+      await afterPass();
+      // The second line is drawn only after the removal.
+      expect(isPlain(result.current.runsFor(0))).toBe(false);
+      vi.mocked(loadSettings).mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        syntaxMap,
+      });
+      await act(() => client.invalidateQueries());
+      await arrivals();
+      await afterPass();
+      expect(plainLines(result.current, file)).toEqual([true, true]);
+      // No pass waits for another paint.
+      expect(frames.size).toBe(0);
+    },
+  );
+
+  it("is the built-in's again in diffs, for a text already drawn too", () => {
+    // The worker's module, imported here, turned the library's color cache off.
+    _cacheMap.setMaxLength(50);
+    onTestFinished(() => _cacheMap.setMaxLength(0));
+    const firstLine = (added: string, customLanguages: CustomLanguage[]) => {
+      const file = createDiffFile(
+        "x.css",
+        `--- a/x.css\n+++ b/x.css\n@@ -1 +1,2 @@\n magic { color: red }\n+${added} {}\n`,
+        { syntaxMap: {}, customLanguages },
+      );
+      file?.buildUnifiedDiffLines();
+      return JSON.stringify(file?.getNewSyntaxLine(1)).includes("hljs-keyword");
+    };
+    const list = [magic("css")];
+    expect({
+      inTheList: firstLine("one", list),
+      sameText: firstLine("one", []),
+      otherText: firstLine("two", []),
+      sameTextBack: firstLine("two", list),
+    }).toEqual({
+      inTheList: true,
+      sameText: false,
+      otherText: false,
+      sameTextBack: true,
+    });
+    expect(_cacheMap.size).toBeGreaterThan(0);
+  });
+
+  it("means again what it did, an alias and a patched grammar too", () => {
+    const text =
+      '<style>\nmagic { color: red }\n</style>\nconst magic = <T>(a: T) => "b";\n';
+    const own = ["css", "html", "typescript", "xml"];
+    const paint = (id: string) => JSON.stringify(engine.highlight(id, text));
+    const before = own.map(paint);
+    const listed = engine.listLanguages();
+    const list = ["css", "html", "spells", "typescript"].map(magic);
+    // Twice: a second switch gives back the same.
+    for (let round = 0; round < 2; round++) {
+      ensureCustomLanguages(list);
+      expect(own.filter((id, i) => paint(id) !== before[i])).toEqual(own);
+      expect(engine.listLanguages()).toContain("spells");
+      expect(paint("spells")).toContain("hljs-keyword");
+      ensureCustomLanguages([]);
+      expect(own.filter((id, i) => paint(id) !== before[i])).toEqual([]);
+      expect(engine.listLanguages()).toEqual(listed);
+      expect(engine.registered("spells")).toBe(false);
+    }
+  });
+
+  it("leaves every alias with the language that had it", () => {
+    let api: HLJSApi | undefined;
+    engine.register("probe", (given) => {
+      api = given;
+      return { name: "probe", contains: [] };
+    });
+    api?.unregisterLanguage("probe");
+    const ids = hljs.listLanguages();
+    const aliases = [
+      ...new Set(ids.flatMap((id) => hljs.getLanguage(id)?.aliases ?? [])),
+    ];
+    const owners = () =>
+      aliases.map((alias) => `${alias}: ${api?.getLanguage(alias)?.name}`);
+    const before = owners();
+    expect(before).toEqual(
+      expect.arrayContaining(["ml: SML (Standard ML)", "ls: LiveScript"]),
+    );
+    // One at a time: given back all together, each alias is claimed in the first
+    // order again and ends where it was.
+    const moved = engine.listLanguages().flatMap((id) => {
+      const had = owners();
+      ensureCustomLanguages([magic(id)]);
+      ensureCustomLanguages([]);
+      const has = owners();
+      return has.filter((o, i) => o !== had[i]).map((o) => `${id}, ${o}`);
+    });
+    expect(moved).toEqual([]);
+    expect(owners()).toEqual(before);
+  });
+
+  it("isn't a built-in of the pickers, whenever their list is first made", async () => {
+    vi.resetModules();
+    const syntax = await import("@/features/diff/syntax");
+    onTestFinished(() => syntax.ensureCustomLanguages([]));
+    syntax.ensureCustomLanguages([magic("spells")]);
+    expect(engine.registered("spells")).toBe(true);
+    const supported = syntax.supportedLanguages();
+    expect(supported).toContain("css");
+    expect(supported).not.toContain("spells");
   });
 });
 

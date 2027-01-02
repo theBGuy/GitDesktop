@@ -570,6 +570,47 @@ describe("copy", () => {
     error.mockRestore();
   });
 
+  it("says that a NUL in what was copied can end a paste", async () => {
+    const { toast } = await import("sonner");
+    const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+    onTestFinished(() => success.mockRestore());
+    const NUL = String.fromCharCode(0);
+    await open(`one\ntwo\nth${NUL}ree\nfour\n`);
+    await select(at(1, 0), at(2, 3));
+    expect(copied()).toBe("one\ntwo");
+    await act(async () => undefined);
+    expect(success).not.toHaveBeenCalled();
+
+    await select(at(3, 0), at(4, 4));
+    expect(copied()).toBe(`th${NUL}ree\nfour`);
+    await act(async () => undefined);
+    expect(success).toHaveBeenCalledExactlyOnceWith(
+      "Copied. Some programs stop pasting at the first NUL character.",
+    );
+  });
+
+  it("says nothing of a copy from a file with characters that may be wrong", async () => {
+    const { toast } = await import("sonner");
+    const success = vi.spyOn(toast, "success").mockImplementation(() => "");
+    onTestFinished(() => success.mockRestore());
+    await open("one\ntwo\nthree\n");
+    await act(async () => {
+      const text = fileText("one\nt\ufffdo\nthree\n");
+      world.view = answered({
+        ...textView(text.text),
+        text: { ...text, lossy: true },
+      } as ViewedFile);
+      publish();
+    });
+    expect(
+      screen.getAllByText(/^This file isn't UTF-8/).length,
+    ).toBeGreaterThan(0);
+    await select(at(1, 0), at(2, 3));
+    expect(copied()).toBe("one\nt\ufffdo");
+    await act(async () => undefined);
+    expect(success).not.toHaveBeenCalled();
+  });
+
   it("leaves a selection in Blame, on top of the text, to the browser", async () => {
     vi.mocked(gitBlame).mockResolvedValue(
       ["line 1", "line 2", "line 3"].map((content, i) => ({
@@ -2041,6 +2082,64 @@ describe("a file that changed", () => {
     expect(document.getSelection()?.rangeCount).toBe(0);
     expect(copied()).toBeNull();
     expect(drawnLines()).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+
+  describe("whose ends", () => {
+    const extend = async (key: string) => {
+      fireEvent.keyDown(box(), { key, shiftKey: true });
+      await act(async () => undefined);
+    };
+
+    it.each([
+      ["down", "Line 1", "ArrowDown"],
+      ["up", "Line 3", "ArrowUp"],
+    ])("traded places goes, selected by keys %s", async (_, from, key) => {
+      await open("aa\nbb\ncc\nzz\n");
+      fireEvent.click(screen.getByRole("button", { name: from }));
+      for (let i = 0; i < 3; i++) await extend(key);
+      expect(copied()).toBe("aa\nbb\ncc");
+      await reads("bb\ncc\naa\nzz\n");
+      expect(document.getSelection()?.rangeCount).toBe(0);
+      expect(copied()).toBeNull();
+      // The next press starts anew, at the mark, which went along with its line.
+      await extend("ArrowDown");
+      expect(copied()).toBe(from === "Line 1" ? "aa" : "cc");
+    });
+
+    it.each([
+      ["down", [1, 6], [2, 5]],
+      ["up", [2, 5], [1, 6]],
+    ] as const)(
+      "traded places goes, dragged %s",
+      async (_, [fromLine, fromColumn], [toLine, toColumn]) => {
+        await open("hello one\nworld two\n");
+        await select(at(fromLine, fromColumn), at(toLine, toColumn));
+        expect(copied()).toBe("one\nworld");
+        await reads("world two\nhello one\n");
+        expect(document.getSelection()?.rangeCount).toBe(0);
+        expect(copied()).toBeNull();
+      },
+    );
+
+    it("keep their order stays, and a caret stays a caret", async () => {
+      await open("hello one\nworld two\nzz\n");
+      await select(at(1, 6), at(2, 5));
+      await reads("new\nhello one\nnew\nworld two\nzz\n");
+      expect(copied()).toBe("one\nnew\nworld");
+      await select(at(4, 5), at(2, 6));
+      await reads("hello one\nworld two\nzz\n");
+      expect(ends()).toEqual([
+        [2, 5],
+        [1, 6],
+      ]);
+      await select(at(1, 6), at(1, 6));
+      await reads("world two\nhello one\nzz\n");
+      expect(ends()).toEqual([
+        [2, 6],
+        [2, 6],
+      ]);
+      expect(copied()).toBeNull();
+    });
   });
 });
 

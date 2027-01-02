@@ -274,11 +274,17 @@ export interface LineMatches {
 const foldedLines = new WeakMap<readonly string[], string[]>();
 
 const NON_ASCII = /\P{ASCII}/u;
+/** Bounded outside ASCII: Chromium runs out of stack in one match of 8.4 million there. */
+const ASCII_RUNS = /\p{ASCII}+|\P{ASCII}{1,100}/gu;
 
-/** `fold`, by the native lower-casing where every character is ASCII: no
- *  SIMPLE_FOLDS row is ASCII and no length changes there. */
+/** `fold`, by the native lower-casing wherever the characters are ASCII: no
+ *  SIMPLE_FOLDS row is ASCII and no length changes there. `fold` looks at no
+ *  context, and no run splits a surrogate pair. */
 function foldLine(line: string): string {
-  return NON_ASCII.test(line) ? fold(line) : line.toLowerCase();
+  if (!NON_ASCII.test(line)) return line.toLowerCase();
+  return line.replace(ASCII_RUNS, (run) =>
+    NON_ASCII.test(run) ? fold(run) : run.toLowerCase(),
+  );
 }
 
 const FIRST_CAPACITY = 1024;
@@ -297,8 +303,9 @@ function doubled(from: Int32Array) {
  * Measured over 20 MB in 506,804 lines (Node 24, Windows): `findMatches` took
  * 2.1 to 5.5 s a search and 1.2 to 2.3 GB of heap. Folding every line on every
  * search took 148 to 392 ms; with the cache and typed arrays it is 24 to 68 ms
- * (102 to 334 ms at 1.5 million matches) in 119 MB. Filling the cache takes up
- * to 0.2 s, or up to 1.8 s when no line is ASCII.
+ * (102 to 334 ms at 1.5 million matches) in 119 MB. Filling the cache takes 0.1
+ * to 0.3 s where nearly every character is ASCII, 1.1 to 1.3 s where none is or
+ * the two kinds alternate, and up to 3.1 s for one line without any.
  */
 export function findInLines(
   lines: readonly string[],

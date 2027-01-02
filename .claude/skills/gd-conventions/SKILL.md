@@ -2141,6 +2141,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   alone). There a cut line has no say in the lines after it, since a string it
   leaves open would color them. In a text that is over its budget even so, each
   drawn line is colored alone.
+- **Custom languages on the shared engine** — the window has one highlight.js
+  engine for its diffs and the file viewer, and `ensureCustomLanguages`
+  (`src/features/diff/syntax.ts`) is the one way a custom keyword language gets
+  on it. It takes the whole list in force, an empty one too: an id that is no
+  longer in the list goes back to the built-in that had it, or off the engine,
+  and the diff library's color cache is emptied, since that knows a text by its
+  language id alone. So never skip the call for an empty list, and never register
+  on that engine elsewhere, except the patched grammars that go on before it.
+  TextMate grammars are out of its reach: Shiki keeps a loaded one under its id
+  until the app restarts.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -3186,8 +3196,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   gitrevisions resolves a same-named tag first. Resolve it via
   `git::branches::branch_first_rev` (once per side for a pair; inside
   compare.rs, `local_branch_revs`) or read the tip sha via
-  `git::branches::branch_tip_sha`. A caller holding a FULL commit id passes
-  `<id>^{commit}` (on the frontend, `commitRev` in
+  `git::branches::branch_tip_sha`. That answer holds for one read: a rev that is
+  kept and read again later (`compareRev`, which an open dialog holds) takes the
+  full ref from `git::branches::local_branch_ref`, so a tag made meanwhile can't
+  take the name (`None` when the branch can't be looked up: the caller then keeps
+  the name as given), and the page shows it through `versionLabel`
+  (`src/features/files/version-label.ts`). A caller holding a FULL commit id
+  passes `<id>^{commit}` (on the frontend, `commitRev` in
   `src/lib/git/ref-name.ts`): no ref name can match it, so it passes through
   as that commit, while a short id can still read a same-named tag. Frontend
   composes pass `refs/heads/…` / `refs/remotes/…` as the rev and keep the
