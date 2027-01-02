@@ -2005,6 +2005,39 @@ async fn opencode_cli(binary: &Path) -> AppResult<(crate::opencode2::Cli, Option
     Ok((opencode_verdict_cli(verdict)?, identity))
 }
 
+/// What a review by this agent would load of a repository's settings, whatever GitDesktop passes
+/// along. An opencode whose version can't be told counts as 1.x; the run itself says why it can't
+/// start.
+pub(crate) async fn review_loads(
+    kind: AgentKind,
+    bin_path: Option<&str>,
+) -> Option<outside::Loads> {
+    match kind {
+        AgentKind::Codex => Some(outside::Loads::Codex),
+        AgentKind::Opencode => {
+            let cli = match resolve(kind, bin_path).await {
+                Some(binary) => opencode_cli(&binary).await.ok(),
+                None => None,
+            };
+            opencode_loads(cli.map(|(cli, _)| cli))
+        }
+        AgentKind::Claude | AgentKind::Copilot | AgentKind::Antigravity => None,
+    }
+}
+
+/// Before this release `OPENCODE_DISABLE_PROJECT_CONFIG` left out all that opencode 1.x takes from a
+/// repository (read at its tags; measured on 1.17.0, and 1.17.5 loads some of it).
+const OPENCODE_LOADS_SINCE: crate::opencode2::Version = crate::opencode2::Version::new(1, 17, 1);
+
+fn opencode_loads(cli: Option<crate::opencode2::Cli>) -> Option<outside::Loads> {
+    match cli {
+        Some(crate::opencode2::Cli::V2(_)) => None,
+        Some(crate::opencode2::Cli::V1(version)) if version < OPENCODE_LOADS_SINCE => None,
+        Some(crate::opencode2::Cli::V1(version)) => Some(outside::Loads::Opencode1(Some(version))),
+        None => Some(outside::Loads::Opencode1(None)),
+    }
+}
+
 /// A detect row for opencode: the version text and the refusal a run would meet, both
 /// from one `--version` observation (or the remembered one).
 pub(crate) struct OpencodeDetection {
@@ -2472,11 +2505,10 @@ fn refuse_repo_programs(cwd: &str) -> AppResult<()> {
     }
 }
 
-/// Refuses a one-shot start of Codex in `cwd` while it would load settings of the repository
-/// there.
-fn refuse_codex_settings(cwd: &str) -> AppResult<()> {
-    match outside::codex_settings_in_the_way(Path::new(cwd)) {
-        true => Err(outside::codex_settings_found()),
+/// Refuses a one-shot start in `cwd` while what it `loads` of a repository's settings is there.
+async fn refuse_settings(loads: outside::Loads, cwd: &str) -> AppResult<()> {
+    match outside::settings_in_the_way(loads, Path::new(cwd)).await {
+        true => Err(loads.found()),
         false => Ok(()),
     }
 }
@@ -4589,11 +4621,13 @@ fn opencode_session_args(
 ///
 /// The read-only control is `review_env`'s `OPENCODE_PERMISSION` pin, with
 /// project config disabled so the repo's own opencode config can't re-enable a
-/// tool. `--agent plan` on `repo_aware` is a second layer only: `plan` denies
-/// edits alone, and an unresolved agent name falls back to the full-access
-/// default. The pin carries no `ask` rule, so `--dangerously-skip-permissions`
-/// can approve only an `ask` a global config layer puts on a key the pin leaves
-/// unnamed (the residual `opencode_permission_json` documents).
+/// tool. From `OPENCODE_LOADS_SINCE` on that isn't enough, so `dir` is then a place
+/// without that config (`outside::Loads`). `--agent plan`
+/// on `repo_aware` is a second layer only: `plan` denies edits alone, and an
+/// unresolved agent name falls back to the full-access default. The pin carries
+/// no `ask` rule, so `--dangerously-skip-permissions` can approve only an `ask` a
+/// global config layer puts on a key the pin leaves unnamed (the residual
+/// `opencode_permission_json` documents).
 fn opencode_review_args(model: &str, repo_aware: bool, effort: &str, dir: &str) -> Vec<String> {
     // `--dir` pins opencode's run root (it resolves `PWD` before cwd).
     let mut args: Vec<String> = vec![
@@ -5616,7 +5650,8 @@ fn opencode_read_mirror(config_path: Option<&str>, dir: &Path) -> OpencodeReadMi
 /// The whole extra env of an `agent_review` spawn. Every opencode review is
 /// pinned read-only with project config disabled, so neither a hostile diff nor
 /// the repo's `opencode.json`/`.opencode/`/AGENTS.md can widen it; `OPENCODE_CONFIG`
-/// (the self-MCP config) still loads under that flag. `COPILOT_ALLOW_ALL=false`
+/// (the self-MCP config) still loads under that flag. A run of 1.x from
+/// `OPENCODE_LOADS_SINCE` on also starts away from the repo's config. `COPILOT_ALLOW_ALL=false`
 /// rides only the diff-only arm without self-MCP: that arm never passes
 /// `--allow-all-tools`, so no env-vs-flag precedence is involved. `mirror` is the
 /// user's mirrored read rules (`opencode_read_mirror`), empty for a DiffOnly run,
@@ -6641,6 +6676,9 @@ async fn stream_agent(
     // What an Antigravity run may do, from its setup; `None` for every other run. Nothing
     // else here tells a diff-only review from one that reads the repository.
     agy_access: Option<crate::agy::AgyAccess>,
+    // What the run would load of a repository's settings and must not find in `cwd`. `None` for
+    // every session, which is the user's own work in the project and keeps the project's settings.
+    loads: Option<outside::Loads>,
 ) -> AppResult<Option<ReviewEvent>> {
     // Before the sanitize below, which reads whatever that capture landed.
     if wait_for_executing_capture(&cancel).await {
@@ -6700,10 +6738,9 @@ async fn stream_agent(
     if host_opencode {
         refuse_repo_programs(cwd)?;
     }
-    // Looked at again right before the start, so what changed during the setup counts too. A
-    // session is the user's own work in the project and keeps the project's settings.
-    if kind == AgentKind::Codex && kill_tree_on_exit {
-        refuse_codex_settings(cwd)?;
+    // Looked at again right before the start, so what changed during the setup counts too.
+    if let Some(loads) = loads {
+        refuse_settings(loads, cwd).await?;
     }
     // Asked again, since the looks at the disk above can take long enough on a slow drive for a
     // Stop, which would otherwise still start the program.
@@ -7070,9 +7107,9 @@ pub async fn agent_review(
     // An append-only caller's ask for the answer alone: an Antigravity run then sends no
     // `delta`, only its terminal `done`. Absent = false; the other CLIs ignore it.
     whole_answer: Option<bool>,
-    // Whether the caller prepared `repo_path` at the commit it reviews. A Codex run then never
-    // starts anywhere else: with the repository's Codex settings there it ends with an error.
-    // Absent = false; the other CLIs ignore it.
+    // Whether the caller prepared `repo_path` at the commit the run reads. A run that would load a
+    // repository's settings (`outside::Loads`) then never starts anywhere else: with some there it
+    // ends with an error. Absent = false; the other runs ignore it.
     at_commit: Option<bool>,
     review_id: String,
     on_event: Channel<ReviewEvent>,
@@ -7099,8 +7136,11 @@ pub async fn agent_review(
     })?;
     let recorder = NoticeRecorder::new(&on_event);
     let on_event: &dyn EventSink = &recorder;
+    let mut loads = (kind == AgentKind::Codex).then_some(outside::Loads::Codex);
     if kind == AgentKind::Opencode {
-        if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? {
+        let (cli, identity) = opencode_cli(&binary).await?;
+        loads = opencode_loads(Some(cli));
+        if let crate::opencode2::Cli::V2(version) = cli {
             return Box::pin(opencode2_review(
                 app,
                 cancel.notify.clone(),
@@ -7144,23 +7184,24 @@ pub async fn agent_review(
         .map(|terminal| recorder.outcome(terminal));
     }
 
-    // Copilot starts in a folder of its own, and so does Codex where the repository brings
-    // settings for it. Made before anything is written, so a refusal leaves no file behind.
-    let away = match kind {
-        AgentKind::Copilot => {
+    // Copilot starts in a folder of its own, and so do Codex and opencode 1.x where the repository
+    // brings settings for them. Made before anything is written, so a refusal leaves no file
+    // behind.
+    let away = match (kind, loads) {
+        (AgentKind::Copilot, _) => {
             let places = outside::Places::of(&app)?;
             let repo = Path::new(&repo_path);
             Some(outside::Away::open(&places, repo, repo_aware)?)
         }
-        AgentKind::Codex => {
+        (_, Some(loads)) => {
             let places = || outside::Places::of(&app);
             let repo = Path::new(&repo_path);
-            outside::codex_place(places, repo, at_commit.unwrap_or(false))?
+            outside::settings_place(loads, places, repo, at_commit.unwrap_or(false)).await?
         }
         _ => None,
     };
-    // Codex's arguments and the folder the process starts in both come from this one, so neither
-    // can name the repository while there is a folder outside it.
+    // The arguments of Codex and opencode and the folder the process starts in both come from this
+    // one, so neither can name the repository while there is a folder outside it.
     let start = match &away {
         Some(away) => away.as_text()?,
         None => repo_path.as_str(),
@@ -7271,9 +7312,9 @@ pub async fn agent_review(
         }
         // opencode review: prompt on stdin (no positional message), so a large or
         // newline-bearing diff prompt doesn't hit the argv / batch-file-arg limits.
-        // A review always runs on the host, so `--dir` names the repo we spawn it in.
+        // A review always runs on the host, so `--dir` names the folder we spawn it in.
         AgentKind::Opencode => (
-            opencode_review_args(&model, repo_aware, &effort, &repo_path),
+            opencode_review_args(&model, repo_aware, &effort, start),
             format!("{system_prompt}\n\n{user_prompt}"),
         ),
         AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
@@ -7285,7 +7326,7 @@ pub async fn agent_review(
     // Only a repo-aware run's ReadOnly pin mirrors the user's read rules; DiffOnly
     // ignores them, so its config files go unread.
     let read_mirror = if kind == AgentKind::Opencode && repo_aware {
-        opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&repo_path))
+        opencode_read_mirror(mcp_config_path.as_deref(), Path::new(start))
     } else {
         OpencodeReadMirror::default()
     };
@@ -7321,6 +7362,7 @@ pub async fn agent_review(
         on_event,
         None,
         None,
+        loads,
     )
     .await;
     // Remove the generated config on EVERY path, mirroring the session lifecycle.
@@ -7421,7 +7463,7 @@ const CODEX_OFFLINE: &str = "sandbox_workspace_write.network_access=false";
 /// Codex runs a repository's own hooks outside its sandbox once the user has reviewed them. They
 /// have no part in reading. The user's own hooks go off with them.
 const CODEX_HOOKS_OFF: &str = "features.hooks=false";
-/// Codex then finds a project's root as `codex_settings_in_the_way` does, whatever markers the
+/// Codex then finds a project's root as `outside::settings_in_the_way` does, whatever markers the
 /// user has set, so nothing above the repository counts. Only a managed configuration wins over
 /// it. Single quotes, since Codex refuses to start on a value whose quotes got lost.
 const CODEX_ROOT_AT_GIT: &str = "project_root_markers=['.git']";
@@ -8084,6 +8126,7 @@ pub(crate) async fn agent_session(
             &on_event,
             None,
             None,
+            None,
         )
         .await;
     }
@@ -8146,6 +8189,7 @@ pub(crate) async fn agent_session(
         false,
         &host_extra_env,
         &on_event,
+        None,
         None,
         None,
     )
@@ -8316,6 +8360,7 @@ async fn opencode2_review(
                 native: None,
             }),
             None,
+            None,
         )
         .await
     }
@@ -8446,6 +8491,7 @@ async fn opencode2_host_session(
             parser: crate::opencode2::StreamParser::new(lock.as_ref()),
             native: Some(tag),
         }),
+        None,
         None,
     )
     .await
@@ -8749,6 +8795,7 @@ async fn opencode2_container_session(
             native: Some(tag),
         }),
         None,
+        None,
     )
     .await
 }
@@ -8830,6 +8877,7 @@ async fn agy_review(
             },
             None,
             Some(spawn.access),
+            None,
         )
         .await
     }
@@ -9078,6 +9126,7 @@ async fn agy_host_session(
         &on_event,
         None,
         Some(turn.access),
+        None,
     )
     .await;
     drop(sweep);
@@ -12123,7 +12172,7 @@ mod tests {
         "crate::agy::git_entry_on_disk",
         "attached.folder()",
     ];
-    const AGY_SESSION_SPAWN_ARGS: [&str; 15] = [
+    const AGY_SESSION_SPAWN_ARGS: [&str; 16] = [
         "cancel",
         "AgentKind::Antigravity",
         "&binary",
@@ -12139,6 +12188,7 @@ mod tests {
         "&on_event",
         "None",
         "Some(turn.access)",
+        "None",
     ];
 
     const AGY_DISCARDED: &str =
@@ -13676,6 +13726,7 @@ opencode/x-preview-f-free
                 false,
                 &[],
                 &sink,
+                None,
                 None,
                 None,
             )
@@ -18773,6 +18824,7 @@ opencode/x-preview-f-free
             &sink,
             None,
             None,
+            None,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -18839,6 +18891,7 @@ opencode/x-preview-f-free
             &sink,
             None,
             None,
+            None,
         )
         .await;
         assert!(
@@ -18897,6 +18950,7 @@ opencode/x-preview-f-free
                 &collector(),
                 None,
                 None,
+                None,
             )
             .await;
             assert!(matches!(ended, Ok(Some(_))), "{end}: {ended:?}");
@@ -18936,6 +18990,7 @@ opencode/x-preview-f-free
                 &sink,
                 None,
                 agy_read_access(kind),
+                None,
             )
             .await;
             assert!(matches!(result, Ok(None)), "{kind:?}: {result:?}");
@@ -19186,6 +19241,7 @@ opencode/x-preview-f-free
             sink,
             None,
             agy_access,
+            None,
         )
         .await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -19691,6 +19747,7 @@ opencode/x-preview-f-free
             sink,
             None,
             agy_read_access(kind),
+            None,
         )
     }
 
@@ -21936,6 +21993,49 @@ opencode/x-preview-f-free
         "agy_host_session:false",
     ];
 
+    /// What each of those calls passes as its last argument: only a review can name settings that
+    /// must not be there. A session keeps the project's, and the others leave them out themselves.
+    fn looks_for_settings(text: &str) -> Vec<String> {
+        let calls = stream_agent_calls(text).into_iter();
+        let last = calls.map(
+            |(caller, args)| match args.iter().rfind(|arg| !arg.is_empty()) {
+                Some(last) if args.len() == 17 => format!("{caller}:{}", &text[last.clone()]),
+                _ => format!("{caller}: {} arguments", args.len()),
+            },
+        );
+        last.collect()
+    }
+
+    #[test]
+    fn only_a_review_looks_for_settings_before_it_starts() {
+        let src = include_str!("agent.rs").replace("\r\n", "\n");
+        let text =
+            crate::github::runner::tree_fixture::production_text(&src, &mut Vec::<String>::new());
+        let expected = RUN_KINDS.map(|call| {
+            let caller = call.split(':').next().expect("a caller");
+            let given = if caller == "agent_review" {
+                "loads"
+            } else {
+                "None"
+            };
+            format!("{caller}:{given}")
+        });
+        assert_eq!(looks_for_settings(&text), expected);
+        let calls = stream_agent_calls(&text);
+        for (n, (caller, args)) in calls.iter().enumerate() {
+            let last = args.iter().rfind(|arg| !arg.is_empty()).expect("arguments");
+            let other = if caller == "agent_review" {
+                "None"
+            } else {
+                "loads"
+            };
+            let text = spliced(&text, last.clone(), other);
+            let mut found = expected.clone();
+            found[n] = format!("{caller}:{other}");
+            assert_eq!(looks_for_settings(&text), found, "call {n}");
+        }
+    }
+
     /// stream_agent's run-kind argument (its eleventh) at each production call: reviews
     /// kill the tree at every exit, sessions keep it on a clean end. A flip keeps every
     /// process test green, since those call stream_agent directly. The bare name appears
@@ -23530,28 +23630,53 @@ mod session_core_tests {
         flips(&check, &scan, &late, "the look after the check", STOP);
     }
 
-    /// The core needs the app, so where it starts Codex is read from its source.
+    /// The core needs the app, so where it starts Codex and opencode 1.x is read from its source.
     #[test]
-    fn a_codex_review_starts_in_the_place_chosen_for_it() {
-        const CHOSEN: &str = "one choice for Codex, with whether the caller prepared the folder";
+    fn a_review_without_settings_starts_in_the_place_chosen_for_it() {
+        const LOADS: &str = "what the run would load, by its program and the version just read";
+        const CHOSEN: &str = "one choice for both, with whether the caller prepared the folder";
         const ONCE: &str = "the start read from that choice once, right after it";
         const BEFORE: &str = "chosen before Codex is asked about its sandbox";
-        const STARTED: &str = "the run starts there";
+        const STARTED: &str = "the run starts there, and looks again for the same settings";
+        const TOLD: &str = "opencode's arguments and the user's own rules name that folder";
         let check = |scan: &Scan| {
-            let chosen = scan.calls("codex_place");
-            let given = ["places", "repo", "at_commit.unwrap_or(false)"];
-            let arm = "AgentKind::Codex => { let places = || outside::Places::of(&app);
+            let chosen = scan.calls("settings_place");
+            let given = ["loads", "places", "repo", "at_commit.unwrap_or(false)"];
+            let arm = "(_, Some(loads)) => { let places = || outside::Places::of(&app);
                 let repo = Path::new(&repo_path);
-                outside::codex_place(places, repo, at_commit.unwrap_or(false))? }";
+                outside::settings_place(loads, places, repo, at_commit.unwrap_or(false)).await? }";
             let arms = scan.nodes().kind(Kind::Arm).filter(|node| node.is(arm));
             let start = "let start = match &away { Some(away) => away.as_text()?,
                 None => repo_path.as_str(), };";
             let stmts = scan.stmts();
             let start = stmts.filter(|stmt| stmt.is(start));
-            let away = stmts.filter(|stmt| stmt.src().starts_with("let away = match kind {"));
+            let away =
+                stmts.filter(|stmt| stmt.src().starts_with("let away = match (kind, loads) {"));
             let next = away.first().and_then(|away| stmts.after(&away).first());
             let run = scan.calls("stream_agent").last();
+            let codexs = "let mut loads =
+                (kind == AgentKind::Codex).then_some(outside::Loads::Codex);";
+            let opencodes = "loads = opencode_loads(Some(cli));";
+            let codexs = stmts.filter(|stmt| stmt.is(codexs));
+            let inner = scan.nodes().kind(Kind::Stmt);
+            let opencodes = inner.filter(|stmt| stmt.is(opencodes));
+            let told = scan.calls("opencode_review_args");
+            let mirrored = scan.calls("opencode_read_mirror");
+            let is_start = |call: Option<crate::source_scan::Node>, at: usize, want: &str| {
+                call.is_some_and(|call| call.arg(at).is_some_and(|given| given.is(want)))
+            };
             first_failing(&[
+                (
+                    codexs.len() == 1
+                        && opencodes.len() == 1
+                        && scan.ordered(&[
+                            &codexs,
+                            &scan.calls("opencode_cli"),
+                            &opencodes,
+                            &chosen,
+                        ]),
+                    LOADS,
+                ),
                 (
                     chosen.len() == 1 && chosen.expect_one().args_are(&given) && arms.len() == 1,
                     CHOSEN,
@@ -23566,8 +23691,13 @@ mod session_core_tests {
                     BEFORE,
                 ),
                 (
-                    run.is_some_and(|run| run.arg(5).is_some_and(|cwd| cwd.is("start"))),
+                    is_start(run, 5, "start") && is_start(run, 15, "loads"),
                     STARTED,
+                ),
+                (
+                    is_start(told.first(), 3, "start")
+                        && is_start(mirrored.first(), 1, "Path::new(start)"),
+                    TOLD,
                 ),
             ])
         };
@@ -23576,7 +23706,20 @@ mod session_core_tests {
         let open = open_text(&scan);
         for (from, to, clause) in [
             ("at_commit.unwrap_or(false)", "false", CHOSEN),
-            ("AgentKind::Codex => {", "AgentKind::Claude => {", CHOSEN),
+            (
+                "(_, Some(loads)) => {",
+                "(AgentKind::Codex, Some(loads)) => {",
+                CHOSEN,
+            ),
+            ("loads = opencode_loads(Some(cli));", "", LOADS),
+            ("opencode_loads(Some(cli))", "opencode_loads(None)", LOADS),
+            (
+                "(kind == AgentKind::Codex).then_some(outside::Loads::Codex)",
+                "None",
+                LOADS,
+            ),
+            ("&effort, start),", "&effort, &repo_path),", TOLD),
+            ("Path::new(start))", "Path::new(&repo_path))", TOLD),
             (
                 "away.as_text()?",
                 "away.as_text().unwrap_or(&repo_path)",
@@ -23593,17 +23736,61 @@ mod session_core_tests {
         let late = format!("{}\n{}", &open[asked.clone()], &open[start.clone()]);
         let late = spliced(&spliced(&open, asked, &late), start, "");
         flips(&check, &scan, &late, "a start that is read late", ONCE);
-        let chosen = stmt("let away = match kind {").start;
+        let chosen = stmt("let away = match (kind, loads) {").start;
         let ahead = "crate::live::launch::codex_sandbox_setting(&binary).await;\n    ";
         let early = spliced(&open, chosen..chosen, ahead);
         flips(&check, &scan, &early, "a question ahead of it", BEFORE);
         let given = scan.calls("stream_agent").expect_one().arg(5).unwrap().at();
         let there = spliced(&open, given, "&repo_path");
         flips(&check, &scan, &there, "in the repository", STARTED);
+        let given = scan.calls("stream_agent").expect_one().arg(15).unwrap();
+        let unlooked = spliced(&open, given.at(), "None");
+        flips(&check, &scan, &unlooked, "no last look", STARTED);
+    }
+
+    /// Only these start without the repository's settings, and nothing is looked up for the rest.
+    #[tokio::test]
+    async fn codex_and_opencode_1_alone_are_kept_from_a_repositorys_settings() {
+        use outside::Loads;
+        let nowhere = Some("/nowhere/of/that/name");
+        for (kind, loads) in [
+            (AgentKind::Claude, None),
+            (AgentKind::Copilot, None),
+            (AgentKind::Antigravity, None),
+            (AgentKind::Codex, Some(Loads::Codex)),
+            // Its version can't be told, so it counts as 1.x.
+            (AgentKind::Opencode, Some(Loads::Opencode1(None))),
+        ] {
+            assert_eq!(review_loads(kind, nowhere).await, loads, "{kind:?}");
+        }
+        // Both the version that the program prints and the one a run has read already decide it.
+        for (printed, one) in [
+            ("1.19.6", Some((1, 19, 6))),
+            ("1.17.10", Some((1, 17, 10))),
+            ("1.17.1", Some((1, 17, 1))),
+            ("1.17.0", None),
+            ("1.16.2", None),
+            ("2.2.0", None),
+        ] {
+            let one = one.map(|(major, minor, patch)| {
+                Loads::Opencode1(Some(crate::opencode2::Version::new(major, minor, patch)))
+            });
+            let folder = tempfile::tempdir().expect("temp dir");
+            let program = crate::test_exec::printing(folder.path(), printed);
+            let loads = review_loads(AgentKind::Opencode, program.to_str()).await;
+            assert_eq!(loads, one, "{printed}");
+            let (cli, _) = opencode_cli(&program).await.expect("a version");
+            assert_eq!(opencode_loads(Some(cli)), one, "{printed}");
+        }
+        assert_eq!(opencode_loads(None), Some(Loads::Opencode1(None)));
     }
 
     /// A program that leaves `ran.txt` in the folder it starts in.
-    async fn starts_in(folder: &Path, kind: AgentKind, one_shot: bool) -> (AppResult<()>, bool) {
+    async fn starts_in(
+        folder: &Path,
+        kind: AgentKind,
+        loads: Option<outside::Loads>,
+    ) -> (AppResult<()>, bool) {
         let (bin, run) = if cfg!(windows) {
             ("cmd", args(&["/C", "echo x>ran.txt"]))
         } else {
@@ -23620,11 +23807,12 @@ mod session_core_tests {
             "review",
             false,
             None,
-            one_shot,
+            loads.is_some(),
             &[],
             &Ignore,
             None,
             None,
+            loads,
         )
         .await;
         let ran = std::fs::remove_file(folder.join("ran.txt")).is_ok();
@@ -23635,38 +23823,61 @@ mod session_core_tests {
     async fn a_one_shot_codex_never_starts_where_settings_of_the_repository_are() {
         let repo = tempfile::tempdir().expect("temp dir");
         let inner = repo.path().join("inner");
-        std::fs::create_dir_all(&inner).expect("folder");
-        std::fs::create_dir(repo.path().join(".git")).expect("git dir");
+        for folder in ["inner", ".git/objects", ".git/refs"] {
+            std::fs::create_dir_all(repo.path().join(folder)).expect("folder");
+        }
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
-        let (ended, ran) = starts_in(&inner, AgentKind::Codex, true).await;
+        let codex = Some(outside::Loads::Codex);
+        let (ended, ran) = starts_in(&inner, AgentKind::Codex, codex).await;
         assert!(ended.is_ok() && ran, "nothing is in the way: {ended:?}");
         std::fs::create_dir(repo.path().join(".codex")).expect("settings");
         for folder in [&inner, repo.path()] {
-            let (ended, ran) = starts_in(folder, AgentKind::Codex, true).await;
+            let (ended, ran) = starts_in(folder, AgentKind::Codex, codex).await;
             assert_eq!(ended.unwrap_err().to_string(), "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) where it was about to start, or couldn't check for them. Try again.");
             assert!(!ran, "{}", folder.display());
         }
-        // A session keeps the project's settings, and no other agent reads them.
-        for (kind, one_shot) in [
-            (AgentKind::Codex, false),
-            (AgentKind::Claude, true),
-            (AgentKind::Copilot, true),
-            (AgentKind::Opencode, true),
-        ] {
-            let (ended, ran) = starts_in(&inner, kind, one_shot).await;
-            assert!(ended.is_ok() && ran, "{kind:?} {one_shot}: {ended:?}");
+        // A session keeps the project's settings, and they aren't opencode's.
+        let opencode = Some(outside::Loads::Opencode1(None));
+        for (kind, loads) in [(AgentKind::Codex, None), (AgentKind::Opencode, opencode)] {
+            let (ended, ran) = starts_in(&inner, kind, loads).await;
+            assert!(ended.is_ok() && ran, "{kind:?} {loads:?}: {ended:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_opencode_1_never_starts_where_settings_of_the_repository_are() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let inner = repo.path().join("inner");
+        std::fs::create_dir_all(&inner).expect("folder");
+        let run = async |args: &[&str]| {
+            let at = repo.path().to_str().expect("utf-8 temp dir");
+            let limit = crate::git::runner::TEST_GIT_HANG_GUARD;
+            let done = crate::git::runner::run_git(Some(at), args, limit);
+            done.await.expect("git");
+        };
+        run(&["init", "-q", "-b", "main"]).await;
+        let opencode = Some(outside::Loads::Opencode1(None));
+        let (ended, ran) = starts_in(&inner, AgentKind::Opencode, opencode).await;
+        assert!(ended.is_ok() && ran, "nothing is in the way: {ended:?}");
+        std::fs::write(repo.path().join("opencode.json"), "{}").expect("settings");
+        for folder in [&inner, repo.path()] {
+            let (ended, ran) = starts_in(folder, AgentKind::Opencode, opencode).await;
+            assert_eq!(ended.unwrap_err().to_string(), "opencode didn't start, because GitDesktop found the project's own opencode settings (such as the .opencode folder or an opencode.json file) where it was about to start, or couldn't check for them. Try again.");
+            assert!(!ran, "{}", folder.display());
+        }
+        // A session, and every run of 2.x, which leaves them out itself.
+        let (ended, ran) = starts_in(&inner, AgentKind::Opencode, None).await;
+        assert!(ended.is_ok() && ran, "{ended:?}");
     }
 
     /// Looked at again right before the start, so what changed during the setup counts too. Only
     /// the check for a Stop comes between, and it takes no time.
     #[test]
-    fn the_last_look_for_codexs_settings_is_right_before_the_start() {
+    fn the_last_look_for_a_repositorys_settings_is_right_before_the_start() {
         const LAST: &str = "the look, the check for a Stop and the start, with nothing between";
         const ENDED: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
         let check = |scan: &Scan| {
-            let look = "if kind == AgentKind::Codex && kill_tree_on_exit {
-                refuse_codex_settings(cwd)?; }";
+            let look = "if let Some(loads) = loads { refuse_settings(loads, cwd).await?; }";
             let stmts = scan.stmts();
             let start = stmts.filter(|stmt| stmt.src().starts_with("let mut child = cmd.spawn()"));
             let stop = start.first().and_then(|start| stmts.before(&start).last());
@@ -23679,15 +23890,11 @@ mod session_core_tests {
         let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
         assert_eq!(check(&scan), Ok(()));
         let open = open_text(&scan);
-        for (from, to) in [
-            ("refuse_codex_settings(cwd)?;", ""),
-            ("AgentKind::Codex && kill_tree_on_exit", "AgentKind::Codex"),
-        ] {
-            flips(&check, &scan, &open.replacen(from, to, 1), from, LAST);
-        }
+        let from = "refuse_settings(loads, cwd).await?;";
+        flips(&check, &scan, &open.replacen(from, "", 1), from, LAST);
         let look = scan
             .stmts()
-            .filter(|stmt| stmt.src().contains("refuse_codex_settings"));
+            .filter(|stmt| stmt.src().contains("refuse_settings"));
         let look = look.expect_one();
         let gone = spliced(&open, look.at(), "");
         let early = gone.replacen(
@@ -24223,6 +24430,7 @@ mod session_core_tests {
                 false,
                 &set,
                 &Ignore,
+                None,
                 None,
                 None,
             )
@@ -25102,6 +25310,7 @@ mod repo_program_tests {
                     parser: crate::opencode2::StreamParser::new(None),
                     native: None,
                 }),
+                None,
                 None,
             )
             .await;

@@ -3228,16 +3228,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned
   (`streamAi` stops an HTTP review's tool loop the same way, and `startReview`
   stops an agentic or repository-reading run before its diff read).
-- **Where a one-shot Codex run starts** — a project's own Codex settings don't
-  count in a review or a generated text with Codex. For a review the page asks
-  `git_review_worktree` with `withoutCodex`: the checkout is read in place only
-  when it is at the commit and `codex_settings_in_the_way`
-  (`src-tauri/src/agent/outside.rs`) finds none there; otherwise the review
-  gets a worktree without `.codex`. `agent_review` asks the same question of
-  the folder it is given: a review that still has settings there ends with a
-  message, and any other text then starts in an empty folder of ours.
-  `CODEX_ROOT_AT_GIT` holds Codex to the rule that question follows. Agent
-  sessions keep the project's settings.
+- **Where a one-shot run of Codex or opencode 1.x starts** — a project's own
+  settings for them don't count in a review or a generated text. What each would
+  load, and how far up it looks, is `Loads` (`src-tauri/src/agent/outside.rs`);
+  another CLI without an option of its own for that joins it there. For a review
+  that reads the repository the page tells `git_review_worktree` the agent: the
+  checkout is read in place only when it is at the commit and
+  `settings_in_the_way` finds none there; otherwise the review gets a worktree
+  without them, and the answer's `leftOut` names what it lacks. Debug with AI and
+  Resolve with AI review no commit: where they read the repository they ask with a
+  null `sha`, for the commit that the checkout is on. `agent_review` asks the
+  same question of the folder it is given: a run prepared at a commit
+  (`atCommit`) ends with a message when settings are still there, and any other
+  run then starts in an empty folder of ours. `stream_agent` asks once more right
+  before the start. `CODEX_ROOT_AT_GIT` holds Codex to the rule that question
+  follows; opencode asks Git for the root, and so does the question. opencode
+  2.x, and 1.x before 1.17.1 (`OPENCODE_LOADS_SINCE`), leave them out
+  themselves. Agent sessions don't pass `Loads`.
 - **One review, one commit** — a review reads its head before its diff
   and takes its diff, fork point, workspace and saved record from that
   commit: `startReview` reads it with `readReviewAt` and pins the view's
@@ -4024,15 +4031,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   link as one.
 - **The kept review folder is written to or deleted only once it is proven
   ours:** a user can put a checkout, or a link to one, where the app keeps that
-  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app puts
-  in git's record of it before it fills the folder; no mark, or an error, is no
-  yes. `is_own_review_checkout` asks before git writes in it,
-  `may_rebuild_review_at` before a rebuild deletes anything, and a no there gives
-  the review a temporary checkout. A folder with files and no `.git` is never
-  proven ours, so `delete_review_checkout` deletes the `.git` last. The sweep at
-  the app's start asks for no proof. Name and age decide alone at the
-  released name, `gd-review-persistent`, which never had a mark. At today's name
-  they decide over what is no working checkout, and one without the mark stays
+  folder. The proof (git/compare.rs) is `REVIEW_MARK`, the file that the app
+  puts in git's record of it before it fills the folder; no mark, or an error,
+  is no yes. `is_own_review_checkout` asks before git writes in it,
+  `may_rebuild_review_at` before a rebuild deletes anything, and a no there
+  gives the review a temporary checkout. A run that needs a copy and starts in
+  the kept folder, or in a worktree inside it, gets a temporary one too
+  (`is_in_kept_review`): the user can open that folder, and it then holds their
+  edits. A folder with files and no `.git` is never proven ours, so
+  `delete_review_checkout` deletes the `.git` last. The sweep at the app's
+  start asks for no proof. Name and age decide alone at the released name,
+  `gd-review-persistent`, which never had a mark. At today's name they decide
+  over what is no working checkout, and one without the mark stays
   (`may_sweep_kept_review`), unless it is an add that was stopped before it was
   used: a `.git` file alone, and no index in its record.
 - **A container session's folder is untrusted input to git:** a container start

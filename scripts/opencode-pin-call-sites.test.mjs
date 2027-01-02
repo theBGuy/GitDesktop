@@ -13,7 +13,7 @@
 // declaration and agent_review's to one non-mut declaration, each unnamed
 // between its read_mirror and its call. Each run's env vector is named only by
 // its `let` and its spawn argument. Each read_mirror is built once, by
-// opencode_read_mirror from the run's OPENCODE_CONFIG and repo_path or
+// opencode_read_mirror from the run's OPENCODE_CONFIG and the review's start or
 // worktree_path, in the ReadOnly-pinned arm (a repo-aware opencode review, a
 // read-only session); the other arm mirrors nothing. That path is also the
 // run's spawn cwd and --dir (opencode_review_args, or the `run_dir` dir
@@ -235,7 +235,7 @@ function pinEnvVector(masked, fn, body, bound, name, head, problems) {
 /** The whitespace-collapsed `let read_mirror` each fn holds, up to its `;`: the
  *  resolver, fed the run's OPENCODE_CONFIG and --dir, in the ReadOnly-pinned arm. */
 const REVIEW_MIRROR =
-  "let read_mirror = if kind == AgentKind::Opencode && repo_aware { opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&repo_path)) } else { OpencodeReadMirror::default() }";
+  "let read_mirror = if kind == AgentKind::Opencode && repo_aware { opencode_read_mirror(mcp_config_path.as_deref(), Path::new(start)) } else { OpencodeReadMirror::default() }";
 const HOST_MIRROR =
   "let read_mirror = if read_only { opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&worktree_path)) } else { OpencodeReadMirror::default() }";
 const RUN_DIR = "let dir = run_dir(container, &worktree_path)";
@@ -354,17 +354,15 @@ function checkPinCallSites(text) {
     problems.push(`agent_review must build read_mirror once: ${REVIEW_MIRROR}`);
   // The dir the resolver gets is the child's --dir and spawn cwd.
   const reviewDir = callsIn(masked, review, "opencode_review_args");
-  if (reviewDir.length !== 1 || reviewDir[0]?.[3] !== "&repo_path")
-    problems.push(
-      "agent_review must pass opencode_review_args &repo_path once",
-    );
+  if (reviewDir.length !== 1 || reviewDir[0]?.[3] !== "start")
+    problems.push("agent_review must pass opencode_review_args start once");
   if (reviewDir.length === 1 && reviewDir[0]?.[1] !== "repo_aware")
     problems.push(
       `agent_review must pass opencode_review_args repo_aware, got ${reviewDir[0]?.[1] ?? "nothing"}`,
     );
   const reviewSpawn = callsIn(masked, review, "stream_agent");
-  // Only a Copilot or Codex run gets a folder of its own, so for opencode `start` is the
-  // repo: `let away` answers None for it, which agent/outside/tests.rs pins.
+  // One folder for the run, its --dir and its read rules: `let away` chooses it, which
+  // agent/outside/tests.rs pins.
   const reviewStart = letStatement(masked, review, "start");
   if (
     reviewSpawn.length !== 1 ||
@@ -620,7 +618,7 @@ const DISPATCHES = [
     id: "N1",
     fn: "agent_review",
     call: "opencode2_review",
-    head: "if kind == AgentKind::Opencode { if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? { return Box::pin(opencode2_review(",
+    head: "if kind == AgentKind::Opencode { let (cli, identity) = opencode_cli(&binary).await?; loads = opencode_loads(Some(cli)); if let crate::opencode2::Cli::V2(version) = cli { return Box::pin(opencode2_review(",
     tail: ")) .await .map(|terminal| recorder.outcome(terminal)); } }",
     after: [["let binary = resolve(", /\blet\s+binary\s*=\s*resolve\s*\(/]],
     before: ["let self_mcp_wanted", /\blet\s+self_mcp_wanted\b/],
@@ -1616,7 +1614,7 @@ const HOST_CALL =
 const REVIEW_CALL =
   "review_env(\n        kind,\n        repo_aware,\n        mcp_config_path.as_deref(),\n        &self_names,\n        &read_mirror,\n    )";
 const REVIEW_RESOLVE =
-  "opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&repo_path))";
+  "opencode_read_mirror(mcp_config_path.as_deref(), Path::new(start))";
 const HOST_RESOLVE =
   "opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&worktree_path))";
 
@@ -1837,7 +1835,7 @@ test("P9: the mirrored read rules reach each call from the resolver", () => {
       HOST_RESOLVE.replace("mcp_config_path.as_deref()", "None"),
     ],
     [
-      REVIEW_RESOLVE.replace("&repo_path", "&worktree_path"),
+      REVIEW_RESOLVE.replace("start", "&repo_path"),
       HOST_RESOLVE.replace("&worktree_path", "&repo_path"),
     ],
   ]) {
@@ -1895,7 +1893,7 @@ test("P10: a rustfmt reflow with a trailing comma still passes", () => {
     t.replace(
       REVIEW_RESOLVE,
       () =>
-        "opencode_read_mirror(\n            mcp_config_path.as_deref(),\n            Path::new(&repo_path),\n        )",
+        "opencode_read_mirror(\n            mcp_config_path.as_deref(),\n            Path::new(start),\n        )",
     ),
   );
   assert.deepEqual(checkPinCallSites(reflowed), []);
@@ -1904,9 +1902,9 @@ test("P10: a rustfmt reflow with a trailing comma still passes", () => {
 test("P11: the resolver's dir is each run's --dir and spawn cwd", () => {
   for (const [from, to, refused] of [
     [
+      "opencode_review_args(&model, repo_aware, &effort, start)",
       "opencode_review_args(&model, repo_aware, &effort, &repo_path)",
-      "opencode_review_args(&model, repo_aware, &effort, &other_path)",
-      "agent_review must pass opencode_review_args &repo_path once",
+      "agent_review must pass opencode_review_args start once",
     ],
     [
       "stdin_text,\n        start,\n        timeout,",
@@ -2104,8 +2102,8 @@ test("P14: agent_review's pin-choosing inputs are pinned to their producers", ()
     ],
     [
       swap(
-        "opencode_review_args(&model, repo_aware, &effort, &repo_path)",
-        "opencode_review_args(&model, true, &effort, &repo_path)",
+        "opencode_review_args(&model, repo_aware, &effort, start)",
+        "opencode_review_args(&model, true, &effort, start)",
       ),
       ["agent_review must pass opencode_review_args repo_aware, got true"],
     ],
@@ -2373,7 +2371,7 @@ const fnSwap = (name, from, to) => (t) => {
 const HOST = "opencode2_host_session";
 const CONTAINER = "opencode2_container_session";
 const REVIEW_DISPATCH =
-  "    if kind == AgentKind::Opencode {\n        if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? {\n";
+  "    if kind == AgentKind::Opencode {\n        let (cli, identity) = opencode_cli(&binary).await?;\n";
 const HOST_DISPATCH =
   "    let (opencode_v1_restart, opencode_v1_binary) = if kind";
 /** The host session's own binary statement, as rustfmt lays it out. */
@@ -2433,16 +2431,24 @@ test("N1: agent_review's dispatch is pinned in text and place", () => {
     [
       "refusal unwrapped",
       uniqueSwap(
-        "opencode_cli(&binary).await? {\n            return Box::pin(opencode2_review(",
-        "opencode_cli(&binary).await.unwrap() {\n            return Box::pin(opencode2_review(",
+        "opencode_cli(&binary).await?;",
+        "opencode_cli(&binary).await.unwrap();",
+      ),
+      [shape],
+    ],
+    [
+      "the version not handed on",
+      uniqueSwap(
+        "loads = opencode_loads(Some(cli));\n        if let",
+        "loads = opencode_loads(None);\n        if let",
       ),
       [shape],
     ],
     [
       "version check dropped",
       uniqueSwap(
-        "if let (crate::opencode2::Cli::V2(version), identity) = opencode_cli(&binary).await? {\n            return Box::pin(opencode2_review(",
-        "if let (crate::opencode2::Cli::V2(version), identity) = (V2, None) {\n            return Box::pin(opencode2_review(",
+        "let (cli, identity) = opencode_cli(&binary).await?;",
+        "let (cli, identity) = (V2, None);",
       ),
       [shape, "N3: agent_review must read its Cli from one opencode_cli( call, saw 0"],
     ],
@@ -2643,8 +2649,8 @@ test("N1-N2: a comment inside a dispatch statement passes", () => {
     [
       "inside the review's head",
       uniqueSwap(
-        "opencode_cli(&binary).await? {\n            return Box::pin(opencode2_review(",
-        "opencode_cli(&binary).await? {\n            // a note\n            return Box::pin(opencode2_review(",
+        "if let crate::opencode2::Cli::V2(version) = cli {\n            return Box::pin(opencode2_review(",
+        "if let crate::opencode2::Cli::V2(version) = cli {\n            // a note\n            return Box::pin(opencode2_review(",
       ),
     ],
     [
@@ -2664,8 +2670,8 @@ test("N1-N2: a comment inside a dispatch statement passes", () => {
     ...[3, 30].map((n) => [
       `${n} long notes inside the review's head`,
       uniqueSwap(
-        "opencode_cli(&binary).await? {\n            return Box::pin(opencode2_review(",
-        `opencode_cli(&binary).await? {\n${notes("            ", n)}            return Box::pin(opencode2_review(`,
+        "if let crate::opencode2::Cli::V2(version) = cli {\n            return Box::pin(opencode2_review(",
+        `if let crate::opencode2::Cli::V2(version) = cli {\n${notes("            ", n)}            return Box::pin(opencode2_review(`,
       ),
     ]),
   ])

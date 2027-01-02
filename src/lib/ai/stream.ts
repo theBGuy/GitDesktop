@@ -5,18 +5,17 @@ import {
   gitFetchObjects,
   gitRemoveWorktree,
   gitReviewWorktree,
+  type ReviewWorktree,
 } from "@/lib/git/api";
 import { toastError } from "@/lib/toast";
 import {
+  type AgentKind,
   cancelAgentReview,
   noticeEffect,
   providerKind,
   runAgentReview,
 } from "./agent";
-import {
-  ALWAYS_READS_REPO,
-  REVIEWS_WITHOUT_PROJECT_CODEX,
-} from "./agent-capabilities";
+import { ALWAYS_READS_REPO } from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
 import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
@@ -30,14 +29,15 @@ export interface CliStreamOpts {
   /** Working directory the CLI agent runs in (also its repo-aware root). */
   repoPath: string;
   /** Commit under review. When the run reads the repository (`cliReadsRepo`) and
-   *  the checkout is at another commit, or for Codex has a `.codex` in the way, the
-   *  agent runs in a detached review worktree pinned at this commit. Released when
-   *  the run settles. */
+   *  the checkout is at another commit, or for Codex and opencode 1.x has settings of
+   *  the repository's for them in the way, the agent runs in a detached review worktree
+   *  pinned at this commit. Released when the run settles. */
   headSha?: string;
   /** Review callers set this: a run that reads the repository with no `headSha`
    *  stops before anything is prepared or spawned, instead of reading the live
    *  checkout (`streamAi` stops an HTTP review's tool loop the same way).
-   *  Non-review callers omit it and run in `repoPath`. */
+   *  Non-review callers omit it: their run reads the checkout, or a copy of its last
+   *  commit where settings of the repository's for the agent are in the way. */
   requireHead?: boolean;
   setText: (text: string) => void;
   setStatus: (status: string) => void;
@@ -93,10 +93,31 @@ export const REVIEW_HEAD_UNAVAILABLE =
 export const REVIEW_HEAD_UNKNOWN =
   "Couldn't tell which commit this review reads, so it didn't run.";
 
-/** Ends the system prompt of a Codex review that runs in a worktree, where the
- *  missing `.codex` would otherwise read as a deletion by the change. */
-const CODEX_FOLDER_LEFT_OUT =
-  "If this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.";
+const inCode = (names: string[]) =>
+  names.map((name) => `\`${name}\``).join(", ");
+
+/** Ends the system prompt of a review in a worktree that something was left out of,
+ *  which would otherwise read as a deletion by the change. Null for an agent whose
+ *  worktree is always whole. */
+const LEFT_OUT_NOTE: Record<AgentKind, ((names: string[]) => string) | null> = {
+  claude: null,
+  codex: (names) =>
+    `GitDesktop left this repository's own Codex settings out of this copy on purpose: ${inCode(names)}. So they are missing here, and \`git status\` can list their files as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, \`git show HEAD:<path>\` prints it as the change leaves it, unless the change deletes it.`,
+  copilot: null,
+  opencode: (names) =>
+    `GitDesktop left this repository's own opencode settings out of this copy on purpose: ${inCode(names)}. So they are missing here, and a list of changes in this copy can show them as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, read it with the \`read_file\` tool and \`ref\` set to \`HEAD\`, if you have that tool and the change doesn't delete the file.`,
+  antigravity: null,
+};
+
+/** Ends the system prompt of a run that reviews no commit and reads a copy, which
+ *  isn't what the user has in front of them. */
+const lastCommitNote = (names: string[]) => {
+  const copy =
+    "You are reading a copy of this repository as of its last commit. Uncommitted changes aren't in it, and neither is a merge, rebase or other operation in progress.";
+  return names.length > 0
+    ? `${copy} GitDesktop left these settings out of it on purpose, so a list of changes in it can show them as deleted: ${inCode(names)}.`
+    : copy;
+};
 
 /** Whether a CLI run reads the repository: the user's repository-access setting, or
  *  an agent that always does. False for a provider with no agent kind. Decides review
@@ -108,6 +129,63 @@ export function cliReadsRepo(
   const kind = providerKind(ai.provider);
   if (!kind) return false;
   return Boolean(ai.cliRepoAware) || ALWAYS_READS_REPO[kind];
+}
+
+const SLOW_COPY_MS = 500;
+const CANCEL_POLL_MS = 200;
+
+/** What `work` gives, or null as soon as the user cancels: git can take long. */
+async function unlessCancelled<T>(
+  work: Promise<T>,
+  isCancelled?: () => boolean,
+): Promise<T | null> {
+  let poll: ReturnType<typeof setInterval> | undefined;
+  const cancelled = new Promise<null>((resolve) => {
+    poll = setInterval(() => {
+      if (isCancelled?.()) resolve(null);
+    }, CANCEL_POLL_MS);
+  });
+  try {
+    return await Promise.race([work, cancelled]);
+  } finally {
+    clearInterval(poll);
+  }
+}
+
+/** Where a run that reviews no commit reads: a copy of the checkout's last commit, or
+ *  null for the checkout itself. Null too when no copy can be made (the backend then
+ *  starts the run outside a repository with settings in the way, so it can still
+ *  answer, without the repository's files) and as soon as the user cancels, since a
+ *  large repository can take minutes: a copy that comes after that is let go of. */
+async function copyOfLastCommit(
+  repoPath: string,
+  agent: { kind: AgentKind; binPath: string | null },
+  setStatus: (status: string) => void,
+  isCancelled?: () => boolean,
+): Promise<ReviewWorktree | null> {
+  let isOver = false;
+  const making = (async () => {
+    try {
+      const made = await gitReviewWorktree(repoPath, null, agent);
+      if (made && isOver) {
+        void gitRemoveWorktree(repoPath, made.path).catch(() => undefined);
+      }
+      return made;
+    } catch {
+      return null;
+    }
+  })();
+  // Most answers are "the checkout itself" and come at once: only a slow one is shown,
+  // in words that hold for both answers.
+  const slow = setTimeout(
+    () => setStatus("Getting your files ready…"),
+    SLOW_COPY_MS,
+  );
+  const made = await unlessCancelled(making, isCancelled);
+  isOver = true;
+  clearTimeout(slow);
+  setStatus("");
+  return made;
 }
 
 /**
@@ -156,11 +234,12 @@ export async function runCliStream({
   // A run that reads the repository gets a detached worktree at the reviewed
   // commit, so it never reads the user's current branch. Null means the checkout is
   // already at that commit and is read in place, uncommitted edits included.
-  // A Codex review uses the user's own settings alone, so its worktree has no
-  // `.codex`, and a checkout with one in the way is never read in place.
-  const withoutCodex = REVIEWS_WITHOUT_PROJECT_CODEX[kind];
+  // A review by Codex or opencode 1.x uses the user's own settings alone, so its worktree
+  // comes without the repository's, and a checkout with some in the way is never read in
+  // place. A run that reviews no commit gets the same for the checkout's last one.
+  const binPath = ai.cliPath?.trim() || null;
   let cwd = repoPath;
-  let worktree: string | null = null;
+  let worktree: ReviewWorktree | null = null;
   if (readsRepo && headSha) {
     setStatus("Preparing review workspace…");
     // A remote PR head (fork / pushed elsewhere) may not be a local object, so
@@ -168,9 +247,7 @@ export async function runCliStream({
     await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
     if (isCancelled?.()) return;
     try {
-      worktree = withoutCodex
-        ? await gitReviewWorktree(repoPath, headSha, true)
-        : await gitReviewWorktree(repoPath, headSha);
+      worktree = await gitReviewWorktree(repoPath, headSha, { kind, binPath });
     } catch (e) {
       // A run in the live checkout would read its files as the reviewed commit's,
       // so stop before any spawn.
@@ -181,12 +258,29 @@ export async function runCliStream({
           : REVIEW_HEAD_UNAVAILABLE,
       );
     }
-    if (worktree) cwd = worktree;
+  } else if (readsRepo) {
+    worktree = await copyOfLastCommit(
+      repoPath,
+      { kind, binPath },
+      setStatus,
+      isCancelled,
+    );
   }
+  if (worktree) cwd = worktree.path;
+  const isPrepared = readsRepo && Boolean(headSha || worktree);
+  const note = (() => {
+    if (!worktree) return undefined;
+    const { leftOut } = worktree;
+    if (!headSha) return lastCommitNote(leftOut);
+    return leftOut.length > 0 ? LEFT_OUT_NOTE[kind]?.(leftOut) : undefined;
+  })();
 
+  // Settles once the agent's process has ended, which can be after its last event.
+  let ended: Promise<void> = Promise.resolve();
   try {
-    if (!verbatim) await foldersKnown(repoPath);
     // Inside the try, so a cancel during preparation still releases the worktree.
+    if (isCancelled?.()) return;
+    if (!verbatim) await unlessCancelled(foldersKnown(repoPath), isCancelled);
     if (isCancelled?.()) return;
     await new Promise<void>((resolve, reject) => {
       const run = createCliSettle({
@@ -223,18 +317,15 @@ export async function runCliStream({
             return;
         }
       };
-      runAgentReview({
+      ended = runAgentReview({
         kind,
-        binPath: ai.cliPath?.trim() || null,
+        binPath,
         model: ai.model,
         effort: effort ?? "",
-        systemPrompt:
-          withoutCodex && worktree
-            ? `${system}\n\n${CODEX_FOLDER_LEFT_OUT}`
-            : system,
+        systemPrompt: note ? `${system}\n\n${note}` : system,
         userPrompt: prompt,
         repoPath: cwd,
-        atCommit: Boolean(headSha),
+        atCommit: isPrepared,
         repoAware: Boolean(ai.cliRepoAware),
         mcpSelf: Boolean(mcpSelf),
         timeoutSecs: timeoutSecs ?? null,
@@ -248,10 +339,14 @@ export async function runCliStream({
         .catch(reject);
     });
   } finally {
-    // Release the review workspace on every exit (done/cancel/error): the reused
-    // per-repo worktree is unclaimed for the next review, a throwaway mint deleted.
+    // Release the review workspace on every exit (done/cancel/error), but not under an
+    // agent that is still there: the reused per-repo worktree is unclaimed for the next
+    // review, a throwaway mint deleted.
     if (worktree) {
-      void gitRemoveWorktree(repoPath, worktree).catch(() => undefined);
+      const { path } = worktree;
+      void ended
+        .then(() => gitRemoveWorktree(repoPath, path))
+        .catch(() => undefined);
     }
   }
 }

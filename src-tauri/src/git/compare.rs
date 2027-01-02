@@ -1,7 +1,8 @@
 use serde::Serialize;
 use tauri::State;
 
-use crate::agent::outside::codex_settings_off_thread;
+use crate::agent::outside::{settings_in_the_way, Loads};
+use crate::agent::AgentKind;
 use crate::error::{AppError, AppResult};
 use crate::git::diff::{
     parse_numstat_z, truncate_at_char_boundary, with_ignore_whitespace, PathDiff, VIEWER_MAX_BYTES,
@@ -1721,13 +1722,37 @@ async fn is_own_review_checkout(repo_path: &str, path: &std::path::Path) -> bool
     if !is_real_folder(path) || !matches!(is_top, Ok(true)) {
         return false;
     }
+    match record_of(&path_str).await {
+        Some(record) => is_own_review_record(repo_path, record, path, false).await,
+        None => false,
+    }
+}
+
+/// Where git keeps its data for the checkout that `path` is in, as git tells it.
+async fn record_of(path: &str) -> Option<std::path::PathBuf> {
     let args = ["rev-parse", "--absolute-git-dir"];
-    let Ok(record) = run_git(Some(&path_str), &args, DEFAULT_TIMEOUT).await else {
-        return false;
-    };
+    let record = run_git(Some(path), &args, DEFAULT_TIMEOUT).await.ok()?;
     let record = record.stdout_lossy();
-    let record = std::path::PathBuf::from(record.trim_end_matches(['\n', '\r']));
-    is_own_review_record(repo_path, record, path, false).await
+    Some(record.trim_end_matches(['\n', '\r']).into())
+}
+
+/// Whether the checkout `repo_path` is the kept review checkout at `kept` or lies in it, as a
+/// worktree that the user made there does. They can open it like any folder, and by a path that
+/// doesn't show on disk which folder it is, so its marked record counts too. What can't be told
+/// counts as in it.
+async fn is_in_kept_review(repo_path: &str, kept: &std::path::Path) -> bool {
+    use crate::git::container_worktree::is_gone;
+    use crate::git::pr_checkout::is_same_folder;
+    let record = record_of(repo_path).await;
+    if record.is_none_or(|record| !is_gone(&record.join(REVIEW_MARK))) {
+        return true;
+    }
+    let (own, kept) = (repo_path.to_string(), kept.to_path_buf());
+    let look = move || {
+        let own = dunce::canonicalize(own)?;
+        Ok(own.ancestors().any(|folder| is_same_folder(folder, &kept)))
+    };
+    crate::fsops::off_thread(look).await.unwrap_or(true)
 }
 
 /// The place that `.git` in `folder` leads to, there or not. `None` for a missing or an empty one
@@ -2042,7 +2067,7 @@ async fn ephemeral_review_worktree(
     repo_path: &str,
     sha: &str,
     timeout: std::time::Duration,
-) -> AppResult<Option<String>> {
+) -> AppResult<String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -2078,21 +2103,26 @@ async fn ephemeral_review_worktree(
         ));
         return Err(to_make.take_folder_back(error).await);
     }
-    Ok(Some(path_str))
+    Ok(path_str)
 }
 
 /// Hands a repo-aware CLI review a DETACHED checkout of `sha`, so it reads the PR
 /// head's files without moving the user's active branch. One worktree per repository
 /// — shared by all its checkouts — is reused across reviews: a later run re-points it
 /// with `checkout --detach --force`, which rewrites only the files that differ. A
-/// review that finds it claimed gets a throwaway OS-temp mint instead. `Ok(None)` means
-/// only that the repo is already on that commit, so the caller reviews the repo root;
-/// any checkout that can't be prepared (an object that isn't local, a failed add, a git
-/// failure) is an `Err` with the reason, and the caller stops the review.
+/// review that finds it claimed, or that starts in it, gets a throwaway OS-temp mint
+/// instead. `Ok(None)` means only that the repo is already on that commit, so the caller
+/// reviews the repo root; any checkout that can't be prepared (an object that isn't local,
+/// a failed add, a git failure) is an `Err` with the reason, and the caller stops the review.
 ///
-/// `without_codex` (absent = false) asks for a place where Codex loads no settings of the
-/// repository: `Ok(None)` then also means that none are in the way, and a checkout made
-/// here comes without its `.codex`. Nothing is ever taken out of the user's own checkout.
+/// `kind` and `bin_path` name the agent the checkout is for. One that would load settings of the
+/// repository (`Loads`) gets a place without them: `Ok(None)` then also means that none are in the
+/// way, and a checkout made here comes without them. Nothing is ever taken out of the user's own
+/// checkout.
+///
+/// Without a `sha` it is for a run that reads the repository and reviews no commit: the commit that
+/// the repo is on counts, so such a run reads the repo unless settings are in the way there.
+/// `Ok(None)` also answers a repo without a commit.
 ///
 /// The claim taken here is released by `git_remove_worktree`, which the caller runs
 /// when the review settles.
@@ -2100,44 +2130,112 @@ async fn ephemeral_review_worktree(
 pub async fn git_review_worktree(
     state: State<'_, AppState>,
     repo_path: String,
-    sha: String,
-    without_codex: Option<bool>,
-) -> AppResult<Option<String>> {
-    review_worktree(state.inner(), repo_path, sha, without_codex, take_codex_out).await
+    sha: Option<String>,
+    kind: AgentKind,
+    bin_path: Option<String>,
+) -> AppResult<Option<ReviewWorktree>> {
+    Box::pin(worktree_for(state.inner(), repo_path, sha, kind, bin_path)).await
 }
 
-const CODEX_STAYED: &str = "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.";
+/// [`git_review_worktree`] over a bare state, so tests drive it without a Tauri app.
+async fn worktree_for(
+    state: &AppState,
+    repo_path: String,
+    sha: Option<String>,
+    kind: AgentKind,
+    bin_path: Option<String>,
+) -> AppResult<Option<ReviewWorktree>> {
+    let loads = crate::agent::review_loads(kind, bin_path.as_deref()).await;
+    review_worktree(state, repo_path, sha, loads, take_settings_out).await
+}
 
-/// Takes `.codex` out of a worktree of ours. Only the look afterwards says whether that worked.
-async fn take_codex_out(worktree: std::path::PathBuf) -> AppResult<()> {
-    let settings = worktree.join(".codex");
-    let remove = || crate::fsops::remove_off_thread(&settings);
-    let _ = crate::fsops::while_held_open(remove).await;
-    match codex_settings_off_thread(&worktree).await {
-        true => Err(AppError::Command(CODEX_STAYED.into())),
-        false => Ok(()),
+/// The checkout a review reads.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewWorktree {
+    path: String,
+    /// What was at the top of the commit and isn't in the checkout, as the commit spells it.
+    left_out: Vec<String>,
+}
+
+/// Takes what an agent `loads` out of a worktree of ours, and names what was there. Only the look
+/// afterwards says whether that worked.
+async fn take_settings_out(loads: Loads, worktree: std::path::PathBuf) -> AppResult<Vec<String>> {
+    let mut taken = Vec::new();
+    for name in loads.names() {
+        let at = worktree.clone();
+        let look = move || Ok(name_there(&at, name));
+        let Some(there) = crate::fsops::off_thread(look)
+            .await
+            .unwrap_or_else(|_| Some(name.to_string()))
+        else {
+            continue;
+        };
+        let settings = worktree.join(name);
+        let remove = || crate::fsops::remove_off_thread(&settings);
+        let _ = crate::fsops::while_held_open(remove).await;
+        taken.push(there);
+    }
+    match settings_in_the_way(loads, &worktree).await {
+        true => Err(loads.stayed()),
+        false => Ok(taken),
     }
 }
 
+/// How `folder` spells what `name` finds in it, or `None` when that is nothing. The two differ
+/// where the file system passes over letter case.
+fn name_there(folder: &std::path::Path, name: &str) -> Option<String> {
+    if crate::git::container_worktree::is_gone(&folder.join(name)) {
+        return None;
+    }
+    let found = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let names = found.map(|entry| entry.file_name().to_string_lossy().into_owned());
+    let mut alike: Vec<_> = names
+        .filter(|found| found.eq_ignore_ascii_case(name))
+        .collect();
+    let is_as_given = alike.is_empty() || alike.iter().any(|found| found == name);
+    Some(match is_as_given {
+        true => name.to_string(),
+        false => alike.swap_remove(0),
+    })
+}
+
 /// [`git_review_worktree`] over a bare state and with its own `take_out`, so tests drive it
-/// without a Tauri app and with a `.codex` that stays.
+/// without a Tauri app and with settings that stay.
 async fn review_worktree<F>(
     state: &AppState,
     repo_path: String,
-    sha: String,
-    without_codex: Option<bool>,
-    take_out: impl Fn(std::path::PathBuf) -> F,
-) -> AppResult<Option<String>>
+    sha: impl Into<Option<String>>,
+    loads: Option<Loads>,
+    take_out: impl Fn(Loads, std::path::PathBuf) -> F,
+) -> AppResult<Option<ReviewWorktree>>
 where
-    F: std::future::Future<Output = AppResult<()>>,
+    F: std::future::Future<Output = AppResult<Vec<String>>>,
 {
-    let without_codex = without_codex.unwrap_or(false);
-    validate_ref(&sha)?;
-    // Already on this commit → the repo's own working tree already matches.
+    let asked = sha.into();
+    if asked.is_none() && loads.is_none() {
+        return Ok(None);
+    }
+    let left_out = async |path: &str| match loads {
+        Some(loads) => take_out(loads, path.into()).await,
+        None => Ok(Vec::new()),
+    };
+    if let Some(sha) = &asked {
+        validate_ref(sha)?;
+    }
     let head = run_git_raw(Some(&repo_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
-    let at_it = head.code == 0 && head.stdout_lossy().trim() == sha;
+    let head = (head.code == 0).then(|| head.stdout_lossy().trim().to_string());
+    let Some(sha) = asked.or_else(|| head.clone()) else {
+        return Ok(None);
+    };
+    // Already on this commit → the repo's own working tree already matches.
+    let at_it = head.as_ref() == Some(&sha);
     let own = std::path::Path::new(&repo_path);
-    if at_it && !(without_codex && codex_settings_off_thread(own).await) {
+    let is_in_the_way = match loads {
+        Some(loads) if at_it => settings_in_the_way(loads, own).await,
+        _ => false,
+    };
+    if at_it && !is_in_the_way {
         return Ok(None);
     }
     // The commit must be a local object (a remote PR may not be fetched).
@@ -2150,28 +2248,35 @@ where
             "The commit {sha} isn't in this repository, so GitDesktop can't check it out for the review. Fetch it and try again."
         )));
     }
-    if let Some(persistent) = persistent_review_path(&repo_path).await {
+    let persistent = persistent_review_path(&repo_path).await;
+    // Bringing it to a commit would take the user's edits when they have it open.
+    let is_open = match &persistent {
+        Some(kept) => is_in_kept_review(&repo_path, kept).await,
+        None => false,
+    };
+    if let Some(persistent) = persistent.filter(|_| !is_open) {
         let path_str = persistent.to_string_lossy().into_owned();
         if claim_review_worktree(&persistent).await {
-            // One that keeps its `.codex` is left as it is: the next review's forcing checkout
+            // One that keeps its settings is left as it is: the next review's forcing checkout
             // puts it in order.
-            if prepare_persistent_review_worktree(state, &repo_path, &persistent, &sha).await
-                && (!without_codex || take_out(path_str.clone().into()).await.is_ok())
-            {
-                return Ok(Some(path_str));
+            if prepare_persistent_review_worktree(state, &repo_path, &persistent, &sha).await {
+                if let Ok(left_out) = left_out(&path_str).await {
+                    let path = path_str;
+                    return Ok(Some(ReviewWorktree { path, left_out }));
+                }
             }
             release_review_worktree(&path_str);
         }
     }
-    let made = ephemeral_review_worktree(&repo_path, &sha, NETWORK_TIMEOUT).await?;
-    if let Some(path) = made.as_ref().filter(|_| without_codex) {
-        if let Err(stayed) = take_out(path.into()).await {
-            // As far as the system allows, since what kept `.codex` can keep the folder too.
-            let _ = git_remove_worktree_core(state, repo_path, path.clone()).await;
-            return Err(stayed);
+    let path = ephemeral_review_worktree(&repo_path, &sha, NETWORK_TIMEOUT).await?;
+    match left_out(&path).await {
+        Ok(left_out) => Ok(Some(ReviewWorktree { path, left_out })),
+        Err(stayed) => {
+            // As far as the system allows, since what kept the settings can keep the folder too.
+            let _ = git_remove_worktree_core(state, repo_path, path).await;
+            Err(stayed)
         }
     }
-    Ok(made)
 }
 
 /// Whether `name` is one [`ephemeral_review_worktree`] gives, to the last character: the temp
@@ -3676,13 +3781,17 @@ mod tests {
         (base, repo, sha1, sha2)
     }
 
-    /// A review that says nothing about Codex.
+    /// A review by an agent that loads no settings of the repository.
     async fn git_review_worktree_core(
         state: &AppState,
         repo_path: String,
         sha: String,
     ) -> AppResult<Option<String>> {
-        review_worktree(state, repo_path, sha, None, take_codex_out).await
+        let made = review_worktree(state, repo_path, sha, None, take_settings_out).await?;
+        if let Some(made) = &made {
+            assert_eq!(made.left_out, [""; 0], "nothing is left out");
+        }
+        Ok(made.map(|made| made.path))
     }
 
     /// `None` answers only "already on this commit"; a commit that isn't local and a
@@ -3745,10 +3854,21 @@ mod tests {
         (base, repo, made.pop().unwrap(), theirs2)
     }
 
+    /// A review of `sha` by an agent that `loads` settings of the repository.
+    async fn without_settings(
+        state: &AppState,
+        repo: &str,
+        sha: &str,
+        loads: Loads,
+    ) -> AppResult<Option<ReviewWorktree>> {
+        let (repo, sha) = (repo.to_string(), sha.to_string());
+        review_worktree(state, repo, sha, Some(loads), take_settings_out).await
+    }
+
     /// A Codex review of `sha`.
     async fn for_codex(state: &AppState, repo: &str, sha: &str) -> AppResult<Option<String>> {
-        let (repo, sha) = (repo.to_string(), sha.to_string());
-        review_worktree(state, repo, sha, Some(true), take_codex_out).await
+        let made = without_settings(state, repo, sha, Loads::Codex).await?;
+        Ok(made.map(|made| made.path))
     }
 
     async fn let_go(state: &AppState, repo: &str, made: &str) {
@@ -3812,12 +3932,11 @@ mod tests {
         let settings = std::path::Path::new(&made).join(".codex");
         assert!(!is_there(&settings));
         let_go(&state, &repo, &made).await;
-        for without_codex in [None, Some(false)] {
-            let sha = theirs.clone();
-            let again = review_worktree(&state, repo.clone(), sha, without_codex, take_codex_out);
+        for _ in 0..2 {
+            let again = git_review_worktree_core(&state, repo.clone(), theirs.clone());
             let again = again.await.unwrap().unwrap();
             assert_eq!(again, made, "the same worktree");
-            assert!(settings.join("config.toml").is_file(), "{without_codex:?}");
+            assert!(settings.join("config.toml").is_file());
             assert!(settings.join("deep/x.txt").is_file());
             assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
             let_go(&state, &repo, &again).await;
@@ -4039,7 +4158,13 @@ mod tests {
         for (what, put) in kinds {
             put();
             assert_eq!(is_there(&settings), what != "nothing", "control: {what}");
-            take_codex_out(worktree.clone()).await.expect(what);
+            let taken = take_settings_out(Loads::Codex, worktree.clone()).await;
+            let named: &[&str] = match what {
+                "nothing" => &[],
+                "a folder in another letter case" => &[".Codex"],
+                _ => &[".codex"],
+            };
+            assert_eq!(taken.expect(what), named, "{what}");
             assert!(!is_there(&settings), "{what}");
             let kept = std::fs::read_to_string(away.join("kept.txt")).unwrap();
             assert_eq!(kept, "kept\n", "{what}");
@@ -4082,6 +4207,58 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn codexs_settings_that_stay_cost_the_worktree_and_then_the_review() {
         let (base, repo, theirs, _) = seed_codex_repo("codex-stays").await;
+        let words = "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.";
+        settings_that_stay(base, repo, theirs, Loads::Codex, words).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn opencodes_settings_that_stay_cost_the_worktree_and_then_the_review() {
+        let (base, repo, theirs) = seed_opencode_repo("opencode-stays").await;
+        let words = "GitDesktop couldn't make sure that the review's copy is free of the project's own opencode settings (such as the .opencode folder or an opencode.json file). Close programs that have files in it open, then try again.";
+        settings_that_stay(base, repo, theirs, OPENCODE, words).await;
+    }
+
+    /// The look after the removal counts, not the removal. What is found then above the folder is never
+    /// touched.
+    #[tokio::test]
+    async fn a_copy_whose_settings_still_count_after_the_removal_isnt_used() {
+        for loads in [Loads::Codex, OPENCODE] {
+            let (_base, repo, _, _) = seed_review_repo("still-counts").await;
+            let top = std::path::Path::new(&repo);
+            // Without a `.git` of its own it lies on the way up to the repository's top.
+            let copy = top.join("copy");
+            std::fs::create_dir(&copy).unwrap();
+            let name = loads.names()[0];
+            for above in [false, true] {
+                std::fs::create_dir(copy.join(name)).unwrap();
+                if above {
+                    std::fs::create_dir(top.join(name)).unwrap();
+                }
+                let taken = take_settings_out(loads, copy.clone()).await;
+                let expected = match above {
+                    false => Ok(vec![name.to_string()]),
+                    true => Err(loads.stayed().to_string()),
+                };
+                assert_eq!(taken.map_err(|e| e.to_string()), expected);
+                assert!(!is_there(&copy.join(name)), "{name}");
+                assert_eq!(is_there(&top.join(name)), above, "{name}");
+            }
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn settings_that_stay(
+        base: tempfile::TempDir,
+        repo: String,
+        theirs: String,
+        loads: Loads,
+        words: &str,
+    ) {
+        let left = |path: &std::path::Path| {
+            let mut names = loads.names().iter();
+            names.any(|name| is_there(&path.join(name)))
+        };
         let root = base.path().join("worktrees");
         std::fs::create_dir_all(&root).unwrap();
         let _serialized = test_root_lock();
@@ -4089,25 +4266,27 @@ mod tests {
         let state = AppState::default();
         let kept = root.join(PERSISTENT_REVIEW_DIR);
         let stays = |path: &std::path::Path| {
-            assert!(is_there(&path.join(".codex")), "control");
-            Err(AppError::Command(CODEX_STAYED.into()))
+            assert!(left(path), "control");
+            Err(loads.stayed())
         };
 
-        let in_the_kept_one = |path: std::path::PathBuf| {
+        let in_the_kept_one = |loads: Loads, path: std::path::PathBuf| {
             let is_kept = path == kept;
             async move {
                 match is_kept {
                     true => stays(&path),
-                    false => take_codex_out(path).await,
+                    false => take_settings_out(loads, path).await,
                 }
             }
         };
         let (repo_path, sha) = (repo.clone(), theirs.clone());
-        let made = review_worktree(&state, repo_path, sha, Some(true), in_the_kept_one).await;
+        let made = review_worktree(&state, repo_path, sha, Some(loads), in_the_kept_one).await;
         let made = made.unwrap().unwrap();
+        assert_eq!(made.left_out, loads.names());
+        let made = made.path;
         let made_at = std::path::Path::new(&made);
         assert!(is_review_worktree_temp_path(made_at), "{made}");
-        assert!(!is_there(&made_at.join(".codex")));
+        assert!(!left(made_at));
         // Asked while the throwaway one is in use: a claim that stayed would refuse this.
         assert!(claim_review_worktree(&kept).await, "the kept one is free");
         assert!(release_review_worktree(&kept.to_string_lossy()));
@@ -4115,22 +4294,397 @@ mod tests {
         let before = listed_worktrees(&repo).await;
 
         let tried = std::sync::Mutex::new(Vec::new());
-        let everywhere = |path: std::path::PathBuf| {
+        let everywhere = |_, path: std::path::PathBuf| {
             tried.lock().unwrap().push(path.clone());
             async move { stays(&path) }
         };
         let (repo_path, sha) = (repo.clone(), theirs.clone());
-        let ended = review_worktree(&state, repo_path, sha, Some(true), everywhere).await;
-        assert_eq!(ended.unwrap_err().to_string(), "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.");
+        let ended = review_worktree(&state, repo_path, sha, Some(loads), everywhere).await;
+        assert_eq!(ended.unwrap_err().to_string(), words);
         let tried = tried.into_inner().unwrap();
         assert_eq!(tried.len(), 2, "{tried:?}");
         assert_eq!(tried[0], kept);
         assert!(is_review_worktree_temp_path(&tried[1]) && !tried[1].exists());
         assert_eq!(listed_worktrees(&repo).await, before);
         // The next review takes the kept one again.
-        let next = for_codex(&state, &repo, &theirs).await.unwrap().unwrap();
+        let next = without_settings(&state, &repo, &theirs, loads).await;
+        let next = next.unwrap().unwrap().path;
         assert_eq!(std::path::Path::new(&next), kept);
         let_go(&state, &repo, &next).await;
+    }
+
+    /// opencode 1.19.6.
+    const OPENCODE: Loads = Loads::Opencode1(Some(crate::opencode2::Version::new(1, 19, 6)));
+    /// One that still takes a `config.json` for settings.
+    const OLDER_OPENCODE: Loads = Loads::Opencode1(Some(crate::opencode2::Version::new(1, 17, 11)));
+
+    /// [`seed_review_repo`] with one more commit that brings opencode settings under each of their
+    /// names, and the same names where they aren't for the top. Returns `(guard, repo, theirs)`;
+    /// the checkout has none.
+    async fn seed_opencode_repo(tag: &str) -> (tempfile::TempDir, String, String) {
+        let (base, repo, _, _) = seed_review_repo(tag).await;
+        let top = std::path::Path::new(&repo).to_path_buf();
+        run(&repo, &["checkout", "-q", "feature"]).await;
+        for folder in [".opencode/agent", "below/.opencode"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+            std::fs::write(top.join(folder).join("x.md"), "x\n").unwrap();
+        }
+        for file in ["opencode.json", "opencode.jsonc", "config.json"] {
+            std::fs::write(top.join(file), "{}\n").unwrap();
+            std::fs::write(top.join("below").join(file), "{}\n").unwrap();
+        }
+        run(&repo, &["add", "-Af"]).await;
+        run(&repo, &["commit", "-qm", "settings"]).await;
+        let theirs = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["checkout", "-q", "-"]).await;
+        assert!(
+            !top.join(".opencode").exists(),
+            "control: the checkout has none"
+        );
+        (base, repo, theirs)
+    }
+
+    /// Each copy comes without them and says what it left out: a new one, the same one again, and
+    /// a throwaway one. Everything else of the commit is there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_opencode_1_review_gets_every_worktree_without_the_commits_settings() {
+        let (base, repo, theirs) = seed_opencode_repo("opencode-review").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        // Above the copies, as the user's own can be. The `.git` file of a copy ends the way.
+        std::fs::create_dir(base.path().join(".opencode")).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let kept = root.join(PERSISTENT_REVIEW_DIR);
+        const NAMES: [&str; 4] = [
+            ".opencode",
+            "opencode.json",
+            "opencode.jsonc",
+            "config.json",
+        ];
+        let review = async |loads: Loads, gone: usize| {
+            let made = without_settings(&state, &repo, &theirs, loads).await;
+            let made = made.unwrap().unwrap();
+            assert_eq!(made.left_out, NAMES[..gone], "{loads:?}");
+            let at = std::path::Path::new(&made.path);
+            assert_eq!(run(&made.path, &["rev-parse", "HEAD"]).await.trim(), theirs);
+            for (n, name) in NAMES.iter().enumerate() {
+                assert_eq!(is_there(&at.join(name)), n >= gone, "{loads:?} {name}");
+                assert!(is_there(&at.join("below").join(name)), "below: {name}");
+            }
+            assert!(at.join("two.txt").is_file(), "the rest is there");
+            made.path
+        };
+        for (loads, gone) in [
+            (OPENCODE, 3),
+            (OPENCODE, 3),
+            (OLDER_OPENCODE, 4),
+            (Loads::Opencode1(None), 4),
+        ] {
+            let made = review(loads, gone).await;
+            assert_eq!(std::path::Path::new(&made), kept);
+            let_go(&state, &repo, &made).await;
+        }
+        let held = review(OPENCODE, 3).await;
+        let other = review(OPENCODE, 3).await;
+        assert!(is_review_worktree_temp_path(std::path::Path::new(&other)));
+        let_go(&state, &repo, &other).await;
+        let_go(&state, &repo, &held).await;
+    }
+
+    /// The reused worktree is one for every agent. The others read the commit as it is, and after
+    /// them it is without settings again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_next_review_of_another_agent_has_opencodes_settings_again() {
+        let (base, repo, theirs) = seed_opencode_repo("opencode-then-other").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        for _ in 0..2 {
+            let made = without_settings(&state, &repo, &theirs, OPENCODE).await;
+            let made = made.unwrap().unwrap().path;
+            let_go(&state, &repo, &made).await;
+            let again = git_review_worktree_core(&state, repo.clone(), theirs.clone());
+            let again = again.await.unwrap().unwrap();
+            assert_eq!(again, made, "the same worktree");
+            for name in [".opencode/agent/x.md", "opencode.json", "opencode.jsonc"] {
+                assert!(std::path::Path::new(&again).join(name).is_file(), "{name}");
+            }
+            assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
+            let_go(&state, &repo, &again).await;
+        }
+    }
+
+    /// The user's own checkout at the reviewed commit stays the place of an opencode 1.x review
+    /// unless settings are on the way up to its root, and nothing in it changes either way.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_opencode_1_review_leaves_the_users_checkout_only_for_settings_on_its_way() {
+        let (base, repo) = seed_repo("opencode-own-checkout").await;
+        let top = std::path::Path::new(&repo).to_path_buf();
+        for folder in ["a/b/below", "a/beside", "beside"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+            std::fs::write(top.join(folder).join("file.txt"), "x\n").unwrap();
+        }
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "seed"]).await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let opened = top.join("a").join("b").to_string_lossy().into_owned();
+        let sha = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        // An edit of the user's that isn't committed.
+        std::fs::write(top.join("a/b/below/file.txt"), "edited\n").unwrap();
+        for (settings, loads, leaves) in [
+            ("opencode.json", OPENCODE, true),
+            ("opencode.jsonc", OPENCODE, true),
+            (".opencode", OPENCODE, true),
+            ("a/opencode.json", OPENCODE, true),
+            ("a/b/.opencode", OPENCODE, true),
+            ("config.json", OLDER_OPENCODE, true),
+            ("config.json", OPENCODE, false),
+            ("a/b/below/opencode.json", OPENCODE, false),
+            ("beside/opencode.json", OPENCODE, false),
+            ("a/beside/.opencode", OPENCODE, false),
+            ("../opencode.json", OPENCODE, false),
+        ] {
+            let what = format!("{settings} {loads:?}");
+            let none = without_settings(&state, &opened, &sha, loads).await;
+            assert!(matches!(none, Ok(None)), "nothing in the way: {none:?}");
+            let settings = top.join(settings);
+            std::fs::write(&settings, "{}\n").unwrap();
+            let before = everything_in(&top);
+            let made = without_settings(&state, &opened, &sha, loads).await;
+            let made = made.unwrap();
+            assert_eq!(made.is_some(), leaves, "{what}");
+            if let Some(made) = made {
+                // They aren't in the commit, so nothing was there to leave out.
+                assert_eq!(made.left_out, [""; 0], "{what}");
+                assert_eq!(run(&made.path, &["rev-parse", "HEAD"]).await.trim(), sha);
+                let_go(&state, &opened, &made.path).await;
+            }
+            assert_eq!(everything_in(&top), before, "{what}");
+            // Any other agent reviews the checkout whatever is there.
+            let other = git_review_worktree_core(&state, opened.clone(), sha.clone()).await;
+            assert!(matches!(other, Ok(None)), "{what}: {other:?}");
+            std::fs::remove_file(&settings).unwrap();
+        }
+    }
+
+    /// Where the file system passes over letter case, a commit's own spelling is found too, and the
+    /// agent is told that one: Git knows no other.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn what_was_left_out_is_named_as_the_commit_spells_it() {
+        let (base, repo) = seed_repo("spelling").await;
+        let top = std::path::Path::new(&repo);
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        std::fs::write(top.join("OpenCode.json"), "{}\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "seed"]).await;
+        let asked = repo.clone();
+        let made = review_worktree(&state, asked, None, Some(OPENCODE), take_settings_out);
+        let made = made.await.unwrap();
+        if !is_there(&top.join("OPENCODE.JSON")) {
+            assert_eq!(made, None, "no settings to opencode here");
+            return;
+        }
+        let made = made.unwrap();
+        assert_eq!(made.left_out, ["OpenCode.json"]);
+        let copy = std::path::Path::new(&made.path);
+        assert!(!is_there(&copy.join("OpenCode.json")));
+        let_go(&state, &repo, &made.path).await;
+    }
+
+    /// What decides is the program that will run: the page names it, and only that one's settings
+    /// move the run. Without a commit to review it is the one that the checkout is on.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_named_program_alone_decides_about_the_place_with_a_commit_or_without() {
+        let (base, repo) = seed_repo("by-program").await;
+        let top = std::path::Path::new(&repo).to_path_buf();
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        std::fs::create_dir(top.join(".codex")).unwrap();
+        for file in ["own.txt", "opencode.json", ".codex/config.toml"] {
+            std::fs::write(top.join(file), "{}\n").unwrap();
+        }
+        let asked = async |sha: Option<String>, kind: AgentKind, program: Option<&str>| {
+            let program = program.map(|program| program.to_string());
+            worktree_for(&state, repo.clone(), sha, kind, program).await
+        };
+        // For an agent that loads none, Git isn't even asked.
+        let gone = base.path().join("gone").to_string_lossy().into_owned();
+        let there = worktree_for(&state, gone, None, AgentKind::Claude, None).await;
+        assert!(matches!(there, Ok(None)), "{there:?}");
+        // Nothing can be checked out yet.
+        for kind in [AgentKind::Codex, AgentKind::Claude] {
+            assert!(matches!(asked(None, kind, None).await, Ok(None)));
+        }
+        let commit = async |text: &str| {
+            std::fs::write(top.join("own.txt"), text).unwrap();
+            run(&repo, &["add", "-Af"]).await;
+            run(&repo, &["commit", "-qm", "one more"]).await;
+            run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string()
+        };
+        let (older, newest) = (commit("older\n").await, commit("newest\n").await);
+        std::fs::write(top.join("own.txt"), "edited\n").unwrap();
+        let before = everything_in(&top);
+        for (kind, version, left_out) in [
+            (AgentKind::Claude, None, &[][..]),
+            (AgentKind::Copilot, None, &[]),
+            (AgentKind::Antigravity, None, &[]),
+            (AgentKind::Codex, None, &[".codex"]),
+            (AgentKind::Opencode, Some("1.19.6"), &["opencode.json"]),
+            (AgentKind::Opencode, Some("1.17.0"), &[]),
+            (AgentKind::Opencode, Some("2.2.0"), &[]),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let program = version.map(|said| crate::test_exec::printing(folder.path(), said));
+            let program = program.as_deref().and_then(|program| program.to_str());
+            // An agent that loads none gets its copy of another commit in a test of its own.
+            let commits = [
+                (None, "newest\n"),
+                (Some(&newest), "newest\n"),
+                (Some(&older), "older\n"),
+            ];
+            let count = if left_out.is_empty() { 2 } else { 3 };
+            for (sha, text) in commits.into_iter().take(count) {
+                let what = format!("{kind:?} {version:?} {sha:?}");
+                let made = asked(sha.cloned(), kind, program).await.unwrap();
+                assert_eq!(made.is_none(), left_out.is_empty(), "{what}");
+                let Some(made) = made else { continue };
+                assert_eq!(made.left_out, left_out, "{what}");
+                let file = std::path::Path::new(&made.path).join("own.txt");
+                assert_eq!(std::fs::read_to_string(file).unwrap(), text, "{what}");
+                let_go(&state, &repo, &made.path).await;
+            }
+        }
+        assert_eq!(everything_in(&top), before);
+    }
+
+    /// The user can have opened the kept review checkout itself, by a link too, or a worktree that
+    /// they made in it. Bringing it to a commit would take what they did there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_run_from_the_kept_review_checkout_leaves_what_the_user_did_there() {
+        let (base, repo, theirs, _) = seed_codex_repo("from-the-kept").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let own = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let kept = git_review_worktree_core(&state, repo.clone(), theirs.clone());
+        let kept = kept.await.unwrap().unwrap();
+        let_go(&state, &repo, &kept).await;
+        let top = std::path::Path::new(&kept);
+        assert_eq!(top, root.join(PERSISTENT_REVIEW_DIR), "control");
+        let mine = top.join("trees/mine");
+        let mine_s = mine.to_string_lossy().into_owned();
+        run(&kept, &["worktree", "add", "-q", "--detach", &mine_s]).await;
+        let link = base.path().join("link");
+        link_folder(&link, top);
+        std::fs::create_dir(top.join("deep")).unwrap();
+        for folder in [top, &mine] {
+            std::fs::write(folder.join("one.txt"), "edited\n").unwrap();
+            std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+        }
+        let before = everything_in(top);
+        for (sha, loads) in [
+            (None, Some(Loads::Codex)),
+            (Some(&theirs), Some(Loads::Codex)),
+            (Some(&own), Some(Loads::Codex)),
+            (Some(&own), None),
+        ] {
+            for from in [top, &top.join("deep"), &link, &mine] {
+                let what = format!("from {}: {sha:?} {loads:?}", from.display());
+                let from = from.to_string_lossy().into_owned();
+                let made =
+                    review_worktree(&state, from, sha.cloned(), loads, take_settings_out).await;
+                let made = made.expect(&what).expect(&what).path;
+                assert_eq!(everything_in(top), before, "{what}");
+                let copy = std::path::Path::new(&made);
+                assert!(is_review_worktree_temp_path(copy), "{what}: {made}");
+                let_go(&state, &kept, &made).await;
+                assert!(!copy.exists(), "{what}");
+            }
+        }
+        // Its record tells of it by a path that the disk can't match.
+        assert!(is_in_kept_review(&kept, &base.path().join("elsewhere")).await);
+        // From the repository's own checkout it is used as ever.
+        assert!(!is_in_kept_review(&repo, top).await);
+        let again = git_review_worktree_core(&state, repo.clone(), theirs).await;
+        assert_eq!(again.unwrap().unwrap(), kept);
+        let_go(&state, &repo, &kept).await;
+    }
+
+    /// Help with a conflict asks in the middle of a merge, which goes on undisturbed.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_copy_made_during_a_merge_is_of_the_last_commit_and_leaves_the_merge_alone() {
+        let (base, repo) = seed_repo("mid-merge").await;
+        let top = std::path::Path::new(&repo).to_path_buf();
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let commit = async |text: &str| {
+            std::fs::write(top.join("shared.txt"), text).unwrap();
+            run(&repo, &["add", "-A"]).await;
+            run(&repo, &["commit", "-qm", "one more"]).await;
+        };
+        std::fs::write(top.join("opencode.json"), "{}\n").unwrap();
+        commit("base\n").await;
+        run(&repo, &["checkout", "-q", "-b", "theirs"]).await;
+        commit("theirs\n").await;
+        run(&repo, &["checkout", "-q", "-"]).await;
+        commit("ours\n").await;
+        let merge = run_git_raw(Some(&repo), &["merge", "theirs"], TEST_GIT_HANG_GUARD).await;
+        assert_ne!(merge.unwrap().code, 0, "control: a conflict");
+        let before = everything_in(&top);
+        let status = run(&repo, &["status", "--porcelain=v2"]).await;
+        let made = review_worktree(
+            &state,
+            repo.clone(),
+            None,
+            Some(OPENCODE),
+            take_settings_out,
+        );
+        let made = made.await.unwrap().unwrap();
+        let at = std::path::Path::new(&made.path);
+        assert_eq!(std::fs::read(at.join("shared.txt")).unwrap(), b"ours\n");
+        let_go(&state, &repo, &made.path).await;
+        assert_eq!(everything_in(&top), before);
+        assert_eq!(run(&repo, &["status", "--porcelain=v2"]).await, status);
+        assert!(top.join(".git/MERGE_HEAD").is_file());
+    }
+
+    /// The page reads these two names.
+    #[test]
+    fn a_review_worktree_crosses_to_the_page_as_path_and_left_out() {
+        let made = ReviewWorktree {
+            path: "D:/wt".into(),
+            left_out: vec![".opencode".into()],
+        };
+        let sent = serde_json::to_value(made).unwrap();
+        let read = serde_json::json!({ "path": "D:/wt", "leftOut": [".opencode"] });
+        assert_eq!(sent, read);
     }
 
     /// Opened without sharing, a file can't be deleted, nor can the folders above it.
@@ -4160,13 +4714,13 @@ mod tests {
         let held = open.read(true).share_mode(0).open(&held_file).unwrap();
 
         let tried = std::sync::Mutex::new(Vec::new());
-        let take_out = |path: std::path::PathBuf| {
+        let take_out = |loads: Loads, path: std::path::PathBuf| {
             tried.lock().unwrap().push(path.clone());
-            take_codex_out(path)
+            take_settings_out(loads, path)
         };
         let (repo_path, sha) = (repo.clone(), theirs.clone());
-        let made = review_worktree(&state, repo_path, sha, Some(true), take_out).await;
-        let made = made.unwrap().unwrap();
+        let made = review_worktree(&state, repo_path, sha, Some(Loads::Codex), take_out).await;
+        let made = made.unwrap().unwrap().path;
         let made_at = std::path::Path::new(&made);
         let both = [std::path::Path::new(&first), made_at];
         assert_eq!(
@@ -5504,7 +6058,6 @@ mod tests {
         let other = ephemeral_review_worktree(&repo, &theirs, NETWORK_TIMEOUT)
             .await
             .unwrap();
-        let other = other.unwrap();
         assert!(!marker.exists(), "one in the temp folder");
         let gone = git_remove_worktree_core(&state, repo.clone(), other);
         gone.await.unwrap();

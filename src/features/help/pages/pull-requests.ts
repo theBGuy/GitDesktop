@@ -1338,7 +1338,8 @@ few reads aren't pinned to that commit: the tools that read the pull request its
 (its diff, details and comments) read it as it is on the forge while the review
 runs; a CLI agent review that reads your repository runs in your checkout when it is
 already at the reviewed commit, so uncommitted edits there are part of what it reads
-(a Codex review in a project with a \`.codex\` folder reads a copy of that commit
+(a Codex review in a project with a \`.codex\` folder, or a review by opencode
+1.17.1 or a later 1.x in a project with opencode settings, reads a copy of that commit
 instead);
 a review you start from the panel that doesn't read your repository can read the
 diff unchecked when its pull request's full head commit can't be read; and so can an
@@ -1378,6 +1379,9 @@ such as those the server marks as read-only. Agent sessions with Codex still use
 project's settings. On Windows, Codex can open files in a review only with a Windows
 sandbox chosen in its own settings (\`sandbox\` under \`[windows]\` in its
 \`config.toml\`). Without one, it works from the diff it was given.
+An **opencode** review uses your own opencode settings, not the project's. With opencode
+1.x (from 1.17.1), GitDesktop also leaves the project's out of the copy opencode reads,
+such as the \`.opencode\` folder and \`opencode.json\`.
 An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
 an empty folder outside your repository and reads the repository's files by path, and
 can read any other file your user account can read the same way, without editing files,

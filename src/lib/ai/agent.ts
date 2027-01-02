@@ -200,8 +200,8 @@ export interface AgentReviewArgs {
   /** The diff-bearing prompt, fed to the CLI on stdin. */
   userPrompt: string;
   repoPath: string;
-  /** The run reviews a commit, and the caller prepared `repoPath` at it when the
-   *  run reads the repository. Reviews only; default off. */
+  /** The run reads the repository, and the caller prepared `repoPath` at the commit
+   *  it reads. Default off. */
   atCommit?: boolean;
   /** Tier 2: allow the agent read-only access to the repo for context. */
   repoAware: boolean;

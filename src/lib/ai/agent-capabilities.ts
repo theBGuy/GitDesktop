@@ -60,17 +60,6 @@ export const ALWAYS_READS_REPO: Record<AgentKind, boolean> = {
   antigravity: false,
 };
 
-/** Whether a review of this kind runs without the project's `.codex` in its working
- *  directory, since the CLI has no option that leaves a project's settings out.
- *  `git_review_worktree` takes it as `withoutCodex`. */
-export const REVIEWS_WITHOUT_PROJECT_CODEX: Record<AgentKind, boolean> = {
-  claude: false,
-  codex: true,
-  copilot: false,
-  opencode: false,
-  antigravity: false,
-};
-
 /** Whether the CLI refuses a run whose version probe failed, so a found CLI with
  *  no readable version cannot run at all. Mirrors the backend's version gates. */
 export const VERSION_GATED: Record<AgentKind, boolean> = {

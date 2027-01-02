@@ -1,22 +1,33 @@
+import type { AgentKind } from "@/lib/ai/agent";
 import { invoke } from "@/lib/tauri/invoke";
+
+/** The checkout a CLI review reads. `leftOut` names what is at the top of the
+ *  commit and not in it: settings of the repository's that the agent would load. */
+export interface ReviewWorktree {
+  path: string;
+  leftOut: string[];
+}
 
 /** Hands a CLI review that reads the repository a detached checkout of `sha`, so
  *  it reads the reviewed files without moving the active branch: one reused
  *  worktree per repository, or a throwaway mint when that one is unavailable.
  *  Null only when the checkout is already at that commit (caller uses the repo
  *  root); rejects when the commit can't be prepared (object not local, or the
- *  checkout failed), and the caller stops the review. `withoutCodex` leaves the
- *  project's `.codex` out of the worktree, and answers null only when none is in
- *  the way in the checkout either. */
+ *  checkout failed), and the caller stops the review. The backend knows which
+ *  `agent` would load the repository's own settings: for that one they aren't in the
+ *  worktree, and null also means that none are in the way in the checkout.
+ *
+ *  A null `sha` is for a run that reviews no commit: the one the checkout is on
+ *  counts, and null also answers a repository without a commit. */
 export const gitReviewWorktree = (
   repoPath: string,
-  sha: string,
-  withoutCodex?: boolean,
+  sha: string | null,
+  agent: { kind: AgentKind; binPath: string | null },
 ) =>
-  invoke<string | null>("git_review_worktree", {
+  invoke<ReviewWorktree | null>("git_review_worktree", {
     repoPath,
     sha,
-    withoutCodex,
+    ...agent,
   });
 
 /** Releases the review workspace: the reused per-repo worktree is unclaimed, a

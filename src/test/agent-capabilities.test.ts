@@ -4,7 +4,6 @@ import {
   CONTAINER_CAPABLE,
   FILES_ON_DISK,
   READS_REPO_BY_PATH,
-  REVIEWS_WITHOUT_PROJECT_CODEX,
   SELF_MCP_CAPABLE,
   VERSION_GATED,
 } from "@/lib/ai/agent-capabilities";
@@ -40,13 +39,6 @@ describe("agent capabilities", () => {
       antigravity: true,
     });
     expect(ALWAYS_READS_REPO).toEqual({
-      claude: false,
-      codex: true,
-      copilot: false,
-      opencode: false,
-      antigravity: false,
-    });
-    expect(REVIEWS_WITHOUT_PROJECT_CODEX).toEqual({
       claude: false,
       codex: true,
       copilot: false,
