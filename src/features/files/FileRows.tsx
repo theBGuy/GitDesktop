@@ -26,7 +26,7 @@ import {
   comparePositions,
   keptLine,
   type LinePosition,
-  movedLine,
+  movedBlock,
   textBetween,
 } from "./line-positions";
 import { displayLine } from "./line-runs";
@@ -145,10 +145,6 @@ function wholeLines(
 const samePlaces = (a: Places, b: Places) =>
   comparePositions(a.anchor, b.anchor) === 0 &&
   comparePositions(a.focus, b.focus) === 0;
-
-/** Which end comes first: 0 for a caret. */
-const orderOf = ({ anchor, focus }: Places) =>
-  Math.sign(comparePositions(anchor, focus));
 
 /** The lines the keys selected: where they began, and the one the next press moves. */
 interface KeyedLines {
@@ -798,7 +794,7 @@ export function FileRows({
   // --------------------------------------------------- through a repaint
   /** What the reader saw just before the DOM changed. */
   const before = useRef<{
-    selection: Ends | "all" | null;
+    selection: Places | "all" | null;
     /** The top row in view and how far it is scrolled past; null at the very top. */
     top: { line: number; past: number } | null;
   }>({ selection: null, top: null });
@@ -817,7 +813,13 @@ export function FileRows({
     return item ? { line: item.index, past: at - item.start } : null;
   };
   const readBefore = () => {
-    before.current = { selection: readSelection(), top: readTop() };
+    // A selection that still waits for its rows is the newest: the DOM holds the one before it.
+    let selection: Places | "all" | null = waiting.current;
+    if (selection === null) {
+      const read = readSelection();
+      selection = read === "all" ? read : placesOf(read);
+    }
+    before.current = { selection, top: readTop() };
   };
 
   const drawnLines = useRef(lines);
@@ -828,28 +830,34 @@ export function FileRows({
     const { selection: read, top } = before.current;
     // A field that took the focus since: the browser's selection is its caret now, and Chromium
     // types nowhere once it is moved.
-    const selection = isEditableTarget(document.activeElement) ? null : read;
+    const was = isEditableTarget(document.activeElement) ? null : read;
     before.current = { selection: null, top: null };
     const old = drawnLines.current;
     drawnLines.current = lines;
-    // They count in the old text, so only a selection that is still theirs takes them along.
+    // A selection that still waits for its rows was read above, so nothing writes it later as it is.
+    waiting.current = null;
+    // The keys' lines count in the old text: only a selection that is still theirs takes them along.
     const held = keyed.current;
     keyed.current = null;
-    if (selection === "all") selectAll();
-    else if (selection) {
-      const moved = (at: LinePosition) => {
-        const line = movedLine(old, lines, at.line);
-        return line === null ? null : { line, column: at.column };
-      };
-      const was = { anchor: selection.anchor.at, focus: selection.focus.at };
-      const anchor = moved(was.anchor);
-      const focus = moved(was.focus);
-      // Between ends that traded places lies other text than was selected.
-      if (anchor && focus && orderOf({ anchor, focus }) === orderOf(was)) {
+    // A Select all means the whole file, so it takes the whole new one.
+    if (
+      was === "all" ||
+      (was &&
+        allOf.current === old &&
+        samePlaces(was, wholeLines(old, 0, old.length - 1)))
+    )
+      selectAll();
+    else if (was) {
+      // As one block: ends carried one by one can close on other text than was selected.
+      const by = movedBlock(old, lines, was.anchor, was.focus);
+      if (by === null) dropSelection();
+      else {
+        const anchor = { ...was.anchor, line: was.anchor.line + by };
+        const focus = { ...was.focus, line: was.focus.line + by };
         select({ anchor, focus });
         if (isKeyed(held, was, old))
           keyed.current = { near: anchor.line, far: focus.line };
-      } else dropSelection();
+      }
     }
     if (old === lines || !top) return;
     const line = keptLine(old, lines, top.line);

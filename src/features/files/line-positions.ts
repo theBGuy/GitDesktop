@@ -58,7 +58,8 @@ export function textBetween(
   return text.slice(startLine + start.column, endLine + end.column);
 }
 
-/** Once a search for a line has compared this many, it takes no line above in its place. */
+/** Once a search for a line has compared this many, it takes no line above in its place, and one
+ *  for a whole block gives up. */
 const MOST_COMPARED = 1_000_000;
 
 /** How far around a line its surroundings count. */
@@ -192,6 +193,49 @@ export function movedLine(
     old.indexOf(text) === old.lastIndexOf(text)
     ? only
     : null;
+}
+
+/** How many lines down the text between two places of `old`, given in either order, stands in
+ *  `next`: where its first line went, or its last, or, for several lines, the one place where they
+ *  all stand. Null when none of these finds it, or no line is left for its end. */
+export function movedBlock(
+  old: readonly string[],
+  next: readonly string[],
+  a: LinePosition,
+  b: LinePosition,
+): number | null {
+  if (old === next) return 0;
+  const [start, end] = comparePositions(a, b) <= 0 ? [a, b] : [b, a];
+  const first = start.line;
+  // A triple click ends at the start of the next line, of which it takes nothing.
+  const last = end.column === 0 && end.line > first ? end.line - 1 : end.line;
+  let compared = 0;
+  const isThere = (by: number) => {
+    if (next[end.line + by] === undefined) return false;
+    for (let line = first; line <= last; line++) {
+      // A long line takes longer to compare.
+      compared += 1 + (old[line].length >> 6);
+      if (old[line] !== next[line + by]) return false;
+    }
+    return true;
+  };
+  for (const line of first === last ? [first] : [first, last]) {
+    const at = movedLine(old, next, line);
+    if (at !== null && isThere(at - line)) return at - line;
+  }
+  if (first === last) return null;
+  compared = 0;
+  let only: number | null = null;
+  let at = next.indexOf(old[first]);
+  while (at !== -1) {
+    if (compared >= MOST_COMPARED) return null;
+    if (isThere(at - first)) {
+      if (only !== null) return null;
+      only = at - first;
+    }
+    at = next.indexOf(old[first], at + 1);
+  }
+  return only;
 }
 
 /** How far from a line that is gone the one that stands for it is looked for. */

@@ -2115,7 +2115,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   cancel, an error or the time limit. The one that all diffs share stays. A list
   whose browser selection must outlive its rows keeps the rows of both ends
   mounted, reads the ends before a repaint and puts them back after it, and
-  copies from the text, never from the DOM. An element taller than 33,554,428 px
+  copies from the text, never from the DOM. After a change of the text the
+  selection is carried over only where its text still stands as it was
+  (`movedBlock`), a Select all always. An element taller than 33,554,428 px
   can't be scrolled to its end (measured, Chromium 161 and WebKit 27.2), and
   zoom, in Chromium the screen's scale too, lowers that, so a list of
   fixed-height rows caps its count by measuring (`useDrawnLineLimit`).

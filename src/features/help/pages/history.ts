@@ -264,9 +264,10 @@ id, a branch or *HEAD* (the last commit).
 A deleted file opens at the version from before that commit or those changes (in
 **Changes**, the last committed version, if there is one), and a line above it says so.
 When a pull request's earlier version can't be found, the dialog says **Nothing at this
-path** instead. A file deleted while you're reading it stays on screen, with a line saying
-it was deleted. While the app can't tell which version to open (it's still loading, you're
-offline, or the version isn't known), the menu item is held and says why.
+path** instead. In **Changes**, a file deleted while you're reading it stays on screen,
+with a line saying it was deleted. While the app can't tell which version to open (it's
+still loading, you're offline, or the version isn't known), the menu item is held and says
+why.
 
 Press {{kbd:focus-filter}} or {{kbd:find-in-page}} to search the file, type a number into
 **Line** and press {{key:enter}} to go to that line, or click a line's number to mark it;

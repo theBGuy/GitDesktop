@@ -747,6 +747,30 @@ describe("select all", () => {
   });
 
   it.each([
+    ["a line put into it", "aa\nnew\nbb\ncc\n"],
+    ["a line changed and two added", "aa\nBB\ncc\ndd\nee\n"],
+    ["every line replaced", "one\ntwo\n"],
+  ])("takes the whole new file after %s", async (_, next) => {
+    await open("aa\nbb\ncc\n");
+    await userEvent.keyboard("{Control>}a{/Control}");
+    expect(copied()).toBe("aa\nbb\ncc\n");
+    await reads(next);
+    expect(copied()).toBe(next);
+  });
+
+  it("is over for a selection made since, before the browser tells of it", async () => {
+    await open("aa\nbb\ncc\n");
+    await userEvent.keyboard("{Control>}a{/Control}");
+    await act(async () => {
+      const [[from, start], [to, end]] = [at(2, 0), at(2, 2)];
+      document.getSelection()?.setBaseAndExtent(from, start, to, end);
+      world.view = answered(textView("new\naa\nbb\ncc\n"));
+      publish();
+    });
+    expect(copied()).toBe("bb");
+  });
+
+  it.each([
     ["ends in the last mounted row", () => at(drawnLines().at(-1) ?? 0, 7)],
     ["ends after the list", closeButton],
   ])("takes the browser's own, when it %s", async (_, end) => {
@@ -897,15 +921,15 @@ describe("whole lines from the keyboard", () => {
     expect(copied()).toBe("aa\nbb");
   });
 
-  it("goes on from a line that got new ones on both sides", async () => {
+  it("goes on from lines that got new ones above both", async () => {
     await open("aa\nbb\ncc\n");
     fireEvent.click(screen.getByRole("button", { name: "Line 1" }));
     await press("ArrowDown", 2);
     expect(copied()).toBe("aa\nbb");
-    await reads("new\naa\nnew\nbb\ncc\n");
-    expect(copied()).toBe("aa\nnew\nbb");
+    await reads("new\nnewer\naa\nbb\ncc\n");
+    expect(copied()).toBe("aa\nbb");
     await press("ArrowDown");
-    expect(copied()).toBe("aa\nnew\nbb\ncc");
+    expect(copied()).toBe("aa\nbb\ncc");
   });
 
   it.each([
@@ -2089,6 +2113,10 @@ describe("a file that changed", () => {
       fireEvent.keyDown(box(), { key, shiftKey: true });
       await act(async () => undefined);
     };
+    const expectGone = () => {
+      expect(document.getSelection()?.rangeCount).toBe(0);
+      expect(copied()).toBeNull();
+    };
 
     it.each([
       ["down", "Line 1", "ArrowDown"],
@@ -2121,13 +2149,18 @@ describe("a file that changed", () => {
       },
     );
 
-    it("keep their order stays, and a caret stays a caret", async () => {
+    it("moved as one stays, and a caret stays a caret", async () => {
       await open("hello one\nworld two\nzz\n");
       await select(at(1, 6), at(2, 5));
-      await reads("new\nhello one\nnew\nworld two\nzz\n");
-      expect(copied()).toBe("one\nnew\nworld");
-      await select(at(4, 5), at(2, 6));
+      await reads("new\nnewer\nhello one\nworld two\nzz\n");
+      expect(copied()).toBe("one\nworld");
+      expect(ends()).toEqual([
+        [3, 6],
+        [4, 5],
+      ]);
+      await select(at(4, 5), at(3, 6));
       await reads("hello one\nworld two\nzz\n");
+      expect(copied()).toBe("one\nworld");
       expect(ends()).toEqual([
         [2, 5],
         [1, 6],
@@ -2139,6 +2172,159 @@ describe("a file that changed", () => {
         [2, 6],
       ]);
       expect(copied()).toBeNull();
+    });
+
+    // The columns keep the two places in order on that one line, and it is the file's only line:
+    // with another after it, the last end isn't found at all.
+    it.each([
+      ["down", [1, 1], [3, 3]],
+      ["up", [3, 3], [1, 1]],
+    ] as const)("came to one line goes, dragged %s", async (_, from, to) => {
+      await open("same\nmiddle\nsame\n");
+      await select(at(from[0], from[1]), at(to[0], to[1]));
+      expect(copied()).toBe("ame\nmiddle\nsam");
+      await reads("same\n");
+      expectGone();
+    });
+
+    it.each([
+      ["down", "Line 1", "ArrowDown"],
+      ["up", "Line 3", "ArrowUp"],
+    ])("came to one line goes, selected by keys %s", async (_, from, key) => {
+      await open("same\nmiddle\nsame\n");
+      fireEvent.click(screen.getByRole("button", { name: from }));
+      for (let i = 0; i < 3; i++) await extend(key);
+      expect(copied()).toBe("same\nmiddle\nsame\n");
+      await reads("same\n");
+      expectGone();
+    });
+
+    it("got a line between them goes, dragged", async () => {
+      await open("hello one\nworld two\nzz\n");
+      await select(at(1, 6), at(2, 5));
+      expect(copied()).toBe("one\nworld");
+      await reads("hello one\nnew\nworld two\nzz\n");
+      expectGone();
+    });
+
+    it("got a line between them goes, selected by keys", async () => {
+      await open("aa\nbb\ncc\n");
+      fireEvent.click(screen.getByRole("button", { name: "Line 1" }));
+      for (let i = 0; i < 2; i++) await extend("ArrowDown");
+      expect(copied()).toBe("aa\nbb");
+      await reads("aa\nnew\nbb\ncc\n");
+      expectGone();
+      await extend("ArrowDown");
+      expect(copied()).toBe("aa");
+    });
+
+    it("are in a log that grows stays", async () => {
+      await open(numbered(20));
+      await select(at(18, 1), at(20, 2));
+      expect(copied()).toBe("ine 18\nline 19\nli");
+      await reads(`${numbered(20)}more\nand more\n`);
+      expect(copied()).toBe("ine 18\nline 19\nli");
+      expect(ends()).toEqual([
+        [18, 1],
+        [20, 2],
+      ]);
+    });
+
+    it("have a nearer twin stays with its own lines", async () => {
+      await open("}\n\n#[test]\nfn b() {\n  b\n}\n");
+      await select(at(3, 0), at(4, 8));
+      expect(copied()).toBe("#[test]\nfn b() {");
+      await reads(
+        "}\n\n#[test]\nfn a() {\n  a\n}\n\n#[test]\nfn b() {\n  b\n}\n",
+      );
+      expect(copied()).toBe("#[test]\nfn b() {");
+      expect(ends()).toEqual([
+        [8, 0],
+        [9, 8],
+      ]);
+    });
+
+    describe("still wait for their rows", () => {
+      /** Line 1 selected and out of view, then a press that wants line 2 as well: one commit draws
+       *  line 2 and what `change` brings. */
+      const pressWith = async (change: () => void) => {
+        await open(numbered(1_000));
+        fireEvent.click(screen.getByRole("button", { name: "Line 1" }));
+        await extend("ArrowDown");
+        expect(copied()).toBe("line 1");
+        await scrollTo(600 * ROW);
+        expect(drawnLines()).not.toContain(2);
+        await act(async () => {
+          change();
+          publish();
+          fireEvent.keyDown(box(), { key: "ArrowDown", shiftKey: true });
+        });
+      };
+      const text = (next: string) => () => {
+        world.view = answered(textView(next));
+      };
+
+      it("stays with its lines where the new text has them", async () => {
+        await pressWith(text(`added\n${numbered(1_000)}`));
+        expect(copied()).toBe("line 1\nline 2");
+        expect(ends()).toEqual([
+          [2, 0],
+          [3, 6],
+        ]);
+      });
+
+      it("goes where the new text has other lines", async () => {
+        await pressWith(text(numbered(1_000, "new")));
+        expect(drawn().at(-1)).toHaveTextContent(/^new /);
+        expectGone();
+      });
+
+      it("stays when it is new colors that come", async () => {
+        await pressWith(() => {
+          world.runLength = 2;
+        });
+        expect(cell(1).querySelectorAll("span")).toHaveLength(3);
+        expect(copied()).toBe("line 1\nline 2");
+      });
+    });
+
+    it.each([
+      ["a line put right after it", "one\ntwo\nput\nthree\n"],
+      ["the line after it changed", "one\ntwo\nTHREE\n"],
+    ])("are a triple click's stays, %s", async (_, next) => {
+      await open("one\ntwo\nthree\n");
+      await select(at(2, 0), at(3, 0));
+      expect(copied()).toBe("two\n");
+      await reads(next);
+      expect(copied()).toBe("two\n");
+      expect(ends()).toEqual([
+        [2, 0],
+        [3, 0],
+      ]);
+    });
+
+    it("have nearer twins both stays with its own lines", async () => {
+      await open("head\n{\nreturn value;\n}\ntail\n");
+      await select(at(2, 0), at(4, 1));
+      expect(copied()).toBe("{\nreturn value;\n}");
+      await reads("head\n{\nbefore\n{\nreturn value;\n}\nafter\n}\ntail\n");
+      expect(copied()).toBe("{\nreturn value;\n}");
+      expect(ends()).toEqual([
+        [4, 0],
+        [6, 1],
+      ]);
+    });
+
+    it("are in the second of two blocks alike stays there", async () => {
+      await open("head\n}\n}\nmid\n}\n}\ntail\n");
+      await select(at(5, 0), at(6, 1));
+      expect(copied()).toBe("}\n}");
+      await reads("head\nmid\n}\n}\ntail\n");
+      expect(copied()).toBe("}\n}");
+      expect(ends()).toEqual([
+        [3, 0],
+        [4, 1],
+      ]);
     });
   });
 });

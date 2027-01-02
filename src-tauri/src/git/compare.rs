@@ -290,9 +290,9 @@ pub struct CompareSides {
     /// The fork point: the old side, rather than `base`'s tip, since the diff is
     /// three-dot and a read of `base` would map onto wrong lines.
     pub merge_base: String,
-    /// Where the new side is read, now or later: a local branch comes back as its full ref,
-    /// so a tag made later can't take the name. Anything else, and a name whose branch can't
-    /// be looked up, comes back as given.
+    /// Where the new side is read, now or later: a local branch as its full ref, which a later
+    /// tag can't take. Anything else comes back as given: a name whose branch can't be looked
+    /// up, and a full commit id, even where a branch, and no tag, has it as its name.
     pub compare_rev: String,
 }
 
@@ -312,9 +312,16 @@ pub async fn git_merge_base(
         DEFAULT_TIMEOUT,
     )
     .await?;
-    let compare_ref = crate::git::branches::local_branch_ref(&repo_path, &compare).await;
+    let merge_base = out.stdout_lossy().trim().to_string();
+    // An id of the other width is only a name here, which a branch could hold.
+    let is_commit_id = is_full_object_id(&compare) && compare.len() == merge_base.len();
+    let compare_ref = if is_commit_id {
+        None
+    } else {
+        crate::git::branches::local_branch_ref(&repo_path, &compare).await
+    };
     Ok(CompareSides {
-        merge_base: out.stdout_lossy().trim().to_string(),
+        merge_base,
         compare_rev: compare_ref.unwrap_or(compare),
     })
 }
@@ -3179,6 +3186,21 @@ mod tests {
             assert_eq!(sides.compare_rev, given);
             assert_eq!(sides.merge_base, seed, "{given}");
         }
+
+        // A full commit id is that commit, even where a branch has it as its name.
+        run(&repo, &["branch", &seed, &tip]).await;
+        let sides = sides_of(&seed).await.unwrap();
+        assert_eq!(sides.compare_rev, seed);
+        assert_eq!(sides.merge_base, seed);
+        assert_eq!(text_at(&sides.compare_rev).await, "main");
+
+        // One of the other object format's width is only a name here.
+        let name = "a".repeat(64);
+        run(&repo, &["branch", &name, &tip]).await;
+        let rev = sides_of(&name).await.unwrap().compare_rev;
+        assert_eq!(rev.strip_prefix("refs/heads/"), Some(name.as_str()));
+        run(&repo, &["tag", &name, &seed]).await;
+        assert_eq!(text_at(&rev).await, "branch");
     }
 
     /// The fork-point command shares `git_compare_branches`' guard: an option-shaped

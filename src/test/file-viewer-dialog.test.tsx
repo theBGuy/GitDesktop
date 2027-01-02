@@ -1416,8 +1416,19 @@ describe("the toolbar", () => {
     expect(held(button("Find in this file"))).toBe(
       "This file has too many lines to search here.",
     );
-    expect(held(button("Blame…"))).toBeNull();
+    expect(held(button("Blame…"))).toBe(
+      "This file has too many lines to blame here.",
+    );
     expect((await menuItems())[0]).toBe("Copy file");
+    const fold = button("Blame…").closest<HTMLElement>(".size-0");
+    if (!fold) throw new Error("the three buttons have no wrapper to fold");
+    fold.style.visibility = "hidden";
+    expect((await menuItems()).slice(0, 4)).toEqual([
+      "Blame… (This file has too many lines to blame here) *",
+      "File history…",
+      "Open in VS Code",
+      "Copy file",
+    ]);
   });
 
   const NO_FILE = "There is no file at this path.";
@@ -1557,6 +1568,78 @@ describe("Blame", () => {
     expect(
       screen.getByRole("heading", { name: "Blame: a.ts @ HEAD" }),
     ).toBeInTheDocument();
+  });
+
+  const TIP: Shown = { rev: "refs/heads/topic", older: false };
+  const BASE: Shown = { rev: PARENT, older: true };
+  const BRANCH: FileVersion = { ...CHANGES, rev: "refs/heads/topic" };
+
+  // The last of each: what only the viewer under it shows once it has moved.
+  it.each<[string, FileVersion, ViewedFile, ViewedFile, string, string]>([
+    [
+      "the branch's file goes",
+      BRANCH,
+      text("x", TIP),
+      { kind: "absent" },
+      "Blame: a.ts @ topic",
+      "Nothing at this path in topic.",
+    ],
+    [
+      "it goes and the base still has it",
+      BRANCH,
+      text("x", TIP),
+      text("old", BASE),
+      "Blame: a.ts @ topic",
+      "a.ts @ 9f8e7d6",
+    ],
+    [
+      "the working file is deleted",
+      WORKING,
+      text(),
+      text("old", LAST),
+      "Blame: a.ts",
+      "This file was deleted.",
+    ],
+    [
+      "the working file comes back",
+      WORKING,
+      text("old", LAST),
+      text("here again"),
+      "Blame: a.ts @ HEAD",
+      "here again",
+    ],
+  ])(
+    "stays at the version it was opened on when %s under it",
+    async (_, version, first, next, title, moved) => {
+      await open(first, { version });
+      const viewer = dialog();
+      await blamed();
+      await screen.findByRole("heading", { name: title });
+      const asked = vi.mocked(gitBlame).mock.calls.length;
+      expect(viewer.textContent).not.toContain(moved);
+      await answer(next);
+      // Another version's lines would be asked for in an effect.
+      await act(async () => undefined);
+      expect(viewer.textContent).toContain(moved);
+      expect(screen.getByRole("heading", { name: title })).toBeInTheDocument();
+      expect(gitBlame).toHaveBeenCalledTimes(asked);
+    },
+  );
+
+  it("takes the version then on screen when it is opened again", async () => {
+    await open(text("x", TIP), { version: BRANCH });
+    await blamed();
+    await screen.findByRole("heading", { name: "Blame: a.ts @ topic" });
+    await answer(text("old", BASE));
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.getAllByRole("dialog")).toHaveLength(1));
+    fireEvent.click(button("Blame…"));
+    await screen.findByRole("heading", { name: "Blame: a.ts @ 9f8e7d6" });
+    expect(vi.mocked(gitBlame).mock.lastCall).toEqual([
+      REPO,
+      "src/a.ts",
+      PARENT,
+    ]);
   });
 
   it("is held for a commit that is only on the forge", async () => {

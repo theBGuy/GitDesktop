@@ -1416,8 +1416,8 @@ export function ChangesPanel({
         )?.path;
       return found === undefined ? null : keyOf(found, side);
     };
-    // A row that is listed but hidden (a folded folder, the filter) is no place
-    // to go on from: the tab stop is.
+    // A changed file whose row is hidden (a folded folder, the filter) is no
+    // place to go on from: the tab stop is.
     const navRowKeys = navRows.map(rowKeyOf);
     const shown = [rowOn(staged), rowOn(!staged)].find(
       (key) =>

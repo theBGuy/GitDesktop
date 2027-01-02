@@ -355,7 +355,11 @@ export function FileContents({
   if (news.length > 0 || (changed && said.text !== "")) say(spoken(...news));
 
   // ------------------------------------------------------------ what can be done with it
-  const [blaming, setBlaming] = useState(false);
+  /** The version Blame was opened on, null while it is closed. Held, since a refresh under the
+   *  dialog can move the viewer to another version or to none. */
+  const [blaming, setBlaming] = useState<{ rev: string | undefined } | null>(
+    null,
+  );
   const [readingHistory, setReadingHistory] = useState(false);
   // A commit opened from Blame is under this dialog, so it closes too. Blame closes itself and then
   // opens the commit, in one handler: a move made after that close and before the commit that takes
@@ -363,7 +367,7 @@ export function FileContents({
   const blameClosed = useRef(false);
   const setBlame = (shown: boolean) => {
     blameClosed.current = !shown;
-    setBlaming(shown);
+    setBlaming(shown ? { rev: blameRev } : null);
   };
   useEffect(() => {
     if (!blaming) return;
@@ -439,6 +443,8 @@ export function FileContents({
         return "Switch to Raw to blame its lines.";
       case shownText === null:
         return noText?.reason ?? "Only a text file has lines to blame.";
+      case tooManyLines:
+        return "This file has too many lines to blame here.";
       default:
         return null;
     }
@@ -545,7 +551,7 @@ export function FileContents({
         <BlameDialog
           repoPath={repoPath}
           path={path}
-          rev={blameRev}
+          rev={blaming.rev}
           open
           onOpenChange={setBlame}
         />

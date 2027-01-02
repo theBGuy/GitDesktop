@@ -11,6 +11,7 @@ import {
   endOfText,
   carriedLine,
   keptLine,
+  movedBlock,
   movedLine,
   textBetween,
   typedLine,
@@ -283,6 +284,142 @@ test("a line whose neighbors all changed goes by its text, if that is there once
   const braces = ["one", "}", "two", "three", "}", "four"];
   const left = ["ONE", "TWO", "THREE", "}", "FOUR"];
   assert.equal(movedLine(braces, left, 1), null);
+});
+
+test("a text over lines is found again as it was, or not at all", () => {
+  /** From the start of one line to the end of another. */
+  const moved = (old, next, a, b) =>
+    movedBlock(old, next, at(a, 0), at(b, old[b].length));
+  const five = ["a", "b", "c", "d", "e"];
+  for (const [name, old, next, a, b, want] of [
+    ["lines added above", five, ["x", "y", ...five], 1, 3, 2],
+    ["lines added below", five, [...five, "x"], 2, 4, 0],
+    ["a line above went", five, five.slice(1), 2, 4, -1],
+    ["the whole file", five, ["x", ...five, "y"], 0, 4, 1],
+    ["a line of it changed", five, five.with(2, "C"), 1, 3, null],
+    ["a line added in it", five, five.toSpliced(2, 0, "x"), 1, 3, null],
+    ["a line of it went", five, five.toSpliced(2, 1), 1, 3, null],
+    ["its first line went", five, five.toSpliced(1, 1), 1, 3, null],
+    ["its ends traded places", five, ["a", "d", "c", "b", "e"], 1, 3, null],
+    ["its ends fell together", ["s", "m", "s"], ["s"], 0, 2, null],
+    ["past the end", five, ["a", "b"], 3, 4, null],
+    ["everything went", five, [], 0, 4, null],
+    [
+      "twins, the first two went",
+      ["h", "}", "}", "m", "}", "}", "t"],
+      ["h", "m", "}", "}", "t"],
+      4,
+      5,
+      -2,
+    ],
+    [
+      "twins, a line added above",
+      ["h", "}", "}", "m", "}", "}", "t"],
+      ["x", "h", "}", "}", "m", "}", "}", "t"],
+      4,
+      5,
+      1,
+    ],
+  ]) {
+    const [from, to] = [at(a, 0), at(b, old[b].length)];
+    assert.equal(movedBlock(old, next, from, to), want, name);
+    assert.equal(movedBlock(old, next, to, from), want, `${name}, backward`);
+    assert.equal(movedBlock(old, old, from, to), 0, "the same text");
+  }
+  // Its first line is taken for a twin that stands nearer, its last one isn't.
+  const old = ["}", "", "test", "fn b", "  b", "}"];
+  const next = ["}", "", "test", "fn a", "  a", "}", "", ...old.slice(2)];
+  assert.equal(movedLine(old, next, 2), 2);
+  assert.equal(moved(old, next, 2, 3), 5);
+  // Both are, so the whole of it is looked for, and it has to be there once.
+  const inner = ["{", "return", "}"];
+  const outer = ["head", ...inner, "tail"];
+  const around = (...lines) => ["head", "{", "a", ...lines, "z", "}", "tail"];
+  assert.equal(movedLine(outer, around(...inner), 1), 1);
+  assert.equal(movedLine(outer, around(...inner), 3), 7);
+  assert.equal(moved(outer, around(...inner), 1, 3), 2);
+  assert.equal(moved(outer, around(...inner, "m", ...inner), 1, 3), null);
+});
+
+test("an end at a line's start takes nothing of that line, and needs one to stand on", () => {
+  const old = ["a", "b", "c"];
+  for (const [name, next, from, want] of [
+    ["a line put before it", ["a", "b", "x", "c"], at(1, 0), 0],
+    ["its line changed", ["a", "b", "C"], at(1, 0), 0],
+    ["moved", ["x", "a", "b", "y"], at(1, 0), 1],
+    ["no line left for it", ["a", "b"], at(1, 0), null],
+    ["the line before it changed", ["a", "B", "c"], at(1, 0), null],
+    ["from further up", ["x", "a", "b", "y"], at(0, 1), 1],
+  ]) {
+    assert.equal(movedBlock(old, next, from, at(2, 0)), want, name);
+    const backward = movedBlock(old, next, at(2, 0), from);
+    assert.equal(backward, want, `${name}, backward`);
+  }
+  // A caret there is on its own line.
+  assert.equal(movedBlock(old, ["a", "b", "C"], at(2, 0), at(2, 0)), null);
+});
+
+test("a text that is found is the same text, and one that stands at one place is found", () => {
+  // A fixed seed, so that a failure comes again.
+  let seed = 7;
+  const upTo = (count) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return seed % count;
+  };
+  const some = (least) =>
+    Array.from({ length: least + upTo(9 - least) }, () => "abc"[upTo(3)]);
+  const counts = { found: 0, gone: 0, searched: 0 };
+  for (let round = 0; round < 20_000; round++) {
+    const [old, next] = [some(1), some(0)];
+    const place = () => at(upTo(old.length), upTo(2));
+    const [a, b] = [place(), place()];
+    const [from, to] = comparePositions(a, b) < 0 ? [a, b] : [b, a];
+    const last = to.column === 0 ? Math.max(from.line, to.line - 1) : to.line;
+    const block = old.slice(from.line, last + 1);
+    const places = [];
+    for (let by = 0 - from.line; to.line + by < next.length; by++)
+      if (block.every((line, i) => line === next[from.line + by + i]))
+        places.push(by);
+    const by = movedBlock(old, next, a, b);
+    const told = JSON.stringify({ old, next, a, b, by, places });
+    if (by !== null) {
+      assert.ok(places.includes(by), told);
+      const down = (place) => at(place.line + by, place.column);
+      assert.equal(
+        textBetween(next.join("\n"), next, down(a), down(b)),
+        textBetween(old.join("\n"), old, a, b),
+        told,
+      );
+    }
+    const named = [from.line, last].map((line) => {
+      const there = movedLine(old, next, line);
+      return there === null ? null : there - line;
+    });
+    if (block.length === 1)
+      assert.equal(by, places.includes(named[0]) ? named[0] : null, told);
+    else if (places.length === 1) {
+      assert.equal(by, places[0], told);
+      if (!named.includes(by)) counts.searched++;
+    }
+    if (by === null) counts.gone++;
+    else counts.found++;
+  }
+  const { found, gone, searched } = counts;
+  const told = JSON.stringify(counts);
+  assert.ok(found > 2_000 && gone > 2_000 && searched > 50, told);
+});
+
+test("the search for a whole text gives up among very many starts of it", () => {
+  const old = ["head", "{", "return", "}", "tail"];
+  const after = (count) =>
+    movedBlock(
+      old,
+      ["head", ...Array(count).fill("{"), "return", "}", "z", "}", "tail"],
+      at(1, 0),
+      at(3, 1),
+    );
+  assert.equal(after(10_000), 9_999);
+  assert.equal(after(600_000), null);
 });
 
 test("the line field takes digits and stays inside the file", () => {
