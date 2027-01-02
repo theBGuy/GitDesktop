@@ -5334,6 +5334,8 @@ impl OpencodeReadMirror {
 #[derive(Debug, PartialEq, Eq)]
 enum ConfigRead {
     Missing,
+    /// It is there, but couldn't be read this time, for example while another program saves it.
+    Failed,
     TooLarge,
     Bytes(Vec<u8>),
 }
@@ -5356,8 +5358,13 @@ fn read_config_file(path: &Path) -> ConfigRead {
         let flags: libc::c_int = libc::O_NONBLOCK;
         options.custom_flags(flags);
     }
-    let Ok(file) = options.open(path) else {
-        return ConfigRead::Missing;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        // What this user may not read, opencode can't read either.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied || !path.is_file() => {
+            return ConfigRead::Missing
+        }
+        Err(_) => return ConfigRead::Failed,
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return ConfigRead::Missing;
@@ -5369,7 +5376,7 @@ fn read_config_file(path: &Path) -> ConfigRead {
     {
         Ok(_) if bytes.len() > OPENCODE_CONFIG_CAP => ConfigRead::TooLarge,
         Ok(_) => ConfigRead::Bytes(bytes),
-        Err(_) => ConfigRead::Missing,
+        Err(_) => ConfigRead::Failed,
     }
 }
 
@@ -5465,7 +5472,7 @@ fn opencode_read_mirror_with(
                     ));
                     continue;
                 }
-                ConfigRead::Missing => continue,
+                ConfigRead::Missing | ConfigRead::Failed => continue,
             },
             OpencodeConfigSource::Inline(text) => ("OPENCODE_CONFIG_CONTENT".to_string(), text),
         };
@@ -18054,6 +18061,16 @@ opencode/x-preview-f-free
         assert_eq!(fx.resolve(None).0, NO_MIRROR);
         // A directory reads as missing.
         assert_eq!(read_config_file(fx.root.path()), ConfigRead::Missing);
+        // One that another program keeps to itself is there, and not missing.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::OpenOptions::new();
+            let held = alone.read(true).share_mode(0).open(&path).unwrap();
+            assert_eq!(read_config_file(&path), ConfigRead::Failed);
+            drop(held);
+            assert_eq!(read_config_file(&path), ConfigRead::TooLarge);
+        }
 
         // An inherited OPENCODE_PERMISSION mirrors through the same key walk; garbage
         // or a non-object contributes nothing.

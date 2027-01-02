@@ -1399,7 +1399,8 @@ fn why_not_live(preview: Capabilities) -> Option<String> {
 }
 
 /// What a one-shot connection of this session says it can do: what `preview` said, or, for a
-/// CLI new enough, that its live start failed.
+/// CLI new enough, that its live start failed. It holds until the connection opens again: asked
+/// at each turn without starting the CLI, every update of one would read as an unknown version.
 pub(super) fn one_shot_abilities(agent: Agent, launch: &Launch, access: Access) -> Capabilities {
     let container = launch.container.is_some();
     let program = (!container).then_some(launch.program.as_path());

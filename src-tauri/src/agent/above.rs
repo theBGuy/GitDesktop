@@ -130,8 +130,8 @@ fn read_above(
         return Ok(Above::default());
     }
     // A program's own folder is its real path, except on Windows, where it is the one it got.
-    let real = std::fs::canonicalize(repo).ok().filter(|_| !cfg!(windows));
-    let repo = real.unwrap_or_else(|| repo.to_path_buf());
+    let real = (!cfg!(windows)).then(|| std::fs::canonicalize(repo).ok());
+    let repo = real.flatten().unwrap_or_else(|| repo.to_path_buf());
     let mut found = Vec::new();
     for folder in repo.ancestors().skip(1) {
         let places = [folder.to_path_buf(), folder.join(".opencode")];
@@ -141,7 +141,7 @@ fn read_above(
                 let file = place.join(name);
                 let text = match read(&file) {
                     ConfigRead::Missing => continue,
-                    ConfigRead::TooLarge => return Err(unread(&file)),
+                    ConfigRead::TooLarge | ConfigRead::Failed => return Err(unread(&file)),
                     ConfigRead::Bytes(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 };
                 match rules_in(&text, env, home) {
@@ -536,10 +536,13 @@ mod tests {
             r#"{{"permission":{{"read":{{{}}}}}}}"#,
             bans.collect::<Vec<_>>().join(",")
         );
-        for content in [None, Some(deep), Some(many.clone())] {
-            let large = |path: &Path| match (path.ends_with("home/opencode.jsonc"), &content) {
-                (true, None) => ConfigRead::TooLarge,
-                (true, Some(text)) => ConfigRead::Bytes(text.clone().into_bytes()),
+        for content in ["large", "failed", &deep, &many] {
+            let large = |path: &Path| match path.ends_with("home/opencode.jsonc") {
+                true => match content {
+                    "large" => ConfigRead::TooLarge,
+                    "failed" => ConfigRead::Failed,
+                    text => ConfigRead::Bytes(text.into()),
+                },
                 _ if path.ends_with("work/opencode.json") => {
                     ConfigRead::Bytes(many.clone().into_bytes())
                 }

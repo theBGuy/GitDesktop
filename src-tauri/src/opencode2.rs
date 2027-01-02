@@ -363,7 +363,8 @@ impl MatchCase {
 }
 
 /// The user's own rules for the mirrored actions, projected from a read-back. Only
-/// `read_back` builds a non-empty one, so a ReadOnly or Research lock cannot skip it.
+/// `read_back` builds a non-empty one, and `within` adds to it, so a ReadOnly or Research lock
+/// cannot skip it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Mirror {
     /// Each rule's `action` is one of `MIRRORED_ACTIONS`, grouped in that order.
@@ -384,17 +385,10 @@ impl Mirror {
     pub(crate) fn within(self, lists: &[Vec<Rule>]) -> Self {
         let case = MatchCase::of_this_computer();
         lists.iter().fold(self, |mirror, list| {
+            let theirs = project(list, case);
             let groups = MIRRORED_ACTIONS.iter().flat_map(|&action| {
-                let theirs = list
-                    .iter()
-                    .filter(|rule| wildcard_match(action, &rule.action, case))
-                    .map(|their| match their.effect {
-                        Effect::Allow => rule(action, &their.resource, Effect::Allow),
-                        // This lock can't ask.
-                        _ => rule(action, &their.resource, Effect::Deny),
-                    });
-                let ours: Vec<Rule> = mirror.group(action).cloned().collect();
-                both(&ours, &theirs.collect::<Vec<_>>())
+                let of = |mirror: &Mirror| mirror.group(action).cloned().collect::<Vec<_>>();
+                both(&of(&mirror), &of(&theirs))
             });
             Mirror {
                 rules: groups.collect(),
@@ -405,7 +399,8 @@ impl Mirror {
 
 /// One list for an action that allows nothing which `ours` or `theirs` forbids, where each
 /// starts from an allow and its last match decides: one list, with the other's bans behind it. An
-/// exception of that other one is kept where the first list surely allows the same.
+/// exception of that other one is kept where the first list surely allows the same. What two
+/// patterns have in common isn't worked out: a guess there could let a forbidden file through.
 fn both(ours: &[Rule], theirs: &[Rule]) -> Vec<Rule> {
     let behind = |first: &[Rule], list: &[Rule]| {
         let kept = (0..list.len()).filter(|&at| is_ban(&list[at]) || holds(list, at, first));
@@ -589,7 +584,7 @@ const LEFT_BRACE_ESCAPE: &str = concat!('\\', "u007b");
 /// both sides, `*` matches any run of units (newlines included), `?` exactly one, and a
 /// pattern ending in a space and `*` also matches the input before that space.
 /// `Insensitive` folds ASCII letters only where JS folds every letter, so this is exact for
-/// ASCII inputs, which is all this module passes (the literal mirrored actions).
+/// ASCII inputs such as the literal mirrored actions. `covers` passes others, and `Sensitive`.
 pub(crate) fn wildcard_match(input: &str, pattern: &str, case: MatchCase) -> bool {
     let units = |text: &str| -> Vec<u16> {
         text.encode_utf16()
@@ -2582,6 +2577,14 @@ mod tests {
             read,
             "read ~/b=deny ; read ~/c=deny ; read /root/d=allow ; read w=deny"
         );
+        // The same for the lists from above, through to the lock.
+        let above = list("read *=deny ; r* ~/a=allow ; * $HOME/a=allow ; r* /root/d=allow");
+        let mirror = Mirror::empty().within(&[above]);
+        let lock = lock_document(Access::ReadOnly(&mirror), &[], &[]).unwrap();
+        let may = |rule: &&Rule| rule.action == "read" && rule.effect == Effect::Allow;
+        let may = lock.rules().iter().filter(may);
+        let may: Vec<&str> = may.map(|rule| rule.resource.as_str()).collect();
+        assert_eq!(may, ["*", "/root/d"]);
     }
 
     // ---- escaping and cap ----
