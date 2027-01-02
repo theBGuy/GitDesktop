@@ -1,16 +1,25 @@
 //! The instruction files a session that only reads names to its opencode. The repository's
 //! opencode config is kept out of such a run (`opencode2::project_disable_env`), and opencode
-//! then looks for no file of the repository by itself: neither its AGENTS.md, nor one that a
-//! relative path in the user's own `instructions` means (measured, 1.17.0 to 2.6.7). Named by
-//! their whole path in `instructions`, they are read as before, each once.
+//! then starts without the repository's files: neither its AGENTS.md, nor one that a relative path
+//! in the user's own `instructions` means (measured, 1.17.0 to 2.6.7). Named by their whole path
+//! in `instructions`, they are read as before, each once. The AGENTS.md of a subfolder still comes
+//! along with what the agent reads in there.
+//!
+//! That covers how opencode is documented to be set up, not every version's fine print. Left out:
+//! for opencode 1 a pattern with a `*` in a folder's name, and files that start with a dot where
+//! the pattern doesn't (measured, 1.19.6, since opencode does the matching and a whole path is
+//! matched in another way); a `{file:}` among the `instructions`; lists in settings that a company
+//! hands out over the network; and for opencode 2 those in settings of the folders above the
+//! repository, `~/.opencode` among them, which go together with the repository's, and a pattern with
+//! a `**` where the repository's own path holds a `[` or a `{`.
 
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
 use super::{
-    app_env_var, opencode_child_env, opencode_config_sources, opencode_home, parse_jsonc,
-    read_config_file, run_dir, substitute_env, ConfigRead, OpencodeConfigSource,
+    app_env_var, opencode_child_env, opencode_config_sources, opencode_home, opencode_managed_dir,
+    parse_jsonc, read_config_file, run_dir, substitute_env, ConfigRead, OpencodeConfigSource,
 };
 
 /// The major version of the opencode that is told. Each looks in places of its own.
@@ -23,62 +32,72 @@ pub(crate) enum Major {
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// For a session in `repo` on this computer: none when it edits, since it finds them by itself.
-/// `config_path` as in `opencode_config_sources`. None either when the user's environment holds
-/// the variable they ride in: opencode 2 isn't started then (`opencode2::probe_document`), and
-/// for opencode 1, replacing it would drop settings of the user's own.
+/// `config_path` as in `opencode_config_sources`, `starts_in` the folder its opencode starts in.
+/// None either when the user's environment switches the files of every project off, or holds the
+/// variable they ride in: opencode 2 isn't started then (`opencode2::probe_document`), and for
+/// opencode 1, replacing it would drop settings of the user's own.
 pub(crate) fn on_this_computer(
     reads: bool,
     major: Major,
     config_path: Option<&str>,
     repo: &Path,
+    starts_in: &Path,
 ) -> Vec<String> {
     if !reads {
         return Vec::new();
     }
+    let own = |env: Env, home: Option<&Path>, read: &dyn Fn(&Path) -> ConfigRead| {
+        let settings = own_settings(major, config_path, starts_in, env, home);
+        named(major, &settings, repo, env, home, read)
+    };
     // No test looks at the developer's environment, home or settings.
-    let real = !cfg!(test);
-    let inherited = |key: &str| app_env_var(key).filter(|_| real);
+    if cfg!(test) {
+        return own(&|_| None, None, &|_| ConfigRead::Missing);
+    }
     let env = opencode_child_env(
         config_path,
         super::child_env_overrides(),
         super::merged_shell_path().as_deref(),
         cfg!(windows),
-        &inherited,
+        &app_env_var,
     );
-    let home = opencode_home(&env, cfg!(windows), &std::env::home_dir).filter(|_| real);
-    let read = |path: &Path| match real {
-        true => read_config_file(path),
-        false => ConfigRead::Missing,
-    };
-    named(major, config_path, repo, &env, home.as_deref(), &read)
+    let home = opencode_home(&env, cfg!(windows), &std::env::home_dir);
+    own(&env, home.as_deref(), &read_config_file)
 }
 
 /// For a session in a container: looked for in `worktree_path`, named as the container sees it.
-/// The user's own settings aren't in there, and a link with a whole path leads elsewhere.
+/// The user's own settings aren't in there.
 pub(super) fn in_container(reads: bool, worktree_path: &str) -> Vec<String> {
     let names = names(Major::Two, &|_| None);
-    let own = reads.then(|| own_file(Path::new(worktree_path), &names, true));
+    let in_there = |link: &Path| link.read_link().is_ok_and(|target| stays_below(&target));
+    let own = reads.then(|| own_file(Path::new(worktree_path), &names, &in_there));
     let own = own.flatten().into_iter();
     own.map(|name| format!("{}/{name}", run_dir(true, worktree_path)))
         .collect()
 }
 
-/// [`on_this_computer`] over its environment, home and file reads.
+/// [`on_this_computer`] over the user's settings files, environment, home and file reads.
 fn named(
     major: Major,
-    config_path: Option<&str>,
+    settings: &[Vec<PathBuf>],
     repo: &Path,
     env: Env,
     home: Option<&Path>,
     read: &dyn Fn(&Path) -> ConfigRead,
 ) -> Vec<String> {
     let taken = env(crate::opencode2::CONTENT_ENV).is_some_and(|own| !own.is_empty());
-    if taken {
+    // Opencode 2 goes by its own name for the switch where that is set at all.
+    let newer = env("OPENCODE_CONFIG_PROJECT_DISABLE").filter(|_| major == Major::Two);
+    let switch = newer.or_else(|| env("OPENCODE_DISABLE_PROJECT_CONFIG"));
+    let off = switch.is_some_and(|set| set == "1" || set.eq_ignore_ascii_case("true"));
+    if taken || off {
         return Vec::new();
     }
     let names = names(major, env);
     let in_folder = |folder: &Path| {
-        let name = own_file(folder, &names, cfg!(windows));
+        // Windows signs the user in to whatever computer a link names as soon as something looks
+        // behind it, so there a link counts unseen.
+        let name = own_file(folder, &names, &|link| cfg!(windows) || link.is_file());
         name.map(|name| folder.join(name))
     };
     let mut files: Vec<PathBuf> = in_folder(repo).into_iter().collect();
@@ -91,8 +110,21 @@ fn named(
         let above = above.take_while(|folder| folder.starts_with(&home));
         files.extend(above.filter_map(|folder| in_folder(dunce::simplified(folder))));
     }
-    let asked = users_own(major, config_path, repo, env, home, read);
-    files.extend(asked.iter().map(|path| repo.join(path)));
+    let lists = settings.iter().filter_map(|files| {
+        let mut latest_first = files.iter().rev();
+        latest_first.find_map(|file| match read(file) {
+            ConfigRead::Bytes(bytes) => listed(&String::from_utf8_lossy(&bytes), env),
+            _ => None,
+        })
+    });
+    // Where a file's folder isn't there, opencode 2 takes the whole path for a pattern, and a `[`
+    // in the repository's own path would lead it to other folders (measured, 2.6.5 and 2.6.7).
+    let is_pattern = repo.to_string_lossy().contains(['*', '?', '[', '{']);
+    let is_there = |folder: &Path| folder.symlink_metadata().is_ok_and(|it| it.is_dir());
+    let could_stray = major == Major::Two && is_pattern;
+    let asked = lists.flatten().filter(|path| is_relative(path));
+    let asked = asked.map(|path| repo.join(path));
+    files.extend(asked.filter(|file| !could_stray || file.parent().is_some_and(is_there)));
     let text = |file: &PathBuf| file.to_str().map(str::to_string);
     files.iter().filter_map(text).collect()
 }
@@ -111,99 +143,97 @@ fn names(major: Major, env: Env) -> Vec<&'static str> {
     names
 }
 
-/// The name of the folder's own file. `only_near` as in [`is_inside`].
-fn own_file(folder: &Path, names: &[&'static str], only_near: bool) -> Option<&'static str> {
+/// The name of the folder's own file. A link counts where `link_counts`, wherever it leads.
+fn own_file(
+    folder: &Path,
+    names: &[&'static str],
+    link_counts: &dyn Fn(&Path) -> bool,
+) -> Option<&'static str> {
     let counts = |name: &&'static str| {
-        is_inside(folder, Path::new(name), only_near) && folder.join(name).is_file()
+        let at = folder.join(name);
+        match at.symlink_metadata() {
+            Ok(there) if there.is_symlink() => link_counts(&at),
+            Ok(there) => there.is_file(),
+            Err(_) => false,
+        }
     };
     names.iter().copied().find(counts)
 }
 
-/// Whether `path` in `folder` leads to a place in it: the author of a commit picks where a link
-/// goes. With `only_near` a link counts only as [`stays_near`] allows.
-fn is_inside(folder: &Path, path: &Path, only_near: bool) -> bool {
-    let Some(root) = folder.to_str() else {
-        return false;
-    };
-    (!only_near || stays_near(folder, path))
-        && crate::fsops::is_led_away(root, path).is_ok_and(|away| !away)
-}
-
-/// Whether each link on the way to `path` names something beside or below itself, with no further
-/// link. Windows signs the user in to whatever computer a link names as soon as something looks
-/// behind it, so nothing does here, and a link with a whole path is refused, the user's own too.
-fn stays_near(folder: &Path, path: &Path) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    let mut at = folder.to_path_buf();
-    path.components().all(|part| {
-        let Component::Normal(name) = part else {
-            return part == Component::CurDir;
+/// Whether a link with `target` leads to a place in its own folder. A container has nothing else
+/// of this computer.
+fn stays_below(target: &Path) -> bool {
+    let mut depth = 0;
+    target.components().all(|part| {
+        depth += match part {
+            Component::Normal(_) => 1,
+            Component::CurDir => 0,
+            Component::ParentDir => -1,
+            Component::RootDir | Component::Prefix(_) => return false,
         };
-        at.push(name);
-        match at.symlink_metadata() {
-            Ok(there) if !there.is_symlink() => true,
-            Ok(_) => at.read_link().is_ok_and(|target| {
-                at.pop();
-                target.components().all(|part| {
-                    let Component::Normal(name) = part else {
-                        return part == Component::CurDir;
-                    };
-                    at.push(name);
-                    at.symlink_metadata().is_ok_and(|there| !there.is_symlink())
-                })
-            }),
-            Err(e) => matches!(e.kind(), NotFound | NotADirectory),
-        }
+        depth >= 0
     })
 }
 
-/// The relative paths among the user's own `instructions`, without those that a link leads out of
-/// the repository before their first `*`; what one matches isn't checked. Opencode 1 finds nothing
-/// by such a path once it is a whole one with a `*` in a folder's name (measured, 1.19.6).
-fn users_own(
+/// The user's own settings files in the order they load, in groups: of a group, the last file
+/// with a list of `instructions` counts, and the groups' lists add up. Opencode 1 has one such
+/// group, its three global files. Opencode 2 reads no `config.json`, takes `OPENCODE_CONFIG_DIR`
+/// in place of the global folder, and leaves `~/.opencode` out together with the repository's
+/// settings (read in 2.3.2 and 2.6.5).
+fn own_settings(
     major: Major,
     config_path: Option<&str>,
-    repo: &Path,
+    starts_in: &Path,
     env: Env,
     home: Option<&Path>,
-    read: &dyn Fn(&Path) -> ConfigRead,
-) -> Vec<String> {
-    let mut found = Vec::new();
-    for source in opencode_config_sources(config_path, repo, env, home) {
-        let OpencodeConfigSource::File(file) = source else {
-            continue;
-        };
-        if major == Major::Two && !is_read_by_opencode_2(&file, repo, env, home) {
-            continue;
-        }
-        let ConfigRead::Bytes(bytes) = read(&file) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let settings = parse_jsonc::<Value>(&substitute_env(&text, env)).unwrap_or_default();
-        let listed = settings["instructions"].as_array().into_iter().flatten();
-        let paths = listed.filter_map(Value::as_str);
-        let paths = paths.filter(|path| is_relative(path) && stays_in(repo, path));
-        found.extend(paths.map(str::to_string));
-    }
-    found
-}
-
-/// Whether opencode 2 loads `file`, one that opencode 1 does: it knows no `config.json`, takes
-/// `OPENCODE_CONFIG_DIR` in place of the global folder, and leaves `~/.opencode` out together with
-/// the repository's settings (read in 2.3.2 and 2.6.5).
-fn is_read_by_opencode_2(file: &Path, repo: &Path, env: Env, home: Option<&Path>) -> bool {
+) -> Vec<Vec<PathBuf>> {
     let set = |key: &str| env(key).filter(|value| !value.is_empty());
     let global = set("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| home.map(|home| home.join(".config")))
-        .map(|folder| repo.join(folder).join("opencode"));
-    let picked = set("OPENCODE_CONFIG_DIR").map(|folder| repo.join(folder));
-    let dot = home.map(|home| home.join(".opencode"));
-    let is_in = |folder: &Option<PathBuf>| folder.is_some() && folder.as_deref() == file.parent();
-    let replaced = is_in(&dot) || (is_in(&global) && picked.is_some());
-    let unknown = is_in(&global) && file.ends_with("config.json");
-    !unknown && (is_in(&picked) || !replaced)
+        .map(|folder| starts_in.join(folder).join("opencode"));
+    if major == Major::One {
+        let sources = opencode_config_sources(config_path, starts_in, env, home);
+        let mut files: Vec<PathBuf> = sources
+            .into_iter()
+            .filter_map(|source| match source {
+                OpencodeConfigSource::File(file) => Some(file),
+                OpencodeConfigSource::Inline(_) => None,
+            })
+            .collect();
+        let first = files.iter().take(3);
+        let global = first
+            .take_while(|file| file.parent() == global.as_deref())
+            .count();
+        let rest = files.split_off(global);
+        return std::iter::once(files)
+            .chain(rest.into_iter().map(|file| vec![file]))
+            .collect();
+    }
+    let pair = |folder: PathBuf| ["opencode.json", "opencode.jsonc"].map(|name| folder.join(name));
+    let folder = set("OPENCODE_CONFIG_DIR").map(|folder| starts_in.join(folder));
+    let picked = config_path
+        .map(str::to_string)
+        .or_else(|| set("OPENCODE_CONFIG"));
+    let mut files: Vec<PathBuf> = folder.or(global).into_iter().flat_map(pair).collect();
+    files.extend(picked.map(|file| starts_in.join(file)));
+    files.extend(pair(opencode_managed_dir(env)));
+    files.into_iter().map(|file| vec![file]).collect()
+}
+
+/// The `instructions` of one settings text. `None` without such a list.
+fn listed(text: &str, env: Env) -> Option<Vec<String>> {
+    let escaped = |key: &str| {
+        let quoted = Value::String(env(key)?).to_string();
+        Some(quoted[1..quoted.len() - 1].to_string())
+    };
+    // Opencode 2 escapes what it puts in where the text is no JSON without that. Opencode 1 ends
+    // there, so its answer doesn't matter.
+    let settings: Value = parse_jsonc(&substitute_env(text, env))
+        .or_else(|| parse_jsonc(&substitute_env(text, &escaped)))?;
+    let list = settings.get("instructions")?.as_array()?;
+    let paths = list.iter().filter_map(Value::as_str);
+    Some(paths.map(str::to_string).collect())
 }
 
 /// Whether opencode takes `path` from the folder it works in: no address, no `~/`, no whole path.
@@ -214,19 +244,6 @@ fn is_relative(path: &str) -> bool {
     let first = Path::new(path).components().next();
     let whole = matches!(first, Some(Component::Prefix(_) | Component::RootDir));
     !path.is_empty() && !elsewhere && !whole
-}
-
-/// Whether no link leads the part of `path` before its first `*` out of the repository. One with
-/// a `..` names a place elsewhere by itself, and the user picked that.
-fn stays_in(repo: &Path, path: &str) -> bool {
-    let parts = || Path::new(path).components();
-    let is_plain = |part: &Component| {
-        let name = part.as_os_str().to_string_lossy();
-        !name.contains(['*', '?', '[', '{'])
-    };
-    let plain: PathBuf = parts().take_while(is_plain).collect();
-    let climbs = parts().any(|part| part == Component::ParentDir);
-    climbs || plain.as_os_str().is_empty() || is_inside(repo, &plain, cfg!(windows))
 }
 
 #[cfg(test)]
@@ -270,6 +287,11 @@ mod tests {
         }
 
         fn told_with_home(&self, major: Major, home: Option<&Path>) -> Vec<String> {
+            self.told_from(major, home, &self.repo())
+        }
+
+        /// The same for an opencode that starts in another folder.
+        fn told_from(&self, major: Major, home: Option<&Path>, starts_in: &Path) -> Vec<String> {
             let env = |key: &str| self.env.get(key).cloned();
             let read = |path: &Path| match path.starts_with(self.root.path()) {
                 true => read_config_file(path),
@@ -289,7 +311,8 @@ mod tests {
                     .unwrap()
                     .replace('\\', "/")
             };
-            let files = named(major, None, &self.repo(), &env, home, &read);
+            let settings = own_settings(major, None, starts_in, &env, home);
+            let files = named(major, &settings, &self.repo(), &env, home, &read);
             files.into_iter().map(short).collect()
         }
     }
@@ -374,6 +397,34 @@ mod tests {
         assert_eq!(place.told(Major::Two), files[1..]);
     }
 
+    #[test]
+    fn someone_who_switched_off_every_projects_files_is_told_of_none() {
+        let mut place = Place::new();
+        place.write("home/work/repo/AGENTS.md", "x");
+        place.write(
+            "home/.config/opencode/opencode.json",
+            r#"{"instructions":["near.md"]}"#,
+        );
+        let (old, new) = (
+            "OPENCODE_DISABLE_PROJECT_CONFIG",
+            "OPENCODE_CONFIG_PROJECT_DISABLE",
+        );
+        for (set, one, two) in [
+            (vec![(old, "1")], 0, 0),
+            (vec![(old, "TRUE")], 0, 0),
+            (vec![(old, "0")], 2, 2),
+            (vec![(new, "1")], 2, 0),
+            (vec![(old, "1"), (new, "")], 0, 2),
+        ] {
+            place
+                .env
+                .extend(set.iter().map(|(key, value)| (*key, value.to_string())));
+            assert_eq!(place.told(Major::One).len(), one, "{set:?}");
+            assert_eq!(place.told(Major::Two).len(), two, "{set:?}");
+            set.iter().for_each(|(key, _)| drop(place.env.remove(key)));
+        }
+    }
+
     /// A home folder spelled in another way is the same one.
     #[test]
     fn the_home_folder_counts_by_its_real_path() {
@@ -385,7 +436,7 @@ mod tests {
             place.at("alias")
         };
         #[cfg(windows)]
-        let other = PathBuf::from(place.at("home").to_str().unwrap().to_uppercase());
+        let other = place.at("HOME");
         let told = place.told_with_home(Major::Two, Some(&other));
         assert_eq!(told, ["home/AGENTS.md"]);
     }
@@ -400,46 +451,161 @@ mod tests {
                 "~/mine.md", "/etc/rules.md", "https://example.com/rules.md", "", 7,],
             }"#,
         );
-        place.write(
-            "home/.config/opencode/config.json",
-            r#"{"instructions":["old.md"]}"#,
-        );
         place.write("home/.config/opencode/opencode.json", "no JSON");
-        place.write(
-            "home/.opencode/opencode.json",
-            r#"{"instructions":["dot.md"]}"#,
-        );
-        place.write(
-            "picked/opencode.json",
-            r#"{"instructions":["picked.md",7]}"#,
-        );
         place.env.insert("TEAM", "team".to_string());
         place.write("home/work/repo/AGENTS.md", "x");
-        let listed = ["CONTRIBUTING.md", "docs/*.md", "../beside.md", "team.md"];
-        let whole = |paths: &[&[&str]]| -> Vec<String> {
-            let paths = ["AGENTS.md"].into_iter().chain(paths.concat());
-            paths.map(|path| format!("home/work/repo/{path}")).collect()
-        };
-        let want = whole(&[&listed]);
-        assert_eq!(place.told(Major::Two), want);
-        let first = whole(&[&["old.md"], &listed, &["dot.md"]]);
-        assert_eq!(place.told(Major::One), first);
-        let picked = place.at("picked").display().to_string();
-        place.env.insert("OPENCODE_CONFIG_DIR", picked);
-        assert_eq!(place.told(Major::Two), whole(&[&["picked.md"]]));
-        let both = whole(&[&["old.md"], &listed, &["dot.md", "picked.md"]]);
-        assert_eq!(place.told(Major::One), both);
-        place.env.remove("OPENCODE_CONFIG_DIR");
+        let listed = [
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            "docs/*.md",
+            "../beside.md",
+            "team.md",
+        ];
+        let want = listed.map(|path| format!("home/work/repo/{path}"));
+        for major in BOTH {
+            assert_eq!(place.told(major), want, "{major:?}");
+        }
         // What the repository's own settings name stays out with them.
         place.write(
             "home/work/repo/opencode.json",
             r#"{"instructions":["theirs.md"]}"#,
         );
-        assert_eq!(place.told(Major::Two), want);
+        for major in BOTH {
+            assert_eq!(place.told(major), want, "{major:?}");
+        }
         // The variable the files ride in is the user's where it is set.
         place.env.insert(crate::opencode2::CONTENT_ENV, "{}".into());
         for major in BOTH {
             assert!(place.told(major).is_empty(), "{major:?}");
+        }
+    }
+
+    #[test]
+    fn each_opencode_goes_by_the_settings_files_it_reads() {
+        let mut place = Place::new();
+        let list = |names: &[&str]| serde_json::json!({ "instructions": names }).to_string();
+        let global = "home/.config/opencode/";
+        place.write(&format!("{global}config.json"), &list(&["old.md"]));
+        place.write("home/.opencode/opencode.json", &list(&["dot.md"]));
+        place.write("home/.opencode/team.json", &list(&["team.md"]));
+        place.write("picked/opencode.json", &list(&["picked.md"]));
+        place.write("managed/opencode.json", &list(&["managed.md"]));
+        let told = |place: &Place, major| {
+            let files = place.told(major).into_iter();
+            let name = |file: String| file.strip_prefix("home/work/repo/").unwrap().to_string();
+            files.map(name).collect::<Vec<_>>()
+        };
+        assert_eq!(told(&place, Major::One), ["old.md", "dot.md", "managed.md"]);
+        assert_eq!(told(&place, Major::Two), ["managed.md"]);
+        // Opencode 1 goes by the last of its global files with a list, opencode 2 by both.
+        place.write(&format!("{global}opencode.json"), &list(&["json.md"]));
+        assert_eq!(
+            told(&place, Major::One),
+            ["json.md", "dot.md", "managed.md"]
+        );
+        place.write(&format!("{global}opencode.jsonc"), &list(&["jsonc.md"]));
+        assert_eq!(
+            told(&place, Major::One),
+            ["jsonc.md", "dot.md", "managed.md"]
+        );
+        assert_eq!(
+            told(&place, Major::Two),
+            ["json.md", "jsonc.md", "managed.md"]
+        );
+        place.write(&format!("{global}opencode.jsonc"), r#"{"model":"m"}"#);
+        assert_eq!(
+            told(&place, Major::One),
+            ["json.md", "dot.md", "managed.md"]
+        );
+        // One that the user names counts wherever it lies, also among those it would skip.
+        for (file, name) in [
+            ("home/.opencode/team.json", "team.md"),
+            ("home/.opencode/opencode.json", "dot.md"),
+            ("home/.config/opencode/config.json", "old.md"),
+        ] {
+            let at = place.at(file).display().to_string();
+            place.env.insert("OPENCODE_CONFIG", at);
+            assert_eq!(told(&place, Major::Two), ["json.md", name, "managed.md"]);
+            let one = ["json.md", name, "dot.md", "managed.md"];
+            assert_eq!(told(&place, Major::One), one, "{file}");
+        }
+        place.env.remove("OPENCODE_CONFIG");
+        let picked = place.at("picked").display().to_string();
+        place.env.insert("OPENCODE_CONFIG_DIR", picked);
+        let one = ["json.md", "dot.md", "picked.md", "managed.md"];
+        assert_eq!(told(&place, Major::One), one);
+        assert_eq!(told(&place, Major::Two), ["picked.md", "managed.md"]);
+    }
+
+    #[test]
+    fn a_bracket_in_the_repositorys_path_leads_to_no_other_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let list = ["docs/one.md", "gone/two.md", "docs/**/three.md", "four.md"];
+        let text = serde_json::json!({ "instructions": list }).to_string();
+        let read = |_: &Path| ConfigRead::Bytes(text.clone().into_bytes());
+        for (name, two) in [
+            ("client1", &list[..]),
+            ("client[12]", &["docs/one.md", "four.md"]),
+            ("{a,b}", &["docs/one.md", "four.md"]),
+        ] {
+            let repo = root.path().join(name);
+            std::fs::create_dir_all(repo.join("docs")).unwrap();
+            let told = |major| {
+                let settings = [vec![PathBuf::from("x")]];
+                let files = named(major, &settings, &repo, &|_| None, None, &read);
+                let short = |file: String| {
+                    let below = Path::new(&file).strip_prefix(&repo).unwrap();
+                    below.to_str().unwrap().replace('\\', "/")
+                };
+                files.into_iter().map(short).collect::<Vec<_>>()
+            };
+            assert_eq!(told(Major::Two), two, "{name}");
+            // Opencode 1 takes the folder of a whole path as it is written.
+            assert_eq!(told(Major::One), list, "{name}");
+        }
+    }
+
+    /// A live session's opencode starts in an empty folder of the app's.
+    #[test]
+    fn a_relative_settings_path_goes_by_the_folder_opencode_starts_in() {
+        let mut place = Place::new();
+        place.write(
+            "home/work/repo/team.json",
+            r#"{"instructions":["theirs.md"]}"#,
+        );
+        place.write("start/own.json", r#"{"instructions":["own.md"]}"#);
+        place.write("start/dir/opencode.json", r#"{"instructions":["dir.md"]}"#);
+        let (home, start) = (place.at("home"), place.at("start"));
+        for (key, value, want) in [
+            ("OPENCODE_CONFIG", "team.json", None),
+            ("OPENCODE_CONFIG", "own.json", Some("own.md")),
+            ("OPENCODE_CONFIG_DIR", "dir", Some("dir.md")),
+        ] {
+            place.env.insert(key, value.to_string());
+            for major in BOTH {
+                let told = place.told_from(major, Some(&home), &start);
+                let want = want.map(|name| format!("home/work/repo/{name}"));
+                assert_eq!(told, Vec::from_iter(want), "{major:?} {key}={value}");
+            }
+            place.env.remove(key);
+        }
+        place.env.insert("OPENCODE_CONFIG", "team.json".to_string());
+        for major in BOTH {
+            assert_eq!(place.told(major), ["home/work/repo/theirs.md"], "{major:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_needs_escaping_loses_no_list() {
+        let env = |key: &str| (key == "DIR").then(|| r#"C:\dir "x""#.to_string());
+        let text = r#"{"username":"{env:DIR}","instructions":["a.md","{env:NONE}b.md"],}"#;
+        assert_eq!(listed(text, &env).unwrap(), ["a.md", "b.md"]);
+        // One that fits as it is keeps its meaning.
+        let env = |_: &str| Some(r#"a.md","b.md"#.to_string());
+        let text = r#"{"instructions":["{env:LIST}"]}"#;
+        assert_eq!(listed(text, &env).unwrap(), ["a.md", "b.md"]);
+        for none in ["{}", "[]", "no JSON", "", r#"{"instructions":"a.md"}"#] {
+            assert_eq!(listed(none, &env), None, "{none}");
         }
     }
 
@@ -460,106 +626,56 @@ mod tests {
         assert_eq!(in_container(true, path), ["/workspace/CLAUDE.md"]);
         assert!(in_container(false, path).is_empty());
         for major in BOTH {
-            assert!(on_this_computer(false, major, None, repo.path()).is_empty());
+            let told = |reads| on_this_computer(reads, major, None, repo.path(), repo.path());
+            assert!(told(false).is_empty());
+            assert_eq!(told(true).len(), 1);
         }
         let empty = tempfile::tempdir().unwrap();
         assert!(in_container(true, empty.path().to_str().unwrap()).is_empty());
     }
 
-    /// Makes a link to a file, or says that this account can't: on Windows it takes a right. There
-    /// a target needs backslashes, as Git writes them.
+    /// Makes a link to a file. False on Windows where this account has no right to.
     fn link(target: &str, at: &Path) -> bool {
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(target, at);
+        // A target needs backslashes there, as Git writes them.
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_file(target.replace('/', "\\"), at);
-        assert!(made.is_ok() || cfg!(windows), "{made:?}");
+        let error = made.as_ref().err().and_then(|e| e.raw_os_error());
+        let no_right = cfg!(windows) && error == Some(1314);
+        assert!(made.is_ok() || no_right, "{made:?}");
         made.is_ok()
     }
 
     #[test]
-    fn a_link_counts_only_while_it_stays_in_the_repository() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = root.path().join("repo");
-        std::fs::create_dir_all(repo.join("docs")).unwrap();
-        std::fs::create_dir(repo.join(".git")).unwrap();
-        for file in ["docs/rules.md", ".git/config", "../outside.md"] {
-            std::fs::write(repo.join(file), "x").unwrap();
+    fn a_link_counts_wherever_it_leads_and_in_a_container_where_it_stays_inside() {
+        let place = Place::new();
+        for file in ["repo/docs/rules.md", "outside.md", "repo/CLAUDE.md"] {
+            place.write(&format!("home/work/{file}"), "x");
         }
-        let named = || own_file(&repo, &["AGENTS.md", "CLAUDE.md"], cfg!(windows));
-        let at = repo.join("AGENTS.md");
-        let docs = "docs/rules.md";
-        let outside = repo.join("../outside.md");
-        for (target, counts) in [
-            (docs, true),
-            ("../outside.md", false),
-            (outside.to_str().unwrap(), false),
-            (".git/config", false),
-            ("gone.md", false),
+        let (repo, at) = (place.repo(), place.repo().join("AGENTS.md"));
+        let outside = place.at("home/work/outside.md");
+        for (target, there, inside) in [
+            ("docs/rules.md", true, true),
+            ("./docs/../docs/rules.md", true, true),
+            ("../outside.md", true, false),
+            ("docs/../../outside.md", true, false),
+            (outside.to_str().unwrap(), true, false),
+            ("../gone.md", false, false),
         ] {
             if !link(target, &at) {
                 return;
             }
-            assert_eq!(named(), counts.then_some("AGENTS.md"), "{target}");
+            let name = |counts| if counts { "AGENTS.md" } else { "CLAUDE.md" };
+            // Windows doesn't look whether something is there.
+            let want = format!("home/work/repo/{}", name(there || cfg!(windows)));
+            for major in BOTH {
+                assert_eq!(place.told(major), [want.as_str()], "{major:?} {target}");
+            }
+            let boxed = in_container(true, repo.to_str().unwrap());
+            let want = format!("/workspace/{}", name(inside));
+            assert_eq!(boxed, [want], "{target}");
             std::fs::remove_file(&at).unwrap();
         }
-        // The next name still counts.
-        link("../outside.md", &at);
-        std::fs::write(repo.join("CLAUDE.md"), "x").unwrap();
-        assert_eq!(named(), Some("CLAUDE.md"));
-        // A link to a link is followed where a look behind it signs nobody in.
-        std::fs::remove_file(&at).unwrap();
-        link(docs, &repo.join("second.md"));
-        link("./second.md", &at);
-        let want = if cfg!(windows) {
-            "CLAUDE.md"
-        } else {
-            "AGENTS.md"
-        };
-        assert_eq!(named(), Some(want));
-        // A container sees the repository at another path.
-        let in_box = || in_container(true, repo.to_str().unwrap());
-        std::fs::remove_file(&at).unwrap();
-        link(repo.join("docs/rules.md").to_str().unwrap(), &at);
-        assert_eq!(in_box(), ["/workspace/CLAUDE.md"]);
-        std::fs::remove_file(&at).unwrap();
-        link("./CLAUDE.md", &at);
-        assert_eq!(in_box(), ["/workspace/AGENTS.md"]);
-        assert_eq!(named(), Some("AGENTS.md"));
-    }
-
-    /// The folders above can be someone else's repository, and a file of the user's own list too.
-    #[test]
-    fn a_link_that_leads_out_is_named_from_nowhere() {
-        let place = Place::new();
-        place.write("outside/rules.md", "x");
-        place.write("home/shared/rules.md", "x");
-        place.write("home/work/repo/docs/one.md", "x");
-        place.write(
-            "home/.config/opencode/opencode.json",
-            r#"{"instructions":["AGENTS.md","docs/one.md","away/*.md","away/rules.md","*.md"]}"#,
-        );
-        let out = place.at("outside").join("rules.md");
-        let out = out.to_str().unwrap();
-        let folder = place.repo().join("away");
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(place.at("outside"), &folder).is_ok();
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir(place.at("outside"), &folder).is_ok();
-        let linked = linked
-            && link(out, &place.repo().join("AGENTS.md"))
-            && link(out, &place.at("home/work/AGENTS.md"))
-            && link("shared/rules.md", &place.at("home/AGENTS.md"));
-        assert!(linked || cfg!(windows));
-        if !linked {
-            return;
-        }
-        let want = [
-            "home/AGENTS.md",
-            "home/work/repo/docs/one.md",
-            "home/work/repo/*.md",
-        ];
-        assert_eq!(place.told(Major::Two), want);
-        assert_eq!(place.told(Major::One), want[1..]);
     }
 }

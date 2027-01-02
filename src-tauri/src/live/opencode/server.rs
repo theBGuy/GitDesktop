@@ -179,7 +179,7 @@ pub(super) fn prepared(
         content["websearch"] = json!({ "provider": "exa" });
     }
     let reads = access != Access::Edit;
-    let instructions = instructions::on_this_computer(reads, Major::Two, None, repo);
+    let instructions = instructions::on_this_computer(reads, Major::Two, None, repo, &launch.cwd);
     if !instructions.is_empty() {
         content["instructions"] = json!(instructions);
     }

@@ -243,9 +243,9 @@ const HOST_MIRROR =
 /** Where each session route gets its instruction files: from whether it only reads. */
 const TOLD = {
   agent_session:
-    "let instructions = instructions::on_this_computer(read_only, instructions::Major::One, mcp_config_path.as_deref(), Path::new(&worktree_path))",
+    "let instructions = instructions::on_this_computer(read_only, instructions::Major::One, mcp_config_path.as_deref(), Path::new(&worktree_path), Path::new(&worktree_path))",
   opencode2_host_session:
-    "let instructions = instructions::on_this_computer(pin.is_some(), instructions::Major::Two, mcp_config_path.as_deref(), Path::new(&worktree_path))",
+    "let instructions = instructions::on_this_computer(pin.is_some(), instructions::Major::Two, mcp_config_path.as_deref(), Path::new(&worktree_path), Path::new(&worktree_path))",
   opencode2_container_session:
     "let instructions = instructions::in_container(pin.is_some(), &worktree_path)",
 };
@@ -2394,6 +2394,28 @@ test("P15: pinned parameters, env vectors and self_names admit no ordinary edit"
     ],
   ])
     assert.deepEqual(checkPinCallSites(mutate(edit)), refused, id);
+});
+
+// A live session's server starts in a folder of the app's, so a relative settings path of the
+// user's means a file there, never one in the repository.
+test("a live session's instruction files go by the folder its server starts in", () => {
+  const file = "src-tauri/src/live/opencode/server.rs";
+  const once =
+    "let instructions = instructions::on_this_computer(reads, Major::Two, None, repo, &launch.cwd);";
+  const told = (text) => {
+    const code = lexRust(text).masked.replace(/\s+/g, " ");
+    return (
+      code.includes(once) && code.split("on_this_computer(").length === 2
+    );
+  };
+  const server = readSource(file);
+  assert.ok(told(server), `${file} must build instructions once: ${once}`);
+  for (const [from, to] of [
+    ["repo, &launch.cwd)", "repo, repo)"],
+    ["on_this_computer(reads,", "on_this_computer(false,"],
+    ["let instructions = ", "// let instructions = "],
+  ])
+    assert.equal(told(mutate((t) => t.replace(from, () => to), server)), false);
 });
 
 /** `t` with the block from `opens` through the first `closes` after it moved to

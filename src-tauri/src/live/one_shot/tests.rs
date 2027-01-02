@@ -1862,8 +1862,8 @@ fn no_note_says_that_a_session_only_reads() {
     assert!(text(Agent::Opencode, Access::Plan, "mcp").ends_with(theirs));
 }
 
-/// opencode 2 reads under a lock that no settings get past. opencode 1 has none, and of an unknown
-/// version nothing better is said.
+/// opencode 2 reads under a lock whose rules come after those of the user's settings. opencode 1
+/// has none, and of an unknown version nothing better is said.
 #[test]
 fn only_opencode_1_says_what_can_let_it_do_more_than_read() {
     let own = "Your own opencode settings and plugins can let opencode 1 do more than read. It also starts this repository's plugins.";

@@ -4935,24 +4935,28 @@ fn opencode_config_sources(
     };
     let mut sources: Vec<OpencodeConfigSource> = files.into_iter().filter_map(&file).collect();
     sources.extend(var("OPENCODE_CONFIG_CONTENT").map(OpencodeConfigSource::Inline));
-    let managed = var("OPENCODE_TEST_MANAGED_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                let data = var("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-                PathBuf::from(data).join("opencode")
-            } else if cfg!(target_os = "macos") {
-                PathBuf::from("/Library/Application Support/opencode")
-            } else {
-                PathBuf::from("/etc/opencode")
-            }
-        });
+    let managed = opencode_managed_dir(env);
     sources.extend(
         ["opencode.json", "opencode.jsonc"]
             .into_iter()
             .filter_map(|f| file(managed.join(f))),
     );
     sources
+}
+
+/// The folder of the opencode settings that a company manages.
+fn opencode_managed_dir(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    let var = |key: &str| env(key).filter(|value| !value.is_empty());
+    if let Some(folder) = var("OPENCODE_TEST_MANAGED_CONFIG_DIR") {
+        PathBuf::from(folder)
+    } else if cfg!(windows) {
+        let data = var("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
+        PathBuf::from(data).join("opencode")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/Library/Application Support/opencode")
+    } else {
+        PathBuf::from("/etc/opencode")
+    }
 }
 
 /// Node's `path.join`, which Bun's matches, as opencode's `===` compares its results:
@@ -8119,6 +8123,7 @@ pub(crate) async fn agent_session(
             instructions::Major::One,
             mcp_config_path.as_deref(),
             Path::new(&worktree_path),
+            Path::new(&worktree_path),
         );
         let read_mirror = if read_only {
             opencode_read_mirror(mcp_config_path.as_deref(), Path::new(&worktree_path))
@@ -8392,6 +8397,7 @@ async fn opencode2_host_session(
         pin.is_some(),
         instructions::Major::Two,
         mcp_config_path.as_deref(),
+        Path::new(&worktree_path),
         Path::new(&worktree_path),
     );
     let inputs = Opencode2Inputs {

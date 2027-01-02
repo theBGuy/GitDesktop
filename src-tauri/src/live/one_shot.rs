@@ -1179,8 +1179,8 @@ fn theirs(agent: Agent, container: bool) -> Option<&'static str> {
 }
 
 /// What the user's or the repository's own files can let through and what a session can read.
-/// An opencode 2 needs no note at Research and Plan: no settings get past its lock. One of
-/// unknown `version` is taken for opencode 1.
+/// An opencode 2 needs no note at Research and Plan: the rules of its lock come after those of
+/// the user's settings. One of unknown `version` is taken for opencode 1.
 fn own_rules(
     agent: Agent,
     container: bool,
