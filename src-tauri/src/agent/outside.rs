@@ -16,7 +16,7 @@ use super::{BinaryIdentity, CaptureRequest};
 use crate::agy::{git_entry_on_disk, remove_dir_with_retry, GitEntryProbe};
 use crate::error::{AppError, AppResult};
 use crate::git::container_worktree::is_gone;
-use crate::git::submodule::{head_kind, is_git_dir, Head};
+use crate::git::runner::worktree_toplevel;
 use crate::opencode2::Version;
 
 #[cfg(not(test_half = "1"))]
@@ -36,7 +36,7 @@ const CODEX_FOUND: &str = "Codex didn't start, because GitDesktop found the proj
 const CODEX_STAYED: &str = "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.";
 
 const OPENCODE_UNPREPARED: &str = "GitDesktop couldn't make an empty folder for opencode to start in, so it didn't start. Check that GitDesktop's data folder can be written to, then try again.";
-const OPENCODE_IN_A_REPOSITORY: &str = "opencode didn't start, because GitDesktop found the project's own opencode settings (such as the .opencode folder or an opencode.json file) or couldn't check for them, and found no other folder to start opencode in. The folders it can use for this are inside a Git repository or below a folder with opencode settings.";
+const OPENCODE_IN_A_REPOSITORY: &str = "opencode didn't start, because GitDesktop found the project's own opencode settings (such as the .opencode folder or an opencode.json file) or couldn't check for them, and found no other folder to start opencode in. Every folder it tried is inside a Git repository, below a folder with opencode settings, or can't be used.";
 const OPENCODE_FOUND: &str = "opencode didn't start, because GitDesktop found the project's own opencode settings (such as the .opencode folder or an opencode.json file) where it was about to start, or couldn't check for them. Try again.";
 const OPENCODE_STAYED: &str = "GitDesktop couldn't make sure that the review's copy is free of the project's own opencode settings (such as the .opencode folder or an opencode.json file). Close programs that have files in it open, then try again.";
 
@@ -98,7 +98,8 @@ static PROGRAMS: [&Program; 3] = [&COPILOT, &CODEX, &OPENCODE];
 pub(crate) enum Loads {
     Codex,
     /// opencode 1.x, which has no option that leaves all of them out, as 2.x has (looked for up to
-    /// 1.19.6; see `OPENCODE_LOADS_SINCE`). `None` is a version that couldn't be read.
+    /// 1.19.6; see `OPENCODE_LOADS_SINCE`). `None` is a version that couldn't be read. It counts as
+    /// the one that takes the most names: the run reads it again and must find none of its own.
     Opencode1(Option<Version>),
 }
 
@@ -116,8 +117,8 @@ impl Loads {
         let leaves_config = Version::new(1, 17, 12);
         match self {
             Self::Codex => &[".codex"],
-            Self::Opencode1(Some(version)) if version < leaves_config => WITH_CONFIG,
-            Self::Opencode1(_) => OPENCODES,
+            Self::Opencode1(Some(version)) if version >= leaves_config => OPENCODES,
+            Self::Opencode1(_) => WITH_CONFIG,
         }
     }
 
@@ -387,8 +388,10 @@ impl Places {
         repo: &Path,
         trusted: impl Fn(bool) -> AppResult<Vec<PathBuf>>,
     ) -> AppResult<PathBuf> {
+        // Git isn't asked for a root here, so every folder above counts. Inside a repository the
+        // place would be refused anyway.
         let is_taken = |folder: &Path| {
-            loads.is_some_and(|loads| in_the_way(loads, folder, self.home.as_deref()))
+            loads.is_some_and(|loads| in_the_way(loads, folder, None, self.home.as_deref()))
         };
         let mut failed = None;
         for folder in folders {
@@ -533,127 +536,117 @@ impl Drop for Away {
 }
 
 /// Whether a run that starts in `folder` would load settings that aren't the user's own, asked of
-/// the disk as it is now. Whatever has one of the names counts, and so does a name, a `.git` or a
-/// part of it that can't be looked at. Codex can walk the path as given or as links resolve it, so
-/// for it either counts; opencode resolves it first. A path that can't be resolved is looked along
-/// as given alone. A repository in the home folder counts the user's own settings there too: that
-/// costs a run its place, and nothing is missed.
-pub(crate) fn settings_in_the_way(loads: Loads, folder: &Path) -> bool {
-    in_the_way(loads, folder, super::home_dir().as_deref())
+/// the disk as it is now. Whatever has one of the names counts, and so does what can't be looked
+/// at. Codex can walk the path as given or as links resolve it, so for it either counts; opencode
+/// resolves it first. A path that can't be resolved is looked along as given alone. A repository
+/// in the home folder counts the user's own settings there too: that costs a run its place, and
+/// nothing is missed.
+pub(crate) async fn settings_in_the_way(loads: Loads, folder: &Path) -> bool {
+    let root = match loads {
+        Loads::Codex => None,
+        Loads::Opencode1(_) => root_by_git(folder).await,
+    };
+    let folder = folder.to_path_buf();
+    let look = move || {
+        let home = super::home_dir();
+        in_the_way(loads, &folder, root.as_deref(), home.as_deref())
+    };
+    tokio::task::spawn_blocking(look).await.unwrap_or(true)
 }
 
-fn in_the_way(loads: Loads, folder: &Path, home: Option<&Path>) -> bool {
+/// The root of the project that `folder` is in, found as opencode does: by what Git says next to
+/// the first `.git` on the way up, unless one further up can't be looked at. `None` for that, for
+/// no repository and for one that Git refuses or can't tell: opencode then looks in every folder
+/// above, and a root that we alone don't know costs a run its place at most.
+async fn root_by_git(folder: &Path) -> Option<PathBuf> {
+    let folder = folder.to_path_buf();
+    let find = move || {
+        let folder = dunce::canonicalize(folder).ok()?;
+        let mut beside = Vec::new();
+        for at in folder.ancestors() {
+            match at.join(".git").metadata() {
+                Ok(_) => beside.push(at),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        beside.first()?.to_str().map(str::to_string)
+    };
+    let beside = tokio::task::spawn_blocking(find).await.ok()??;
+    let root = Box::pin(worktree_toplevel(&beside)).await.ok()?;
+    let resolve = move || dunce::canonicalize(root).ok();
+    tokio::task::spawn_blocking(resolve).await.ok()?
+}
+
+fn in_the_way(loads: Loads, folder: &Path, root: Option<&Path>, home: Option<&Path>) -> bool {
     let is_there = |at: &&Path| loads.names().iter().any(|name| !is_gone(&at.join(name)));
-    let resolved = folder.canonicalize().ok();
+    let resolved = dunce::canonicalize(folder).ok();
     let given = (loads == Loads::Codex || resolved.is_none()).then_some(folder);
     let mut spellings = [given, resolved.as_deref()].into_iter().flatten();
-    spellings.any(|folder| match way(loads, folder, home) {
+    spellings.any(|folder| match way(loads, folder, root, home) {
         Ok(way) => way.iter().any(is_there),
         Err(_) => true,
     })
 }
 
-/// [`settings_in_the_way`] off this thread. A look that fails there counts as in the way.
-pub(crate) async fn settings_off_thread(loads: Loads, folder: &Path) -> bool {
-    let folder = folder.to_path_buf();
-    let look = tokio::task::spawn_blocking(move || settings_in_the_way(loads, &folder));
-    look.await.unwrap_or(true)
-}
-
 /// The folders it looks in for a project's settings when it starts in `folder`: that one first,
-/// then each above it up to the project's root. Without a root that is `folder` alone for Codex,
-/// and for opencode every folder above it. What is right in the `home` folder is then the user's
-/// own, unless that folder has a `.git`, which may be a repository that nobody could tell.
-/// One-shot runs of Codex are held to this rule by `CODEX_ROOT_AT_GIT` in their arguments.
-fn way<'a>(loads: Loads, folder: &'a Path, home: Option<&Path>) -> std::io::Result<Vec<&'a Path>> {
+/// then each above it up to the project's root, which for opencode is `root`. Without one that is
+/// `folder` alone for Codex, and for opencode every folder above it. What is right in the `home`
+/// folder is then the user's own, unless that folder has a `.git`, which may be a repository that
+/// nobody could tell. One-shot runs of Codex are held to this rule by `CODEX_ROOT_AT_GIT` in their
+/// arguments.
+fn way<'a>(
+    loads: Loads,
+    folder: &'a Path,
+    root: Option<&Path>,
+    home: Option<&Path>,
+) -> std::io::Result<Vec<&'a Path>> {
     let mut way = Vec::new();
-    let mut above = folder.ancestors();
-    for at in &mut above {
+    for at in folder.ancestors() {
         way.push(at);
-        match root_at(loads, at)? {
-            Root::Here => return Ok(way),
-            Root::Refused => break,
-            Root::NotHere => {}
+        let is_root = match loads {
+            Loads::Codex => is_codexs_root(at)?,
+            Loads::Opencode1(_) => root == Some(at),
+        };
+        if is_root {
+            return Ok(way);
         }
     }
     if loads == Loads::Codex {
         return Ok(vec![folder]);
     }
-    way.extend(above);
     if let Some(home) = home.filter(|home| home.is_absolute()) {
-        let home = home.canonicalize().unwrap_or_else(|_| home.into());
+        let home = dunce::canonicalize(home).unwrap_or_else(|_| home.into());
         way.retain(|at| *at != home || !is_gone(&at.join(".git")));
     }
     Ok(way)
 }
 
-/// What its `.git` makes of a folder.
-enum Root {
-    /// The project's root.
-    Here,
-    NotHere,
-    /// Git may end there with an error, and a program that asks it then finds no root at all.
-    Refused,
-}
-
-/// Codex passes over a `.git` folder without a `HEAD` in it, and takes any other `.git` for a root.
-/// opencode asks Git, which passes over a folder that isn't a whole repository and refuses a file
-/// that doesn't lead to one. Only what Git takes for certain is a root here: one that is missed
-/// costs a run its place at most. Links are followed.
-fn root_at(loads: Loads, folder: &Path) -> std::io::Result<Root> {
+/// Codex passes over a `.git` folder without a `HEAD` in it, and takes any other `.git` for a
+/// root. Links are followed.
+fn is_codexs_root(folder: &Path) -> std::io::Result<bool> {
     let found = |path: &Path| match std::fs::metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         looked => looked.map(Some),
     };
     let git = folder.join(".git");
-    let (is_root, otherwise) = match (found(&git)?, loads) {
-        (None, _) => (false, Root::NotHere),
-        (Some(entry), Loads::Codex) => {
-            let is_root = !entry.is_dir() || found(&git.join("HEAD"))?.is_some();
-            (is_root, Root::NotHere)
-        }
-        (Some(entry), Loads::Opencode1(_)) if entry.is_dir() => (is_git_dir(&git)?, Root::NotHere),
-        (Some(_), Loads::Opencode1(_)) => (leads_to_a_repository(folder), Root::Refused),
-    };
-    Ok(if is_root { Root::Here } else { otherwise })
-}
-
-/// Whether the `.git` file in `folder` leads to a whole repository, as in a linked worktree and a
-/// submodule. It is read here as it stands, since the app's other readers of it forgive what Git
-/// refuses, and answer for a container session's folder from a record.
-fn leads_to_a_repository(folder: &Path) -> bool {
-    // All of such a file is one path to Git. Reading a pipe would never end.
-    let text = |file: &Path| {
-        let found = file.metadata().ok()?;
-        let text = (found.is_file() && found.len() < 32 * 1024)
-            .then(|| std::fs::read_to_string(file).ok())??;
-        Some(text.trim_end_matches(['\r', '\n']).to_string())
-    };
-    let pointer = text(&folder.join(".git")).unwrap_or_default();
-    let Some(record) = pointer.strip_prefix("gitdir: ") else {
-        return false;
-    };
-    let record = folder.join(record);
-    // The record of a linked worktree holds a `HEAD` of its own and names the repository.
-    let common = record.join("commondir");
-    let repository = match is_gone(&common) {
-        true => Some(record.clone()),
-        false => text(&common).map(|common| record.join(common)),
-    };
-    matches!(head_kind(&record), Ok(Head::Valid))
-        && repository.is_some_and(|repository| is_git_dir(&repository).unwrap_or(false))
+    Ok(match found(&git)? {
+        Some(entry) if entry.is_dir() => found(&git.join("HEAD"))?.is_some(),
+        Some(_) => true,
+        None => false,
+    })
 }
 
 /// The empty folder a one-shot run starts in so that what it `loads` stays out, or `None` to start
 /// in `repo`. `at_commit`: `repo` was prepared at the commit under review and the prompt says that
 /// its files are there, so with settings in the way that run doesn't start at all.
-pub(super) fn settings_place(
+pub(super) async fn settings_place(
     loads: Loads,
     places: impl FnOnce() -> AppResult<Places>,
     repo: &Path,
     at_commit: bool,
 ) -> AppResult<Option<Away>> {
-    if !settings_in_the_way(loads, repo) {
+    if !settings_in_the_way(loads, repo).await {
         return Ok(None);
     }
     if at_commit {
@@ -886,7 +879,7 @@ fn own_instructions(repo: &Path) -> Option<String> {
 /// GitDesktop doesn't parse Codex's settings.
 fn codexs_instructions(repo: &Path) -> Option<String> {
     let repo = repo.canonicalize().ok()?;
-    let way = way(Loads::Codex, &repo, None).unwrap_or_else(|_| vec![&repo]);
+    let way = way(Loads::Codex, &repo, None, None).unwrap_or_else(|_| vec![&repo]);
     let root = way.last()?;
     let mut texts: Vec<String> = Vec::new();
     for folder in way.iter().rev() {

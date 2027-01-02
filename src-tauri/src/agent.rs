@@ -2506,8 +2506,8 @@ fn refuse_repo_programs(cwd: &str) -> AppResult<()> {
 }
 
 /// Refuses a one-shot start in `cwd` while what it `loads` of a repository's settings is there.
-fn refuse_settings(loads: outside::Loads, cwd: &str) -> AppResult<()> {
-    match outside::settings_in_the_way(loads, Path::new(cwd)) {
+async fn refuse_settings(loads: outside::Loads, cwd: &str) -> AppResult<()> {
+    match outside::settings_in_the_way(loads, Path::new(cwd)).await {
         true => Err(loads.found()),
         false => Ok(()),
     }
@@ -4621,11 +4621,13 @@ fn opencode_session_args(
 ///
 /// The read-only control is `review_env`'s `OPENCODE_PERMISSION` pin, with
 /// project config disabled so the repo's own opencode config can't re-enable a
-/// tool. `dir` is a place without that config (`outside::Loads`). `--agent plan`
+/// tool. From `OPENCODE_LOADS_SINCE` on that isn't enough, so `dir` is then a place
+/// without that config (`outside::Loads`). `--agent plan`
 /// on `repo_aware` is a second layer only: `plan` denies edits alone, and an
-/// unresolved agent name falls back to the full-access default. The pin carries no `ask` rule, so `--dangerously-skip-permissions`
-/// can approve only an `ask` a global config layer puts on a key the pin leaves
-/// unnamed (the residual `opencode_permission_json` documents).
+/// unresolved agent name falls back to the full-access default. The pin carries
+/// no `ask` rule, so `--dangerously-skip-permissions` can approve only an `ask` a
+/// global config layer puts on a key the pin leaves unnamed (the residual
+/// `opencode_permission_json` documents).
 fn opencode_review_args(model: &str, repo_aware: bool, effort: &str, dir: &str) -> Vec<String> {
     // `--dir` pins opencode's run root (it resolves `PWD` before cwd).
     let mut args: Vec<String> = vec![
@@ -5648,8 +5650,8 @@ fn opencode_read_mirror(config_path: Option<&str>, dir: &Path) -> OpencodeReadMi
 /// The whole extra env of an `agent_review` spawn. Every opencode review is
 /// pinned read-only with project config disabled, so neither a hostile diff nor
 /// the repo's `opencode.json`/`.opencode/`/AGENTS.md can widen it; `OPENCODE_CONFIG`
-/// (the self-MCP config) still loads under that flag. A 1.x run also starts away from that
-/// config (`outside::Loads`). `COPILOT_ALLOW_ALL=false`
+/// (the self-MCP config) still loads under that flag. A run of 1.x from
+/// `OPENCODE_LOADS_SINCE` on also starts away from the repo's config. `COPILOT_ALLOW_ALL=false`
 /// rides only the diff-only arm without self-MCP: that arm never passes
 /// `--allow-all-tools`, so no env-vs-flag precedence is involved. `mirror` is the
 /// user's mirrored read rules (`opencode_read_mirror`), empty for a DiffOnly run,
@@ -6738,7 +6740,7 @@ async fn stream_agent(
     }
     // Looked at again right before the start, so what changed during the setup counts too.
     if let Some(loads) = loads {
-        refuse_settings(loads, cwd)?;
+        refuse_settings(loads, cwd).await?;
     }
     // Asked again, since the looks at the disk above can take long enough on a slow drive for a
     // Stop, which would otherwise still start the program.
@@ -7105,9 +7107,9 @@ pub async fn agent_review(
     // An append-only caller's ask for the answer alone: an Antigravity run then sends no
     // `delta`, only its terminal `done`. Absent = false; the other CLIs ignore it.
     whole_answer: Option<bool>,
-    // Whether the caller prepared `repo_path` at the commit it reviews. A run of Codex or opencode
-    // 1.x then never starts anywhere else: with the repository's settings for it there it ends
-    // with an error. Absent = false; the other CLIs ignore it.
+    // Whether the caller prepared `repo_path` at the commit the run reads. A run that would load a
+    // repository's settings (`outside::Loads`) then never starts anywhere else: with some there it
+    // ends with an error. Absent = false; the other runs ignore it.
     at_commit: Option<bool>,
     review_id: String,
     on_event: Channel<ReviewEvent>,
@@ -7194,12 +7196,12 @@ pub async fn agent_review(
         (_, Some(loads)) => {
             let places = || outside::Places::of(&app);
             let repo = Path::new(&repo_path);
-            outside::settings_place(loads, places, repo, at_commit.unwrap_or(false))?
+            outside::settings_place(loads, places, repo, at_commit.unwrap_or(false)).await?
         }
         _ => None,
     };
-    // The arguments and the folder the process starts in both come from this one, so neither can
-    // name the repository while there is a folder outside it.
+    // The arguments of Codex and opencode and the folder the process starts in both come from this
+    // one, so neither can name the repository while there is a folder outside it.
     let start = match &away {
         Some(away) => away.as_text()?,
         None => repo_path.as_str(),
@@ -23642,7 +23644,7 @@ mod session_core_tests {
             let given = ["loads", "places", "repo", "at_commit.unwrap_or(false)"];
             let arm = "(_, Some(loads)) => { let places = || outside::Places::of(&app);
                 let repo = Path::new(&repo_path);
-                outside::settings_place(loads, places, repo, at_commit.unwrap_or(false))? }";
+                outside::settings_place(loads, places, repo, at_commit.unwrap_or(false)).await? }";
             let arms = scan.nodes().kind(Kind::Arm).filter(|node| node.is(arm));
             let start = "let start = match &away { Some(away) => away.as_text()?,
                 None => repo_path.as_str(), };";
@@ -23774,25 +23776,13 @@ mod session_core_tests {
                 Loads::Opencode1(Some(crate::opencode2::Version::new(major, minor, patch)))
             });
             let folder = tempfile::tempdir().expect("temp dir");
-            let program = printing(folder.path(), printed);
+            let program = crate::test_exec::printing(folder.path(), printed);
             let loads = review_loads(AgentKind::Opencode, program.to_str()).await;
             assert_eq!(loads, one, "{printed}");
             let (cli, _) = opencode_cli(&program).await.expect("a version");
             assert_eq!(opencode_loads(Some(cli)), one, "{printed}");
         }
         assert_eq!(opencode_loads(None), Some(Loads::Opencode1(None)));
-    }
-
-    /// A program that prints `text`, whatever it is asked.
-    fn printing(folder: &Path, text: &str) -> PathBuf {
-        if cfg!(windows) {
-            let program = folder.join("opencode.cmd");
-            std::fs::write(&program, format!("@echo {text}\r\n")).expect("program");
-            return program;
-        }
-        let program = folder.join("opencode");
-        crate::test_exec::write_executable(&program, &format!("#!/bin/sh\necho '{text}'\n"));
-        program
     }
 
     /// A program that leaves `ran.txt` in the folder it starts in.
@@ -23833,8 +23823,9 @@ mod session_core_tests {
     async fn a_one_shot_codex_never_starts_where_settings_of_the_repository_are() {
         let repo = tempfile::tempdir().expect("temp dir");
         let inner = repo.path().join("inner");
-        std::fs::create_dir_all(&inner).expect("folder");
-        std::fs::create_dir(repo.path().join(".git")).expect("git dir");
+        for folder in ["inner", ".git/objects", ".git/refs"] {
+            std::fs::create_dir_all(repo.path().join(folder)).expect("folder");
+        }
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
         let codex = Some(outside::Loads::Codex);
         let (ended, ran) = starts_in(&inner, AgentKind::Codex, codex).await;
@@ -23886,7 +23877,7 @@ mod session_core_tests {
         const LAST: &str = "the look, the check for a Stop and the start, with nothing between";
         const ENDED: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
         let check = |scan: &Scan| {
-            let look = "if let Some(loads) = loads { refuse_settings(loads, cwd)?; }";
+            let look = "if let Some(loads) = loads { refuse_settings(loads, cwd).await?; }";
             let stmts = scan.stmts();
             let start = stmts.filter(|stmt| stmt.src().starts_with("let mut child = cmd.spawn()"));
             let stop = start.first().and_then(|start| stmts.before(&start).last());
@@ -23899,7 +23890,7 @@ mod session_core_tests {
         let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
         assert_eq!(check(&scan), Ok(()));
         let open = open_text(&scan);
-        let from = "refuse_settings(loads, cwd)?;";
+        let from = "refuse_settings(loads, cwd).await?;";
         flips(&check, &scan, &open.replacen(from, "", 1), from, LAST);
         let look = scan
             .stmts()

@@ -3232,17 +3232,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   settings for them don't count in a review or a generated text. What each would
   load, and how far up it looks, is `Loads` (`src-tauri/src/agent/outside.rs`);
   another CLI without an option of its own for that joins it there. For a review
-  the page tells `git_review_worktree` the agent: the checkout is read in place
-  only when it is at the commit and `settings_in_the_way` finds none there;
-  otherwise the review gets a worktree without them, and the answer's `leftOut`
-  names what it lacks. `agent_review` asks the same question of the folder it is
-  given: a review prepared at a commit (`atCommit`) ends with a message when
-  settings are still there, and any other run then starts in an empty folder of
-  ours. `stream_agent` asks once more right before the start.
-  `CODEX_ROOT_AT_GIT` holds Codex to the rule that question follows; opencode
-  asks Git for the root. opencode 2.x, and 1.x before 1.17.1
-  (`OPENCODE_LOADS_SINCE`), leave them out themselves. Agent sessions don't pass
-  `Loads`.
+  that reads the repository the page tells `git_review_worktree` the agent: the
+  checkout is read in place only when it is at the commit and
+  `settings_in_the_way` finds none there; otherwise the review gets a worktree
+  without them, and the answer's `leftOut` names what it lacks. Debug with AI and
+  Resolve with AI review no commit: where they read the repository they ask with a
+  null `sha`, for the commit that the checkout is on. `agent_review` asks the
+  same question of the folder it is given: a run prepared at a commit
+  (`atCommit`) ends with a message when settings are still there, and any other
+  run then starts in an empty folder of ours. `stream_agent` asks once more right
+  before the start. `CODEX_ROOT_AT_GIT` holds Codex to the rule that question
+  follows; opencode asks Git for the root, and so does the question. opencode
+  2.x, and 1.x before 1.17.1 (`OPENCODE_LOADS_SINCE`), leave them out
+  themselves. Agent sessions don't pass `Loads`.
 - **One review, one commit** — a review reads its head before its diff
   and takes its diff, fork point, workspace and saved record from that
   commit: `startReview` reads it with `readReviewAt` and pins the view's

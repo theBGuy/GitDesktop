@@ -1,6 +1,6 @@
 //! Writes files that tests then run as programs (git hooks, scripts on PATH).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Writes `body` to `path` as an executable script (unix mode 755), replacing any file
 /// there in place. On unix a `sh` child writes the bytes and this process sets the mode
@@ -43,6 +43,17 @@ pub(crate) fn write_executable(path: &Path, body: &str) {
     }
     #[cfg(not(unix))]
     std::fs::write(path, body).unwrap_or_else(|e| panic!("writing {} failed: {e}", path.display()));
+}
+
+/// A program in `folder` that prints `text`, whatever it is asked.
+pub(crate) fn printing(folder: &Path, text: &str) -> PathBuf {
+    let (name, body) = match cfg!(windows) {
+        true => ("program.cmd", format!("@echo {text}\r\n")),
+        false => ("program", format!("#!/bin/sh\necho '{text}'\n")),
+    };
+    let program = folder.join(name);
+    write_executable(&program, &body);
+    program
 }
 
 #[cfg(test)]

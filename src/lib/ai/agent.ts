@@ -201,7 +201,7 @@ export interface AgentReviewArgs {
   userPrompt: string;
   repoPath: string;
   /** The run reads the repository, and the caller prepared `repoPath` at the commit
-   *  under review. Reviews only; default off. */
+   *  it reads. Default off. */
   atCommit?: boolean;
   /** Tier 2: allow the agent read-only access to the repo for context. */
   repoAware: boolean;

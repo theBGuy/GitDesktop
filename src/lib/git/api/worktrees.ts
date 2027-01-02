@@ -15,10 +15,13 @@ export interface ReviewWorktree {
  *  root); rejects when the commit can't be prepared (object not local, or the
  *  checkout failed), and the caller stops the review. The backend knows which
  *  `agent` would load the repository's own settings: for that one they aren't in the
- *  worktree, and null also means that none are in the way in the checkout. */
+ *  worktree, and null also means that none are in the way in the checkout.
+ *
+ *  A null `sha` is for a run that reviews no commit: the one the checkout is on
+ *  counts, and null also answers a repository without a commit. */
 export const gitReviewWorktree = (
   repoPath: string,
-  sha: string,
+  sha: string | null,
   agent: { kind: AgentKind; binPath: string | null },
 ) =>
   invoke<ReviewWorktree | null>("git_review_worktree", {

@@ -25,6 +25,7 @@ import {
   gitFetchObjects,
   gitRemoveWorktree,
   gitReviewWorktree,
+  type ReviewWorktree,
 } from "@/lib/git/api";
 import { PR_DIFF_MOVED_RECHECK_MS, PrDiffMovedError } from "@/lib/git/queries";
 import type { PrDetails } from "@/lib/git/types";
@@ -73,6 +74,7 @@ const mocks = vi.hoisted(() => ({
   toastInfo: vi.fn(),
   loadSettings: vi.fn(),
   aiExcludePatterns: vi.fn(),
+  repoIdentityStrict: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", () => ({
   loadSettings: mocks.loadSettings,
@@ -124,6 +126,7 @@ vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
+  repoIdentityStrict: mocks.repoIdentityStrict,
 }));
 
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -165,7 +168,15 @@ async function streamRun(): Promise<string> {
 /** The working directory the one agent run was started in. */
 const runDir = () => vi.mocked(runAgentReview).mock.calls[0]?.[0].repoPath;
 
+/** What was let go of, asked once the steps behind a run's answer are through. */
+async function released() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return vi.mocked(gitRemoveWorktree).mock.calls;
+}
+
 beforeEach(() => {
+  mocks.repoIdentityStrict.mockReset();
+  mocks.repoIdentityStrict.mockImplementation(async (p: string) => p);
   mocks.loadSettings.mockReset();
   mocks.loadSettings.mockImplementation(async () => ({
     aiIgnorePatterns: [],
@@ -218,14 +229,33 @@ describe("a repo-aware review's head worktree", () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue(null);
     expect(await streamRun()).toBe("Looks good.");
     expect(runDir()).toBe("/r");
-    expect(gitRemoveWorktree).not.toHaveBeenCalled();
+    expect(await released()).toStrictEqual([]);
   });
 
   it("runs in the prepared worktree and releases it after", async () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
     expect(await streamRun()).toBe("Looks good.");
     expect(runDir()).toBe("/wt");
-    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+    expect(await released()).toStrictEqual([["/r", "/wt"]]);
+  });
+
+  it("keeps the worktree until the agent's process has ended, not just answered", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue(WT);
+    let end = () => undefined as void;
+    const ended = new Promise<void>((resolve) => {
+      end = resolve;
+    });
+    const answer = vi.mocked(runAgentReview).getMockImplementation();
+    if (!answer) throw new Error("no answer to delay");
+    vi.mocked(runAgentReview).mockImplementation(async (args) => {
+      const outcome = await answer(args);
+      await ended;
+      return outcome;
+    });
+    expect(await streamRun()).toBe("Looks good.");
+    expect(await released()).toStrictEqual([]);
+    end();
+    expect(await released()).toStrictEqual([["/r", "/wt"]]);
   });
 });
 
@@ -254,7 +284,7 @@ describe("a review cancelled before its agent starts", () => {
     });
     await cancellableRun(flag);
     expect(runAgentReview).not.toHaveBeenCalled();
-    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+    expect(await released()).toStrictEqual([["/r", "/wt"]]);
   });
 
   it("prepares no workspace when cancelled while the commit is fetched", async () => {
@@ -444,7 +474,7 @@ describe("which CLI runs prepare the reviewed commit", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD, CODEX);
     expect(runDir()).toBe("/wt");
     expect(vi.mocked(runAgentReview).mock.calls[0]?.[0].repoAware).toBe(false);
-    expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+    expect(await released()).toStrictEqual([["/r", "/wt"]]);
   });
 
   it("a Codex review stops when the worktree can't be prepared", async () => {
@@ -471,8 +501,8 @@ describe("which CLI runs prepare the reviewed commit", () => {
     },
   );
 
-  it("a run that requires no head still runs in the repository folder", async () => {
-    await streamWith(codexOff, undefined);
+  it("a run without repository access prepares nothing and runs in the repository folder", async () => {
+    await streamWith(claudeOff, undefined);
     expect(runDir()).toBe("/r");
     expect(gitReviewWorktree).not.toHaveBeenCalled();
   });
@@ -509,7 +539,7 @@ describe("a review and the repository's own settings for its agent", () => {
       expect(runDir()).toBe("/wt");
       expect(runArgs()?.atCommit).toBe(true);
       expect(runArgs()?.systemPrompt).toBe("s");
-      expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+      expect(await released()).toStrictEqual([["/r", "/wt"]]);
     },
   );
 
@@ -521,7 +551,7 @@ describe("a review and the repository's own settings for its agent", () => {
       expect(runDir()).toBe("/r");
       expect(runArgs()?.atCommit).toBe(true);
       expect(runArgs()?.systemPrompt).toBe("s");
-      expect(gitRemoveWorktree).not.toHaveBeenCalled();
+      expect(await released()).toStrictEqual([]);
     },
   );
 
@@ -531,7 +561,7 @@ describe("a review and the repository's own settings for its agent", () => {
     const provider = "opencode-cli";
     await streamWith({ ...antigravityOn, provider }, HEAD, true);
     expect(runArgs()?.systemPrompt).toBe(
-      "s\n\nGitDesktop left this repository's own opencode settings out of this copy on purpose: `.opencode`, `opencode.json`. So they are missing here, and a list of changes in this copy can show them as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, read it with the `read_file` tool and `ref` set to `HEAD`, if you have that tool.",
+      "s\n\nGitDesktop left this repository's own opencode settings out of this copy on purpose: `.opencode`, `opencode.json`. So they are missing here, and a list of changes in this copy can show them as deleted. That is not part of the change under review. Judge changes to them from the diff. If the diff names one of their files as cut or left out for length, read it with the `read_file` tool and `ref` set to `HEAD`, if you have that tool and the change doesn't delete the file.",
     );
   });
 
@@ -561,13 +591,149 @@ describe("a review and the repository's own settings for its agent", () => {
     expect(runArgs()?.systemPrompt).toBe("s");
   });
 
-  it.each([
-    ["with a head", HEAD, true],
-    ["without one", undefined, false],
-  ])("a run %s says whether it reviews a commit", async (_, head, atCommit) => {
-    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
-    await streamWith(codexOff, head);
-    expect(runArgs()?.atCommit).toBe(atCommit);
+  // Debug with AI and help with conflicts: they read the repository and review nothing.
+  describe("a run that reviews no commit", () => {
+    const COPY_NOTE =
+      "You are reading a copy of this repository as of its last commit. Uncommitted changes aren't in it, and neither is a merge, rebase or other operation in progress.";
+
+    it.each(EVERY_AGENT)(
+      "asks for %s's place and reads the user's own checkout when nothing is in the way",
+      async (provider, kind) => {
+        vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+        const cliPath = " /bin/own ";
+        await streamWith({ ...antigravityOn, provider, cliPath }, undefined);
+        expect(vi.mocked(gitReviewWorktree).mock.calls).toStrictEqual([
+          ["/r", null, { kind, binPath: "/bin/own" }],
+        ]);
+        expect(gitFetchObjects).not.toHaveBeenCalled();
+        expect(runDir()).toBe("/r");
+        expect(runArgs()?.atCommit).toBe(false);
+        expect(runArgs()?.systemPrompt).toBe("s");
+        expect(await released()).toStrictEqual([]);
+      },
+    );
+
+    it.each([
+      [
+        [".opencode", "opencode.json"],
+        `${COPY_NOTE} GitDesktop left these settings out of it on purpose, so a list of changes in it can show them as deleted: \`.opencode\`, \`opencode.json\`.`,
+      ],
+      // Settings that were never committed: the copy lacks them by itself.
+      [[], COPY_NOTE],
+    ])(
+      "reads the copy it gets, is told what that lacks (%j) and lets go of it",
+      async (leftOut, note) => {
+        vi.mocked(gitReviewWorktree).mockResolvedValue({
+          path: "/wt",
+          leftOut,
+        });
+        await streamWith(
+          { ...antigravityOn, provider: "opencode-cli" },
+          undefined,
+        );
+        expect(runDir()).toBe("/wt");
+        expect(runArgs()?.atCommit).toBe(true);
+        expect(runArgs()?.systemPrompt).toBe(`s\n\n${note}`);
+        expect(await released()).toStrictEqual([["/r", "/wt"]]);
+      },
+    );
+
+    describe("while its copy is being made", () => {
+      beforeEach(() => void vi.useFakeTimers());
+      afterEach(() => void vi.useRealTimers());
+
+      /** A run whose copy comes when the test says so. */
+      function waiting(isCancelled: () => boolean) {
+        let give: (made: ReviewWorktree | null) => void = () => undefined;
+        vi.mocked(gitReviewWorktree).mockReturnValue(
+          new Promise((resolve) => {
+            give = resolve;
+          }),
+        );
+        const shown: string[] = [];
+        const run = runCliStream({
+          ai: codexOff,
+          system: "s",
+          prompt: "p",
+          repoPath: "/r",
+          setText: () => undefined,
+          setStatus: (status) => void shown.push(status),
+          registerId: () => undefined,
+          isCancelled,
+        });
+        return { give, shown, run };
+      }
+
+      it("says so only when that takes a while", async () => {
+        const quick = waiting(() => false);
+        await vi.advanceTimersByTimeAsync(499);
+        quick.give(null);
+        await quick.run;
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(quick.shown).toStrictEqual([""]);
+
+        const slow = waiting(() => false);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(slow.shown).toStrictEqual(["Getting your files ready…"]);
+        slow.give(WT);
+        await slow.run;
+        expect(slow.shown.at(-1)).toBe("");
+        expect(runDir()).toBe("/r");
+        expect(vi.mocked(runAgentReview).mock.calls[1]?.[0].repoPath).toBe(
+          "/wt",
+        );
+      });
+
+      it("a cancel ends the run at once, and a copy that comes later is let go of", async () => {
+        let cancelled = false;
+        const { give, run } = waiting(() => cancelled);
+        await vi.advanceTimersByTimeAsync(1000);
+        cancelled = true;
+        await vi.advanceTimersByTimeAsync(200);
+        await run;
+        expect(gitRemoveWorktree).not.toHaveBeenCalled();
+        give(WT);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+        expect(runAgentReview).not.toHaveBeenCalled();
+      });
+
+      it("a cancel doesn't wait for the project's folders to be looked up", async () => {
+        mocks.repoIdentityStrict.mockReturnValue(new Promise(() => undefined));
+        let cancelled = false;
+        const { run } = waiting(() => cancelled);
+        await vi.advanceTimersByTimeAsync(1000);
+        cancelled = true;
+        await vi.advanceTimersByTimeAsync(200);
+        await run;
+        expect(mocks.repoIdentityStrict).not.toHaveBeenCalled();
+        expect(runAgentReview).not.toHaveBeenCalled();
+      });
+
+      it("a cancel during that lookup ends the run and lets go of the copy", async () => {
+        mocks.repoIdentityStrict.mockReturnValue(new Promise(() => undefined));
+        let cancelled = false;
+        const { give, run } = waiting(() => cancelled);
+        give(WT);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(mocks.repoIdentityStrict).toHaveBeenCalled();
+        expect(gitRemoveWorktree).not.toHaveBeenCalled();
+        cancelled = true;
+        await vi.advanceTimersByTimeAsync(200);
+        await run;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
+        expect(runAgentReview).not.toHaveBeenCalled();
+      });
+    });
+
+    it("still runs when no copy can be made, where the backend then starts it", async () => {
+      vi.mocked(gitReviewWorktree).mockRejectedValue(new Error(REASON));
+      await streamWith(codexOff, undefined);
+      expect(runDir()).toBe("/r");
+      expect(runArgs()?.atCommit).toBe(false);
+      expect(runArgs()?.systemPrompt).toBe("s");
+    });
   });
 });
 
