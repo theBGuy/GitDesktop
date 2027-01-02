@@ -485,6 +485,9 @@ export function ConversationListPanel<
    *  takes the Load more row's slot whatever `hasMore` says, since another page
    *  would re-read the same horizon. */
   remoteCapped?: boolean;
+  /** A line of the feature panel's own between the search row and the list, outside the
+   *  scroller, so that one that comes late moves no stored scroll offset. */
+  noticeSlot?: ReactNode;
   /** Create dialogs etc. rendered after the list. */
   children?: ReactNode;
   /** The detail pane's item key: `detailKeyOf` of RepositoryView's deferred
@@ -586,6 +589,7 @@ export function ConversationListPanel<
     loadingMore,
     remoteCount,
     remoteCapped,
+    noticeSlot,
     children,
     detailKey,
     scrollTab,
@@ -1002,6 +1006,7 @@ export function ConversationListPanel<
         />
         {toolbarActions}
       </div>
+      {noticeSlot}
       {/* overflow-hidden: the vendored ScrollArea Root is upstream-faithful
           (`relative` only), so without containment the list's natural height
           leaks into the document once it exceeds the viewport (a window

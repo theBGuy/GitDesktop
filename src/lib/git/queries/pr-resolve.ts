@@ -1252,6 +1252,18 @@ export const anyResolveWorktreeStarting = (cache: MutationCache) =>
       cache.findAll({ mutationKey, status: "pending" }).length > 0,
   );
 
+/** {@link anyResolveWorktreeStarting} outside a render: a start is pending in the cache before
+ *  any render shows it, and can settle before one does. Spelled out again, since the
+ *  `mutation-cache-access` guard lets nobody hand the client's cache on. */
+export const isResolveWorktreeStarting = (queryClient: QueryClient) =>
+  RESOLVE_WORKTREE_START_KEYS.some(
+    (mutationKey) =>
+      queryClient.getMutationCache().findAll({
+        mutationKey,
+        status: "pending",
+      }).length > 0,
+  );
+
 /** Whether ANY local-PR update start is in flight in this window, under any checkout
  *  key: the recovery banner reads it. */
 export function useAnyLocalPrUpdateStarting(): boolean {

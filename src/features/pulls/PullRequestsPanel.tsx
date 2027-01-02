@@ -111,12 +111,15 @@ import {
   settlePrCreateIfCurrent,
   usePrCreates,
 } from "@/lib/stores/pr-create";
+import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import { CreatePrDialog } from "./CreatePrDialog";
+import { deleteLocalPrBody } from "./delete-local-pr-body";
+import { KeptResolvesNotice } from "./KeptResolvesNotice";
 import { LocalPrContextMenu } from "./LocalPrContextMenu";
 import { PendingPrRow } from "./PendingPrRow";
 import { useReconcileLocalPrs } from "./useReconcileLocalPrs";
@@ -302,6 +305,7 @@ export function PullRequestsPanel({
   // Scope for the row-focus rescue below: every query it makes runs inside this
   // panel, never the document.
   const panelRef = useRef<HTMLDivElement>(null);
+  const visitKey = useRepoVisitKey(repoPath);
   // A failed "Load more" rolls the list back to the rows it had; `limit` is
   // the guarded one, so every reader below keys on what the list really shows.
   const more = useLoadMoreGuard({
@@ -1393,6 +1397,13 @@ export function PullRequestsPanel({
             />
           </Button>
         }
+        noticeSlot={
+          <KeptResolvesNotice
+            key={visitKey}
+            repoPath={repoPath}
+            panelRef={panelRef}
+          />
+        }
         filterRef={filterRef}
         filterText={filterText}
         onFilterText={setFilterText}
@@ -1670,17 +1681,9 @@ export function PullRequestsPanel({
           onCancel={() => setConfirmDeleteId(null)}
           title="Delete this local pull request?"
           body={
-            shownSelectedLocalPr ? (
-              <>
-                Permanently deletes "{shownSelectedLocalPr.title}"
-                {shownSelectedLocalPr.comments.length > 0
-                  ? ` and its ${shownSelectedLocalPr.comments.length} comment${
-                      shownSelectedLocalPr.comments.length === 1 ? "" : "s"
-                    }`
-                  : ""}
-                . The branches are not affected. This cannot be undone.
-              </>
-            ) : null
+            shownSelectedLocalPr
+              ? deleteLocalPrBody(shownSelectedLocalPr)
+              : null
           }
           confirmLabel="Delete"
           confirmVariant="destructive"

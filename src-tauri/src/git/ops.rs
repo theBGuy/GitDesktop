@@ -17,6 +17,7 @@ use crate::git::junction_guard::{
     self, refuse_paused, refuse_stashing, Ff, OwnStash, Paused, Writes,
 };
 use crate::git::junctions::TakenOut;
+use crate::git::kept_resolves::{forget_brings, mark_start, may_sweep, StartVerb};
 use crate::git::runner::{
     acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_input, run_git_mutating,
     run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input, subcommand_of,
@@ -648,6 +649,11 @@ pub(crate) async fn has_unmerged(repo: &str) -> AppResult<bool> {
 /// it (measured, git 2.51.1); unmerged entries differ. Both options outrank config that hides
 /// a staged submodule or a path outside a subfolder. A failed read is no.
 async fn index_is_head(repo: &str) -> bool {
+    index_is_head_strict(repo).await.unwrap_or(false)
+}
+
+/// [`index_is_head`] for a caller that can't take a failed read as an answer.
+async fn index_is_head_strict(repo: &str) -> AppResult<bool> {
     let args = [
         "diff",
         "--no-ext-diff",
@@ -656,8 +662,11 @@ async fn index_is_head(repo: &str) -> bool {
         "--cached",
         "--quiet",
     ];
-    let out = run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await;
-    matches!(out, Ok(out) if out.code == 0)
+    let out = run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    match out.code {
+        1 => Ok(false),
+        _ => out.exit_verdict().map(|_| true),
+    }
 }
 
 /// The pick a failed run stopped on with nothing in its commit, which `--skip` ends. git's
@@ -737,9 +746,23 @@ enum FinishStep {
 /// checkout (CRLF blobs under a `text` attribute, a raw file under a filter; measured, git
 /// 2.51.1), so one that reads as git would write it again is saved. Any doubt is unsaved, a
 /// name that isn't UTF-8 included: decoded, it can spell another file's.
-async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String>, bool)> {
+pub(super) async fn unsaved_paths(
+    repo: &str,
+    staged_counts: bool,
+) -> AppResult<(Vec<String>, bool)> {
     let top = crate::git::runner::worktree_toplevel(repo).await?;
-    let args = [
+    unsaved_in(&top, &[], &[], staged_counts).await
+}
+
+/// [`unsaved_paths`] of the checkout at `top`, which git finds with the options `lead`. `more` goes
+/// after the options of its status.
+pub(super) async fn unsaved_in(
+    top: &str,
+    lead: &[&str],
+    more: &[&str],
+    staged_counts: bool,
+) -> AppResult<(Vec<String>, bool)> {
+    let status = [
         "status",
         "--porcelain=v2",
         "-z",
@@ -747,7 +770,8 @@ async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String
         "--ignore-submodules=none",
         "--no-renames",
     ];
-    let status = run_git(Some(&top), &args, DEFAULT_TIMEOUT).await?;
+    let args = [lead, &status, more].concat();
+    let status = run_git(Some(top), &args, DEFAULT_TIMEOUT).await?;
     let (mut unsaved, mut maybe_same) = (Vec::new(), Vec::new());
     let mut staged_only = false;
     for record in status.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -785,8 +809,8 @@ async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String
             unsaved.push(path.to_string());
         }
     }
-    let changed = changed_on_disk(&top, maybe_same).await;
-    unsaved.extend(without_case_twins(&top, changed).await);
+    let changed = changed_on_disk_by(top, lead, maybe_same).await;
+    unsaved.extend(without_case_twins(top, lead, changed).await);
     unsaved.sort();
     Ok((unsaved, staged_only))
 }
@@ -794,11 +818,12 @@ async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String
 /// `changed` without the paths that share one file on disk with a tracked name in another
 /// letter case and read as git would write that one: a disk that folds case holds one file
 /// for both, so git shows the other as modified for good (measured, git 2.51.1).
-async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> {
+async fn without_case_twins(top: &str, lead: &[&str], mut changed: Vec<String>) -> Vec<String> {
     if changed.is_empty() {
         return changed;
     }
-    let index = run_git(Some(top), &["ls-files", "-s", "-z"], DEFAULT_TIMEOUT).await;
+    let args = [lead, &["ls-files", "-s", "-z"]].concat();
+    let index = run_git(Some(top), &args, DEFAULT_TIMEOUT).await;
     let index = index.map(|out| out.stdout).unwrap_or_default();
     let on_disk = |path: &str| std::fs::canonicalize(Path::new(top).join(path)).ok();
     let twins = |a: &str, b: &str| {
@@ -814,7 +839,7 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
         twin.then(|| (path.to_string(), blob.to_string()))
     });
     let entries: Vec<(String, String)> = entries.collect();
-    let differ = changed_on_disk(top, entries.clone()).await;
+    let differ = changed_on_disk_by(top, lead, entries.clone()).await;
     changed.retain(|c| {
         let mut others = entries.iter().map(|(path, _)| path);
         !others.any(|path| twins(c, path) && !differ.contains(path))
@@ -828,6 +853,15 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
 /// name that is no object marks where each text ends. Requests end in a newline, since `-z`
 /// needs git 2.38, so a name a line can't carry is never asked and counts as changed.
 pub(super) async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> Vec<String> {
+    changed_on_disk_by(top, &[], files).await
+}
+
+/// [`changed_on_disk`] in the checkout that git finds with the options `lead`.
+pub(super) async fn changed_on_disk_by(
+    top: &str,
+    lead: &[&str],
+    files: Vec<(String, String)>,
+) -> Vec<String> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -841,7 +875,7 @@ pub(super) async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> 
         .filter(|(path, _)| fits_a_line(path))
         .map(|(path, blob)| format!("{blob} {path}\n{mark} x\n"))
         .collect::<String>();
-    let args = ["cat-file", "--batch", "--filters"];
+    let args = [lead, &["cat-file", "--batch", "--filters"]].concat();
     let read = run_git_raw_input(Some(top), &args, Some(&asked), WORKTREE_OP_TIMEOUT).await;
     let read = match read {
         Ok(out) if out.code == 0 => out.stdout,
@@ -916,12 +950,17 @@ async fn refuse_ended_merge(
     start: &str,
     words: &FinishWords,
 ) -> AppResult<()> {
+    match has_merge_to_finish(worktree_path, start).await? {
+        true => Ok(()),
+        false => Err(merge_ended(words)),
+    }
+}
+
+/// Whether a merge is in progress in the checkout, or was committed there since `start`.
+async fn has_merge_to_finish(worktree_path: &str, start: &str) -> AppResult<bool> {
     // A file under every ref format.
     let marker = absolute_git_dir_strict(worktree_path).await?;
-    if marker.join("MERGE_HEAD").try_exists()? {
-        return Ok(());
-    }
-    refuse_without_merge(worktree_path, start, "HEAD", words).await
+    Ok(marker.join("MERGE_HEAD").try_exists()? || has_merge(worktree_path, start, "HEAD").await?)
 }
 
 /// Refuses a finished merge whose commits since `start` hold no merge commit.
@@ -931,6 +970,14 @@ async fn refuse_without_merge(
     tip: &str,
     words: &FinishWords,
 ) -> AppResult<()> {
+    match has_merge(worktree_path, start, tip).await? {
+        true => Ok(()),
+        false => Err(merge_ended(words)),
+    }
+}
+
+/// Whether the commits from `start` to `tip` hold a merge.
+async fn has_merge(worktree_path: &str, start: &str, tip: &str) -> AppResult<bool> {
     let args = [
         "rev-list",
         "--min-parents=2",
@@ -941,10 +988,160 @@ async fn refuse_without_merge(
         "--",
     ];
     let merges = run_git(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
-    if merges.stdout.is_empty() {
-        return Err(merge_ended(words));
+    Ok(!merges.stdout.is_empty())
+}
+
+/// Whether a resolve worktree that started at `start` still has what its finish concludes: the
+/// merge, squash or replay in progress, or commits made on `start` in its place. A finish refuses
+/// one that was aborted, quit or skipped to its end. `strategy` as the merge's finish takes it, None
+/// for an update. It only reads.
+pub(super) async fn has_work_to_finish(
+    repo_path: &str,
+    worktree_path: &str,
+    strategy: Option<&str>,
+    start: &str,
+) -> AppResult<bool> {
+    let head = worktree_head(worktree_path).await?;
+    if !is_ancestor(repo_path, start, &head).await? {
+        return Ok(false);
     }
-    Ok(())
+    match strategy {
+        // Without git's own note of it, what is staged on `start` is something else.
+        Some("squash") => Ok(head != start || squash_kept_base(worktree_path).await),
+        Some("rebase") => has_replay_to_finish(worktree_path, start).await,
+        _ => has_merge_to_finish(worktree_path, start).await,
+    }
+}
+
+/// The ref in a resolve worktree for the commit that its start brings in.
+pub(super) const BRINGS: &str = "refs/worktree/gitdesktop-brings";
+
+/// Whether what a resolve worktree holds since `start` is all of [`BRINGS`] and nothing but that or
+/// its branch, now at `source_tip`. Each `strategy` reads its own evidence alone: the merges, what
+/// [`squashed_from`] names, or [`picks_left_of_whole`]. Without any it is a no, never a yes for want
+/// of a contradiction. Another kind in progress is a no, and so is a merge under one that promises
+/// the base none. An `Err` without that ref, or for evidence that can't be read.
+///
+/// Not seen: the user's own commits on top, a fast-forward to another branch ahead of the right
+/// merge or update, and a resolution that throws away what a commit brings.
+pub(super) async fn holds_its_own(
+    path: &str,
+    strategy: Option<&str>,
+    start: &str,
+    source_tip: &str,
+) -> AppResult<bool> {
+    let git_dir = absolute_git_dir_strict(path).await?;
+    let own: &[&str] = match strategy {
+        Some("squash") => &["SQUASH_MSG"],
+        Some("rebase") => &["CHERRY_PICK_HEAD", "sequencer"],
+        _ => &["MERGE_HEAD"],
+    };
+    let in_tables = marks_in_tables(path, &git_dir).await?;
+    for mark in UNFINISHED_MARKS {
+        // The autostash says nothing of the kind: git puts the user's edits away ahead of any.
+        let is_own = own.contains(&mark) || mark == "MERGE_AUTOSTASH";
+        let is_there = in_tables.iter().any(|(name, _)| *name == mark);
+        if !is_own && (is_there || git_dir.join(mark).try_exists()?) {
+            return Ok(false);
+        }
+    }
+    let brought: Vec<String> = match strategy {
+        Some("squash" | "rebase") if has_merge(path, start, "HEAD").await? => return Ok(false),
+        Some("squash") => match squashed_from(path, start).await? {
+            ids if ids.is_empty() => return Ok(false),
+            ids => ids,
+        },
+        Some("rebase") => match picks_left_of_whole(path, start).await? {
+            Some(left) if left.is_empty() => return Ok(true),
+            Some(left) => left,
+            None => return Ok(false),
+        },
+        _ => {
+            let merging = git_text(&git_dir, "MERGE_HEAD")?.unwrap_or_default();
+            let since = format!("{start}..HEAD");
+            let merges = ["rev-list", "--merges", "--parents", &since, "--"];
+            let merges = run_git(Some(path), &merges, DEFAULT_TIMEOUT).await?;
+            let merges = merges.stdout_lossy();
+            // `<id> <first parent> <what came in>...`.
+            let came_in = merges.lines().flat_map(|line| line.split(' ').skip(2));
+            merging.lines().chain(came_in).map(str::to_string).collect()
+        }
+    };
+    let missing = ["rev-list", "-1", "--stdin", BRINGS, "--"];
+    let has = format!("^{}", brought.join("\n^"));
+    let missing = run_git_input(Some(path), &missing, Some(&has), DEFAULT_TIMEOUT).await?;
+    let brought = brought.join("\n");
+    let others = [
+        "rev-list", "-1", "--stdin", "--not", BRINGS, source_tip, "--",
+    ];
+    let others = run_git_input(Some(path), &others, Some(&brought), DEFAULT_TIMEOUT).await?;
+    Ok(missing.stdout.is_empty() && others.stdout.is_empty())
+}
+
+/// The text of `file` in `git_dir`, or None without that file.
+fn git_text(git_dir: &Path, file: &str) -> std::io::Result<Option<String>> {
+    match std::fs::read(git_dir.join(file)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        text => text.map(|text| Some(String::from_utf8_lossy(&text).into_owned())),
+    }
+}
+
+/// The picks left of a replay, of which one that an earlier finish completed has none. The whole is
+/// those and each commit of [`BRINGS`], or that they build on, since `start`. None when one of them
+/// is neither left nor landed, as one that the user skipped; and for a replay that is neither
+/// completed nor in progress. One that isn't left is known to have landed by its author and second
+/// among the commits since `start`, so sharing those with any other of the whole, left or not, is a
+/// None as well: the one that landed could be the other. Two that are both left don't matter. A
+/// subject doesn't tell them apart, since a commit by hand or a hook can copy one.
+///
+/// Not seen: a resolution that throws away what its commit brings, another version of a commit picked
+/// by hand in its place, and the user's own commits on top.
+async fn picks_left_of_whole(path: &str, start: &str) -> AppResult<Option<Vec<String>>> {
+    let unread = || AppError::Command(REPLAY_UNREAD.to_string());
+    let mut left: Vec<String> = Vec::new();
+    if replay_completed(path).await.is_none() {
+        let state = replay_state(path).await.ok_or_else(unread)?;
+        let picks = state.listed.into_iter().flatten().chain(state.picking);
+        let picks: Vec<String> = picks.collect();
+        // An empty stdin would make `log` answer for HEAD.
+        if picks.is_empty() {
+            return Ok(None);
+        }
+        // In full, since git abbreviates them.
+        let which = ["--no-walk=unsorted", "--stdin", "--"];
+        let named = authored(path, &which, Some(&picks.join("\n"))).await;
+        left.extend(named.ok_or_else(unread)?.into_iter().map(|c| c.id));
+    }
+    let which = ["--stdin", BRINGS, "--not", start, "--"];
+    let whole = authored(path, &which, Some(&left.join("\n"))).await;
+    let landed = authored(path, &["HEAD", "--not", start, "--"], None).await;
+    let (whole, landed) = (whole.ok_or_else(unread)?, landed.ok_or_else(unread)?);
+    for gone in whole.iter().filter(|commit| !left.contains(&commit.id)) {
+        let is_alike = |other: &Authored| other.author == gone.author;
+        let has_twin = whole.iter().any(|c| c.id != gone.id && is_alike(c));
+        if has_twin || !landed.iter().any(is_alike) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(left))
+}
+
+/// [`has_work_to_finish`] of a replay: an earlier finish completed it, or git's `--continue` has
+/// something to continue and would leave out no pick.
+async fn has_replay_to_finish(worktree_path: &str, start: &str) -> AppResult<bool> {
+    if replay_completed(worktree_path).await.is_some() {
+        return Ok(true);
+    }
+    let unread = || AppError::Command(REPLAY_UNREAD.to_string());
+    let state = replay_state(worktree_path).await.ok_or_else(unread)?;
+    if state.picking.is_none() && state.listed.is_none_or(|listed| listed.is_empty()) {
+        return Ok(false);
+    }
+    match replay_start(worktree_path, Some(start)).await {
+        Ok(_) => Ok(true),
+        Err(AppError::Command(why)) if why != REPLAY_UNREAD => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn is_fold(verb: &str) -> bool {
@@ -6079,7 +6276,7 @@ pub(crate) fn repo_hash(repo_path: &str) -> String {
 /// `dirs::data_dir()` (as `local_prs.rs` / `oplog.rs` do) since the merge
 /// commands carry no `AppHandle`. Tauri's `app_data_dir()` is exactly
 /// `dirs::data_dir()/<identifier>`, so this points at the same directory.
-fn worktrees_base_dir() -> AppResult<std::path::PathBuf> {
+pub(super) fn worktrees_base_dir() -> AppResult<std::path::PathBuf> {
     let data = dirs::data_dir()
         .ok_or_else(|| AppError::Command("could not resolve the app-data directory".to_string()))?;
     Ok(data
@@ -6123,24 +6320,41 @@ pub(crate) fn identity_worktree_root_dir(identity: &str) -> AppResult<std::path:
 /// both force modes, so a leaf like that is deleted here if its name is one the app mints for a
 /// local merge or update, unless its record is locked or can't be read or another worktree is
 /// in it; a `gd-pr-resolve-*` one can hold the user's resolutions, so its folder and its record
-/// stay. While the worktree-admin domain stays busy it does nothing.
+/// stay. While the worktree-admin domain stays busy it does nothing. Only for a checkout that is
+/// over, whatever becomes of its folder: what its start noted to merge goes first
+/// ([`forget_brings`]), and an abort, which offers the checkout again when the removal fails,
+/// calls [`remove_resolve_worktree_noted`].
 async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_path: &str) {
+    if has_minted_name(worktree_path) {
+        Box::pin(forget_brings(repo_path, worktree_path)).await;
+    }
+    remove_resolve_worktree_noted(state, repo_path, worktree_path).await;
+}
+
+/// [`remove_resolve_worktree`] that leaves the start's note of what it merges: as long as the
+/// folder is there, the checkout can still be finished.
+async fn remove_resolve_worktree_noted(state: &AppState, repo_path: &str, worktree_path: &str) {
     let domain = state.worktree_admin_lock(repo_path).await;
     let admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await;
     if admin.is_err() {
         return;
     }
-    remove_resolve_worktree_held(repo_path, worktree_path).await;
+    let _ = remove_resolve_worktree_held(repo_path, worktree_path).await;
 }
 
 /// The removal of [`remove_resolve_worktree`], for a caller that holds the worktree-admin domain.
-async fn remove_resolve_worktree_held(repo_path: &str, worktree_path: &str) {
-    let _ = crate::git::worktree::force_remove_worktree(repo_path, worktree_path).await;
+/// An `Err` is why git didn't remove it, also where the steps after that did.
+pub(super) async fn remove_resolve_worktree_held(
+    repo_path: &str,
+    worktree_path: &str,
+) -> AppResult<()> {
+    let removed = crate::git::worktree::force_remove_worktree(repo_path, worktree_path).await;
     // The lock first: an add that ends in between has its `.git` by the second look.
     if is_own_resolve_leaf(worktree_path) && is_known_unlocked(repo_path, worktree_path).await {
         delete_lost_leaf(repo_path, worktree_path).await;
     }
     let _ = crate::git::worktree::clear_own_records(repo_path, &[worktree_path]).await;
+    removed?.exit_verdict().map(|_| ())
 }
 
 /// Whether git's own data could be read and holds no locked record for `worktree_path`: git keeps
@@ -6161,7 +6375,7 @@ fn has_minted_name(path: &str) -> bool {
 
 /// Whether nothing is at `<worktree_path>/.git`, the folder itself being gone included. One
 /// that can't be read isn't lost.
-fn has_lost_its_git(worktree_path: &str) -> bool {
+pub(super) fn has_lost_its_git(worktree_path: &str) -> bool {
     crate::git::container_worktree::is_gone(&Path::new(worktree_path).join(".git"))
 }
 
@@ -6169,7 +6383,7 @@ fn has_lost_its_git(worktree_path: &str) -> bool {
 /// repository around it. An `Err` leaves that open, so nothing may be written there: a later
 /// command could work in the repository around it. No leave to delete: under an odd `.git` the
 /// folder can hold the user's resolutions.
-async fn has_no_usable_git(worktree_path: &str) -> AppResult<bool> {
+pub(super) async fn has_no_usable_git(worktree_path: &str) -> AppResult<bool> {
     Ok(has_lost_its_git(worktree_path)
         || !crate::git::worktree::is_top_for_git(worktree_path).await?)
 }
@@ -6257,7 +6471,11 @@ fn new_resolve_worktree_id() -> String {
 /// ([`is_listed_worktree`]): git prints the resolved path, which a kept path the
 /// frontend stored need not match textually. The minted id and the root shape keep a
 /// user's own worktree that happens to carry the prefix out of the sweep.
-fn orphaned_resolve_worktrees(base: &Path, all_paths: &[String], keep: &[String]) -> Vec<String> {
+pub(super) fn orphaned_resolve_worktrees(
+    base: &Path,
+    all_paths: &[String],
+    keep: &[String],
+) -> Vec<String> {
     all_paths
         .iter()
         .filter(|p| has_minted_name(p) && is_in_a_worktree_root(base, p))
@@ -6283,7 +6501,7 @@ fn sweep_resolve_leaves(
 /// [`resolves_to_leaf`] under `path`'s own parent, for every id that [`has_minted_name`] takes:
 /// a leaf named with a full uuid (the older id form) shares the root, and the sweep still
 /// owes it removal.
-fn is_own_resolve_leaf(path: &str) -> bool {
+pub(super) fn is_own_resolve_leaf(path: &str) -> bool {
     let p = Path::new(path);
     let name = p.file_name().and_then(|s| s.to_str());
     match (p.parent(), name) {
@@ -7271,12 +7489,7 @@ pub(crate) async fn merge_local_pr(
 
     // Journal a pending entry AFTER the state capture, BEFORE the first mutation.
     // Best-effort: a journal failure returns None and the op proceeds unchanged.
-    let verb = match strategy {
-        "squash" => "Squash-merge",
-        "rebase" => "Rebase-merge",
-        _ => "Merge",
-    };
-    let label = format!("{verb} {head} → {base}");
+    let label = StartVerb::of_strategy(strategy).label(head, base);
     let op_id = crate::oplog::begin(
         repo_path,
         MERGE_LOCAL_PR_OP,
@@ -7307,6 +7520,8 @@ pub(crate) async fn merge_local_pr(
         crate::oplog::finish(repo_path, &op_id, Some(err.to_string())).await;
         return Err(err);
     }
+    let mark = mark_start(repo_path, &worktree_path, op_id.as_deref(), &approved);
+    Box::pin(mark).await;
 
     // Run the strategy IN the worktree (cwd = worktree_path). Squash/merge write
     // a commit; rebase cherry-picks the range. Conflicts leave unmerged paths. Each is
@@ -7487,7 +7702,7 @@ pub async fn git_finish_local_pr_merge(
 /// Where a local-PR merge's resolve worktree may sit: the identity root merges mint
 /// in, then the checkout-keyed root earlier builds minted in (a merge paused under
 /// one of those still has to finish or abort).
-async fn merge_worktree_roots(
+pub(super) async fn merge_worktree_roots(
     state: &AppState,
     repo_path: &str,
 ) -> AppResult<Vec<std::path::PathBuf>> {
@@ -7669,6 +7884,7 @@ pub(crate) async fn finish_local_pr_merge(
             ("rebase", None) => {
                 let start_tip = entry.as_ref().and_then(|e| e.pre_op_tip.as_deref());
                 let start = replay_start(worktree_path, start_tip).await?;
+                detach_head(worktree_path).await?;
                 // Continue the cherry-pick in the worktree with a non-interactive
                 // editor so git never blocks (mirrors git_op_continue / git_rebase).
                 let run = run_git_raw(
@@ -7732,9 +7948,23 @@ pub(crate) async fn finish_local_pr_merge(
             }
             _ => {
                 let squash_start = (strategy == "squash").then_some(start.as_str());
+                // Ahead of the commit, which takes git's own note along.
+                let made_from = match squash_start {
+                    Some(start) => {
+                        let ids = squashed_from(worktree_path, start).await;
+                        let before = worktree_head(worktree_path).await?;
+                        Some((before, ids.unwrap_or_default()))
+                    }
+                    None => None,
+                };
+                detach_head(worktree_path).await?;
                 let run = commit_resolved_merge(worktree_path, message, squash_start);
                 holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, run).await?;
-                worktree_head(worktree_path).await?
+                let head = worktree_head(worktree_path).await?;
+                if let Some((_, ids)) = made_from.filter(|(before, _)| *before != head) {
+                    record_squashed_from(worktree_path, &head, &ids).await;
+                }
+                head
             }
         };
 
@@ -7869,14 +8099,14 @@ pub(crate) async fn finish_local_pr_merge(
 
 /// How often a finish renews its claim while it commits or looks for unsaved work: exactly a
 /// third of the claim's limit (`FINISH_CLAIM_TTL`), so one missed renewal doesn't lapse it.
-const CLAIM_RENEWAL_EVERY: std::time::Duration = std::time::Duration::from_secs(40);
+pub(super) const CLAIM_RENEWAL_EVERY: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// Awaits `run`, a finish's commit or its look for unsaved work, renewing `claim` (token, op
 /// id) at once and then every `every`, so the user's hooks and filters can outlast its limit
 /// without another window removing the worktree under them. A renewal's answer stops nothing:
 /// the gates after the run read the claim again. One in flight as the run ends may still
 /// finish, and writes only while this token holds the claim.
-async fn holding_claim<T>(
+pub(super) async fn holding_claim<T>(
     key: &str,
     claim: Option<(&str, &str)>,
     every: std::time::Duration,
@@ -7941,6 +8171,54 @@ async fn record_replay_complete(worktree_path: &str, head: &str) {
     if let Some(git_dir) = absolute_git_dir(worktree_path).await {
         let _ = std::fs::write(git_dir.join(REPLAY_COMPLETE_MARKER), head);
     }
+}
+
+/// The file in a resolve worktree's own git dir that says what a finish's squash was made from: the
+/// id of its commit, then of each commit that [`squashed_from`] named before it, one to a line.
+const SQUASHED_FROM: &str = "gd-squashed-from";
+
+/// Writes [`SQUASHED_FROM`] for the squash that a finish committed as `head`. Best-effort: without
+/// it a finish that is refused later can be pressed again, and the checkout is never offered once no
+/// record names it.
+async fn record_squashed_from(worktree_path: &str, head: &str, ids: &[String]) {
+    if let Some(git_dir) = absolute_git_dir(worktree_path).await {
+        let text = format!("{head}\n{}\n", ids.join("\n"));
+        let _ = std::fs::write(git_dir.join(SQUASHED_FROM), text);
+    }
+}
+
+/// The commits that the squash in the checkout at `path`, begun at `start`, was made from. Git's own
+/// note names them while it isn't committed yet and has something staged, and a finish's note once
+/// that finish committed it. Empty in every other state, so for any squash that the user committed
+/// by hand: git puts its note into that message, also into that of another commit made after the
+/// squash was taken back (measured, git 2.51.1), so it says what git was asked for and not what the
+/// commit holds. An `Err` for a note of git's that names none.
+async fn squashed_from(path: &str, start: &str) -> AppResult<Vec<String>> {
+    let git_dir = absolute_git_dir_strict(path).await?;
+    let id_of = |id: &str| crate::git::branches::full_object_id(id).ok();
+    if worktree_head(path).await? == start {
+        let Some(note) = git_text(&git_dir, "SQUASH_MSG")? else {
+            return Ok(Vec::new());
+        };
+        // One line ahead of each commit, whose own message git indents (measured, git 2.51.1).
+        let ids = note.lines().filter_map(|line| line.strip_prefix("commit "));
+        let ids: Vec<String> = ids.filter_map(id_of).collect();
+        if ids.is_empty() {
+            let unread = "Git's note names no commit.";
+            return Err(AppError::Command(unread.to_string()));
+        }
+        return Ok(match index_is_head_strict(path).await? {
+            true => Vec::new(),
+            false => ids,
+        });
+    }
+    let note = git_text(&git_dir, SQUASHED_FROM)?.unwrap_or_default();
+    let (by_finish, ids) = note.split_once('\n').unwrap_or_default();
+    let since = ["rev-list", "HEAD", "--not", start, "--"];
+    let since = run_git(Some(path), &since, DEFAULT_TIMEOUT).await?;
+    let is_there = since.stdout_lossy().lines().any(|id| id == by_finish);
+    let ids = ids.lines().filter(|_| is_there).filter_map(id_of);
+    Ok(ids.collect())
 }
 
 /// The HEAD `worktree_path`'s replay completed at in an earlier finish, when every probe
@@ -8323,7 +8601,7 @@ pub async fn git_abort_local_pr_merge(
     .await
 }
 
-async fn abort_local_pr_merge(
+pub(super) async fn abort_local_pr_merge(
     state: &AppState,
     repo_path: &str,
     worktree_path: &str,
@@ -8389,7 +8667,7 @@ async fn abort_local_pr_merge(
     match place {
         UpdateWorktree::Registered => {
             renew_abort_claim(&key, &mut claim).await?;
-            remove_resolve_worktree(state, repo_path, worktree_path).await;
+            remove_resolve_worktree_noted(state, repo_path, worktree_path).await;
             if std::fs::symlink_metadata(worktree_path).is_ok() {
                 release_abort_claim(&key, claim).await;
                 return Ok(kept);
@@ -8526,7 +8804,7 @@ async fn head_is_one_commit_on(worktree_path: &str, start: &str) -> AppResult<bo
 /// The journal op kind of a local PR's conflict-resolving branch update.
 pub(crate) const UPDATE_LOCAL_PR_HEAD_OP: &str = "update_local_pr_head";
 /// The journal op kind of a local PR's merge into its base.
-const MERGE_LOCAL_PR_OP: &str = "merge_local_pr";
+pub(super) const MERGE_LOCAL_PR_OP: &str = "merge_local_pr";
 
 /// Outcome of starting or finishing a local PR's branch update (base merged INTO head).
 /// The frontend consumes this verbatim: the camelCase shape is a frozen contract.
@@ -8634,7 +8912,11 @@ async fn ensure_clean_head_checkout(repo_path: &str) -> AppResult<()> {
 
 /// Whether `ancestor` is an ancestor of `descendant` (a commit is its own). Only exit 0
 /// and exit 1 are answers; any other exit is an error, never a verdict.
-async fn is_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> AppResult<bool> {
+pub(super) async fn is_ancestor(
+    repo_path: &str,
+    ancestor: &str,
+    descendant: &str,
+) -> AppResult<bool> {
     let out = run_git_raw(
         Some(repo_path),
         &["merge-base", "--is-ancestor", ancestor, descendant],
@@ -8667,9 +8949,27 @@ fn is_under(base: &Path, path: &str) -> bool {
 }
 
 /// The commit a `gd-resolve-*` worktree's HEAD is at, read lock-free.
-async fn worktree_head(worktree_path: &str) -> AppResult<String> {
+pub(super) async fn worktree_head(worktree_path: &str) -> AppResult<String> {
     let out = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
     Ok(out.stdout_lossy().trim().to_string())
+}
+
+/// Takes HEAD of a resolve worktree off the branch it is on, which stays where it is. Every start
+/// adds the checkout detached, so the branch is the user's own, and a finish's commit would move it.
+/// Git refuses `switch --detach` while a merge is in progress; this leaves the merge as it is
+/// (measured, git 2.51.1). A finish that is refused after it, as by a hook, leaves HEAD detached, and
+/// the branch where it was.
+async fn detach_head(worktree_path: &str) -> AppResult<()> {
+    let on = ["symbolic-ref", "-q", "HEAD"];
+    let on = run_git_raw(Some(worktree_path), &on, DEFAULT_TIMEOUT).await?;
+    if on.code == 1 {
+        return Ok(());
+    }
+    on.exit_verdict()?;
+    let at = worktree_head(worktree_path).await?;
+    let detach = ["update-ref", "--no-deref", "HEAD", &at, &at];
+    run_git(Some(worktree_path), &detach, DEFAULT_TIMEOUT).await?;
+    Ok(())
 }
 
 /// [`branch_tip`], with a branch that no longer exists refused in words rather than
@@ -8822,6 +9122,46 @@ async fn check_resolve_worktree(
     worktree_id: &str,
     id_ok: fn(&str) -> bool,
 ) -> AppResult<UpdateWorktree> {
+    // What is no leaf of ours is foreign whatever git lists.
+    if place_among(&[], root, worktree_path, worktree_id, id_ok) == UpdateWorktree::Foreign {
+        return Ok(UpdateWorktree::Foreign);
+    }
+    let paths = listed_paths(list_worktree_records(repo_path).await?);
+    Ok(place_among(&paths, root, worktree_path, worktree_id, id_ok))
+}
+
+/// Whether the merge's finish takes the resolve worktree at `worktree_path`, or with `is_update`
+/// the update's, going by git's list `paths`: [`check_merge_worktree`] and
+/// [`check_update_worktree`] say `Registered` of it.
+pub(super) fn is_place_to_finish(
+    paths: &[String],
+    roots: &[std::path::PathBuf],
+    worktree_path: &str,
+    worktree_id: &str,
+    is_update: bool,
+) -> bool {
+    let (roots, id_ok): (_, fn(&str) -> bool) = match is_update {
+        // An update's is only under the first.
+        true => (&roots[..roots.len().min(1)], is_resolve_leaf_id),
+        false => (roots, |id| {
+            is_resolve_leaf_id(id) || is_legacy_resolve_id(id)
+        }),
+    };
+    let place =
+        |root: &std::path::PathBuf| place_among(paths, root, worktree_path, worktree_id, id_ok);
+    roots
+        .iter()
+        .any(|root| place(root) == UpdateWorktree::Registered)
+}
+
+/// [`check_resolve_worktree`] over the `paths` that git lists.
+fn place_among(
+    paths: &[String],
+    root: &Path,
+    worktree_path: &str,
+    worktree_id: &str,
+    id_ok: fn(&str) -> bool,
+) -> UpdateWorktree {
     use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
     let root = root.to_string_lossy();
     let exists = std::fs::symlink_metadata(worktree_path).is_ok();
@@ -8840,21 +9180,19 @@ async fn check_resolve_worktree(
         id_ok(worktree_id) && spellings.iter().any(|&s| shaped(s))
     };
     if !leaf {
-        return Ok(UpdateWorktree::Foreign);
+        return UpdateWorktree::Foreign;
     }
-    let listed = list_worktree_records(repo_path).await?;
-    let paths = listed_paths(listed);
     let member = |spell: fn(&str) -> String| {
         let p = spell(worktree_path);
         paths.iter().any(|l| spell(l) == p)
     };
-    Ok(if spellings.iter().any(|&s| shaped(s) && member(s)) {
+    if spellings.iter().any(|&s| shaped(s) && member(s)) {
         UpdateWorktree::Registered
-    } else if is_listed_worktree(&paths, worktree_path) {
+    } else if is_listed_worktree(paths, worktree_path) {
         UpdateWorktree::Foreign
     } else {
         UpdateWorktree::Unregistered
-    })
+    }
 }
 
 /// Whether `id` is a minted resolve-worktree id: 12 lower-case hex.
@@ -8931,6 +9269,20 @@ async fn classify_journal_hint<'a>(repo_path: &str, journal_repo: &'a str) -> Jo
     match std::fs::metadata(journal_repo) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => JournalHint::Gone(journal_repo),
         _ => JournalHint::Rejected,
+    }
+}
+
+/// Whether a finish that is handed `journal_repo` takes the entry filed there, whose anchor is
+/// `anchor`, for one of `repo_path`'s.
+pub(super) async fn takes_journal_hint(
+    repo_path: &str,
+    journal_repo: &str,
+    anchor: Option<&str>,
+) -> bool {
+    match (classify_journal_hint(repo_path, journal_repo).await, anchor) {
+        (JournalHint::Same(same), _) => !same.is_empty(),
+        (JournalHint::Gone(_), Some(anchor)) => is_commit_here(repo_path, anchor).await,
+        _ => false,
     }
 }
 
@@ -9157,7 +9509,7 @@ pub(crate) async fn update_local_pr_head(
     let op_id = crate::oplog::begin(
         repo_path,
         UPDATE_LOCAL_PR_HEAD_OP,
-        &format!("Update {head} from {base}"),
+        &StartVerb::Update.label(head, base),
         Some(head.to_string()),
         &head_tip,
         Some(&head_tip),
@@ -9187,6 +9539,8 @@ pub(crate) async fn update_local_pr_head(
         crate::oplog::finish(repo_path, &journal_id, Some(err.to_string())).await;
         return Err(err);
     }
+    let mark = mark_start(repo_path, &worktree_path, Some(&op_id), &base_tip);
+    Box::pin(mark).await;
 
     // The base as the SHA read above, never its name: a same-named tag resolves first.
     let subject = update_merge_subject(base, head);
@@ -9403,6 +9757,7 @@ pub(crate) async fn finish_local_pr_update(
         let look = refuse_unsaved_work(worktree_path, &UPDATE_FINISH, FinishStep::BeforeCommit);
         holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, look).await?;
         let subject = update_merge_subject(base, head);
+        detach_head(worktree_path).await?;
         let run = commit_resolved_merge(worktree_path, &subject, None);
         holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, run).await?;
         let new_sha = worktree_head(worktree_path).await?;
@@ -9705,8 +10060,9 @@ async fn settle_discard(
 }
 
 /// Closes this checkout's unfinished update entries and paused merge entries whose op
-/// id is not in `keep_op_ids` (every open local PR's unfinished update and every
-/// record's paused merge), returning how many it closed. One that can be the entry of a
+/// id is not in `keep_op_ids` (every record's paused merge, and the unfinished update of
+/// every local PR that isn't closed or merged, unknown statuses included), returning how
+/// many it closed. One that can be the entry of a
 /// resolve worktree still there stays open, since a finish refuses over a closed one, and
 /// so does one whose status changed since it was listed.
 /// The frontend calls it after the resolve-worktree sweep. Reads only `repo_path`'s own
@@ -9882,10 +10238,11 @@ async fn can_be_of_one_at(
 /// root by a paused local-PR merge or branch update. The only live handle to one is
 /// its local PR's record, so a crash mid-resolve (or a lost PR) orphans it with no UI
 /// path to remove it — being detached, the user-facing worktree manager excludes it.
-/// The frontend calls this on repo open with every paused merge's worktree and every
-/// OPEN local PR's unfinished update worktree as `keep_paths`. Any other with an id the
-/// app mints goes only once [`is_done_with`] says so: a missing name is no permission,
-/// since the PR list can be damaged or lost, and another copy of the app keeps its own.
+/// The frontend calls this on repo open with every paused merge's worktree as `keep_paths`,
+/// and the unfinished update worktree of every local PR that isn't closed or merged, unknown
+/// statuses included. Any other with an id the app mints goes only once [`may_sweep`] finds
+/// nothing that keeps it: a missing name is no permission, since the PR list can be damaged or
+/// lost, and another copy of the app keeps its own.
 /// Only the app's own records are cleared: a user's worktree whose folder is missing
 /// keeps its record.
 /// Best-effort per worktree: once the worktrees base resolves and the worktree list is
@@ -9940,9 +10297,9 @@ async fn pr_resolve_is_worthless(worktree_path: &str) -> bool {
 /// What git keeps in its folder for a checkout until a merge, squash or replay there is
 /// committed to its end. What the app starts always leaves a file or folder here: its replays
 /// pick a range, which has `sequencer` even where reftable holds `CHERRY_PICK_HEAD`.
-/// `SQUASH_MSG` alone tells a squash resolved as base has it from a checkout never used
-/// (measured, git 2.51.1).
-const UNFINISHED_MARKS: [&str; 7] = [
+/// `SQUASH_MSG` alone tells a squash resolved as base has it from a checkout never used, and every
+/// merge that ends takes `MERGE_AUTOSTASH` away (both measured, git 2.51.1).
+pub(super) const UNFINISHED_MARKS: [&str; 8] = [
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -9950,22 +10307,45 @@ const UNFINISHED_MARKS: [&str; 7] = [
     "rebase-merge",
     "rebase-apply",
     "SQUASH_MSG",
+    "MERGE_AUTOSTASH",
 ];
 
-/// Whether the local resolve worktree of `record` holds nothing unfinished: nothing in
-/// progress, no changed or new file that git shows, and no commit that no branch, tag or remote
-/// has among those its HEAD is at, or was at by what its log still names. Fails CLOSED:
-/// `Ok(false)` and an `Err` both mean keep. In this order, since a finish elsewhere commits
-/// (which ends what is in progress and moves HEAD) before it moves the branch.
-async fn is_done_with(repo_path: &str, record: &WorktreeRecord) -> AppResult<bool> {
-    let path = record.path.as_str();
+/// Those marks that reftable keeps in its tables in place of a file (measured, git 2.51.1), each
+/// with the commit it names, for the checkout that `git_dir` is git's folder for. None under files.
+pub(super) async fn marks_in_tables(
+    repo_path: &str,
+    git_dir: &Path,
+) -> AppResult<Vec<(&'static str, String)>> {
+    let tables = git_dir.join("reftable");
+    let mut marks = Vec::new();
+    if !off_thread(move || tables.try_exists()).await? {
+        return Ok(marks);
+    }
+    let own = format!("--git-dir={}", git_dir.to_string_lossy());
+    for name in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH"] {
+        let args = [&own, "rev-parse", "--verify", "--quiet", name];
+        let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT).await?;
+        if out.code != 1 {
+            let id = out.exit_verdict()?.stdout_lossy().trim().to_string();
+            marks.push((name, id));
+        }
+    }
+    Ok(marks)
+}
+
+/// Git's folder for the checkout at `path`, once it is proven to record that very place: after a
+/// `git worktree move` the one under its name can be another checkout's, whose marks and history
+/// would be read for this one's. `common` is the folder that every checkout of the repository
+/// shares.
+pub(super) async fn own_git_dir(
+    common: &Path,
+    repo_path: &str,
+    path: &str,
+) -> AppResult<Option<PathBuf>> {
     let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let common = crate::git::junctions::common_dir(repo_path).await?;
     let git_dir = common.join("worktrees").join(name);
-    // After a `git worktree move` that folder can be another checkout's, whose marks and history
-    // would be read for this one's.
     let (own, from, at) = (git_dir.clone(), PathBuf::from(repo_path), path.to_string());
     let is_recorded = move || {
         // Resolved, since the record can be relative to it.
@@ -9974,38 +10354,24 @@ async fn is_done_with(repo_path: &str, record: &WorktreeRecord) -> AppResult<boo
         let recorded = recorded.as_deref().and_then(Path::to_str);
         Ok(recorded.is_some_and(|recorded| crate::git::worktree::is_one_place(recorded, &at)))
     };
-    if !matches!(off_thread(is_recorded).await, Ok(true)) {
-        return Ok(false);
-    }
-    let is_absent = |mark: &&str| matches!(git_dir.join(mark).try_exists(), Ok(false));
-    if !UNFINISHED_MARKS.iter().all(is_absent) {
-        return Ok(false);
-    }
-    let is_own = is_own_resolve_leaf(path);
-    let is_gone = crate::git::container_worktree::is_gone(Path::new(path));
-    let oid = if is_gone || (is_own && has_lost_its_git(path)) {
-        record.head.clone()
-    } else if is_own && !has_no_usable_git(path).await? {
-        if !unsaved_paths(path, true).await?.0.is_empty() {
-            return Ok(false);
-        }
-        Some(worktree_head(path).await?)
-    } else {
-        None
-    };
-    let Some(oid) = oid else {
-        return Ok(false);
-    };
-    // The removal deletes HEAD's history too, which can be all that names a commit that was
-    // switched away from.
-    let history = head_history(repo_path, &git_dir).await?;
-    let asked = format!("{oid}\n{history}");
+    let is_proven = matches!(off_thread(is_recorded).await, Ok(true));
+    Ok(is_proven.then_some(git_dir))
+}
+
+/// What `rev-list` prints under `shape` for the commits that no branch, tag or remote has, of those
+/// in `from`, one id to a line, and those that the checkout's HEAD was at. The removal deletes that
+/// history too, which can be all that names one that was switched away from.
+pub(super) async fn unheld_commits(
+    repo_path: &str,
+    git_dir: &Path,
+    from: &str,
+    shape: &[&str],
+) -> AppResult<String> {
+    let history = head_history(repo_path, git_dir).await?;
+    let asked = format!("{from}\n{history}");
     // On stdin, since a long history passes Windows' limit for a command line. Not `--all`,
     // which counts every checkout's own HEAD.
-    let args = [
-        "rev-list",
-        "--count",
-        "--max-count=1",
+    let unheld = [
         "--stdin",
         "--not",
         "--branches",
@@ -10013,13 +10379,14 @@ async fn is_done_with(repo_path: &str, record: &WorktreeRecord) -> AppResult<boo
         "--remotes",
         "--",
     ];
+    let args = [&["rev-list"][..], shape, &unheld].concat();
     let unheld = run_git_input(Some(repo_path), &args, Some(&asked), DEFAULT_TIMEOUT).await?;
-    Ok(unheld.stdout_lossy().trim() == "0")
+    Ok(unheld.stdout_lossy())
 }
 
 /// Every commit that a checkout's HEAD was at by what its log still names, one to a line. `git_dir`
 /// is git's folder for the checkout. Empty when no log is kept.
-async fn head_history(repo_path: &str, git_dir: &Path) -> AppResult<String> {
+pub(super) async fn head_history(repo_path: &str, git_dir: &Path) -> AppResult<String> {
     let log = git_dir.join("logs/HEAD");
     if let Some(ids) = off_thread(move || ids_in_log(&log)).await? {
         return Ok(ids);
@@ -10044,7 +10411,7 @@ async fn head_history(repo_path: &str, git_dir: &Path) -> AppResult<String> {
 /// keeps as long as the log does. Read here, with a bad line or a log that can't be opened as an
 /// error: git leaves out the first and for the second shows nothing, or a branch's log, with exit
 /// 0 and no word (measured, git 2.51.1).
-fn ids_in_log(path: &Path) -> std::io::Result<Option<String>> {
+pub(super) fn ids_in_log(path: &Path) -> std::io::Result<Option<String>> {
     use crate::git::branches::full_object_id;
     let log = match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -10065,14 +10432,6 @@ fn ids_in_log(path: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(ids.join("\n")))
 }
 
-/// Whether the sweep may take what `listed` has at `path`; a failed look is a no.
-async fn may_sweep(repo_path: &str, listed: &[WorktreeRecord], path: &str) -> bool {
-    let Some(record) = listed.iter().find(|r| r.path == path) else {
-        return false;
-    };
-    matches!(Box::pin(is_done_with(repo_path, record)).await, Ok(true))
-}
-
 /// Removes the checkout that `listed` has at `path` if [`may_sweep`] says so. Asked before the
 /// worktree-admin domain, so that a kept one never holds that, and again under it, since work can
 /// start there during the wait. A busy domain leaves it for the next opening.
@@ -10083,7 +10442,7 @@ async fn sweep_checkout(state: &AppState, repo_path: &str, listed: &[WorktreeRec
     let domain = state.worktree_admin_lock(repo_path).await;
     let admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await;
     if admin.is_ok() && may_sweep(repo_path, listed, path).await {
-        remove_resolve_worktree_held(repo_path, path).await;
+        let _ = remove_resolve_worktree_held(repo_path, path).await;
     }
 }
 
@@ -10234,7 +10593,7 @@ fn is_adoptable_pr_resolve(base: &Path, path: &str) -> bool {
 
 /// Whether `path` is one of the `worktree list --porcelain` paths, compared through
 /// the same two spellings as [`is_in_a_worktree_root`].
-fn is_listed_worktree(listed: &[String], path: &str) -> bool {
+pub(super) fn is_listed_worktree(listed: &[String], path: &str) -> bool {
     use crate::git::worktree::{canonical_wt_path, normalize_wt_path};
     let (canon, norm) = (canonical_wt_path(path), normalize_wt_path(path));
     listed
@@ -10765,6 +11124,7 @@ pub(crate) async fn finish_remote_pr_resolve(
                 "--cleanup=strip",
             ],
         };
+        detach_head(worktree_path).await?;
         let commit = run_git_raw(Some(worktree_path), &args, WORKTREE_OP_TIMEOUT).await?;
         if commit.code != 0 {
             // Both streams: a refusing `commit` can report on stdout with stderr EMPTY
@@ -13407,7 +13767,7 @@ pub(crate) async fn merge_message(dir: &str, record: &str) -> AppResult<Option<M
 /// and `core.commentString` share one value and the LAST assignment in config order wins
 /// (a multi-character value verbatim), `auto` in any case writes `#`, and `#` when
 /// neither is set.
-async fn comment_string(dir: &str) -> AppResult<String> {
+pub(super) async fn comment_string(dir: &str) -> AppResult<String> {
     let out = run_git_raw(
         Some(dir),
         &[
@@ -35866,6 +36226,30 @@ mod tests {
         }
     }
 
+    /// The removal waits for other worktree operations and gives up in the end, and by then what the
+    /// start noted to merge has to be gone.
+    #[tokio::test]
+    async fn what_a_start_noted_goes_before_the_removal_has_its_turn() {
+        let p = Stopped::new("squash").await;
+        let noted = async || git(&p.wt, &["for-each-ref", "refs/worktree/"]).await;
+        assert_eq!(noted().await.lines().count(), 2, "the premise");
+        let state = AppState::default();
+        let domain = state.worktree_admin_lock(&p.repo).await;
+        let held = domain.lock().lock_owned().await;
+        let removal = remove_resolve_worktree(&state, &p.repo, &p.wt);
+        let look = async {
+            while !noted().await.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(Path::new(&p.wt).join("a.txt").exists(), "not its turn yet");
+            drop(held);
+        };
+        let both = async { tokio::join!(removal, look) };
+        let both = tokio::time::timeout(TEST_GIT_HANG_GUARD, both).await;
+        both.expect("the refs go during the wait");
+        assert!(!Path::new(&p.wt).exists());
+    }
+
     /// git shows a CRLF blob under `text eol=lf` as changed in every fresh checkout, which is
     /// nobody's work.
     #[tokio::test]
@@ -35933,23 +36317,23 @@ mod tests {
         let name = "gd-resolve-0123456789ab";
         let (data, holder) = (dir.path().join("data"), tempfile::tempdir().unwrap());
         let wt = add_leftover(&repo, &data, name, Leftover::Present).await;
-        let look = async || {
+        let looks_done = async || {
             let listed = list_worktree_records(&repo).await.unwrap();
             let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
-            is_done_with(&repo, record).await
+            may_sweep(&repo, &listed, &record.path).await
         };
-        assert!(look().await.unwrap(), "control: whole, it is done with");
+        assert!(looks_done().await, "control: whole, it is done with");
         let pointer = Path::new(&wt).join(".git");
         std::fs::remove_file(&pointer).unwrap();
         std::fs::create_dir(&pointer).unwrap();
-        assert!(!look().await.unwrap(), "an empty folder");
+        assert!(!looks_done().await, "an empty folder");
         std::fs::remove_dir(&pointer).unwrap();
         std::fs::write(&pointer, "no pointer\n").unwrap();
-        assert!(!matches!(look().await, Ok(true)), "no pointer");
+        assert!(!looks_done().await, "no pointer");
         // What a link leads to is somebody else's.
         std::fs::remove_dir_all(&wt).unwrap();
         update_directory_link(&wt, &holder.path().to_string_lossy());
-        assert!(!look().await.unwrap(), "a link");
+        assert!(!looks_done().await, "a link");
     }
 
     /// An unfinished checkout, one that is done with and one whose folder is gone, beside a
@@ -36511,7 +36895,7 @@ mod tests {
             .await;
             let listed = list_worktree_records(&repo).await.unwrap();
             let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
-            let looks_done = async || matches!(is_done_with(&repo, record).await, Ok(true));
+            let looks_done = async || may_sweep(&repo, &listed, &record.path).await;
             let is_named = async || {
                 let args = ["reflog", "show", "--format=%H", &own_head, "--"];
                 git(&repo, &args).await.contains(&made)
@@ -36604,7 +36988,7 @@ mod tests {
 
         let listed = list_worktree_records(&repo).await.unwrap();
         let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
-        let looks_done = async || matches!(is_done_with(&repo, record).await, Ok(true));
+        let looks_done = async || may_sweep(&repo, &listed, &record.path).await;
         assert!(!looks_done().await, "no branch has it");
         git(&repo, &["branch", "kept", &made]).await;
         assert!(looks_done().await, "a branch has it");
@@ -36633,7 +37017,7 @@ mod tests {
         assert!(!git_dir.join("logs/HEAD").exists(), "no file to read");
         let listed = list_worktree_records(&repo).await.unwrap();
         let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
-        let looks_done = async || matches!(is_done_with(&repo, record).await, Ok(true));
+        let looks_done = async || may_sweep(&repo, &listed, &record.path).await;
         assert!(looks_done().await, "never used");
         git(&wt, &["commit", "--allow-empty", "-m", "by hand"]).await;
         let made = rev(&wt, "HEAD").await;
@@ -36732,7 +37116,7 @@ mod tests {
             let looks_done = async || {
                 let listed = list_worktree_records(&repo).await.unwrap();
                 let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
-                matches!(is_done_with(&repo, record).await, Ok(true))
+                may_sweep(&repo, &listed, &record.path).await
             };
             assert!(looks_done().await, "{how:?}: control");
             let git_dir = dir.path().join(".git/worktrees").join(name);
@@ -36753,7 +37137,7 @@ mod tests {
         let listed = list_worktree_records(&repo).await.unwrap();
         let record = listed.iter().find(|r| r.path.ends_with(name)).unwrap();
         let git_dir = dir.path().join(".git/worktrees").join(name);
-        let looks_done = async || matches!(is_done_with(&repo, record).await, Ok(true));
+        let looks_done = async || may_sweep(&repo, &listed, &record.path).await;
         let head = std::fs::read(git_dir.join("HEAD")).unwrap();
         let mut missed = Vec::new();
         for (mark, is_folder) in [
@@ -36761,6 +37145,7 @@ mod tests {
             ("CHERRY_PICK_HEAD", false),
             ("REVERT_HEAD", false),
             ("SQUASH_MSG", false),
+            ("MERGE_AUTOSTASH", false),
             ("sequencer", true),
             ("rebase-merge", true),
             ("rebase-apply", true),
@@ -37665,6 +38050,85 @@ mod tests {
             assert_ne!(self.tip().await, self.start);
             assert!(!Path::new(&self.wt).exists());
         }
+    }
+
+    /// A branch that the user switched to in the folder is the user's own, and the finish leaves it
+    /// where it was.
+    #[tokio::test]
+    async fn a_finish_never_moves_a_branch_that_the_user_is_on_in_its_folder() {
+        let mut moved = Vec::new();
+        for flow in ["merge", "squash", "rebase", "update", "forge"] {
+            for way in ["made at the start", "made midway"] {
+                let p = Paused::new(flow, "on-a-branch").await;
+                if way == "made midway" {
+                    p.git(&["branch", "mine"]).await;
+                    p.git(&["symbolic-ref", "HEAD", "refs/heads/mine"]).await;
+                } else {
+                    let source = match flow {
+                        "squash" | "rebase" => BRINGS,
+                        _ => "MERGE_HEAD",
+                    };
+                    let source = rev(&p.wt, source).await;
+                    let range = format!("HEAD..{source}");
+                    let (undo, again): (&[&str], &[&str]) = match flow {
+                        "squash" => (&["reset", "-q", "--hard"], &["merge", "--squash", &source]),
+                        "rebase" => (&["cherry-pick", "--abort"], &["cherry-pick", &range]),
+                        _ => (&["merge", "--abort"], &["merge", "--no-ff", &source]),
+                    };
+                    p.git(undo).await;
+                    p.git(&["switch", "-q", "-c", "mine"]).await;
+                    let stopped = run_git_raw(Some(&p.wt), again, TEST_GIT_HANG_GUARD).await;
+                    assert_eq!(stopped.unwrap().code, 1, "{flow}: the premise");
+                    p.write("a.txt", "resolved\n");
+                    p.write("b.txt", "added\n");
+                    p.git(&["add", "-A"]).await;
+                }
+                let on = p.git(&["symbolic-ref", "HEAD"]).await;
+                assert_eq!(on.trim(), "refs/heads/mine", "{flow}: the premise");
+                p.lands().await;
+                assert_eq!(p.landed("a.txt").await, "resolved\n", "{flow}, {way}");
+                assert_eq!(p.landed("b.txt").await, "added\n", "{flow}, {way}");
+                if rev(&p.repo, "mine").await != p.start {
+                    moved.push(format!("{flow}, {way}"));
+                }
+            }
+        }
+        assert_eq!(moved, Vec::<String>::new());
+    }
+
+    /// A finish that can't leave the user's branch commits nothing, and the next press does it all.
+    #[tokio::test]
+    async fn a_finish_commits_nothing_while_it_cant_leave_the_users_branch() {
+        use crate::git::runner::{expire_before_spawn, GIT_RUN_EXPIRY};
+        for flow in ["merge", "squash", "rebase", "update", "forge"] {
+            let p = Paused::new(flow, "no-detach").await;
+            p.git(&["branch", "mine"]).await;
+            p.git(&["symbolic-ref", "HEAD", "refs/heads/mine"]).await;
+            let cut = expire_before_spawn(&["update-ref"]);
+            let finish = Box::pin(p.finish());
+            let refused = GIT_RUN_EXPIRY.scope(cut, finish);
+            let refused = refused.await;
+            let is_cut = matches!(refused, Err(AppError::Timeout(_)));
+            assert!(is_cut, "{flow}: {refused:?}");
+            p.assert_kept().await;
+            assert_eq!(rev(&p.wt, "HEAD").await, p.start, "{flow}");
+            p.lands().await;
+            assert_eq!(rev(&p.repo, "mine").await, p.start, "{flow}");
+        }
+    }
+
+    /// Whether anything of a squash is staged is never guessed from a read that failed.
+    #[tokio::test]
+    async fn a_squash_whose_index_cant_be_read_names_nothing() {
+        use crate::git::runner::{expire_before_spawn, GIT_RUN_EXPIRY};
+        let p = Paused::new("squash", "unread-index").await;
+        let asked = || squashed_from(&p.wt, &p.start);
+        let unread = GIT_RUN_EXPIRY.scope(expire_before_spawn(&["diff"]), asked());
+        let unread = unread.await;
+        assert!(matches!(unread, Err(AppError::Timeout(_))), "{unread:?}");
+        assert_eq!(asked().await.unwrap(), [rev(&p.wt, BRINGS).await]);
+        p.git(&["restore", "-SW", "--source=HEAD", "."]).await;
+        assert_eq!(asked().await.unwrap(), Vec::<String>::new());
     }
 
     const STAGE_THEM: &str = "Stage them or undo them in its folder";

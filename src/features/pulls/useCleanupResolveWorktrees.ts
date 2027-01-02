@@ -1,17 +1,19 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
+import { gitCleanupOrphanedResolveWorktrees } from "@/lib/git/api";
+import { normPath } from "@/lib/git/path";
 import {
-  gitCleanupOrphanedResolveWorktrees,
-  gitCloseAbandonedLocalPrUpdates,
-} from "@/lib/git/api";
-import {
+  isResolveWorktreeStarting,
   type LocalPrUpdateDiscardVars,
-  oplogCheckOptions,
   RESOLVE_WORKTREE_START_KEYS,
   resolveSweeps,
   useAnyResolveWorktreeStarting,
   useDiscardLocalPrUpdate,
 } from "@/lib/git/queries";
+import {
+  closeAbandonedResolves,
+  keptResolvesKey,
+} from "@/lib/pulls/kept-resolves";
 import {
   type LocalPr,
   listEveryLocalPr,
@@ -21,7 +23,13 @@ import {
   takeUpdateDeletedHere,
   updateLocalPr,
 } from "@/lib/pulls/local";
+import { isOver, keepListsOf, namedIn } from "@/lib/pulls/named-resolves";
 import { localPrKey, useLocalPrs } from "@/lib/pulls/queries";
+import {
+  beginResolvePass,
+  beginResolveVisit,
+  type ResolveVisit,
+} from "@/lib/stores/resolve-pass";
 
 /** The open PRs' unfinished updates as one pass of the sweep saw them. */
 export interface SeenUpdates {
@@ -52,7 +60,8 @@ const discardOf = (
  *   `clears`, to be dropped from the record with nothing to remove;
  * - an open update in `seen` whose PR is gone from this list: with a null id and the
  *   head it was stored with, since no record is left. The list can't tell a deleted PR
- *   from a lost file, so the caller asks before it discards one.
+ *   from a lost file.
+ * The caller asks the other records before it discards either.
  * `seen` from another repository discards nothing, an open PR whose field simply cleared
  * was finished or discarded by its own flow, and a record whose status is missing or no
  * known word says nothing about its update.
@@ -75,7 +84,7 @@ export function staleUpdateDiscards(
       if (update) updates.set(pr.id, update);
       continue;
     }
-    if (pr.status !== "closed" && pr.status !== "merged") continue;
+    if (!isOver(pr)) continue;
     if (pr.pendingUpdate === undefined) continue;
     // The field's shape is judged as the open read would judge it.
     const stale = openPendingUpdate({ ...pr, status: "open" });
@@ -90,19 +99,10 @@ export function staleUpdateDiscards(
   return { discards, clears, seen: { repo: repoPath, updates } };
 }
 
-/** What `pending`, a record's paused merge or unfinished update, names under `key`. The
- *  stored record is untrusted JSON: a path that is there is kept whatever else is broken, and
- *  the command refuses the whole list over one that is no text. */
-function namedIn(pending: unknown, key: "worktreePath" | "opId"): string[] {
-  if (typeof pending !== "object" || pending === null) return [];
-  const value = (pending as Record<string, unknown>)[key];
-  return typeof value === "string" && value !== "" ? [value] : [];
-}
-
-/** Keeps what any record's paused merge and any open one's update name, whichever
- *  repository it is stored under: a relocate whose move was refused leaves the open one's
- *  records under its old location, and what other repositories' records name isn't
- *  registered here. What no record names, the commands judge by the worktree itself.
+/** Keeps what any record's paused merge and the update of any that isn't closed or merged
+ *  name, whichever repository it is stored under: a relocate whose move was refused leaves
+ *  the open one's records under its old location, and what other repositories' records name
+ *  isn't registered here. What no record names, the commands judge by the worktree itself.
  *  False when `current` turned false before an IPC: a start began, or the repository
  *  switched, during the reads, so the keep-lists are stale and the rest of the pass is
  *  left undone. Rejects when the records can't be read. */
@@ -111,34 +111,30 @@ async function sweepResolveWorktrees(
   repoPath: string,
   current: () => boolean,
 ): Promise<boolean> {
-  const keep: string[] = [];
-  const keepOpIds: string[] = [];
-  for (const pr of await listEveryLocalPr()) {
-    const update = pr.status === "open" ? pr.pendingUpdate : undefined;
-    for (const pending of [pr.pendingMerge, update]) {
-      keep.push(...namedIn(pending, "worktreePath"));
-      keepOpIds.push(...namedIn(pending, "opId"));
-    }
-  }
+  const { keepPaths, keepOpIds } = keepListsOf(await listEveryLocalPr());
   if (!current()) return false;
-  await gitCleanupOrphanedResolveWorktrees(repoPath, keep).catch(
+  await gitCleanupOrphanedResolveWorktrees(repoPath, keepPaths).catch(
     () => undefined,
   );
   if (!current()) return false;
-  const closed = await gitCloseAbandonedLocalPrUpdates(
-    repoPath,
-    keepOpIds,
-  ).catch(() => 0);
-  if (closed > 0) {
-    void queryClient.invalidateQueries({
-      queryKey: oplogCheckOptions(repoPath).queryKey,
-    });
-    void queryClient.invalidateQueries({
-      queryKey: ["repo", repoPath, "oplog"],
-    });
-  }
+  await closeAbandonedResolves(queryClient, repoPath, keepOpIds);
   return true;
 }
+
+interface SweepWindow {
+  repo: string;
+  since: number;
+  requested: boolean;
+  /** Its pass was run or skipped, so no other one follows in this visit. */
+  isDone: boolean;
+}
+
+const openWindow = (repo: string): SweepWindow => ({
+  repo,
+  since: Date.now(),
+  requested: false,
+  isDone: false,
+});
 
 /**
  * Reclaims what a local PR's conflict resolution leaves behind. Three behaviours, all
@@ -146,11 +142,11 @@ async function sweepResolveWorktrees(
  *
  * - ONCE per repo open, the worktree sweep. The command removes every hidden
  *   `gd-resolve-*` worktree outside the keep-list (each paused merge's worktree plus
- *   each open PR's unfinished update worktree, whichever repository the record is
- *   stored under) that has nothing unfinished in it, since a damaged or lost list names
- *   none, and, keep-list free, every remote `gd-pr-resolve-*` worktree holding nothing;
+ *   the unfinished update's of each PR that isn't closed or merged, whichever repository
+ *   the record is stored under) that has nothing unfinished in it, since a damaged or lost
+ *   list names none, and, keep-list free, every remote `gd-pr-resolve-*` worktree holding nothing;
  *   then the journal closer ends this checkout's unfinished update entries whose op id no
- *   open record keeps, and its paused merge entries whose op id no record keeps, of any
+ *   such record keeps, and its paused merge entries whose op id no record keeps, of any
  *   repository, unless a worktree that is still there can be theirs. The keep-list comes
  *   ONLY from the read of every record that follows a store reload and a list read this
  *   hook requested, once the repo opened and after the last moment a local-PR update or
@@ -165,14 +161,20 @@ async function sweepResolveWorktrees(
  *   once it holds the worktree lock; the cost is a failed start, never resolved work.
  * - On EVERY loaded list, a PR that stopped being open with its update still on
  *   record (closed or merged by a route outside the view) has that update discarded
- *   ({@link staleUpdateDiscards}). An open update whose PR left the list is discarded,
+ *   ({@link staleUpdateDiscards}), unless a record under any key that isn't closed or
+ *   merged names it too. An open update whose PR left the list is discarded,
  *   with no record to clear, only when this window deleted the record that named the
  *   update and no record under any key still names it: a lost or older file, a relocate,
  *   or a git that can't tell the repository takes records off this list too. Every
  *   window discards for its own deletes. One delete allows one discard, and none once a
- *   list read after it shows the update again. Each worktree is handed to a discard once.
+ *   list read after it shows the update again. Each worktree is handed to a discard once,
+ *   until an open record names it again.
  * - A closed PR's field too malformed to name a worktree is dropped from the record,
  *   once per PR.
+ *
+ * It also reports its visits and passes to `resolve-pass.ts`, which decides when the list of
+ * kept checkouts may be read: that list must not show what a pass may still take, an earlier
+ * hook's included.
  *
  * Best-effort: errors are swallowed and nothing toasts. Mount once per repo.
  */
@@ -184,41 +186,47 @@ export function useCleanupResolveWorktrees(repoPath: string) {
     repoPath,
     localPrKey(repoPath),
   );
-  const sweptRepo = useRef<string | null>(null);
+  // The window whose pass is this open's. Set ahead of its commands, so they can still run.
+  const swept = useRef<SweepWindow | null>(null);
   // The read the sweep may use must be requested after `since`: a new object per
   // window, so a continuation whose window moved on recognises itself as stale.
-  const fresh = useRef<{
-    repo: string;
-    since: number;
-    requested: boolean;
-  } | null>(null);
+  const fresh = useRef<SweepWindow | null>(null);
   const request = useRef<(() => void) | null>(null);
   const seen = useRef<SeenUpdates | null>(null);
   const handed = useRef(new Set<string>());
   const openRepo = useRef(repoPath);
   const cleared = useRef(new Set<string>());
+  const visit = useRef<ResolveVisit | null>(null);
   const { isSuccess, data, refetch } = prs;
 
+  // First, so that the passes below begin inside their visit.
   useEffect(() => {
-    // A start is pending in the cache before any render shows it, and can settle
-    // before one does, so the cache itself is read, not only `starting`.
+    // What an earlier visit read must not show before this one's read.
+    queryClient.removeQueries({ queryKey: keptResolvesKey(repoPath) });
+    // Back before another repository's pass began: this one's may be done with already.
+    const { current: last } = swept;
+    const begun = beginResolveVisit(
+      repoPath,
+      last?.repo === repoPath && last.isDone,
+    );
+    visit.current = begun;
+    return () => {
+      visit.current = null;
+      begun.end();
+    };
+  }, [repoPath, queryClient]);
+
+  useEffect(() => {
     const startsInFlight = () =>
-      starting ||
-      RESOLVE_WORKTREE_START_KEYS.some(
-        (mutationKey) =>
-          queryClient.getMutationCache().findAll({
-            mutationKey,
-            status: "pending",
-          }).length > 0,
-      );
+      starting || isResolveWorktreeStarting(queryClient);
     const sweepWhenFresh = () => {
       if (!repoPath) return;
       if (fresh.current?.repo !== repoPath)
-        fresh.current = { repo: repoPath, since: Date.now(), requested: false };
+        fresh.current = openWindow(repoPath);
       if (
         startsInFlight() ||
         !isSuccess ||
-        sweptRepo.current === repoPath ||
+        swept.current?.repo === repoPath ||
         fresh.current.requested
       )
         return;
@@ -231,13 +239,13 @@ export function useCleanupResolveWorktrees(repoPath: string) {
         try {
           await reloadLocalPrs();
         } catch {
-          if (current()) sweptRepo.current = repoPath;
+          if (current()) swept.current = token;
           return;
         }
-        if (!current() || sweptRepo.current === repoPath) return;
+        if (!current() || swept.current?.repo === repoPath) return;
         // Cancels a read in flight from before the reload.
         const result = await refetch();
-        if (!current() || sweptRepo.current === repoPath) return;
+        if (!current() || swept.current?.repo === repoPath) return;
         // A read cancelled back to its earlier answer resolves with data from before
         // `since`, which this window never requested: ask again.
         if (result.isSuccess && result.dataUpdatedAt <= token.since) {
@@ -245,7 +253,7 @@ export function useCleanupResolveWorktrees(repoPath: string) {
           request.current?.();
           return;
         }
-        sweptRepo.current = repoPath;
+        swept.current = token;
         // A failed list read skips this open's sweep rather than guess a keep-list.
         if (!result.isSuccess) return;
         const done = await sweepResolveWorktrees(
@@ -255,12 +263,23 @@ export function useCleanupResolveWorktrees(repoPath: string) {
         ).catch(() => true);
         if (done) return;
         // A start began or the repository switched mid-pass: this open is still
-        // unswept, so ask again (the request waits until no start is in flight).
-        if (sweptRepo.current === repoPath) sweptRepo.current = null;
+        // unswept, so ask again (the request waits until no start is in flight). A later
+        // pass's mark stays: taken back, this visit would be swept once more.
+        if (swept.current === token) swept.current = null;
         request.current?.();
       };
+      const passSettled = beginResolvePass(repoPath);
+      const settle = () => {
+        // One that gave way has no mark any more: another one follows it, or has taken its
+        // place and can still give way itself.
+        if (swept.current === token) {
+          token.isDone = true;
+          if (visit.current?.repo === repoPath) visit.current.passDone();
+        }
+      };
+      const pass = sweep().then(settle).finally(passSettled);
       // Starts wait this out before their command runs (`resolveSweeps`).
-      resolveSweeps.track(repoPath, sweep());
+      resolveSweeps.track(repoPath, pass);
     };
     request.current = sweepWhenFresh;
     sweepWhenFresh();
@@ -278,11 +297,7 @@ export function useCleanupResolveWorktrees(repoPath: string) {
           (start) => key?.[0] === start[0] && key[1] === start[1],
         );
         if (!isStart || !fresh.current) return;
-        fresh.current = {
-          repo: fresh.current.repo,
-          since: Date.now(),
-          requested: false,
-        };
+        fresh.current = openWindow(fresh.current.repo);
         request.current?.();
       }),
     [queryClient],
@@ -297,23 +312,32 @@ export function useCleanupResolveWorktrees(repoPath: string) {
       read ??= listEveryLocalPr();
       return read;
     };
-    /** Whether no record names the update of a record that was deleted here. The discard
+    /** Whether no record names this update or its folder. For an ended record's, the update of
+     *  another one that is ended itself doesn't count; a paused merge does in any. The discard
      *  goes to the repository that is open when it starts, so a switch meanwhile is a no. */
     const isNobodys = async (vars: LocalPrUpdateDiscardVars) => {
       const every = await everyRecord();
-      const isNamed = ({ pendingUpdate }: LocalPr) =>
-        namedIn(pendingUpdate, "opId").includes(vars.opId) ||
-        namedIn(pendingUpdate, "worktreePath").includes(vars.worktreePath);
+      const path = normPath(vars.worktreePath);
+      const isNamedBy = (pending: unknown) =>
+        namedIn(pending, "opId").includes(vars.opId) ||
+        namedIn(pending, "worktreePath").some((p) => normPath(p) === path);
+      const isNamed = (pr: LocalPr) =>
+        isNamedBy(pr.pendingMerge) ||
+        ((vars.id === null || !isOver(pr)) && isNamedBy(pr.pendingUpdate));
       return openRepo.current === repoPath && !every.some(isNamed);
     };
     const discard = async (vars: LocalPrUpdateDiscardVars) => {
-      if (vars.id === null && !(await isNobodys(vars).catch(() => false)))
-        // The PR can come back to the list, and a second delete leaves a new mark.
+      if (!(await isNobodys(vars).catch(() => false)))
+        // The next list that differs asks again: for an ended PR that is still on it, and for
+        // a deleted one that came back, whose second delete leaves a new mark.
         handed.current.delete(vars.worktreeId);
       else await discardUpdate(vars);
     };
     const pass = staleUpdateDiscards(seen.current, repoPath, data);
     seen.current = pass.seen;
+    // An open record that names an update proves that it is back after an earlier discard of it.
+    for (const { worktreeId } of pass.seen.updates.values())
+      handed.current.delete(worktreeId);
     for (const vars of pass.discards) {
       if (vars.id === null && !takeUpdateDeletedHere(vars.worktreeId)) continue;
       if (handed.current.has(vars.worktreeId)) continue;

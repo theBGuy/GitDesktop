@@ -366,6 +366,49 @@ pub fn list(repo: &str) -> AppResult<Vec<Value>> {
     }
 }
 
+/// The checkouts and journal entries that local PRs carry on.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PausedCheckouts {
+    pub(crate) paths: Vec<String>,
+    pub(crate) op_ids: Vec<String>,
+}
+
+/// What the records in the store file `at` name, under every key: the paused merge of any, and the
+/// unfinished update of one that isn't closed or merged, whose update the app discards. Mirrors
+/// `keepListsOf` in `src/lib/pulls/named-resolves.ts`. Takes no lock. Nobody validates the records,
+/// so an odd one names what can be read of it; a store that can't be read is the `Err`, and one that
+/// was never written names nothing.
+pub(crate) async fn paused_checkouts(at: PathBuf) -> AppResult<PausedCheckouts> {
+    use crate::app_data_stores::{read_settled, StoreFile};
+    crate::store_lock::locked_store_task(move || match read_settled(&at) {
+        StoreFile::Object(store) => Ok(collect_paused_checkouts(&store)),
+        StoreFile::Missing => Ok(PausedCheckouts::default()),
+        _ => Err(AppError::Command(
+            "GitDesktop's list of local pull requests can't be read, and one of them may be \
+             using this checkout by now."
+                .to_string(),
+        )),
+    })
+    .await
+}
+
+/// [`paused_checkouts`] over a store already read.
+fn collect_paused_checkouts(store: &Map<String, Value>) -> PausedCheckouts {
+    let mut named = PausedCheckouts::default();
+    for pr in store.values().filter_map(Value::as_array).flatten() {
+        let status = pr.get("status").and_then(Value::as_str);
+        let is_over = matches!(status, Some("merged" | "closed"));
+        let update = pr.get("pendingUpdate").filter(|_| !is_over);
+        for pending in pr.get("pendingMerge").into_iter().chain(update) {
+            let text = |field: &str| pending.get(field).and_then(Value::as_str);
+            let text = |field: &str| text(field).filter(|t| !t.is_empty()).map(str::to_string);
+            named.paths.extend(text("worktreePath"));
+            named.op_ids.extend(text("opId"));
+        }
+    }
+    named
+}
+
 /// The branches the local PRs of a repository depend on.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HeldBranches {
@@ -985,6 +1028,33 @@ pub(crate) mod tests {
         assert_eq!(back["title"], "Title");
         assert_eq!(back["comments"][0]["body"], "looks good");
         assert_eq!(list(repo).unwrap().len(), 1);
+    }
+
+    /// As `keepListsOf` in `src/lib/pulls/named-resolves.ts` counts them.
+    #[tokio::test]
+    async fn paused_checkouts_are_read_from_every_record_that_can_be() {
+        let paused = |n: u8| json!({ "worktreePath": format!("C:/w{n}"), "opId": format!("o{n}") });
+        let store = json!({
+            "C:/one/.git": [
+                { "status": "merged", "pendingMerge": paused(1), "pendingUpdate": paused(2) },
+                { "status": "closed", "pendingUpdate": paused(3) },
+                { "status": "open", "pendingMerge": { "opId": "" }, "pendingUpdate": paused(4) },
+            ],
+            "C:/odd": "odd",
+            "C:/two": [7, null, { "status": 5, "pendingUpdate": paused(5) },
+                { "pendingMerge": { "worktreePath": 7, "opId": "o6" }, "pendingUpdate": [] }],
+        });
+        let (_tmp, path) = tmp_store();
+        let none = paused_checkouts(path.clone()).await.unwrap();
+        assert_eq!(none, PausedCheckouts::default(), "never written");
+        std::fs::write(&path, store.to_string()).unwrap();
+        let named = paused_checkouts(path.clone()).await.unwrap();
+        assert_eq!(named.paths, ["C:/w1", "C:/w4", "C:/w5"]);
+        assert_eq!(named.op_ids, ["o1", "o4", "o5", "o6"]);
+        for odd in ["", "{", "[]"] {
+            std::fs::write(&path, odd).unwrap();
+            assert!(paused_checkouts(path.clone()).await.is_err(), "{odd:?}");
+        }
     }
 
     /// Approving stores the commit beside the mark and withdrawing takes both away, with every

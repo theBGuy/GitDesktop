@@ -1516,6 +1516,12 @@ export const ACTIONS = [
     category: "Pull requests",
     defaultBinding: null,
   },
+  {
+    id: "show-kept-resolves",
+    label: "Show unfinished conflict resolutions",
+    category: "Pull requests",
+    defaultBinding: null,
+  },
   // The PR list's scope switches sit in its own toolbar, so they ship
   // palette-only rather than spending a chord.
   {

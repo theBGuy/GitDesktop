@@ -455,6 +455,8 @@ pub fn run() {
             git::ops::git_discard_local_pr_update,
             git::ops::git_close_abandoned_local_pr_updates,
             git::ops::git_cleanup_orphaned_resolve_worktrees,
+            git::kept_resolves::git_kept_resolves,
+            git::kept_resolves::git_remove_kept_resolve,
             git::ops::git_merge_remote_pr,
             git::ops::git_finish_remote_pr_resolve,
             git::ops::git_abort_remote_pr_resolve,
